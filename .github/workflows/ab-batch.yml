@@ -144,6 +144,8 @@ jobs:
       # Один App-токен на core+work+target: скрипту нужен один GH_TOKEN.
       # Выпускается ПОСЛЕ шага ожидания, поэтому TTL 1ч покрывает только
       # активную фазу (preflight → set variables → dispatch/poll → restore).
+      # При max_pairs>1 часа не хватает: скрипт перевыпускает токен сам
+      # (APP_ID + APP_PRIVATE_KEY ниже) — свежий токен на каждую пару/restore.
       # Без permission-*: батч пишет Actions variables (право Variables),
       # которое нельзя запросить отдельным input этого action (как в publish).
       - name: App token (core + work + target)
@@ -159,6 +161,14 @@ jobs:
         id: batch
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          # Автопродление App-токена: TTL 1ч умирает посреди активной фазы при
+          # max_pairs>1 (run 48832128829). Скрипт перевыпускает installation-
+          # токен сам (JWT RS256 → POST /app/installations/…/access_tokens):
+          # проактивно на границах пар и перед restore, реактивно по 401
+          # (ровно один повтор, 401 не скрывается). Ожидание слота выше идёт
+          # без App-токена и эти секреты ему не нужны.
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
           PAIRS_FILE: ${{ inputs.pairs_file }}
           PAIRS: ${{ inputs.pairs }}
           MODEL_ROUTE: ${{ inputs.model_route }}

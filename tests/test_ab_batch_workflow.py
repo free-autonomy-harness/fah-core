@@ -155,6 +155,21 @@ class AbBatchWorkflowTest(unittest.TestCase):
         self.assertIn("harness-work", repos)
         self.assertIn("steps.target.outputs.name", repos)  # target
 
+    def test_run_step_gets_app_secrets_for_token_refresh(self) -> None:
+        # Автопродление App-токена: скрипт перевыпускает installation-токен
+        # сам (свежий токен на каждую пару/restore) из секретов App.
+        step = next(s for s in self.steps if s.get("name") == "Run ab-batch")
+        env = step["env"]
+        self.assertEqual(env["APP_ID"], "${{ secrets.APP_ID }}")
+        self.assertEqual(env["APP_PRIVATE_KEY"], "${{ secrets.APP_PRIVATE_KEY }}")
+
+    def test_slot_wait_step_stays_without_app_secrets(self) -> None:
+        # Ожидание слота — на github.token (живёт весь job): App-секретов и
+        # App-токена там нет, TTL не расходуется.
+        wait_step = next(s for s in self.steps if s.get("id") == "slot-wait")
+        self.assertNotIn("APP_PRIVATE_KEY", str(wait_step))
+        self.assertNotIn("secrets.", str(wait_step))
+
 
 if __name__ == "__main__":
     unittest.main()

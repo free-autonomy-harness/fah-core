@@ -15,6 +15,17 @@ publish dry-run. GitHub Actions сам ничего не ждёт и не сра
 - ``HERMES_DISABLED_ROUTES`` в work-репозитории (harness-work): все маршруты
   из цепочки, кроме ``--model-route`` (pin одной модели на пару).
 
+App-токен живёт 1 час и не обязан дожить до конца батча (max_pairs=2,
+run 48832128829: токен умер посреди активной фазы, restore упал с 401).
+Если workflow передал ``APP_ID`` + ``APP_PRIVATE_KEY``, скрипт сам
+перевыпускает installation-токен: JWT (RS256 через openssl, без новых
+python-зависимостей) → POST /app/installations/{id}/access_tokens в тех же
+трёх репозиториях, что и шаг ``actions/create-github-app-token``. Обновление
+проактивное (границы пар + перед restore, если токену больше 45 минут) и
+реактивное (401 → свежий токен → ровно один повтор запроса; 401 не
+скрывается — при неудаче ошибка отдаётся как есть). Ожидание слота остаётся
+отдельным шагом без App-токена и TTL не расходует.
+
 Идемпотентность: отчёт (``--report``) перечитывается перед стартом; пары со
 статусом ``done`` пропускаются целиком, режимы (baseline/retrieved) со статусом
 ``success`` внутри недоделанной пары не перезапускаются. Перезапуск не
@@ -34,10 +45,14 @@ backlog/dry-run/target), недостающие создаются через Gi
 from __future__ import annotations
 
 import argparse
+import base64
+import functools
 import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -48,7 +63,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.common import GitHub, GitHubError, HarnessError, issue_labels, load_target  # noqa: E402
+from scripts.common import DEFAULT_API, GitHub, GitHubError, HarnessError, issue_labels, load_target  # noqa: E402
 from scripts.usage import aggregate  # noqa: E402
 
 DRY_RUN_VAR = "HARNESS_DRY_RUN"
@@ -118,9 +133,214 @@ TOKEN_EXPIRED_MSG = (
     "(ab-batch.yml: ожидание идёт без App-токена, активная фаза получает свежий токен)"
 )
 
+# Автопродление App-токена: workflow передаёт секреты App в env батча, скрипт
+# перевыпускает installation-токен сам (свежий токен на каждую пару/restore).
+APP_ID_ENV = "APP_ID"
+APP_PRIVATE_KEY_ENV = "APP_PRIVATE_KEY"
+JWT_TTL_SECONDS = 600  # максимум GitHub для App-JWT — 10 минут
+DEFAULT_TOKEN_STALE_AFTER = 45 * 60  # проактивный refresh задолго до TTL 1ч
+
 
 def is_auth_error(exc: BaseException) -> bool:
     return isinstance(exc, GitHubError) and exc.status == 401
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+class AppTokenSource:
+    """Перевыпуск installation-токена GitHub App из окружения батча.
+
+    JWT (RS256; подпись через openssl — без новых python-зависимостей) →
+    GET /app/installations → POST /app/installations/{id}/access_tokens с тем
+    же ограничением репозиториев, что у шага ``actions/create-github-app-token``
+    в ab-batch.yml (core + work + target). Секрет нигде не логируется.
+    """
+
+    def __init__(
+        self,
+        app_id: str,
+        private_key: str,
+        repositories: list[str],
+        *,
+        api: str = DEFAULT_API,
+        signer: Any = None,
+    ) -> None:
+        self.app_id = str(app_id).strip()
+        self.private_key = private_key
+        self.repositories: list[str] = []
+        seen: set[str] = set()
+        for repo in repositories or []:
+            name = str(repo).strip()
+            if name and "/" in name and name not in seen:
+                self.repositories.append(name)
+                seen.add(name)
+        if not self.app_id or not self.private_key or not self.repositories:
+            raise HarnessError(
+                "AppTokenSource: нужны app_id, private_key (PEM) и список репозиториев owner/name"
+            )
+        self.api = api.rstrip("/")
+        self._signer = signer or self._sign_rs256
+        self._installation_id: int | None = None
+
+    # ------------------------------------------------------------------ JWT
+    def _jwt(self) -> str:
+        now = int(time.time())
+        header = {"alg": "RS256", "typ": "JWT"}
+        payload = {"iat": now - 60, "exp": now + JWT_TTL_SECONDS, "iss": self.app_id}
+        signing_input = (
+            _b64url(json.dumps(header).encode("utf-8"))
+            + "."
+            + _b64url(json.dumps(payload).encode("utf-8"))
+        )
+        return signing_input + "." + _b64url(self._signer(signing_input.encode("utf-8")))
+
+    def _sign_rs256(self, data: bytes) -> bytes:
+        """RS256 подпись: openssl dgst -sha256 -sign (PKCS#1 v1.5 == RS256)."""
+        with tempfile.TemporaryDirectory(prefix="ab-batch-jwt-") as tmp:
+            key_path = Path(tmp) / "key.pem"
+            data_path = Path(tmp) / "signing_input.bin"
+            sig_path = Path(tmp) / "signature.bin"
+            key_path.write_text(
+                self.private_key if self.private_key.endswith("\n") else self.private_key + "\n",
+                encoding="utf-8",
+            )
+            key_path.chmod(0o600)
+            data_path.write_bytes(data)
+            proc = subprocess.run(
+                ["openssl", "dgst", "-sha256", "-sign", str(key_path),
+                 "-out", str(sig_path), str(data_path)],
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode != 0 or not sig_path.exists():
+                raise HarnessError(
+                    "AppTokenSource: openssl не смог подписать JWT (нужен openssl в PATH): "
+                    + (proc.stderr or "").strip()[:300]
+                )
+            return sig_path.read_bytes()
+
+    # ------------------------------------------------------------- installation
+    def _ensure_installation_id(self, api: GitHub) -> int:
+        if self._installation_id:
+            return self._installation_id
+        owner = self.repositories[0].split("/", 1)[0].lower()
+        data = api.get("/app/installations?per_page=100")
+        for item in data if isinstance(data, list) else []:
+            account = item.get("account") or {}
+            if str(account.get("login") or "").lower() == owner:
+                self._installation_id = int(item["id"])
+                return self._installation_id
+        raise HarnessError(f"AppTokenSource: установка App не найдена для owner {owner!r}")
+
+    def mint(self) -> str:
+        """Свежий installation-токен, ограниченный репозиториями батча."""
+        api = GitHub(self._jwt(), api=self.api)
+        installation_id = self._ensure_installation_id(api)
+        data = api.post(
+            f"/app/installations/{installation_id}/access_tokens",
+            data={"repositories": [name.split("/", 1)[1] for name in self.repositories]},
+        ) or {}
+        token = str(data.get("token") or "").strip()
+        if not token:
+            raise HarnessError(
+                f"AppTokenSource: GitHub не вернул token для installation {installation_id}"
+            )
+        return token
+
+
+class RefreshingGitHub:
+    """Делегат GitHub с автообновлением App-токена (TTL 1ч против батча).
+
+    - реактивно: 401 → свежий токен → РОВНО один повтор запроса. 401 не имеет
+      серверного эффекта (запрос отвергнут до обработки), поэтому повтор
+      безопасен и ничего не «скрывает»: если свежий токен тоже 401 — ошибка
+      отдаётся вызывающему коду как есть;
+    - проактивно: ``refresh_if_stale()`` на границах пар и перед restore —
+      чтобы длинная пара вообще не началась на протухающем токене.
+    """
+
+    def __init__(
+        self,
+        inner: GitHub,
+        source: AppTokenSource,
+        *,
+        stale_after: float = DEFAULT_TOKEN_STALE_AFTER,
+        clock: Any = time.monotonic,
+    ) -> None:
+        self._inner = inner
+        self._source = source
+        self._stale_after = max(0.0, float(stale_after))
+        self._clock = clock
+        self._minted_at = self._clock()
+        self._refreshing = False
+        self._wrappers: dict[str, Any] = {}
+        self.refreshes: list[dict[str, Any]] = []
+
+    def refresh(self, reason: str) -> bool:
+        """Выпустить и подставить свежий токен. False — не удалось (уже залогировано)."""
+        if self._refreshing:
+            return False
+        self._refreshing = True
+        try:
+            token = self._source.mint()
+        except Exception as exc:  # noqa: BLE001 — refresh не должен ронять путь вызова
+            log(f"WARN: не удалось выпустить свежий App-токен ({reason}): {exc}")
+            return False
+        finally:
+            self._refreshing = False
+        old = getattr(self._inner, "token", "")
+        self._inner.token = token
+        self._minted_at = self._clock()
+        self.refreshes.append({"at": utcnow(), "reason": reason})
+        log(f"App-токен обновлён ({reason})" + ("" if not old or old == token else "; токен сменился"))
+        return True
+
+    def refresh_if_stale(self) -> bool:
+        """Проактивный refresh, если токену больше stale_after (по умолчанию 45 мин)."""
+        if self._clock() - self._minted_at < self._stale_after:
+            return False
+        return self.refresh(f"токен старше {int(self._stale_after / 60)} мин")
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._inner, name)
+        if not callable(attr):
+            return attr
+        wrapper = self._wrappers.get(name)
+        if wrapper is None:
+            @functools.wraps(attr)
+            def call(*args: Any, **kwargs: Any) -> Any:
+                try:
+                    return attr(*args, **kwargs)
+                except GitHubError as exc:
+                    if exc.status != 401:
+                        raise
+                    if not self.refresh(f"401 на {name}"):
+                        raise  # исходная 401 — не скрываем
+                    log(f"{name}: повтор со свежим App-токеном")
+                    return getattr(self._inner, name)(*args, **kwargs)
+            self._wrappers[name] = call
+            wrapper = call
+        return wrapper
+
+
+def token_source_from_env(config: dict[str, Any]) -> AppTokenSource | None:
+    """AppTokenSource из APP_ID/APP_PRIVATE_KEY; None — автопродление недоступно.
+
+    Локальный запуск без секретов ведёт себя как раньше: никакого refresh,
+    401 умирает с прежним сообщением про TTL.
+    """
+    app_id = os.environ.get(APP_ID_ENV, "").strip()
+    private_key = os.environ.get(APP_PRIVATE_KEY_ENV, "").strip()
+    if not app_id or not private_key:
+        return None
+    repos: list[str] = []
+    for key in ("issue_repo", "work_repo", "target_repo"):
+        repo = str(config.get(key) or "").strip()
+        if repo and repo not in repos:
+            repos.append(repo)
+    return AppTokenSource(app_id, private_key, repos)
 
 
 def slot_wait_warning(wait_seconds: int) -> str | None:
@@ -351,8 +571,20 @@ def pair_entry(report: dict[str, Any], name: str) -> dict[str, Any] | None:
 
 # ---------------------------------------------------------------- runner
 class Batch:
-    def __init__(self, api: GitHub, config: dict[str, Any]) -> None:
-        self.api = api
+    def __init__(
+        self,
+        api: GitHub,
+        config: dict[str, Any],
+        token_source: AppTokenSource | None = None,
+    ) -> None:
+        self.token_source = token_source
+        # С token_source все вызовы API идут через RefreshingGitHub: 401 →
+        # свежий App-токен → один повтор; на границах пар — проактивный refresh.
+        stale_after = config.get("token_stale_after")
+        self.api = api if token_source is None else RefreshingGitHub(
+            api, token_source,
+            stale_after=DEFAULT_TOKEN_STALE_AFTER if stale_after is None else stale_after,
+        )
         self.cfg = config
         self.report_path = Path(config["report"])
         self.report = load_report(self.report_path)
@@ -393,6 +625,11 @@ class Batch:
             log(f"{repo}: {name} восстановлена в {old!r}")
 
     def restore_variables(self) -> None:
+        if self.token_source is not None:
+            # Restore обязан пройти даже после часовой активной фазы: обновим
+            # токен заранее, если он близок к протуханию. Реактивный refresh по
+            # 401 в RefreshingGitHub остаётся страховкой.
+            self.api.refresh_if_stale()
         for repo, name, old in reversed(self._saved_vars):
             try:
                 self._restore_one(self.api, repo, name, old)
@@ -524,8 +761,6 @@ class Batch:
             "provider_error": False,
             "error": None,
         }
-        import tempfile
-
         with tempfile.TemporaryDirectory(prefix=f"ab-run-{run_id}-") as tmp:
             dest = Path(tmp) / "harness-output"
             try:
@@ -875,6 +1110,10 @@ class Batch:
                 self.resolve_new_pairs()
                 self.save_and_set_variables()
                 for pair in self.cfg["pairs"]:
+                    if self.token_source is not None:
+                        # Свежий App-токен на каждую пару: TTL 1ч не должен
+                        # истечь посреди активной фазы следующей пары.
+                        self.api.refresh_if_stale()
                     if self.cfg["max_pairs"] is not None and processed >= self.cfg["max_pairs"]:
                         log(f"--max-pairs {self.cfg['max_pairs']} достигнут — стоп")
                         stopped_by_limit = True
@@ -943,6 +1182,9 @@ class Batch:
             except Exception as exc:  # noqa: BLE001 — restore не должен маскировать исходную ошибку
                 log(f"WARN: restore variables: {exc}")
                 self.report.setdefault("warnings", []).append(f"restore: {exc}")
+            refreshes = getattr(self.api, "refreshes", None)
+            if refreshes:
+                self.report["token_refreshes"] = refreshes
             self.report["status"] = self.status
             self.report["finished_at"] = utcnow()
             self._flush()
@@ -1112,7 +1354,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     api = GitHub()
-    batch = Batch(api, config)
+    token_source = token_source_from_env(config)
+    if token_source is not None:
+        log(
+            "auto-refresh App-токена включён (APP_ID + APP_PRIVATE_KEY): свежий "
+            f"installation-токен на каждую пару/restore, scope: {', '.join(token_source.repositories)}"
+        )
+    batch = Batch(api, config, token_source=token_source)
     report = batch.run()
     print(json.dumps({"status": report.get("status"), "report": str(batch.report_path)}, ensure_ascii=False))
     return 0 if report.get("status") in {"completed", "partial"} else 1
