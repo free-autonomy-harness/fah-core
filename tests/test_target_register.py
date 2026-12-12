@@ -31,7 +31,7 @@ BRIDGE_MANIFEST = {
     "mode": "app",
     "verify": [],
     "auto_labels": ["allow-tests"],
-    "require_external_verify": False,
+    "require_external_verify": True,
 }
 
 
@@ -123,7 +123,7 @@ class LoadTargetBridgeTest(unittest.TestCase):
         self.assertEqual(manifest["verify"], [])
         self.assertEqual(manifest["auto_labels"], ["allow-tests"])
         self.assertTrue(manifest["require_native_ci"])  # alias != sandbox
-        self.assertFalse(manifest["require_external_verify"])
+        self.assertTrue(manifest["require_external_verify"])
 
     def test_empty_variable_raises_harness_error(self) -> None:
         with self.assertRaises(HarnessError) as ctx:
@@ -161,7 +161,8 @@ class NewTargetManifestTest(unittest.TestCase):
         self.assertEqual(manifest["mode"], "app")
         self.assertEqual(manifest["verify"], [])
         self.assertEqual(manifest["auto_labels"], ["allow-tests"])
-        self.assertFalse(manifest["require_external_verify"])
+        # Мост нового target'а не слабее файла манифеста (target-register.yml).
+        self.assertTrue(manifest["require_external_verify"])
 
 
 class TriageRegistersTargetTest(unittest.TestCase):

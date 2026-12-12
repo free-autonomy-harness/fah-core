@@ -19,8 +19,26 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from datetime import datetime, timedelta, timezone
+
 from scripts import common, dispatch  # noqa: E402
-from scripts.common import HarnessError  # noqa: E402
+from scripts.common import PROGRESS_MARKER, GitHubError, HarnessError  # noqa: E402
+
+BOT = "free-autonomy-harness-bot[bot]"
+
+
+def progress_comment(payload: dict) -> dict:
+    return {
+        "id": 1,
+        "user": {"login": BOT},
+        "body": f"text\n\n{PROGRESS_MARKER}\n```json\n{json.dumps(payload)}\n```\n",
+    }
+
+
+def repo_create_payload(repo: str, at: datetime, state: str = "pending", **extra) -> dict:
+    payload = {"state": state, "repo": repo, "at": at.isoformat(timespec="seconds")}
+    payload.update(extra)
+    return {"repo_create": payload}
 
 
 def issue(number: int, title: str = "", body: str = "") -> dict:
@@ -320,6 +338,8 @@ class TriageCreateRepoGatesTest(unittest.TestCase):
             dispatch.AUTO_CREATE_DAILY: "2",
         }.get(name)
         self.api.default_branch.return_value = "main"
+        self.api.get_repo.side_effect = GitHubError(404, "Not Found", "u")
+        self.api.issue_comments.return_value = []
         self.api.dispatch_workflow.side_effect = HarnessError("no permission")
         with mock.patch.dict(os.environ, {"HARNESS_MANAGE_REPO": "o/fah-manage-settings"}):
             self.assertIsNone(self._create())
@@ -331,6 +351,12 @@ class TriageCreateRepoGatesTest(unittest.TestCase):
             dispatch.AUTO_CREATE_DAILY: "2",
         }.get(name)
         self.api.default_branch.return_value = "main"
+        # repo-new асинхронен: до dispatch 404, после — репо появился.
+        self.api.get_repo.side_effect = [
+            GitHubError(404, "Not Found", "u"),
+            {"default_branch": "main"},
+        ]
+        self.api.issue_comments.return_value = []
         with mock.patch.dict(os.environ, {"HARNESS_MANAGE_REPO": "o/fah-manage-settings"}):
             alias = self._create()
         self.assertEqual(alias, "harness-notes")
@@ -365,11 +391,401 @@ class TriageCreateRepoGatesTest(unittest.TestCase):
             dispatch.AUTO_CREATE_DAILY: "2",
         }.get(name)
         self.api.default_branch.return_value = "main"
+        self.api.get_repo.side_effect = [
+            GitHubError(404, "Not Found", "u"),
+            {"default_branch": "main"},
+        ]
+        self.api.issue_comments.return_value = []
         with mock.patch.dict(os.environ, {"HARNESS_MANAGE_REPO": "o/fah-manage-settings"}), \
              mock.patch.object(dispatch, "load_target", return_value={}):
             alias = self._create()
         self.assertEqual(alias, "harness-notes")
         self.api.add_labels.assert_any_call("o/core", 7, ["target:harness-notes", "allow-deps"])
+
+
+class TriageCreateRepoPendingTest(unittest.TestCase):
+    """repo-new асинхронен: репо может появиться не сразу (инцидент #169)."""
+
+    def setUp(self) -> None:
+        self.api = mock.MagicMock()
+        self.api.list_issues.return_value = []
+        self.api.issue_comments.return_value = []
+        self.decision = {
+            "action": "create_repo", "target": "",
+            "repo_name": "harness-notes", "labels": ["allow-deps"],
+        }
+        self.env = mock.patch.dict(
+            os.environ, {"HARNESS_MANAGE_REPO": "o/fah-manage-settings"}
+        )
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def _enable(self, **extra: str) -> None:
+        values = {
+            dispatch.AUTO_CREATE_SWITCH: "1",
+            dispatch.AUTO_CREATE_DAILY: "2",
+        }
+        values.update(extra)
+        self.api.get_variable.side_effect = lambda repo, name: values.get(name)
+
+    def _create(self):
+        return dispatch._triage_create_repo(
+            self.api, "o/core", 7, self.decision, "LLM"
+        )
+
+    def _comment_bodies(self) -> list[str]:
+        return [call.args[2] for call in self.api.comment.call_args_list]
+
+    def _added_labels(self) -> list[str]:
+        return [label for call in self.api.add_labels.call_args_list for label in call.args[2]]
+
+    def test_repo_404_first_dispatch_defers_and_marks_pending(self) -> None:
+        self._enable()
+        self.api.default_branch.return_value = "main"
+        self.api.get_repo.side_effect = GitHubError(404, "Not Found", "u")
+        result = self._create()
+        self.assertIs(result, dispatch.TRIAGE_DEFERRED)
+        # repo-new dispatchнулся ровно один раз, register_target — нет.
+        workflows = [call.args[1] for call in self.api.dispatch_workflow.call_args_list]
+        self.assertEqual(workflows, ["repo-new.yml"])
+        # Ложного успеха нет: ни autocreated, ни «репозиторий создан», ни регистрации.
+        self.assertNotIn(dispatch.AUTO_CREATED_LABEL, self._added_labels())
+        self.assertNotIn("target:harness-notes", self._added_labels())
+        self.assertFalse(any("репозиторий создан" in b for b in self._comment_bodies()))
+        # Progress-комментарий помечен pending (state pending, repo_create marker).
+        self.assertTrue(
+            any("ожидаю создания репо" in b for b in self._comment_bodies()),
+            self._comment_bodies(),
+        )
+
+    def test_repo_exists_on_recheck_after_dispatch_finishes(self) -> None:
+        self._enable()
+        self.api.default_branch.return_value = "main"
+        self.api.get_repo.side_effect = [
+            GitHubError(404, "Not Found", "u"),
+            {"default_branch": "main"},
+        ]
+        result = self._create()
+        self.assertEqual(result, "harness-notes")
+        self.assertIn(dispatch.AUTO_CREATED_LABEL, self._added_labels())
+
+    def test_repo_already_exists_skips_repo_new(self) -> None:
+        self._enable()
+        self.api.default_branch.return_value = "main"
+        self.api.get_repo.return_value = {"default_branch": "main"}
+        result = self._create()
+        self.assertEqual(result, "harness-notes")
+        workflows = [call.args[1] for call in self.api.dispatch_workflow.call_args_list]
+        self.assertNotIn("repo-new.yml", workflows)
+        self.assertIn(dispatch.AUTO_CREATED_LABEL, self._added_labels())
+
+    def test_pending_fresh_defers_without_redispatch_or_clarify(self) -> None:
+        self._enable()
+        fresh = datetime.now(timezone.utc)
+        self.api.issue_comments.return_value = [
+            progress_comment(repo_create_payload("o/harness-notes", fresh))
+        ]
+        self.api.get_repo.side_effect = GitHubError(404, "Not Found", "u")
+        result = self._create()
+        self.assertIs(result, dispatch.TRIAGE_DEFERRED)
+        self.api.dispatch_workflow.assert_not_called()
+        bodies = self._comment_bodies()
+        self.assertFalse(any("triage — нужен оператор" in b for b in bodies))
+        self.assertNotIn(dispatch.AUTO_CREATED_LABEL, self._added_labels())
+        # Маркер repo_create.at не перезаписывается — таймаут считается от
+        # первого dispatch, а не от последнего отложения.
+        written = [call.args[2] for call in self.api.update_comment.call_args_list]
+        self.assertTrue(any(fresh.isoformat(timespec="seconds") in body for body in written))
+
+    def test_pending_stale_retries_repo_new_without_false_success(self) -> None:
+        # Протухшая попытка без прогона — не «создано»: bounded-повтор, а не
+        # вечная отложенная задача и не ложный успех.
+        self._enable()
+        stale = datetime.now(timezone.utc) - timedelta(minutes=6)
+        self.api.issue_comments.return_value = [
+            progress_comment(repo_create_payload("o/harness-notes", stale))
+        ]
+        self.api.get_repo.side_effect = GitHubError(404, "Not Found", "u")
+        result = self._create()
+        self.assertIs(result, dispatch.TRIAGE_DEFERRED)
+        workflows = [call.args[1] for call in self.api.dispatch_workflow.call_args_list]
+        self.assertEqual(workflows, ["repo-new.yml"])
+        bodies = self._comment_bodies()
+        self.assertFalse(any("репозиторий создан" in b for b in bodies))
+        self.assertNotIn(dispatch.AUTO_CREATED_LABEL, self._added_labels())
+
+    def test_pending_marker_for_other_repo_is_ignored(self) -> None:
+        self._enable()
+        self.api.default_branch.return_value = "main"
+        fresh = datetime.now(timezone.utc)
+        self.api.issue_comments.return_value = [
+            progress_comment(repo_create_payload("o/other-repo", fresh))
+        ]
+        self.api.get_repo.side_effect = GitHubError(404, "Not Found", "u")
+        result = self._create()
+        self.assertIs(result, dispatch.TRIAGE_DEFERRED)
+        workflows = [call.args[1] for call in self.api.dispatch_workflow.call_args_list]
+        self.assertEqual(workflows, ["repo-new.yml"])
+
+    def test_wait_variable_zero_retries_immediately(self) -> None:
+        self._enable(REPO_CREATE_WAIT_MINUTES="0")
+        fresh = datetime.now(timezone.utc)
+        self.api.issue_comments.return_value = [
+            progress_comment(repo_create_payload("o/harness-notes", fresh))
+        ]
+        self.api.get_repo.side_effect = GitHubError(404, "Not Found", "u")
+        result = self._create()
+        self.assertIs(result, dispatch.TRIAGE_DEFERRED)
+        workflows = [call.args[1] for call in self.api.dispatch_workflow.call_args_list]
+        self.assertEqual(workflows, ["repo-new.yml"])
+        self.assertFalse(
+            any("репозиторий создан" in b for b in self._comment_bodies())
+        )
+
+
+class TriageCreateRepoRunStateTest(unittest.TestCase):
+    """Состояние прогона repo-new читается явно: cancelled ≠ создан (#169)."""
+
+    def setUp(self) -> None:
+        self.api = mock.MagicMock()
+        self.api.list_issues.return_value = []
+        self.api.issue_comments.return_value = []
+        self.api.default_branch.return_value = "main"
+        self.api.get_repo.side_effect = GitHubError(404, "Not Found", "u")
+        self.api.get.return_value = {}
+        self.decision = {
+            "action": "create_repo", "target": "",
+            "repo_name": "harness-notes", "labels": ["allow-deps"],
+        }
+        self.env = mock.patch.dict(
+            os.environ, {"HARNESS_MANAGE_REPO": "o/fah-manage-settings"}
+        )
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        values = {
+            dispatch.AUTO_CREATE_SWITCH: "1",
+            dispatch.AUTO_CREATE_DAILY: "2",
+        }
+        self.api.get_variable.side_effect = lambda repo, name: values.get(name)
+
+    def _marker(self, **extra) -> None:
+        at = datetime.now(timezone.utc) - timedelta(minutes=10)
+        self.api.issue_comments.return_value = [
+            progress_comment(repo_create_payload("o/harness-notes", at, **extra))
+        ]
+
+    def _create(self):
+        return dispatch._triage_create_repo(
+            self.api, "o/core", 7, self.decision, "LLM"
+        )
+
+    def _workflows(self) -> list[str]:
+        return [call.args[1] for call in self.api.dispatch_workflow.call_args_list]
+
+    def _comment_bodies(self) -> list[str]:
+        return [call.args[2] for call in self.api.comment.call_args_list]
+
+    def _added_labels(self) -> list[str]:
+        return [
+            label
+            for call in self.api.add_labels.call_args_list
+            for label in call.args[2]
+        ]
+
+    def _progress_bodies(self) -> list[str]:
+        return [call.args[2] for call in self.api.update_comment.call_args_list]
+
+    def test_cancelled_run_retries_and_never_claims_created(self) -> None:
+        self._marker(run_id=111, attempts=1)
+        self.api.get_workflow_run.return_value = {
+            "id": 111,
+            "status": "completed",
+            "conclusion": "cancelled",
+            "html_url": "https://github.com/o/fah-manage-settings/actions/runs/111",
+        }
+        result = self._create()
+        self.assertIs(result, dispatch.TRIAGE_DEFERRED)
+        # Ровно один повторный repo-new: отменённый прогон — не «создано».
+        self.assertEqual(self._workflows(), ["repo-new.yml"])
+        self.assertFalse(any("репозиторий создан" in b for b in self._comment_bodies()))
+        self.assertNotIn(dispatch.AUTO_CREATED_LABEL, self._added_labels())
+        # Счётчик попыток вырос — лимит повторов виден следующему dispatch.
+        self.assertTrue(any('"attempts": 2' in b for b in self._progress_bodies()))
+
+    def test_cancelled_run_after_max_attempts_clarifies(self) -> None:
+        self._marker(run_id=111, attempts=3)
+        self.api.get_workflow_run.return_value = {
+            "id": 111,
+            "status": "completed",
+            "conclusion": "cancelled",
+        }
+        result = self._create()
+        self.assertIsNone(result)
+        self.assertEqual(self._workflows(), [])
+        bodies = self._comment_bodies()
+        self.assertTrue(any("repo-new не создал репо" in b for b in bodies), bodies)
+        self.assertNotIn(dispatch.AUTO_CREATED_LABEL, self._added_labels())
+        self.assertFalse(any("репозиторий создан" in b for b in bodies))
+
+    def test_failed_run_retries(self) -> None:
+        self._marker(run_id=222, attempts=1)
+        self.api.get_workflow_run.return_value = {
+            "id": 222,
+            "status": "completed",
+            "conclusion": "failure",
+        }
+        result = self._create()
+        self.assertIs(result, dispatch.TRIAGE_DEFERRED)
+        self.assertEqual(self._workflows(), ["repo-new.yml"])
+        self.assertFalse(any("репозиторий создан" in b for b in self._comment_bodies()))
+
+    def test_running_run_defers_without_redispatch(self) -> None:
+        self._marker(run_id=333, attempts=1)
+        self.api.get_workflow_run.return_value = {
+            "id": 333,
+            "status": "in_progress",
+            "run_started_at": dispatch.utcnow(),
+        }
+        result = self._create()
+        self.assertIs(result, dispatch.TRIAGE_DEFERRED)
+        self.assertEqual(self._workflows(), [])
+        self.assertFalse(any("репозиторий создан" in b for b in self._comment_bodies()))
+
+    def test_successful_run_without_repo_retries_after_wait(self) -> None:
+        self._marker(run_id=444, attempts=1)
+        finished = (
+            datetime.now(timezone.utc) - timedelta(minutes=10)
+        ).isoformat(timespec="seconds")
+        self.api.get_workflow_run.return_value = {
+            "id": 444,
+            "status": "completed",
+            "conclusion": "success",
+            "updated_at": finished,
+        }
+        result = self._create()
+        self.assertIs(result, dispatch.TRIAGE_DEFERRED)
+        self.assertEqual(self._workflows(), ["repo-new.yml"])
+        self.assertFalse(any("репозиторий создан" in b for b in self._comment_bodies()))
+
+    def test_active_repo_new_run_blocks_second_dispatch(self) -> None:
+        # Второй dispatch repo-new при живом прогоне отменяет первый
+        # (concurrency-группа manage-repo-new) — ждём, а не запускаем новый.
+        self.api.get.return_value = {
+            "workflow_runs": [
+                {
+                    "id": 555,
+                    "status": "in_progress",
+                    "created_at": dispatch.utcnow(),
+                }
+            ]
+        }
+        result = self._create()
+        self.assertIs(result, dispatch.TRIAGE_DEFERRED)
+        self.assertEqual(self._workflows(), [])
+        self.assertFalse(any("репозиторий создан" in b for b in self._comment_bodies()))
+
+
+class FakeRepoCreateApi:
+    """Минимальный GitHub-API для create_repo: лейблы и комментарии копятся."""
+
+    def __init__(self, repo_exists: bool = True) -> None:
+        self.labels: set[str] = set()
+        self.comments: list[str] = []
+        self.variables: dict[str, str] = {"HARNESS_AUTOCREATE_REPOS": "1"}
+        self.dispatches: list[tuple[str, str, str, dict]] = []
+        self.repo_exists = repo_exists
+
+    def get_variable(self, repo: str, name: str) -> str | None:
+        return self.variables.get(name)
+
+    def set_variable(self, repo: str, name: str, value: str) -> str:
+        self.variables[name] = value
+        return value
+
+    def add_labels(self, repo: str, number: int, names) -> None:
+        self.labels.update(names)
+
+    def remove_label(self, repo: str, number: int, name: str) -> None:
+        self.labels.discard(name)
+
+    def comment(self, repo: str, number: int, body: str) -> dict:
+        self.comments.append(body)
+        return {}
+
+    def issue_comments(self, repo: str, number: int) -> list[dict]:
+        return []
+
+    def list_issues(self, repo: str, labels=None, state=None) -> list[dict]:
+        return []
+
+    def default_branch(self, repo: str) -> str:
+        return "main"
+
+    def dispatch_workflow(self, repo: str, workflow: str, ref: str, inputs: dict) -> None:
+        self.dispatches.append((repo, workflow, ref, inputs))
+
+    def get_repo(self, repo: str) -> dict:
+        if self.repo_exists:
+            return {"default_branch": "main"}
+        raise GitHubError(404, "Not Found", "u")
+
+    def get_issue(self, repo: str, number: int) -> dict:
+        return {"labels": [{"name": name} for name in sorted(self.labels)]}
+
+    def get(self, path: str) -> dict:
+        return {}
+
+    def get_workflow_run(self, repo: str, run_id) -> dict:
+        return {}
+
+
+class TriageCreateRepoIdempotencyTest(unittest.TestCase):
+    """Повторный triage уже созданного репо не дублирует эффекты."""
+
+    def setUp(self) -> None:
+        self.decision = {
+            "action": "create_repo", "target": "",
+            "repo_name": "harness-notes", "labels": [],
+        }
+        self.env = mock.patch.dict(
+            os.environ, {"HARNESS_MANAGE_REPO": "o/fah-manage-settings"}
+        )
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def test_existing_repo_triage_is_idempotent(self) -> None:
+        api = FakeRepoCreateApi(repo_exists=True)
+        first = dispatch._triage_create_repo(api, "o/core", 7, self.decision, "LLM")
+        labels_after_first = set(api.labels)
+        second = dispatch._triage_create_repo(api, "o/core", 7, self.decision, "LLM")
+        self.assertEqual(first, "harness-notes")
+        self.assertEqual(second, "harness-notes")
+        created = [body for body in api.comments if "репозиторий создан" in body]
+        self.assertEqual(len(created), 1)
+        registers = [
+            item for item in api.dispatches if item[1] == dispatch.TARGET_REGISTER_WORKFLOW
+        ]
+        self.assertEqual(len(registers), 1)
+        # Никаких новых лейблов и никакого repo-new для существующего репо.
+        self.assertEqual(api.labels, labels_after_first)
+        self.assertNotIn(
+            dispatch.REPO_NEW_WORKFLOW, [item[1] for item in api.dispatches]
+        )
+
+    def test_existing_repo_restores_missing_target_bridge(self) -> None:
+        # Мост target'а потерян (переменную снесли) — регистрацию надо
+        # повторить, но комментарий «репозиторий создан» — не дублировать.
+        api = FakeRepoCreateApi(repo_exists=True)
+        dispatch._triage_create_repo(api, "o/core", 7, self.decision, "LLM")
+        api.variables.pop("HARNESS_TARGET_HARNESS_NOTES", None)
+        api.dispatches.clear()
+        dispatch._triage_create_repo(api, "o/core", 7, self.decision, "LLM")
+        registers = [
+            item for item in api.dispatches if item[1] == dispatch.TARGET_REGISTER_WORKFLOW
+        ]
+        self.assertEqual(len(registers), 1)
+        created = [body for body in api.comments if "репозиторий создан" in body]
+        self.assertEqual(len(created), 1)
 
 
 class IssueTargetFromBodyTest(unittest.TestCase):
