@@ -60,7 +60,8 @@ idle-watchdog (см. §2, `HARNESS_ACTIVE_IDLE_MINUTES`).
 
 ### Один родитель на target (sub-issues) — применено 2026-12-12
 
-Статус: **миграция применена** (2026-12-12; дизайн — `docs/plan/SUBISSUES_DESIGN.md`):
+Статус: **миграция + авто-линковка применены** (2026-12-12; дизайн —
+`docs/plan/SUBISSUES_DESIGN.md`; авто-линковка в dispatch — `dadcce2`, CV175):
 
 - umbrella-родитель = учредительное issue target'а, поле `founding_issue` в
   `core/targets/<alias>.yml` (fain=#25, console=#48); родитель получает лейбл
@@ -72,10 +73,23 @@ idle-watchdog (см. §2, `HARNESS_ACTIVE_IDLE_MINUTES`).
 - миграция проведена скриптом `scripts/migrate_project_parents.py` —
   **dry-run по умолчанию** (только печатает план «issue #N → родитель #M»),
   реальная линковка — по флагу `--apply`, опционально `--include-closed`;
-- новые issue с `target:<alias>` линкуются к родителю автоматически в точке
-  резолва target в `core / dispatch` (идемпотентно, fail-soft; A/B-пары с
-  маркером `<!-- ab-pair: -->` не привязываются) — **в реализации** (GLM,
-  2026-12-12).
+- новые issue с `target:<alias>` линкуются к родителю автоматически —
+  `attach_to_project_parent()` в `core / dispatch` после резолва target
+  (`dadcce2`, CV175, 2026-12-12): native sub_issue (по id, не по номеру) +
+  маркер `Родитель: <core_repo>#N` в body + лейбл `harness:project` на
+  родителе. Идемпотентно: маркер в body → no-op без запросов; fail-soft —
+  линковка не роняет dispatch. A/B-пары (`<!-- ab-pair:`) и сам родитель
+  исключены. Guard в обоих queue-циклах: `harness:project` в лейблах →
+  `continue`, umbrella никогда не dispatch'ится;
+- `ensure_parent_alive` (`dadcce2`, CV80): закрытый родитель с открытыми
+  детьми переоткрывается, `harness:done` с него снимается;
+- хелперы `add_sub_issue` / `reopen_issue` — в `scripts/common.py`, лейбл
+  `harness:project` — в `bootstrap_labels.py`;
+- `scripts/migrate_project_parents.py` исправлен (`dadcce2`): порядок
+  add_sub_issue → маркер (частичный сбой не теряет связь навсегда), relink
+  при маркере без связи, `_full_issue` дочитывает GraphQL-issue, fail-soft
+  по каждому issue и alias'у. Тесты: 20 (миграция) + 13 (dispatch),
+  полный suite **1157 OK** (2026-12-12).
 
 ### PR и check runs (`fain` / `harness-core`)
 
@@ -333,6 +347,15 @@ A/B запускает агентов напрямую, минуя dispatch-сл
    при 401 повторяет попытку свежим клиентом из env, при неудаче пишет
    warning в `ab_batch_report.json` вместо тихого падения.
 
+С `1872a24` (2026-12-12) A/B-агент тоже занимает слот: retrieved-агент
+ставит `harness:active` на issue на время agent-фазы и снимает после
+завершения run — обычная очередь dispatch видит занятый слот и не запускает
+параллельную задачу (1 ключ = 1 слот; инцидент #47/#68 — параллельный
+запуск консольных/fain-задач с A/B-агентом). Регресс тестов после фикса
+закрыт `eadc884` (фикстура `FakeGitHub` терпит неизвестный issue; живой
+регресс `ImportError: AB_PAIR_MARK` при разъезде коммитов — тоже закрыт,
+dispatch run `48978835398` success).
+
 ### После батча: проверьте восстановление переменных
 
 Батч сохраняет `HARNESS_DRY_RUN` (в core) и `HERMES_DISABLED_ROUTES` (в work)
@@ -394,6 +417,15 @@ retrieved) со статусом `success`; `provider_error` и `slot_busy` ви
   (`slot_busy`) и `48832128829` (App-токен протух в ожидании слота, 401);
   фикс `5f5ad91` (ожидание слота отдельным шагом без App-токена, 401 → явная
   ошибка; CI green 2026-12-12 08:16), pair11 перезапущен после фикса;
+- 2026-12-12: A/B-пул восстановлен (run `48977027004`, MiniMax) — 40 пар
+  (80 issues) переоткрыты штатно через `prepare_existing_issue`, 0 дублей.
+  Гигиена пула после: закрыто обратно 74 + 2 issue, open 29 (6 активных
+  pair11–13 + 23 прочие). **Правило: пул НЕ должен быть открытым весь —
+  открыта только активная пара**; `create_issues=true` переоткрывает пару
+  по маркеру `<!-- ab-pair:pairN -->` сам (см. ниже);
+- 2026-12-12: фикс слота `1872a24` (A/B-агент маркирует `harness:active` на
+  agent-фазу) + фикс регресса тестов `eadc884` — подробно в «1 ключ = 1
+  слот» выше;
 - собрано 9/18 пар (pair6 не собран); 50 пар не считать выполненными до
   `done` → PR → отчёта.
 
