@@ -83,6 +83,20 @@ FSM: `task` → `active` → (publish/done) или `failed` → `blocked` (2 о�
 `resume` возвращает в `task`. `continue` — для итераций. Ручной retry снимает
 `failed`. Глобальная пауза `HARNESS_PAUSED=true` останавливает dispatch.
 
+## Sub-issues / родитель целевого репо (миграция применена)
+
+Один родитель на target — `founding_issue` (console #48, fain #25); лейбл
+`harness:project` — umbrella, не dispatch'ится. 9 issues линковано
+(#66/#68/#75/#77/#81/#91 → #48; #79/#85/#86 → #25). Маркер
+`Родитель: <core_repo>#N` в body + native sub_issues API. Новые issues —
+авто-линковка в dispatch (реализует GLM).
+`scripts/migrate_project_parents.py` — dry-run по умолчанию, `--apply` для линковки.
+
+## Статус на 2026-12-12
+
+- #65 — PR#6 merged, issue done (дедлок-фикс подтверждён).
+- #78 закрыт (fain news + self-kick live).
+
 ## Dry-run / live
 
 - `HARNESS_DRY_RUN=true` — publish создаёт PR, ставит `harness:dry-run`, merge
@@ -128,6 +142,18 @@ FSM: `task` → `active` → (publish/done) или `failed` → `blocked` (2 о�
   разрешён.
 - Контур недоступен → `harness:needs-approval` (ручной merge как fallback).
 
+## OAuth-worker (fah-oauth-worker) #166
+
+Отдельный репо `fah-oauth-worker` — Cloudflare Worker для code-exchange OAuth;
+секрет хранится только в воркере. Агент пишет `worker.js` + `wrangler.toml`;
+deploy — владелец.
+
+## freellmapi (opt-in `llm: freellmapi`)
+
+Публичный HTTPS endpoint (не localhost — агенты на GitHub runners): VPS/Fly.io/Render
+или Cloudflare Tunnel на `localhost:3001`. Поддержка `HERMES_BASE_URL` + маркер —
+реализует Inkling.
+
 ## Dispatch: самопробуждение без cron #78
 
 Health (`core / health`) будит `core / dispatch` через явный API-kick, а не
@@ -148,6 +174,8 @@ dispatch/poll → restore).
 - 401 во время poll/restore → явная ошибка «GitHub token expired (TTL 1h)…»; restore
   переменных повторяет попытку свежим клиентом из env, при неудаче — warning в report вместо
   тихого падения.
+- `ab_batch --max-new-pairs N` (`580e2fe`) — лимит создаваемых пар (инцидент: create-issues
+  создал все pair17–53, закрыто 62 + 12 лишних).
 
 ## Harness² durable lab
 
