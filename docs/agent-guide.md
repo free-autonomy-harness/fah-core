@@ -73,7 +73,7 @@ site/app переиспользуют текущие проверки; python и
 | `harness:blocked` | 2 ошибки подряд в этой issue; разбор + `core / resume` |
 | `harness:backlog` | идея, не в работе (продвигается 1/день/проект) |
 | `harness:done` | закрыта после merge; финал «Сделано / Проверено / Осталось» |
-| `harness:dry-run` | PR без merge (`HARNESS_DRY_RUN=true`) |
+| `harness:dry-run` | PR без merge (per-issue: лейбл → всегда dry-run; `HARNESS_DRY_RUN_ALL=true` → все; `HARNESS_DRY_RUN=true` → только A/B `<!-- ab-pair:`, иначе live) |
 | `harness:needs-approval` | kernel PR ждёт approve (fallback; обычно авто-merge контуром) |
 | `harness:needs-labels` | guard ждёт `allow-deps` / `allow-tests` |
 | `harness:publish` | повтор publish для существующего PR |
@@ -97,15 +97,20 @@ FSM: `task` → `active` → (publish/done) или `failed` → `blocked` (2 о�
 - #65 — PR#6 merged, issue done (дедлок-фикс подтверждён).
 - #78 закрыт (fain news + self-kick live).
 
-## Dry-run / live
+## Dry-run / live (per-issue, см. `compute_issue_dry_run` в `core/publish/run.py`)
 
-- `HARNESS_DRY_RUN=true` — publish создаёт PR, ставит `harness:dry-run`, merge
-  пропускается. Для одного осознанного merge — `core / publish` с
-  `force_merge=true`. `core / resume` сбрасывает в `false` глобально.
-- Живой прогон: merge → deploy → `verify-live` (`external/verify` на `live_url`)
-  → `harness:done`.
-- `HARNESS_DRY_RUN=true` только на время A/B-эксперимента, сразу вернуть `false`.
-  Dry-run PR не считается выполненной задачей.
+Порядок (по приоритету):
+1. `FORCE_MERGE` → всегда live (выключает любой dry-run).
+2. Лейбл `harness:dry-run` на issue → всегда dry-run (оператор/ab_batch маркирует).
+3. `HARNESS_DRY_RUN_ALL=true` → все issue dry-run (явный глобальный режим, opt-in).
+4. `HARNESS_DRY_RUN=true` **и** `is_ab_pair(issue)` — маркер `<!-- ab-pair:` в теле — → dry-run только A/B-issues. Обычная задача при переменной=true идёт LIVE (merge): батч не ломает обычный PR (#66 PR#7).
+5. Иначе → live (обычная задача мержится).
+
+- Живой прогон: merge → deploy → `verify-live` (`external/verify` на `live_url`) → `harness:done`.
+- `HARNESS_DRY_RUN=true` только на время A/B-эксперимента, сразу вернуть `false`. После батча проверьте: `HARNESS_DRY_RUN=false` (core), `HERMES_DISABLED_ROUTES=none` (work; restore в finally, но проверять).
+- Для явного «всё dry-run» — `HARNESS_DRY_RUN_ALL=true`. Для принудительного merge — `FORCE_MERGE`.
+- Dry-run PR не считается выполненной задачей.
+- Для одного осознанного merge — `core / publish` с `force_merge=true`. `core / resume` сбрасывает `HARNESS_DRY_RUN=false` глобально.
 
 ## A/B памяти (P1.3 / P1.4)
 

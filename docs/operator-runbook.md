@@ -45,7 +45,7 @@
 | `harness:blocked` | либо 2 ошибки подряд в задаче, либо стоп-гард stagnation (`STAGNATION_LIMIT=2`, `bb4bde8`, см. §6); лейблом task не обходится — нужен разбор и снятие лейбла / `core / resume` |
 | `harness:backlog` | идея/находка, не в работе; автоматически продвигается в task по 1/день/проект |
 | `harness:done` | закрыта после merge; финальный «## Harness: готово»: Сделано / Проверено / Осталось |
-| `harness:dry-run` | PR создан без merge (`HARNESS_DRY_RUN`); решение за оператором |
+| `harness:dry-run` | PR создан без merge (per-issue: §2, `HARNESS_DRY_RUN`; оператор/ab_batch маркирует); решение за оператором |
 | `harness:needs-approval` | kernel PR ждёт ручного approve |
 | `harness:needs-labels` | не failure: guard ждёт `allow-deps` / `allow-tests` |
 | `harness:publish` | повтор publish для уже созданного PR; для continue-задачи используйте ручной `core / publish` с run_id |
@@ -118,7 +118,7 @@ Actions → Variables** (если ниже не сказано иное).
 | Переменная | Что делает | Как выключить / вернуть обычный режим |
 |---|---|---|
 | `HARNESS_PAUSED=true` | dispatch не берёт задачи: `core/scripts/dispatch.py` выходит с `HARNESS_PAUSED=true, skip`, задачи остаются в очереди. Харнес сам ставит паузу на 3-й ошибке в той же issue | `core / resume` или вручную `false`; предупреждение о resume — ниже |
-| `HARNESS_DRY_RUN=true` | merge запрещён: `core / publish` создаёт PR, ставит `harness:dry-run` и комментарий «## Dry-run», merge = skipped (`core/publish/run.py`). Для одного осознанного merge — ручной publish с `force_merge=true` | вручную `false`; `core / resume` тоже ставит `false` глобально |
+| `HARNESS_DRY_RUN=true` | dry-run только A/B-issues (маркер `<!-- ab-pair:` в body); обычная задача при переменной=true идёт LIVE (merge) — батч не ломает обычный PR (#66 PR#7). `core / publish`: A/B-issue → PR без merge (`harness:dry-run`), обычная → с merge. Для одного осознанного merge — `core / publish` с `force_merge=true` | вручную `false`; `core / resume` тоже ставит `false` глобально |
 | `HARNESS_META_EDIT_PAUSE=true` | **Задаётся не в core**, а в `manage-settings`; merger дополнительно читает её в `harness-work`. Значение `true` в любом месте запрещает `manage / harness-edit-merge` слить PR мета-редактора | снять `true` во всех заданных местах. Не задана = не на паузе; ошибка чтения или значение кроме `true`/`false` = merge запрещён (fail-closed) |
 | `WATCHDOG_MINUTES` (число) | резервный watchdog (hard limit): если `harness:active` завис и notify потерян, после N минут снимаются active/task/continue и ставится `harness:failed` (`core/scripts/dispatch.py`). С `7283d41` — только резерв: основной сброс зависшего active делает idle-watchdog по heartbeat, см. `HARNESS_ACTIVE_IDLE_MINUTES` ниже | default **450**; обычно менять не нужно. Удаление переменной возвращает default в `core/.github/workflows/dispatch.yml` |
 | `HARNESS_ACTIVE_IDLE_MINUTES` (число) | idle-watchdog (`7283d41`): у `harness:active` нет свежего heartbeat в progress-комментарии (`heartbeat_at`) дольше N минут → снимаются active/task/continue, ставится `harness:failed`, слот освобождается. Вернуть issue после сброса — `/harness retry` (или лейбл `harness:task`) | default **90** (запас на длинные модельные вызовы, выбросы до 90 мин по CV108); некорректное или неположительное значение → default. Оговорка: health heartbeat может освежать метку и маскировать зомби-агента — настоящий `last_activity` из run_chain в работе |
@@ -128,7 +128,7 @@ Actions → Variables** (если ниже не сказано иное).
 `HARNESS_PAUSED=false`, `HARNESS_DRY_RUN=false`, `HARNESS_FAILURES=0`, сбрасывает
 per-issue failures и возвращает в очередь все открытые `failed` / `blocked` /
 `dry-run` (`core/scripts/resume.py`). Для повтора одного failed обычно достаточно
-`/harness retry` в этой issue.
+`/harness retry` в этой issue. После A/B-батча проверьте вручную: Settings → Variables — `HARNESS_DRY_RUN=false` (core), `HERMES_DISABLED_ROUTES=none` (work; восстановление в `finally`, но проверять). Для явного «всё dry-run» — `HARNESS_DRY_RUN_ALL=true`. Для принудительного merge — `FORCE_MERGE`.
 
 Для справки: `HARNESS_FAILURES` — агрегат ошибок с последнего `core / resume`,
 нужен только для health; решение о блокировке принимает per-issue счётчик в
@@ -234,7 +234,7 @@ env/secrets репозитория; модуль `influencer` отключает
   маркер `<!-- ab-pair:pairN -->`;
 - каждая пара прогонялась в режимах `baseline` и `retrieved` с одного base SHA
   `fa49ca0` через `work / agent` (input `memory_mode=...`);
-- dry-run: `HARNESS_DRY_RUN=true` + `HARNESS_PAUSED=true`, merge запрещён; все 6
+- dry-run: `HARNESS_DRY_RUN=true` + `HARNESS_PAUSED=true`; пары — A/B-issues с маркером `<!-- ab-pair:pairN -->`, merge запрещён; все 6
   прогонов success, созданы PR `sandbox#17–#22` без merge.
 
 Числа `core/scripts/ab_report.py` (отчёт `.harness-state/ab_live/ab_report.md`,
@@ -264,8 +264,11 @@ repo variable `harness-core`**: добавление одноимённой пе
 этот режим не переключает.
 
 Dry-run PR сами по себе не доказывают качество merge: смотрите diff и check runs.
+Порядок dry-run за issue: лейбл `harness:dry-run` → всегда dry-run;
+`HARNESS_DRY_RUN_ALL=true` → все dry-run; `HARNESS_DRY_RUN=true` → только
+A/B-issues (`<!-- ab-pair:` в body), обычные задачи live (merge).
 Осознанный merge конкретного PR — `core / publish` с `force_merge=true`.
-`core / resume` PR не мержит: он глобально снимает dry-run и возвращает задачи в
+`core / resume` PR не мержет: он глобально снимает dry-run и возвращает задачи в
 очередь (см. предупреждение в разделе 2).
 
 ## 5. A/B памяти (P1.4)
@@ -342,7 +345,8 @@ App-токена + retry свежим клиентом).
 - pin одной модели на пару — `HERMES_DISABLED_ROUTES` в `harness-work`
   выставляется в «все маршруты, кроме `model_route`»;
 - `HARNESS_DRY_RUN=true` в `harness-core` на время батча: publish создаёт PR
-  без merge (dry-run PR);
+  без merge только для A/B-issues (`<!-- ab-pair:`); обычные задачи live
+  (merge).
 - обе переменные (`HARNESS_DRY_RUN` в issue-репо, `HERMES_DISABLED_ROUTES` в
   work-репо) сохраняются перед стартом и восстанавливаются в `finally` —
   включая `delete_variable`, если переменной не было до батча;
@@ -460,8 +464,10 @@ Live-подтверждено 2026-12-12: health run `48955065124` → dispatch 
    Harness: ошибка», разобрать по разделу 5, затем `/harness retry` или осознанный
    `core / resume`.
 4. **Что требует оператора** — dry-run PR (diff и checks → `core / publish` с
-   `force_merge=true`), `harness:needs-approval` (merge kernel PR вручную, закрыть
-   issue), `harness:needs-labels` (allow-лейблы → повтор publish с тем же run_id).
+   `force_merge=true`); `HARNESS_DRY_RUN=true` не ломает обычные PR (только
+   A/B-issues с `<!-- ab-pair:`); `harness:needs-approval` (merge kernel PR вручную,
+   закрыть issue), `harness:needs-labels` (allow-лейблы → повтор publish с тем же
+   run_id).
 5. **Пауза и секреты** — проверить `HARNESS_PAUSED`, отчёт `manage /
    app-permissions` и чек-лист Harness² из раздела 3; для fain обязательных
    секретов нет.
