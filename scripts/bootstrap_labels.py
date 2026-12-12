@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.common import GitHub, label_color  # noqa: E402
+from scripts.common import PROJECT_LABEL, GitHub, label_color  # noqa: E402
 
 LABELS = {
     "harness:task": "Открытая задача для агента",
@@ -22,6 +22,7 @@ LABELS = {
     "harness:failed": "Была ошибка",
     "harness:blocked": "Вторая ошибка, не брать",
     "harness:done": "Закрыта",
+    PROJECT_LABEL: "Umbrella-ишью проекта (родитель sub-issues)",
     "harness:needs-approval": "Kernel PR ждёт ручного approve",
     "harness:needs-labels": "Guard ждёт лейблы allow-deps / allow-tests",
     "harness:dry-run": "PR создан без merge (phase 0)",

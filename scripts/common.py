@@ -24,6 +24,14 @@ USER_AGENT = "free-autonomy-harness"
 
 STATE_MARKER = "<!-- harness-state v1 -->"
 DEFAULT_BOT_LOGIN = "free-autonomy-harness-bot[bot]"
+# Sub-issues (дизайн docs/plan/SUBISSUES_DESIGN.md): один родительский issue
+# на target — `founding_issue` из targets/<alias>.yml. Родитель — umbrella с
+# лейблом harness:project (не dispatch'ится); дети помечаются в body маркером
+# `Родитель: owner/repo#N` (его же ищет promote_subissues) и линкуются
+# нативным sub_issues API. A/B-пары (ab_batch) к родителю не привязываются.
+PROJECT_LABEL = "harness:project"
+PARENT_MARK = "Родитель: "
+AB_PAIR_MARK = "<!-- ab-pair:"
 # A2/A4: итерации как концепция уходят — закрытие задачи решает тестирующий
 # юзер (вердикт done) и саб-ишью. Остаточный счётчик держим только как
 # ЗАПАСНОЙ предохранитель от зацикливания продолжений: превысил -> harness:blocked
@@ -817,6 +825,25 @@ class GitHub:
         if not isinstance(result, list):
             return []
         return [item for item in result if isinstance(item, dict)]
+
+    def add_sub_issue(self, repo: str, parent_number: int, child_issue_id: int) -> Any:
+        """Привязать саб-ишью к родителю: POST /repos/{repo}/issues/{n}/sub_issues.
+
+        child_issue_id — внутренний id дочернего issue (поле "id" из ответа
+        API), а НЕ его номер: с номером GitHub отвечает 422.
+        """
+        return self.post(
+            f"/repos/{repo}/issues/{parent_number}/sub_issues",
+            {"sub_issue_id": int(child_issue_id)},
+        )
+
+    def reopen_issue(self, repo: str, number: int) -> Any:
+        """Переоткрыть issue: PATCH /repos/{repo}/issues/{number} (state=open).
+
+        Нужно суб-ишью-хелперам (ensure_parent_alive): поверхность общего
+        клиента покрывает их сигнатуры, как и list_sub_issues выше.
+        """
+        return self.update_issue(repo, number, state="open")
 
     @staticmethod
     def get_issue_state(issue: dict[str, Any] | None) -> str:
