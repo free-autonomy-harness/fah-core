@@ -31,19 +31,37 @@ class ExtractCreateRepoNameTest(unittest.TestCase):
     def test_markdown_code_after_marker(self) -> None:
         self.assertEqual(
             dispatch.extract_create_repo_name("Создай репо `notes` и ленту."),
-            "harness-notes",
+            "notes",
         )
 
     def test_quoted_name_after_marker(self) -> None:
         self.assertEqual(
             dispatch.extract_create_repo_name("Создать репозиторий «My Project»."),
-            "harness-my-project",
+            "my-project",
+        )
+
+    def test_plain_slug_after_marker(self) -> None:
+        self.assertEqual(
+            dispatch.extract_create_repo_name("Создай репо oauth-worker и ленту."),
+            "oauth-worker",
+        )
+
+    def test_plain_slug_english_marker(self) -> None:
+        self.assertEqual(
+            dispatch.extract_create_repo_name("new repo influencer please"),
+            "influencer",
         )
 
     def test_bare_harness_token(self) -> None:
         self.assertEqual(
             dispatch.extract_create_repo_name("new repo harness-notes please"),
             "harness-notes",
+        )
+
+    def test_bare_fah_token(self) -> None:
+        self.assertEqual(
+            dispatch.extract_create_repo_name("создай репо fah-worker тут"),
+            "fah-worker",
         )
 
     def test_no_marker_no_name(self) -> None:
@@ -68,14 +86,25 @@ class ExtractCreateRepoNameTest(unittest.TestCase):
 
 class BuildRepoNameTest(unittest.TestCase):
     def test_normalizes_case_spaces_underscores(self) -> None:
-        self.assertEqual(dispatch.build_repo_name("My_Repo Name"), "harness-my-repo-name")
+        self.assertEqual(dispatch.build_repo_name("My_Repo Name"), "my-repo-name")
 
-    def test_strips_existing_prefix(self) -> None:
+    def test_strips_existing_prefix_is_noop(self) -> None:
         self.assertEqual(dispatch.build_repo_name("harness-notes"), "harness-notes")
+
+    def test_plain_slug_kept_as_is(self) -> None:
+        self.assertEqual(dispatch.build_repo_name("oauth-worker"), "oauth-worker")
+        self.assertEqual(dispatch.build_repo_name("influencer"), "influencer")
+
+    def test_fah_prefix_kept_as_is(self) -> None:
+        self.assertEqual(dispatch.build_repo_name("fah-xyz"), "fah-xyz")
+
+    def test_harness_prefix_kept_as_is(self) -> None:
+        self.assertEqual(dispatch.build_repo_name("harness-xyz"), "harness-xyz")
 
     def test_rejects_empty_and_symbols(self) -> None:
         self.assertEqual(dispatch.build_repo_name("!!!"), "")
         self.assertEqual(dispatch.build_repo_name(""), "")
+        self.assertEqual(dispatch.build_repo_name("Bad`Name"), "")
 
 
 class ParseTriageResponseTest(unittest.TestCase):
@@ -189,7 +218,7 @@ class TriageIssueBranchTest(unittest.TestCase):
             )
         self.assertEqual(alias, "notes")
         llm.assert_not_called()
-        self.assertEqual(creator.call_args[0][3]["repo_name"], "harness-notes")
+        self.assertEqual(creator.call_args[0][3]["repo_name"], "notes")
         self.assertIn("детерминированная", creator.call_args[0][4])
 
 
@@ -304,7 +333,7 @@ class TriageCreateRepoGatesTest(unittest.TestCase):
         self.api.default_branch.return_value = "main"
         with mock.patch.dict(os.environ, {"HARNESS_MANAGE_REPO": "o/fah-manage-settings"}):
             alias = self._create()
-        self.assertEqual(alias, "notes")
+        self.assertEqual(alias, "harness-notes")
         # repo-new — на manage-репо, target-register — на core.
         register = [
             call for call in self.api.dispatch_workflow.call_args_list
@@ -314,18 +343,18 @@ class TriageCreateRepoGatesTest(unittest.TestCase):
         self.assertEqual(register[0].args[0], "o/core")
         self.assertEqual(
             register[0].args[3],
-            {"alias": "notes", "repo": "o/harness-notes", "branch": "main", "issue": 7},
+            {"alias": "harness-notes", "repo": "o/harness-notes", "branch": "main", "issue": 7},
         )
         # Variable-мост: JSON минимального манифеста (PR может быть ещё не смержен).
         self.api.set_variable.assert_called_once()
         repo, name, value = self.api.set_variable.call_args.args
         self.assertEqual(repo, "o/core")
-        self.assertEqual(name, "HARNESS_TARGET_NOTES")
+        self.assertEqual(name, "HARNESS_TARGET_HARNESS_NOTES")
         manifest = json.loads(value)
         self.assertEqual(manifest["repo"], "o/harness-notes")
         self.assertEqual(manifest["mode"], "app")
         self.assertEqual(manifest["auto_labels"], ["allow-tests"])
-        self.api.add_labels.assert_any_call("o/core", 7, ["target:notes", "allow-deps"])
+        self.api.add_labels.assert_any_call("o/core", 7, ["target:harness-notes", "allow-deps"])
         # Clarify оператору больше не нужен.
         bodies = [call.args[2] for call in self.api.comment.call_args_list]
         self.assertFalse(any("нужен оператор" in body for body in bodies))
@@ -339,8 +368,8 @@ class TriageCreateRepoGatesTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"HARNESS_MANAGE_REPO": "o/fah-manage-settings"}), \
              mock.patch.object(dispatch, "load_target", return_value={}):
             alias = self._create()
-        self.assertEqual(alias, "notes")
-        self.api.add_labels.assert_any_call("o/core", 7, ["target:notes", "allow-deps"])
+        self.assertEqual(alias, "harness-notes")
+        self.api.add_labels.assert_any_call("o/core", 7, ["target:harness-notes", "allow-deps"])
 
 
 class IssueTargetFromBodyTest(unittest.TestCase):

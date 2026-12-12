@@ -22,10 +22,13 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.common import (  # noqa: E402
+    AB_PAIR_MARK,
     DEFAULT_BOT_LOGIN,
     GitHub,
     GitHubError,
     HarnessError,
+    PARENT_MARK,
+    PROJECT_LABEL,
     TARGETS_DIR,
     auto_grant_labels,
     env,
@@ -46,6 +49,7 @@ from scripts.common import (  # noqa: E402
 # Переиспользуем чистые функции repo_new (валидация имени) — импорт надёжнее
 # subprocess: та же версия кода, что и в тестах, без парсинга вывода.
 from scripts.repo_new import RepoError, validate_repo_name  # noqa: E402
+from scripts import subissues  # noqa: E402
 
 
 ALLOWED_TASK_AUTHORS = frozenset({"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"})
@@ -691,6 +695,96 @@ def promote_subissues(api: GitHub, repo: str) -> list[int]:
     return promoted
 
 
+# -------------------------------------------------- родитель проекта (umbrella)
+# Дизайн docs/plan/SUBISSUES_DESIGN.md: один родительский issue на target —
+# учредительное issue (`founding_issue` в targets/<alias>.yml: console #48,
+# fain #25). Родитель получает лейбл harness:project и НЕ dispatch'ится;
+# каждая рабочая задача линкуется к нему нативным sub_issues API.
+PROJECT_LABEL_COLOR = "fbca04"
+PROJECT_LABEL_DESCRIPTION = "umbrella-ишью проекта (родитель sub-issues)"
+
+
+def project_parent(target: str) -> int | None:
+    """Номер родительского issue проекта (founding_issue) для target'а.
+
+    Офлайн по файлу targets/<alias>.yml; bridge-переменная не читается —
+    у свежесозданных проектов (мост до merge target-register) founding_issue
+    и так нет. Нет манифеста/поля/номера — None (линковать не к чему).
+    """
+    try:
+        manifest = load_target(target)
+    except (HarnessError, GitHubError):
+        return None
+    founding = manifest.get("founding_issue")
+    try:
+        number = int(founding)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
+def _full_issue(api: GitHub, core_repo: str, issue: dict[str, Any]) -> dict[str, Any]:
+    """Полный issue: ответ list_issues может не отдавать id (и раньше — body).
+
+    GraphQL-добор в list_issues исторически не включал body (фикс d30c2bb) и
+    до сих пор не включает "id": без id невозможен add_sub_issue, а PATCH по
+    неполному body стёр бы содержимое issue — дочитываем целиком.
+    """
+    if "body" in issue and "id" in issue:
+        return issue
+    return api.get_issue(core_repo, int(issue["number"]))
+
+
+def attach_to_project_parent(
+    api: GitHub, core_repo: str, issue: dict[str, Any], target: str
+) -> None:
+    """Привязать дочерний issue к родителю проекта (umbrella, sub-issues).
+
+    Идемпотентно: маркер `Родитель: owner/repo#N` в body → no-op (без
+    единого запроса). Порядок мутаций — сначала native-связь, потом маркер:
+    сбой между шагами не оставляет issue «с маркером, но без связи» (а
+    дубль-POST страхует pre-check через list_sub_issues). Родителю — лейбл
+    harness:project и reopen, если он закрыт при открытом ребёнке
+    (ensure_parent_alive, CV80).
+
+    Fail-soft: любая ошибка линковки логируется, dispatch НЕ роняется.
+    A/B-пары (маркер `<!-- ab-pair:`) и сам родитель не привязываются.
+    """
+    try:
+        number = int(issue.get("number") or 0)
+        parent_number = project_parent(target)
+        if not number or not parent_number or number == parent_number:
+            return
+        issue = _full_issue(api, core_repo, issue)
+        body = str(issue.get("body") or "")
+        if AB_PAIR_MARK in body or PARENT_MARK in body:
+            return
+        parent_ref = f"{core_repo}#{parent_number}"
+        # Native sub-issue: child_issue_id — внутренний id issue, не номер.
+        child_id = int(issue.get("id") or 0)
+        if not child_id:
+            log(f"issue #{number}: нет id — суб-ишью не линкуется, пропуск")
+            return
+        children = api.list_sub_issues(core_repo, parent_number)
+        if number not in {
+            int(child.get("number") or 0) for child in children if isinstance(child, dict)
+        }:
+            api.add_sub_issue(core_repo, parent_number, child_id)
+        # Маркер в body — по нему работают promote_subissues и audit_autonomy.
+        api.update_issue(core_repo, number, body=f"{body}\n\n{PARENT_MARK}{parent_ref}\n")
+        api.ensure_label(
+            core_repo, PROJECT_LABEL, PROJECT_LABEL_COLOR, PROJECT_LABEL_DESCRIPTION
+        )
+        api.add_labels(core_repo, parent_number, [PROJECT_LABEL])
+        subissues.ensure_parent_alive(api, core_repo, parent_number)
+        log(f"issue #{number}: attached to project parent {parent_ref}")
+    except Exception as exc:  # noqa: BLE001 — линковка не должна ронять dispatch
+        log(
+            f"issue #{issue.get('number')}: attach to project parent "
+            f"failed (fail-soft): {str(exc)[:160]}"
+        )
+
+
 # ------------------------------------------------------------------- triage
 # Авто-triage ишью без target (решение владельца 2026-12-09): «репо по ишью
 # создаётся самим харнесом, без ручного тыка; отдельная ИИ-модель выбирает
@@ -720,6 +814,12 @@ CREATE_REPO_MARKERS = (
     "создай репозиторий",
     "создать репозиторий",
     "new repo",
+)
+# Регекс ведущей маркер-фразы: более длинные фразы первыми, иначе короткая
+# («создай репо») сожрёт начало длинной («создать репозиторий»).
+CREATE_REPO_MARKER_RE = re.compile(
+    r"^(?:" + "|".join(re.escape(m) for m in sorted(CREATE_REPO_MARKERS, key=len, reverse=True)) + r")\s*",
+    re.IGNORECASE,
 )
 AUTO_CREATE_SWITCH = "HARNESS_AUTOCREATE_REPOS"
 AUTO_CREATE_DAILY = "HARNESS_AUTOCREATE_DAILY"
@@ -941,22 +1041,25 @@ def normalize_slug(raw: str) -> str:
 
 
 def build_repo_name(candidate: str) -> str:
-    """Имя нового репо `harness-<slug>`; пусто, если slug не прошёл regex.
+    """Имя нового репо как есть: `oauth-worker`, `fah-xyz`, `harness-xyz`.
+
+    Произвольные имена принимаются без принудительного `harness-` префикса:
+    если имя уже содержит `harness-`/`fah-` — используется как есть, если
+    простой slug — тоже как есть (префикс не добавляется). Пусто, если slug
+    не прошёл regex.
 
     Валидация ДО любых вызовов API: slug проверяется AUTO_SLUG_RE, итоговое
     имя — validate_repo_name из repo_new (RepoError → пусто). Символы вне
     `[a-z0-9 _-]` (кавычки, точки, слэши) — отказ, а не тихое вычищение:
-    имя приходит от LLM, и «harness-`bad`» не должно превращаться в валидное.
+    имя приходит от LLM, и «`bad`» не должно превращаться в валидное.
     """
     if re.search(r"[^a-z0-9 _-]", str(candidate or "").lower()):
         return ""
     slug = normalize_slug(candidate)
-    if slug.startswith(AUTO_REPO_PREFIX):
-        slug = slug[len(AUTO_REPO_PREFIX) :]
     if not AUTO_SLUG_RE.fullmatch(slug):
         return ""
     try:
-        return validate_repo_name(AUTO_REPO_PREFIX + slug)
+        return validate_repo_name(slug)
     except RepoError:
         return ""
 
@@ -965,8 +1068,8 @@ def extract_create_repo_name(text: str) -> str:
     """Детерминированный triage: явная фраза создания репо → имя или "".
 
     Имя ищем в той же оговорке, где стоит фраза (до первого разделителя
-    `;.!?,\\n`) — markdown-код или кавычки; отдельно по всему тексту ищем
-    голый токен `harness-<slug>`. Так команда из соседней оговорки
+    `;.!?,\\n`) — markdown-код, кавычки или голый slug (с префиксом
+    `harness-`/`fah-` или без). Так команда из соседней оговорки
     (`npm install`) не станет именем репо.
     """
     full = str(text or "")
@@ -982,9 +1085,15 @@ def extract_create_repo_name(text: str) -> str:
             name = build_repo_name(match.group(1))
             if name:
                 return name
+    # Явный токен с префиксом `harness-`/`fah-` — где угодно в тексте.
     bare = re.search(
-        rf"\b{re.escape(AUTO_REPO_PREFIX)}[a-z0-9][a-z0-9-]{{1,30}}\b", lowered
+        rf"\b(?:{re.escape(AUTO_REPO_PREFIX)}|fah-)[a-z0-9][a-z0-9-]{{1,30}}\b", lowered
     )
+    if bare:
+        return build_repo_name(bare.group(0))
+    # Голый slug сразу после маркер-фразы («создай репо oauth-worker»).
+    body_after_marker = CREATE_REPO_MARKER_RE.sub("", clause, count=1)
+    bare = re.search(r"\b[a-z0-9][a-z0-9-]{1,30}\b", body_after_marker)
     if bare:
         return build_repo_name(bare.group(0))
     return ""
@@ -1012,7 +1121,7 @@ def clarify_issue(api: GitHub, core_repo: str, number: int, reason: str) -> None
         "- поставить лейбл `target:<alias>` (известные target'ы — файлы "
         "`core/targets/*.yml`) или префикс `[alias]` в title;\n"
         f"- если нужен новый репозиторий: включить variable `{AUTO_CREATE_SWITCH}=1` "
-        "и написать в задаче «создай репо `harness-имя`»;\n"
+        "и написать в задаче «создай репо `имя`»;\n"
         "- затем вернуть задачу лейблом `harness:task`.",
     )
     log(f"issue #{number}: triage -> clarify ({safe[:120]})")
@@ -1115,7 +1224,7 @@ def _triage_create_repo(
     """Ветка create_repo: гейты → доверенное создание → регистрация target.
 
     Гейты (до любых мутаций): variable-выключатель HARNESS_AUTOCREATE_REPOS=1,
-    дневной кап HARNESS_AUTOCREATE_DAILY, валидное имя harness-<slug>.
+    дневной кап HARNESS_AUTOCREATE_DAILY, валидное имя <slug>.
     После создания — лейбл harness:autocreated, комментарий и автоматическая
     регистрация target'а (PR target-register + variable-мост), лейбл
     `target:<alias>`; clarify не нужен.
@@ -1150,10 +1259,10 @@ def _triage_create_repo(
             core_repo,
             number,
             f"имя репозитория `{decision['repo_name']}` ({source}) не подходит: "
-            f"ожидается `{AUTO_REPO_PREFIX}<slug>`, slug {AUTO_SLUG_RE.pattern}",
+            f"ожидается `<slug>`, slug {AUTO_SLUG_RE.pattern}",
         )
         return None
-    alias = repo_name[len(AUTO_REPO_PREFIX) :]
+    alias = repo_name
     manage_repo = env(MANAGE_REPO_ENV) or f"{core_repo.split('/', 1)[0]}/fah-manage-settings"
     try:
         api.dispatch_workflow(
@@ -1246,7 +1355,7 @@ def triage_issue(
 
     Порядок решения:
     1. Детерминированно: явная фраза создания репо в title/body → имя из
-       markdown-кода, кавычек или голого `harness-<slug>`; модель не зовётся.
+       markdown-кода, кавычек или голого `<slug>`; модель не зовётся.
     2. LLM (env HARNESS_TRIAGE_MODEL, default nemotron-3.5-super-vl): строгий
        JSON {"action", "target", "repo_name", "labels"}; нет ключа/сети/
        валидного ответа — детерминированный fallback `deterministic_target`
@@ -1335,6 +1444,14 @@ def main() -> int:
     api.ensure_label(
         core_repo, "harness:needs-labels", "fbca04", "guard ждёт allow-deps / allow-tests"
     )
+    # Umbrella-родители проектов (founding_issue target'ов) получают лейбл
+    # при первой линковке; создаём заранее — как остальные harness-лейблы.
+    api.ensure_label(
+        core_repo,
+        PROJECT_LABEL,
+        PROJECT_LABEL_COLOR,
+        PROJECT_LABEL_DESCRIPTION,
+    )
 
     skip_comment_id: int | None = None
     if env("GITHUB_EVENT_NAME") == "issue_comment":
@@ -1367,6 +1484,10 @@ def main() -> int:
     for queued in issues:
         number = int(queued["number"])
         labels = issue_labels(queued)
+        if "harness:project" in labels:
+            # Umbrella-родитель проекта вне очереди: он не задача, а точка
+            # обзора проекта (daily/хроника). Никаких queued-статусов.
+            continue
         if DRY_RUN_LABEL in labels:
             # dry-run — это не «готов к retry» и не «ожидает dispatch»:
             # PR уже создан, решение за оператором. Проверка стоит ПЕРЕД
@@ -1428,6 +1549,11 @@ def main() -> int:
     for issue in issues:
         number = int(issue["number"])
         labels = issue_labels(issue)
+        if "harness:project" in labels:
+            # Guard родителя проекта: umbrella никогда не dispatch'ится —
+            # даже если на нём вручную поставили harness:task.
+            log(f"issue #{number}: harness:project — umbrella вне очереди, skip")
+            continue
         if DRY_RUN_LABEL in labels:
             # Задача A/B-эксперимента: PR существует, обычный прогон создал бы
             # второй PR и сломал бенчмарк. Скип ДО любых мутаций: автора не
@@ -1498,6 +1624,13 @@ def main() -> int:
                 "с `enabled: true` (по умолчанию).",
             )
             continue
+        # Sub-issues: новая рабочая задача линкуется к родителю проекта
+        # (umbrella = founding_issue target'а) сразу после резолва target.
+        # Идемпотентно и fail-soft: повторный прогон — no-op, ошибка линковки
+        # не мешает запуску задачи. Triage-ветки (label/create_repo) покрыты
+        # здесь же: triage_issue возвращает alias, и путь проходит через
+        # load_target выше.
+        attach_to_project_parent(api, core_repo, issue, target)
         # Гонка с асинхронным `manage / repo-new`: манифест уже есть (мост), а
         # репозиторий ещё не создан (GitHub API 404). Не фейлим issue — просто
         # откладываем, следующий dispatch подхватит после создания репо.

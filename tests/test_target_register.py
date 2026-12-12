@@ -175,7 +175,7 @@ class TriageRegistersTargetTest(unittest.TestCase):
         alias = dispatch._triage_create_repo(
             self.api, "o/core", 7, self.decision, "LLM"
         )
-        self.assertEqual(alias, "notes")
+        self.assertEqual(alias, "harness-notes")
 
         workflows = {
             call.args[1]: call for call in self.api.dispatch_workflow.call_args_list
@@ -187,15 +187,17 @@ class TriageRegistersTargetTest(unittest.TestCase):
         self.assertEqual(register.args[2], "main")
         self.assertEqual(
             register.args[3],
-            {"alias": "notes", "repo": "o/harness-notes", "branch": "main", "issue": 7},
+            {"alias": "harness-notes", "repo": "o/harness-notes", "branch": "main", "issue": 7},
         )
 
         self.api.set_variable.assert_called_once()
         repo, name, value = self.api.set_variable.call_args.args
-        self.assertEqual((repo, name), ("o/core", "HARNESS_TARGET_NOTES"))
+        self.assertEqual((repo, name), ("o/core", "HARNESS_TARGET_HARNESS_NOTES"))
         self.assertEqual(json.loads(value)["repo"], "o/harness-notes")
 
-        self.api.add_labels.assert_any_call("o/core", 7, ["target:notes", "allow-deps"])
+        self.api.add_labels.assert_any_call(
+            "o/core", 7, ["target:harness-notes", "allow-deps"]
+        )
         bodies = [call.args[2] for call in self.api.comment.call_args_list]
         self.assertFalse(any("triage — нужен оператор" in body for body in bodies))
 
@@ -208,7 +210,7 @@ class TriageRegistersTargetTest(unittest.TestCase):
         alias = dispatch._triage_create_repo(
             self.api, "o/core", 7, self.decision, "LLM"
         )
-        self.assertEqual(alias, "notes")
+        self.assertEqual(alias, "harness-notes")
         self.api.set_variable.assert_called_once()
         bodies = [call.args[2] for call in self.api.comment.call_args_list]
         self.assertFalse(any("triage — нужен оператор" in body for body in bodies))
