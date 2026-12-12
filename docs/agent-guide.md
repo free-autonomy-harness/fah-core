@@ -52,8 +52,10 @@ site/app переиспользуют текущие проверки; python и
 
 После `triage create_repo` (задача требует новый репо) цепочка:
 1. `_triage_create_repo` — гейты (`HARNESS_AUTOCREATE_REPOS=1`, дневной кэп `HARNESS_AUTOCREATE_DAILY`,
-   валидное имя `harness-<slug>`), доверенный workflow `manage / repo-new` создаёт репо, ставит
-   лейбл `harness:autocreated`.
+   валидное имя `<slug>` по `AUTO_SLUG_RE` (`^[a-z0-9][a-z0-9-]{1,30}$`)), доверенный workflow
+   `manage / repo-new` создаёт репо, ставит лейбл `harness:autocreated`. `build_repo_name` принимает
+   произвольные имена без принудительного `harness-` префикса: `oauth-worker`, `fah-xyz`,
+   `harness-xyz` — как есть; `alias = repo_name` (полное имя как есть).
 2. Авто-регистрация target — clarify **не нужен**: workflow `.github/workflows/target-register.yml`
    открывает PR с `targets/<alias>.yml`, а repo variable `HARNESS_TARGET_<ALIAS>` (JSON манифеста)
    работает мостом до merge.
@@ -61,6 +63,11 @@ site/app переиспользуют текущие проверки; python и
    приоритетнее переменной).
 4. При 404 target-репо (репо ещё создаётся асинхронно) issue **откладывается** (`deferred`) — не
    `failed`; следующий dispatch подхватит после создания репо.
+
+**Правило ишью создания репо:** title должен содержать фразу создания («создай репо <имя>»,
+«new repo <имя>») **БЕЗ `[alias]` скобок** — иначе dispatch берёт target из скобок и падает на
+несуществующем репо. Имя извлекается детерминированно (`extract_create_repo_name`): из markdown-кода,
+кавычек или голого slug после фразы создания; модель не зовётся.
 
 ## Лейблы и FSM
 
@@ -149,8 +156,10 @@ FSM: `task` → `active` → (publish/done) или `failed` → `blocked` (2 о�
 
 ## OAuth-worker (fah-oauth-worker) #166
 
-Отдельный репо `fah-oauth-worker` — Cloudflare Worker для code-exchange OAuth;
-секрет хранится только в воркере. Агент пишет `worker.js` + `wrangler.toml`;
+#166 `oauth-worker` — triage create_repo штатно: мусорный oauth-worker удалён
+(`repo-new mode=delete`), PR#167 закрыт, variable удалена. Отдельный репо
+`fah-oauth-worker` — Cloudflare Worker для code-exchange OAuth; секрет
+хранится только в воркере. Агент пишет `worker.js` + `wrangler.toml`;
 deploy — владелец.
 
 ## freellmapi (opt-in `llm: freellmapi`)
