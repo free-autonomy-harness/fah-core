@@ -114,15 +114,26 @@ triage `create_repo` (гейты: `HARNESS_AUTOCREATE_REPOS=1` + дневной 
 `HARNESS_AUTOCREATE_DAILY`) → доверенный `manage / repo-new` создаёт репо →
 **авто-регистрация target**: workflow `core / target-register` открывает PR с
 манифестом `core/targets/<alias>.yml` (минимальный: `mode: app`,
-`auto_labels: [allow-tests]`) и ставит repo variable-мост
-`HARNESS_TARGET_<ALIAS>` (JSON того же манифеста; дефисы → `_`, верхний
-регистр). Оператору **не нужно** руками заводить `core/targets/<alias>.yml`:
-`load_target` читает файл первым, переменную — только если файла ещё нет
-(файл приоритетнее моста). PR с манифестом мержится штатным контуром
-(meta-review + kernel-merge); после merge мост можно удалить (Settings →
-Variables → `HARNESS_TARGET_<ALIAS>` → Delete). Если target-репо ещё
-создаётся (404), issue откладывается (`deferred`), а не падает —
-следующий dispatch подхватит.
+`auto_labels: [allow-tests]`, `require_external_verify: true`) и ставит repo
+variable-мост `HARNESS_TARGET_<ALIAS>` (JSON того же манифеста; дефисы → `_`,
+верхний регистр). Оператору **не нужно** руками заводить
+`core/targets/<alias>.yml`: `load_target` читает файл первым, переменную —
+только если файла ещё нет (файл приоритетнее моста). PR с манифестом
+**registration-only** и не закрывает issue создания репо: независимый
+`verify / meta-review` проверяет именно скоуп манифеста, затем `manage /
+kernel-merge` сливает после native `test` и строгого guard
+(ветка `harness/target-register/<alias>` + ровно один
+`targets/<alias>.yml`). Обычные kernel PR по-прежнему требуют оба статуса
+`harness/verify` + `external/verify` — target-register-исключение их не
+ослабляет. После merge мост можно удалить (Settings → Variables →
+`HARNESS_TARGET_<ALIAS>` → Delete). Если target-репо ещё создаётся (404),
+issue откладывается (`deferred`), а не падает — следующий dispatch подхватит.
+Повторный repo-new идемпотентен: `_reconcile_first_issue` оставляет старший
+bootstrap, младшие дубли закрывает; `core / issues-cleanup` также закрывает
+точные дубли (title+body, НЕ A/B-пары) и завершает issue «Создать репо…»
+после появления живого bootstrap. Живой факт 2026-12-12: #179 закрыт как
+дубль #178; #166/#169/#170 завершены; target-register PR #171/#173/#174
+смержены trusted-контуром.
 
 Имя репо — **произвольное** (`a44d376`, CV174, 2026-12-12; решение владельца:
 префикс `harness-` не навязывать): `build_repo_name("oauth-worker")` →
