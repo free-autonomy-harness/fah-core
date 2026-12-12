@@ -602,6 +602,10 @@ class Batch:
         }
         if llm:
             agent_inputs["llm"] = llm
+        # Слот: retrieved-агент должен быть виден обычной очереди dispatch
+        # (1 ключ = 1 слот). Без harness:active dispatch запускал бы
+        # консольные/файн-задачи параллельно с A/B-агентом (инцидент #47/#68).
+        self.api.add_labels(self.cfg["issue_repo"], issue, ["harness:active"])
         run = self.dispatch_and_wait(
             self.cfg["work_repo"],
             AGENT_WORKFLOW,
@@ -611,6 +615,8 @@ class Batch:
         )
         run_id = int(run["id"])
         conclusion = str(run.get("conclusion") or "")
+        # Agent-фаза закончилась (success/fail) — слот для обычной очереди свободен.
+        self.api.remove_label(self.cfg["issue_repo"], issue, "harness:active")
         created = str(run.get("created_at") or "")
         updated = str(run.get("updated_at") or "")
         metrics = self.collect_metrics(run_id)

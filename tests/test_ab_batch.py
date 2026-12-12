@@ -880,5 +880,33 @@ class WaitOnlyModeTest(unittest.TestCase):
         self.assertEqual(rc, 2)
 
 
+class RunModeActiveSlotTest(unittest.TestCase):
+    """A/B-агент должен маркировать harness:active на agent-фазу (1 ключ = 1 слот)."""
+
+    def test_retrieved_agent_marks_and_releases_active_slot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api = FakeAPI()
+            cfg = make_config(tmp, pairs=[])
+            batch = ab_batch.Batch(cfg, api)
+            batch.dispatch_and_wait = lambda *a, **k: {
+                "id": 1,
+                "conclusion": "success",
+                "created_at": "2026-12-12T10:00:00Z",
+                "updated_at": "2026-12-12T10:10:00Z",
+            }
+            batch.collect_metrics = lambda run_id: {
+                "attempts": 1,
+                "wall_s": 100.0,
+                "cost_usd": 0.01,
+                "lessons": 2,
+            }
+            pair = {"pair": "pairX", "baseline": 1, "retrieved": 2, "target": "fain"}
+            entry = {}
+            batch.run_mode(pair, "retrieved", 2, "abc123def456", entry)
+            self.assertIn(("add", 2, ["harness:active"]), api.label_calls)
+            self.assertIn(("remove", 2, ["harness:active"]), api.label_calls)
+            self.assertEqual(entry["retrieved"]["conclusion"], "success")
+
+
 if __name__ == "__main__":
     unittest.main()
