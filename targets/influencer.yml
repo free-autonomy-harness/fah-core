@@ -6,6 +6,7 @@
 alias: influencer
 repo: free-autonomy-harness/influencer
 branch: main
+founding_issue: 84
 auto_labels:
   - allow-tests
 # Python-коннектор без node-профиля: проверки задаются явно ниже.

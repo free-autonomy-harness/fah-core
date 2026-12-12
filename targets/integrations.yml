@@ -4,6 +4,7 @@
 alias: integrations
 repo: free-autonomy-harness/fah-connection
 branch: main
+founding_issue: 76
 auto_labels:
   - allow-tests
 # Python-коннекторы без node-профиля: проверки задаются явно ниже.
