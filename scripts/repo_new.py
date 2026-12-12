@@ -253,6 +253,34 @@ class GitHub:
             payload["labels"] = list(labels)
         return self.post(f"/repos/{full_name}/issues", payload) or {}
 
+    def list_open_issues(
+        self, full_name: str, labels: list[str] | None = None
+    ) -> list[dict[str, Any]]:
+        """Открытые issues по точному набору label'ов (с пагинацией)."""
+        query = ["state=open", "per_page=100"]
+        if labels:
+            query.append("labels=" + urllib.parse.quote(",".join(labels), safe=","))
+        out: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            batch = (
+                self.get(f"/repos/{full_name}/issues?{'&'.join(query)}&page={page}")
+                or []
+            )
+            # PR в issues API тоже приходят — к task-дубликатам они не относятся.
+            out.extend(item for item in batch if isinstance(item, dict) and "pull_request" not in item)
+            if len(batch) < 100:
+                return out
+            page += 1
+
+    def close_issue(self, full_name: str, number: int, body: str) -> None:
+        """Закрыть issue как дубликат и оставить объяснение в комментарии."""
+        self.post(f"/repos/{full_name}/issues/{number}/comments", {"body": body})
+        self.patch(
+            f"/repos/{full_name}/issues/{number}",
+            {"state": "closed", "state_reason": "not_planned"},
+        )
+
 
 # --------------------------------------------------------- initial commit
 def create_initial_commit(gh: GitHub, full_name: str, step: dict[str, Any]) -> str:
@@ -388,6 +416,57 @@ def _first_issue(
         "body": body,
         "labels": ["harness:task", f"target:{alias}"],
     }
+
+
+def _reconcile_first_issue(
+    gh: GitHub, issue: dict[str, Any]
+) -> tuple[str, dict[str, Any]]:
+    """Идемпотентно оставить ровно одну open bootstrap-task по target.
+
+    repo-new может запускаться повторно (создание репо отменили/удалили и
+    пересоздали, retry, concurrency-перезапуск). Повторный success обязан не
+    плодить одинаковый bootstrap-ишу. Совпадение строгое: тот же title и тот
+    же набор label'ов. Если открыто несколько, старшая остаётся canonical,
+    младшие закрываются trusted bootstrap'ом как дубли. Возвращает
+    (outcome, issue_payload): created|existing|deduplicated.
+    """
+    if not issue:
+        return "skipped", {}
+    issue_repo = str(issue.get("repo") or "").strip()
+    title = str(issue.get("title") or "")
+    labels = [str(item) for item in (issue.get("labels") or [])]
+    matches = [
+        item
+        for item in gh.list_open_issues(issue_repo, labels=labels)
+        if str(item.get("title") or "") == title
+    ]
+    if not matches:
+        return "created", gh.create_issue(
+            issue_repo, title, str(issue.get("body") or ""), labels=labels or None
+        )
+    canonical = min(
+        matches,
+        key=lambda item: str(item.get("created_at") or ""),
+    )
+    duplicates = sorted(
+        (item for item in matches if item is not canonical),
+        key=lambda item: str(item.get("created_at") or ""),
+        reverse=True,
+    )
+    if duplicates:
+        for duplicate in duplicates:
+            number = int(duplicate.get("number") or 0)
+            if number <= 0:
+                continue
+            gh.close_issue(
+                issue_repo,
+                number,
+                "Harness: закрыто как дубликат bootstrap-задачи; "
+                f"актуальная задача — #{int(canonical.get('number') or 0)} "
+                f"(тот же target и title).",
+            )
+        return "deduplicated", canonical
+    return "existing", canonical
 
 
 def _initial_commit(name: str, alias: str) -> dict[str, str]:

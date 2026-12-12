@@ -26,11 +26,12 @@ def issue(
     *,
     age_hours: float = 100.0,
     body: str = "",
+    title: str = "",
 ) -> dict:
     stamp = (NOW - timedelta(hours=age_hours)).isoformat().replace("+00:00", "Z")
     return {
         "number": number,
-        "title": f"issue {number}",
+        "title": title or f"issue {number}",
         "body": body,
         "updated_at": stamp,
         "created_at": stamp,
@@ -86,6 +87,50 @@ class PlanClosuresTest(unittest.TestCase):
                                             failed_age_days=3, dry_age_days=3)
         self.assertEqual(plan, [])
 
+    def test_autocreated_issue_closes_when_live_bootstrap_exists(self) -> None:
+        created = issue(
+            169,
+            ["harness:task", "harness:autocreated", "target:fah-docs"],
+            title="Создать репо fah-docs",
+        )
+        bootstrap = issue(
+            178,
+            ["harness:task", "target:fah-docs"],
+            title="[fah-docs] Bootstrap o/fah-docs: репозиторий к работе",
+        )
+        plan = issues_cleanup.plan_closures(
+            [created, bootstrap], now=NOW, ab_age_hours=24,
+            failed_age_days=3, dry_age_days=3,
+        )
+        self.assertEqual([p[0] for p in plan], [169])
+
+    def test_autocreated_issue_kept_without_bootstrap(self) -> None:
+        created = issue(
+            169,
+            ["harness:task", "harness:autocreated", "target:fah-docs"],
+            title="Создать репо fah-docs",
+        )
+        plan = issues_cleanup.plan_closures(
+            [created], now=NOW, ab_age_hours=24,
+            failed_age_days=3, dry_age_days=3,
+        )
+        self.assertEqual(plan, [])
+
+    def test_new_target_without_manifest_is_not_orphaned(self) -> None:
+        # Репо существует, но register-PR ещё не merge: target absent from
+        # core/targets/*.yml — cleanup НЕ имеет права закрывать реальную задачу.
+        bootstrap = issue(
+            178,
+            ["harness:task", "target:fah-docs"],
+            title="[fah-docs] Bootstrap o/fah-docs: репозиторий к работе",
+        )
+        plan = issues_cleanup.plan_closures(
+            [bootstrap], now=NOW, ab_age_hours=24,
+            failed_age_days=3, dry_age_days=3,
+            existing_repos={"fain", "console", "core"},
+        )
+        self.assertEqual(plan, [])
+
     def test_dry_run_old_closed_continue_kept(self) -> None:
         dry = issue(22, ["harness:task", "harness:failed", "harness:dry-run"],
                     age_hours=100.0, body="<!-- ab-pair:pairN -->")
@@ -93,6 +138,27 @@ class PlanClosuresTest(unittest.TestCase):
         plan = issues_cleanup.plan_closures([dry, cont], now=NOW, ab_age_hours=24,
                                             failed_age_days=3, dry_age_days=3)
         self.assertEqual([p[0] for p in plan], [22])
+
+    def test_exact_bootstrap_duplicate_closes_newer(self) -> None:
+        body = "Target-репозиторий (код, PR, SPEC): o/fah-docs\n"
+        old = issue(178, ["harness:task", "target:fah-docs"], title="[fah-docs] Bootstrap",
+                    body=body)
+        new = issue(179, ["harness:task", "target:fah-docs"], title="[fah-docs] Bootstrap",
+                    body=body, age_hours=1.0)
+        plan = issues_cleanup.plan_closures([old, new], now=NOW, ab_age_hours=24,
+                                            failed_age_days=3, dry_age_days=3)
+        self.assertEqual([p[0] for p in plan], [179])
+        self.assertIn("#178", plan[0][1])
+
+    def test_different_tasks_with_same_target_are_not_duplicates(self) -> None:
+        body = "Target-репозиторий (код, PR, SPEC): o/fah-docs\n"
+        old = issue(169, ["harness:task", "target:fah-docs"], title="Создать репо fah-docs",
+                    body=body)
+        boot = issue(178, ["harness:task", "target:fah-docs"], title="[fah-docs] Bootstrap",
+                     body=body)
+        plan = issues_cleanup.plan_closures([old, boot], now=NOW, ab_age_hours=24,
+                                            failed_age_days=3, dry_age_days=3)
+        self.assertEqual(plan, [])
 
 
 class RunCleanupTest(unittest.TestCase):

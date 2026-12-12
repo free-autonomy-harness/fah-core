@@ -61,6 +61,93 @@ def is_experiment(issue: dict[str, Any]) -> bool:
     return AB_MARKER in str(issue.get("body") or "")
 
 
+def _issue_labels(issue: dict[str, Any]) -> set[str]:
+    return {str(label.get("name") or "") for label in issue.get("labels", [])}
+
+
+def plan_autocreated_done(
+    issues: list[dict[str, Any]],
+) -> list[tuple[int, str, str]]:
+    """«Создать репо X» закрыто, когда репо создано и есть живой bootstrap.
+
+    Репо-ишу — это короткая команда на создание, а не работа: его время
+    завершается после репо/target-register, а актуальной задачей остаётся
+    bootstrap. Признак: `harness:autocreated` + `target:<alias>` и открытая
+    bootstrap-issue с title `[{alias}] Bootstrap ...` по тому же target.
+    """
+    bootstrap_aliases: set[str] = set()
+    for issue in issues:
+        labels = _issue_labels(issue)
+        title = str(issue.get("title") or "")
+        if "harness:task" not in labels:
+            continue
+        for label in labels:
+            if not label.startswith("target:"):
+                continue
+            alias = label.removeprefix("target:")
+            if alias and title.startswith(f"[{alias}] Bootstrap "):
+                bootstrap_aliases.add(alias)
+    plan: list[tuple[int, str, str]] = []
+    for issue in issues:
+        labels = _issue_labels(issue)
+        if "harness:autocreated" not in labels:
+            continue
+        aliases = [label.removeprefix("target:") for label in labels if label.startswith("target:")]
+        if len(aliases) != 1 or aliases[0] not in bootstrap_aliases:
+            continue
+        plan.append(
+            (
+                int(issue["number"]),
+                f"репозиторий `{aliases[0]}` создан; актуальная работа — bootstrap-issue по target:{aliases[0]}",
+                ARCHIVE_LABEL,
+            )
+        )
+    return plan
+
+
+def plan_duplicates(
+    issues: list[dict[str, Any]],
+) -> list[tuple[int, str, str]]:
+    """Одинаковые не-A/B bootstrap/task-ишу: старшая остаётся, младшие закрываются.
+
+    Группа строится по точному title+body, чтобы не задеть разные задачи у
+    одного target. Явно исключены A/B-пары: у них бывают одинаковые title и
+    близкие тела, но это две разные ноги эксперимента. Повторный success
+    repo-new не должен добавлять новую задачу (фикс в repo_new) — это
+    правило чинит уже существующие дубли.
+    """
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for issue in issues:
+        if is_experiment(issue):
+            continue
+        if int(issue.get("number") or 0) <= 0:
+            continue
+        key = (str(issue.get("title") or ""), str(issue.get("body") or ""))
+        groups.setdefault(key, []).append(issue)
+    plan: list[tuple[int, str, str]] = []
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        ordered = sorted(
+            members,
+            key=lambda item: (
+                str(item.get("created_at") or ""),
+                int(item.get("number") or 0),
+            ),
+        )
+        canonical = ordered[0]
+        for duplicate in ordered[1:]:
+            plan.append(
+                (
+                    int(duplicate["number"]),
+                    f"точный дубликат #{canonical['number']} "
+                    f"(тот же title+body, target: {str(canonical.get('title') or '').split('] ', 1)[0]})",
+                    ARCHIVE_LABEL,
+                )
+            )
+    return plan
+
+
 def plan_closures(
     issues: list[dict[str, Any]],
     *,
@@ -74,12 +161,29 @@ def plan_closures(
 ) -> list[tuple[int, str, str]]:
     """Вернуть [(number, reason, label_to_add)] — план закрытия, без изменений."""
     plan: list[tuple[int, str, str]] = []
+    finished = {number for number, _reason, _label in plan_autocreated_done(issues)}
+    plan.extend(plan_autocreated_done(issues))
+    duplicate_numbers = {number for number, _reason, _label in plan_duplicates(issues)}
+    plan.extend(plan_duplicates(issues))
     for issue in issues:
+        number = int(issue["number"])
+        if number in duplicate_numbers or number in finished:
+            continue
         labels = {str(label.get("name") or "") for label in issue.get("labels", [])}
         number = int(issue["number"])
+        if number in duplicate_numbers:
+            continue
         age_h = _age_hours(issue, now)
         # Target-репо удалено — ишью невыполнимо, закрываем независимо от лейблов.
-        if existing_repos is not None and is_experiment_orphan(issue, existing_repos):
+        # Важно: это правило ТОЛЬКО для A/B-экспериментов. Новые target'ы
+        # легитимно существуют до merge register-PR (variable-мост), и их
+        # манифеста ещё нет в core/targets/*.yml — иначе cleanup закроет их
+        # реальные bootstrap-задачи как «удалённое target-репо».
+        if (
+            is_experiment(issue)
+            and existing_repos is not None
+            and is_experiment_orphan(issue, existing_repos)
+        ):
             plan.append((number, "target-репо удалено (решение владельца) — задача невыполнима", ARCHIVE_LABEL))
             continue
         # Эксперименты A/B проверяются ПЕРВЫМИ: их ишью бывают и с

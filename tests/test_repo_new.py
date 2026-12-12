@@ -11,6 +11,7 @@ from unittest import mock
 from scripts.repo_new import (
     GitHub,
     RepoError,
+    _reconcile_first_issue,
     create_initial_commit,
     plan_repo_bootstrap,
     validate_repo_name,
@@ -330,6 +331,54 @@ class LeafPlanTest(unittest.TestCase):
         self.assertTrue(plan["variables"])
         self.assertTrue(plan["first_issue"])
         self.assertNotIn("auto_init", plan["steps"][0])
+
+
+class ReconcileFirstIssueTest(unittest.TestCase):
+    """Повторный repo-new не плодит bootstrap-дубликаты."""
+
+    def issue(self, number: int, created: str) -> dict:
+        return {
+            "number": number,
+            "created_at": created,
+            "title": "[vite-app] Bootstrap acme/app-vite: репозиторий к работе",
+            "labels": [{"name": "harness:task"}, {"name": "target:vite-app"}],
+        }
+
+    def plan_issue(self) -> dict:
+        return plan_repo_bootstrap("app-vite", org="acme", alias="vite-app")[
+            "first_issue"
+        ]
+
+    def test_no_match_creates_exactly_one(self) -> None:
+        gh = mock.Mock()
+        gh.list_open_issues.return_value = []
+        gh.create_issue.return_value = {"number": 10}
+        outcome, payload = _reconcile_first_issue(gh, self.plan_issue())
+        self.assertEqual(outcome, "created")
+        self.assertEqual(payload["number"], 10)
+        gh.create_issue.assert_called_once()
+
+    def test_existing_match_is_not_created_again(self) -> None:
+        gh = mock.Mock()
+        gh.list_open_issues.return_value = [self.issue(10, "2026-01-01T00:00:00Z")]
+        outcome, payload = _reconcile_first_issue(gh, self.plan_issue())
+        self.assertEqual(outcome, "existing")
+        self.assertEqual(payload["number"], 10)
+        gh.create_issue.assert_not_called()
+        gh.close_issue.assert_not_called()
+
+    def test_duplicates_keep_oldest_and_close_newer(self) -> None:
+        gh = mock.Mock()
+        gh.list_open_issues.return_value = [
+            self.issue(178, "2026-01-01T00:00:00Z"),
+            self.issue(179, "2026-02-01T00:00:00Z"),
+        ]
+        outcome, payload = _reconcile_first_issue(gh, self.plan_issue())
+        self.assertEqual(outcome, "deduplicated")
+        self.assertEqual(payload["number"], 178)
+        gh.close_issue.assert_called_once_with("acme/harness-core", 179, mock.ANY)
+        self.assertIn("#178", gh.close_issue.call_args.args[2])
+        gh.create_issue.assert_not_called()
 
 
 class InitialCommitPlanTest(unittest.TestCase):
