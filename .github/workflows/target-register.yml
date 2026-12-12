@@ -103,7 +103,7 @@ jobs:
               "mode": "app",
               "verify": [],
               "auto_labels": ["allow-tests"],
-              "require_external_verify": False,
+              "require_external_verify": True,
           }
           with open(sys.argv[1], "w", encoding="utf-8") as fh:
               json.dump(manifest, fh, ensure_ascii=False)
@@ -160,13 +160,16 @@ jobs:
           variable="HARNESS_TARGET_$(printf '%s' "$ALIAS" | tr 'a-z-' 'A-Z_')"
           body="$RUNNER_TMP/target-register-pr.md"
           {
-            echo "Автоматическая регистрация target'а $ALIAS для $TARGET_REPO (triage create_repo)."
+            echo "Автоматическая registration-only PR: добавляется только \`targets/$ALIAS.yml\`."
+            echo "Этот PR НЕ закрывает issue и НЕ выполняет работу из него; актуальная работа — отдельная bootstrap-issue по \`target:$ALIAS\`."
             echo
             if [ -n "$ISSUE" ]; then
-              echo "Closes https://github.com/$GITHUB_REPOSITORY/issues/$ISSUE"
+              echo "Related issue (создание репо): https://github.com/$GITHUB_REPOSITORY/issues/$ISSUE"
               echo
             fi
+            echo "Target-репозиторий: $TARGET_REPO."
             echo "Мост до merge: variable $variable."
+            echo "Будущие кодовые PR по target проверяются native CI и external verify; \`allow-tests\` даёт только разрешение тестов."
           } > "$body"
           if gh pr view "$branch" --repo "$GITHUB_REPOSITORY" --json number >/dev/null 2>&1; then
             echo "PR for $branch already open — refreshing body and automation"

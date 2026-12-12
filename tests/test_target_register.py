@@ -75,10 +75,16 @@ class TargetRegisterWorkflowTest(unittest.TestCase):
     def test_existing_pr_is_refreshed_and_automation_is_requested(self) -> None:
         self.assertIn("gh pr edit", self.text)
         self.assertNotIn("if: steps.manifest.outputs.changed == 'true'", self.text)
-        self.assertIn("Closes https://github.com/$GITHUB_REPOSITORY/issues/$ISSUE", self.text)
+        self.assertNotIn("Closes https://github.com/$GITHUB_REPOSITORY/issues/$ISSUE", self.text)
+        self.assertIn("registration-only", self.text)
+        self.assertIn("НЕ закрывает issue", self.text)
         self.assertIn('os.environ["VERIFY_REPO"], "meta-review"', self.text)
         self.assertIn('os.environ["MANAGE_REPO"], "kernel-merge"', self.text)
         self.assertIn("fah-verify,fah-manage-settings", self.text)
+
+    def test_new_target_manifest_requires_external_verify(self) -> None:
+        self.assertIn('"require_external_verify": True', self.text)
+        self.assertNotIn('"require_external_verify": False', self.text)
 
 
 class LoadTargetBridgeTest(unittest.TestCase):
