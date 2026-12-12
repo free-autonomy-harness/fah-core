@@ -198,10 +198,11 @@ def plan_closures(
             active = bool({"harness:active", "harness:continue"} & labels)
             created = str(issue.get("created_at") or "")
             age_created = (now - _parse_time(created)).total_seconds() / 3600.0 if created else age_h
-            # Архивируем только ПРОГНАННЫЕ эксперименты (dry-run/failed/done/task):
-            # непрогнанные пары (harness:backlog без этих лейблов) НЕ трогаем —
-            # они должны успеть запуститься (решение владельца 2026-12-08).
-            ran = bool(labels & {"harness:dry-run", "harness:failed", "harness:done", "harness:task"})
+            # Архивируем только ПРОГНАННЫЕ эксперименты: dry-run/backlog ставится
+            # и при ПОДГОТОВКЕ пары, поэтому сам по себе не доказывает прогон.
+            # Признак завершённой работы — опубликованный agent summary. Без него
+            # pair17+ могут быть ошибочно архивированы до первого запуска.
+            ran = "<!-- harness-summary" in str(issue.get("body") or "")
             if not active and age_created >= ab_age_hours and ran:
                 plan.append((number, "A/B-эксперимент: данные пары собраны, ишью больше не нужно", ARCHIVE_LABEL))
             continue

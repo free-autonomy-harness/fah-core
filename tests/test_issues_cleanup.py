@@ -50,7 +50,7 @@ class PlanClosuresTest(unittest.TestCase):
 
     def test_experiment_closed_after_age_with_archive_label(self) -> None:
         it = issue(28, ["harness:dry-run", "target:sandbox"],
-                   body="задача\n<!-- ab-pair:pair4 -->")
+                   body="задача\n<!-- ab-pair:pair4 -->\n<!-- harness-summary v1 -->")
         plan = issues_cleanup.plan_closures([it], now=NOW, ab_age_hours=24,
                                             failed_age_days=3, dry_age_days=3)
         self.assertEqual(len(plan), 1)
@@ -60,6 +60,14 @@ class PlanClosuresTest(unittest.TestCase):
     def test_experiment_younger_than_age_kept(self) -> None:
         it = issue(36, ["harness:backlog", "target:sandbox"], age_hours=2.0,
                    body="<!-- ab-pair:pair8 -->")
+        plan = issues_cleanup.plan_closures([it], now=NOW, ab_age_hours=24,
+                                            failed_age_days=3, dry_age_days=3)
+        self.assertEqual(plan, [])
+
+    def test_prepared_dry_run_without_summary_not_archived(self) -> None:
+        # pair17+ получают dry-run/backlog при подготовке, ещё до agent run.
+        it = issue(92, ["harness:dry-run", "harness:backlog", "target:fain"],
+                   body="подготовка\n<!-- ab-pair:pair17 -->")
         plan = issues_cleanup.plan_closures([it], now=NOW, ab_age_hours=24,
                                             failed_age_days=3, dry_age_days=3)
         self.assertEqual(plan, [])
@@ -133,7 +141,7 @@ class PlanClosuresTest(unittest.TestCase):
 
     def test_dry_run_old_closed_continue_kept(self) -> None:
         dry = issue(22, ["harness:task", "harness:failed", "harness:dry-run"],
-                    age_hours=100.0, body="<!-- ab-pair:pairN -->")
+                    age_hours=100.0, body="<!-- ab-pair:pairN -->\n<!-- harness-summary v1 -->")
         cont = issue(23, ["harness:dry-run", "harness:continue"], age_hours=100.0)
         plan = issues_cleanup.plan_closures([dry, cont], now=NOW, ab_age_hours=24,
                                             failed_age_days=3, dry_age_days=3)
@@ -184,7 +192,7 @@ class RunCleanupTest(unittest.TestCase):
     def test_closes_with_comment_label_and_state(self) -> None:
         gh = self.FakeGH([
             issue(28, ["harness:dry-run", "target:sandbox"],
-                  body="<!-- ab-pair:pair4 -->"),
+                  body="<!-- ab-pair:pair4 -->\n<!-- harness-summary v1 -->"),
         ])
         result = issues_cleanup.run_cleanup(
             gh, "o/core", now=NOW, ab_age_hours=24, failed_age_days=3,
