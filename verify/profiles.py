@@ -231,6 +231,22 @@ def static_site_checks(workdir: Path, options: dict[str, Any]) -> list[dict[str,
     ]
 
 
+def _script_uses_coverage_runner(script: Any) -> bool:
+    """Верно ли, что npm-скрипт явно запускает vitest или jest.
+
+    Только эти runner'ы принимают ``--coverage``. Наличие самого npm-скрипта
+    ``test`` недостаточно: ``node --test`` и Playwright этот флаг не знают.
+    """
+    command = str(script or "")
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        # Кривые кавычки не должны ломать построение проверок: отсутствие
+        # явного runner'а означает безопасный fail-closed fallback ниже.
+        tokens = command.split()
+    return any(token.rsplit("/", 1)[-1] in {"vitest", "jest"} for token in tokens)
+
+
 def node_app_checks(workdir: Path, options: dict[str, Any]) -> list[dict[str, Any]]:
     """Сгенерировать npm ci / typecheck / unit-coverage / build по package.json.
 
@@ -238,7 +254,8 @@ def node_app_checks(workdir: Path, options: dict[str, Any]) -> list[dict[str, An
     - lockfile (package-lock.json или npm-shrinkwrap.json) в корне — иначе npm ci;
     - vite в dependencies/devDependencies — иначе это не Vite-проект;
     - typecheck: scripts.typecheck | scripts.type-check | typescript в deps (npx tsc --noEmit);
-    - coverage: scripts.test:coverage | scripts.coverage | scripts.test (+ -- --coverage);
+    - coverage: scripts.test:coverage | scripts.coverage | scripts.test у runner'а,
+      явно поддерживающего --coverage (vitest/jest);
     - build: scripts.build (production build обязателен).
     """
     timeouts = {**DEFAULT_TIMEOUTS, **dict(options.get("timeouts") or {})}
@@ -307,14 +324,27 @@ def node_app_checks(workdir: Path, options: dict[str, Any]) -> list[dict[str, An
             )
         )
 
+    coverage_cmd = ""
+    coverage_error = ""
     if "test:coverage" in scripts:
         coverage_cmd = "npm run test:coverage"
     elif "coverage" in scripts:
         coverage_cmd = "npm run coverage"
     elif "test" in scripts:
-        coverage_cmd = "npm run test -- --coverage"
+        test_script = scripts.get("test")
+        if _script_uses_coverage_runner(test_script):
+            coverage_cmd = "npm run test -- --coverage"
+        else:
+            coverage_error = (
+                f"profile {NODE_APP}: no unit coverage — scripts.test {test_script!r} "
+                "does not explicitly use a runner that supports --coverage "
+                "(vitest/jest); add scripts.test:coverage or scripts.coverage"
+            )
     else:
-        coverage_cmd = ""
+        coverage_error = (
+            f"profile {NODE_APP}: no unit coverage — expected one of scripts: "
+            "test:coverage, coverage, test (with vitest/jest)"
+        )
     if coverage_cmd:
         checks.append(
             {
@@ -328,8 +358,7 @@ def node_app_checks(workdir: Path, options: dict[str, Any]) -> list[dict[str, An
         checks.append(
             fail_check(
                 "node-app:unit-coverage",
-                f"profile {NODE_APP}: no unit coverage — expected one of scripts: "
-                "test:coverage, coverage, test",
+                coverage_error,
                 profile=NODE_APP,
             )
         )

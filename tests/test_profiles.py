@@ -85,6 +85,67 @@ class ProfilesAndMetadataTest(unittest.TestCase):
             self.assertTrue(failed["fail_guard"])
             self.assertIn("exit 1", failed["run"])
 
+    def test_node_test_runner_has_no_coverage_flag_fallback(self) -> None:
+        """node --test не понимает --coverage: нужен понятный fail-closed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "package.json").write_text(json.dumps({
+                "scripts": {
+                    "typecheck": "tsc --noEmit",
+                    "test": "node --test",
+                    "build": "vite build",
+                },
+                "devDependencies": {"vite": "1"},
+            }))
+            (root / "package-lock.json").write_text("{}")
+            checks = node_app_checks(root, {})
+            coverage = next(item for item in checks if item["name"] == "node-app:unit-coverage")
+            self.assertTrue(coverage["fail_guard"])
+            self.assertIn("no unit coverage", coverage["run"])
+            self.assertNotIn("npm run test -- --coverage", coverage["run"])
+
+    def test_vitest_and_jest_test_runners_get_coverage_flag(self) -> None:
+        for test_script in ("vitest run", "jest --runInBand"):
+            with self.subTest(test_script=test_script):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    (root / "package.json").write_text(json.dumps({
+                        "scripts": {
+                            "typecheck": "tsc --noEmit",
+                            "test": test_script,
+                            "build": "vite build",
+                        },
+                        "devDependencies": {"vite": "1"},
+                    }))
+                    (root / "package-lock.json").write_text("{}")
+                    checks = node_app_checks(root, {})
+                    coverage = next(item for item in checks if item["name"] == "node-app:unit-coverage")
+                    self.assertNotIn("fail_guard", coverage)
+                    self.assertEqual(coverage["run"], "npm run test -- --coverage")
+
+    def test_explicit_coverage_scripts_take_precedence(self) -> None:
+        for script_name, expected in (
+            ("test:coverage", "npm run test:coverage"),
+            ("coverage", "npm run coverage"),
+        ):
+            with self.subTest(script_name=script_name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    (root / "package.json").write_text(json.dumps({
+                        "scripts": {
+                            "typecheck": "tsc --noEmit",
+                            "test": "node --test",
+                            script_name: "vitest run --coverage",
+                            "build": "vite build",
+                        },
+                        "devDependencies": {"vite": "1"},
+                    }))
+                    (root / "package-lock.json").write_text("{}")
+                    checks = node_app_checks(root, {})
+                    coverage = next(item for item in checks if item["name"] == "node-app:unit-coverage")
+                    self.assertNotIn("fail_guard", coverage)
+                    self.assertEqual(coverage["run"], expected)
+
     def test_legacy_node_vite_profile_is_still_accepted(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
