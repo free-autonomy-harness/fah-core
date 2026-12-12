@@ -610,6 +610,67 @@ def watchdog(api: GitHub, repo: str, active: list[dict]) -> bool:
     return reset
 
 
+def _pick_resume_pr(
+    prs: list[dict[str, Any]], number: int
+) -> tuple[dict[str, Any], str] | None:
+    """Выбрать открытый PR для resume publish.
+
+    Приоритет веток: ``harness/issue-<n>-continue`` (многошаговая задача) →
+    ``harness/issue-<n>-<run_id>`` (обычный повтор) → ``harness/issue-<n>``.
+    При нескольких PR одного приоритета — самый свежий (created_at, затем номер).
+    Возвращает (pr, run_id); run_id пуст для continue/голой ветки — его тогда
+    берут из state-комментария issue (см. _state_run_id).
+    """
+    best: dict[int, tuple[tuple[str, int], dict[str, Any], str]] = {}
+    for pr in prs:
+        head = str(pr.get("head", {}).get("ref") or "")
+        if head == f"harness/issue-{number}-continue":
+            priority, run_id = 0, ""
+        elif head == f"harness/issue-{number}":
+            priority, run_id = 2, ""
+        else:
+            match = re.fullmatch(rf"harness/issue-{number}-(\d+)", head)
+            if not match:
+                continue
+            priority, run_id = 1, match.group(1)
+        try:
+            pr_number = int(pr.get("number") or 0)
+        except (TypeError, ValueError):
+            pr_number = 0
+        freshness = (str(pr.get("created_at") or ""), pr_number)
+        if priority not in best or freshness > best[priority][0]:
+            best[priority] = (freshness, pr, run_id)
+    if not best:
+        return None
+    _, pr, run_id = best[min(best)]
+    return pr, run_id
+
+
+def _state_run_id(api: GitHub, repo: str, number: int) -> str:
+    """run_id последней опубликованной итерации из state-комментария issue.
+
+    Для continue-ветки run_id не зашит в имя ветки: берём его из последнего
+    state-комментария бота (его пишет publish при каждой итерации).
+    """
+    bot = env("HARNESS_BOT_LOGIN") or DEFAULT_BOT_LOGIN
+    try:
+        comments = api.issue_comments(repo, number)
+    except (GitHubError, HarnessError) as exc:
+        log(f"cannot read issue comments for #{number}: {exc}")
+        return ""
+    for comment in reversed(comments):
+        author = str((comment.get("user") or {}).get("login") or "")
+        if bot and author != bot:
+            continue
+        parsed = parse_state_comment(str(comment.get("body") or ""))
+        if not parsed:
+            continue
+        run_id = str(parsed.get("run_id") or "").strip()
+        if run_id:
+            return run_id
+    return ""
+
+
 def resume_publish(api: GitHub, core_repo: str, work_repo: str) -> int:
     """По лейблу harness:publish повторить publish для уже созданного PR."""
     resumed = 0
@@ -633,18 +694,31 @@ def resume_publish(api: GitHub, core_repo: str, work_repo: str) -> int:
             api.remove_label(core_repo, number, "harness:publish")
             continue
 
-        run_id = ""
-        for pr in api.list_pulls(manifest["repo"], state="open"):
-            head = str(pr.get("head", {}).get("ref") or "")
-            match = re.fullmatch(rf"harness/issue-{number}-(\d+)", head)
-            if match:
-                run_id = match.group(1)
-                break
+        picked = _pick_resume_pr(
+            api.list_pulls(manifest["repo"], state="open"), number
+        )
+        if picked is None:
+            api.comment(
+                core_repo,
+                number,
+                "Не найден открытый PR с веткой `harness/issue-<issue>-continue`, "
+                "`harness/issue-<issue>-<run_id>` или `harness/issue-<issue>` — "
+                "нечего переопубликовывать.",
+            )
+            api.remove_label(core_repo, number, "harness:publish")
+            continue
+        pr, run_id = picked
+        branch = str(pr.get("head", {}).get("ref") or "")
+        if not run_id:
+            # continue/голая ветка: run_id берём из последнего state-комментария.
+            run_id = _state_run_id(api, core_repo, number)
         if not run_id:
             api.comment(
                 core_repo,
                 number,
-                "Не найден открытый PR с веткой `harness/issue-<issue>-<run_id>` — нечего переопубликовывать.",
+                f"Найден открытый PR #{pr.get('number')} (ветка `{branch}`), но не "
+                "удалось определить run_id (нет state-комментария с run_id). "
+                "Перезапустите `core / publish` вручную с явным run_id.",
             )
             api.remove_label(core_repo, number, "harness:publish")
             continue
@@ -669,8 +743,12 @@ def resume_publish(api: GitHub, core_repo: str, work_repo: str) -> int:
             verify={"state": "running", "detail": f"publish повторён для run `{run_id}`"},
             done={"state": "running", "detail": "ожидаем core / publish"},
         )
-        api.comment(core_repo, number, f"Publish перезапущен по лейблу (run `{run_id}`).")
-        log(f"resumed publish #{number} target={target} run={run_id}")
+        api.comment(
+            core_repo,
+            number,
+            f"Publish перезапущен по лейблу (PR #{pr.get('number')}, ветка `{branch}`, run `{run_id}`).",
+        )
+        log(f"resumed publish #{number} target={target} run={run_id} branch={branch}")
         resumed += 1
     return resumed
 

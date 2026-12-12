@@ -41,6 +41,7 @@ from publish.pr import (  # noqa: E402
     attempts_count,
     close_pr,
     create_pr,
+    ensure_up_to_date_branch,
     find_open_pr,
     pr_body,
     refresh_pr_body,
@@ -1593,6 +1594,11 @@ def publish(args: argparse.Namespace) -> int:
                     base=branch_name,
                     body=body,
                 )
+        # PR мог стать dirty, пока шла проверка: base ушла вперёд (например,
+        # смержены чужие PR с пересечениями). Перед статусами/checks/merge
+        # подтягиваем base в ветку (merge-upstream), чтобы все последующие
+        # проверки и сам merge относились к финальному HEAD.
+        head, pr = ensure_up_to_date_branch(target_api, target_repo, pr, head=head)
         if pr.get("html_url"):
             os.environ["PR_URL"] = str(pr["html_url"])
         set_status(target_api, target_repo, head, "success", "guard + verify passed", publish_url)

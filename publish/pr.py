@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.common import GitHub, HarnessError, env  # noqa: E402
+from scripts.common import GitHub, GitHubError, HarnessError, env  # noqa: E402
 
 CONTEXT = "harness/verify"
 EXTERNAL_CONTEXT = "external/verify"
@@ -104,6 +104,69 @@ def find_open_pr(api: GitHub, repo: str, *, head: str, base: str) -> dict[str, A
         if pr_head in (head, f"{owner}:{head}") and pr.get("base", {}).get("ref") == base:
             return pr
     return None
+
+
+def ensure_up_to_date_branch(
+    api: GitHub,
+    repo: str,
+    pr: dict[str, Any],
+    *,
+    head: str,
+    timeout: int = 120,
+    poll: int = 5,
+) -> tuple[str, dict[str, Any]]:
+    """Подтянуть base в ветку PR, если PR конфликтует с base.
+
+    GitHub ``mergeable_state == "dirty"`` означает, что main ушёл вперёд и
+    PR сам по себе не смержится (живой случай: PR#7 harness-sandbox — main
+    уехал через чужие PR с пересечениями). Через ``PUT .../update-branch``
+    (merge-upstream) GitHub мержит base в ветку PR; endpoint асинхронный
+    (202), поэтому ждём смены head sha и снятия dirty.
+
+    Возвращает (head_sha, pr): при up-to-date PR возвращает входные значения.
+    Если update-branch отклонён (403/422/…) или ветка не стала mergeable за
+    ``timeout`` — HarnessError с внятной причиной для оператора: автоматика
+    не может развязать конфликт, нужен ручной merge/rebase и перезапуск publish.
+    """
+    number = int(pr["number"])
+    current = api.get_pull(repo, number) or {}
+    state = str(current.get("mergeable_state") or "").lower()
+    if state != "dirty":
+        return head, pr
+    head_sha = str((current.get("head") or {}).get("sha") or head)
+    print(
+        f"[pr] PR #{number} is dirty vs base; requesting update-branch (merge-upstream)",
+        file=sys.stderr,
+    )
+    try:
+        api.put(
+            f"/repos/{repo}/pulls/{number}/update-branch",
+            {"expected_head_sha": head_sha},
+        )
+    except GitHubError as exc:
+        raise HarnessError(
+            f"PR #{number}: mergeable_state=dirty, но GitHub отклонил update-branch "
+            f"(HTTP {exc.status}): {exc.body[:300]}. Автоматическое обновление ветки "
+            "недоступно — обновите ветку вручную (merge/rebase main) и перезапустите "
+            "publish (`/harness publish`)."
+        ) from exc
+    deadline = time.monotonic() + timeout
+    fresh = current
+    while time.monotonic() < deadline:
+        time.sleep(poll)
+        fresh = api.get_pull(repo, number) or {}
+        new_head = str((fresh.get("head") or {}).get("sha") or "")
+        new_state = str(fresh.get("mergeable_state") or "").lower()
+        if new_head and new_head != head_sha and new_state != "dirty":
+            print(f"[pr] PR #{number} updated to {new_head[:12]} (state={new_state or '?'})",
+                  file=sys.stderr)
+            return new_head, fresh
+    final_state = str((fresh or {}).get("mergeable_state") or "unknown")
+    raise HarnessError(
+        f"PR #{number}: update-branch запрошен, но за {timeout}s ветка не стала "
+        f"mergeable (mergeable_state={final_state}). Конфликты с base нужно "
+        "развязать вручную, затем перезапустите publish (`/harness publish`)."
+    )
 
 
 def set_status(
