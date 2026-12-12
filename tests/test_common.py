@@ -248,6 +248,49 @@ class CommonTest(unittest.TestCase):
             ["harness:task", "target:sandbox"],
         )
 
+    def test_list_issues_graphql_fallback_keeps_body(self) -> None:
+        """GraphQL-ветка list_issues обязана отдавать body.
+
+        Живой баг 2026-12-12: issue, свежее которой не видно в REST-индексе,
+        приходила только из GraphQL — без body. По body определяется маркер
+        A/B-пары (`<!-- ab-pair:pairN -->`), и daily-шаг «promote backlog»
+        отдавал такую пару в обычную очередь (harness:task).
+        """
+        from scripts.common import GitHub
+
+        api = GitHub(token="test")
+        graph = {
+            "repository": {
+                "issues": {
+                    "nodes": [
+                        {
+                            "number": 70,
+                            "title": "pair12 baseline",
+                            "body": "текст\n\n<!-- ab-pair:pair12 -->",
+                            "state": "OPEN",
+                            "createdAt": "2026-12-11T00:00:00Z",
+                            "updatedAt": "2026-12-12T00:00:00Z",
+                            "url": "https://github.com/o/r/issues/70",
+                            "authorAssociation": "MEMBER",
+                            "author": {"login": "beassaf01"},
+                            "labels": {
+                                "nodes": [
+                                    {"name": "harness:backlog"},
+                                    {"name": "harness:dry-run"},
+                                ]
+                            },
+                        }
+                    ]
+                }
+            }
+        }
+        with mock.patch.object(api, "get", return_value=[]), mock.patch.object(
+            api, "graphql", return_value=graph
+        ):
+            issues = api.list_issues("o/r", labels="harness:backlog")
+        self.assertEqual(len(issues), 1)
+        self.assertIn("<!-- ab-pair:pair12 -->", issues[0]["body"])
+
     def test_list_issues_accepts_label_list(self) -> None:
         # daily.yml передавал сюда список; urlencode отдавал repr списка —
         # GitHub не находил такой метки и «Очередь»/backlog-promote молчали.

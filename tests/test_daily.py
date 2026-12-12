@@ -741,6 +741,19 @@ class AbExperimentHygieneTest(unittest.TestCase):
         pr["created_at"] = "2026-12-02T00:00:00Z"
         self.assertEqual(daily.pick_backlog_candidate([ab, normal, pr])["number"], 2)
 
+    def test_backlog_candidate_skips_parked_dry_run_without_body(self) -> None:
+        """Паркованная issue без body (GraphQL-ветка list_issues) не продвигается.
+
+        Живой баг 2026-12-12: #70 получил harness:task шагом «promote backlog»,
+        потому что в ответе GraphQL не было body — маркер пары не читался.
+        """
+        parked = make_issue(70, "pair12 baseline", ["harness:backlog", "harness:dry-run"])
+        parked.pop("body", None)
+        parked["created_at"] = "2026-12-01T00:00:00Z"
+        normal = make_issue(2, "обычная задача", ["harness:backlog"])
+        normal["created_at"] = "2026-12-05T00:00:00Z"
+        self.assertEqual(daily.pick_backlog_candidate([parked, normal])["number"], 2)
+
     def test_backlog_candidate_none_when_only_ab_experiments(self) -> None:
         ab = self.ab_issue(1, ["harness:backlog"])
         self.assertIsNone(daily.pick_backlog_candidate([ab]))

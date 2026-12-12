@@ -502,14 +502,25 @@ def issue_label_names(issue: dict[str, Any]) -> set[str]:
 def pick_backlog_candidate(issues: list[dict[str, Any]]) -> dict[str, Any] | None:
     """Самый старый issue backlog, который можно продвинуть в очередь.
 
-    A/B-эксперименты исключены: у них harness:dry-run, обычный dispatch их
-    всё равно пропустит, а метка harness:task сломала бы инвариант A/B-issue
-    (создаётся без task — scripts/ab_batch.py, --create-issues). PR не тронут.
+    Исключены:
+    - A/B-эксперименты (маркер `<!-- ab-pair:pairN -->` в body): у них
+      harness:dry-run, обычный dispatch их всё равно пропустит, а метка
+      harness:task сломала бы инвариант A/B-issue (создаётся без task —
+      scripts/ab_batch.py, --create-issues);
+    - любые issue с harness:dry-run (парковка: PR ждёт решения оператора) —
+      dispatch их пропускает по dry-run, а promotion снял бы harness:backlog;
+    - PR.
+
+    Проверка по метке не зависит от наличия body в ответе списка: issue,
+    пришедшая только из GraphQL-ветки list_issues, раньше теряла body — и
+    пара (#70, 2026-12-12) попадала в обычную очередь.
     """
     candidates = [
         issue
         for issue in issues
-        if "pull_request" not in issue and not is_ab_experiment(issue)
+        if "pull_request" not in issue
+        and not is_ab_experiment(issue)
+        and AB_PARK_LABEL not in issue_label_names(issue)
     ]
     if not candidates:
         return None

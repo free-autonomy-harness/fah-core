@@ -670,7 +670,7 @@ class GitHub:
             issues(first:$first, states:$states, labels:$labels,
                    orderBy:{field:CREATED_AT, direction:ASC}) {
               nodes {
-                number title state createdAt updatedAt url authorAssociation
+                number title body state createdAt updatedAt url authorAssociation
                 author { login }
                 labels(first:100) { nodes { name } }
               }
@@ -697,6 +697,11 @@ class GitHub:
                 {
                     "number": int(node["number"]),
                     "title": node.get("title") or "",
+                    # body нужен: по нему определяется принадлежность к A/B-паре
+                    # (маркер <!-- ab-pair:pairN -->). Без него issue, пришедший
+                    # только из GraphQL-ветки, выглядел бы «обычной» задачей —
+                    # и daily мог бы отдать A/B-пару в общую очередь.
+                    "body": node.get("body") or "",
                     "state": str(node.get("state") or "").lower(),
                     "created_at": node.get("createdAt") or "",
                     "updated_at": node.get("updatedAt") or "",
