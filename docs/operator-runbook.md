@@ -581,15 +581,55 @@ github.com → callback → консоль открылась с сессией 
 
 ## 10. Пилот freellmapi — failover между LLM-провайдерами (opt-in, `llm: freellmapi`)
 
-Статус: **в реализации — не запускать до готовности** (2026-12-12; поддержка
-`HERMES_BASE_URL` + маркера — в работе у Inkling, не смержено).
+Статус: **готово к pilot** (код смержен 2026-12-12: core `e9b2291`,
+work `6631c28`). Живой прогон ещё не проводился — запускать по шагам ниже.
 
 **Зачем.** Боль харнеса — NVIDIA NIM отвечает 429/503, агенты зависают на
 модельном вызове (дальше их снимает idle-watchdog, §6). [freellmapi](https://github.com/tashfeenahmed/freellmapi)
 — локальный OpenAI-compatible роутер (`http://localhost:3001/v1`) с failover
 при 429/5xx между free-провайдерами (NVIDIA, Z.ai/GLM, Mistral, Groq, Cerebras,
 DeepSeek), единый unified key, ключи провайдеров зашифрованы в SQLite на хосте.
-Внедряем **opt-in по issue**, не глобально: A/B — явным маркером в теле issue.
+Внедряем **opt-in**, не глобально: маркер в теле issue / флаг в A/B.
+
+### Как это устроено (по коду, `e9b2291` core / `6631c28` work)
+
+- **Маркер.** Строка `llm: freellmapi` в теле issue (целая строка; регистр,
+  пробелы и обратные кавычки — ок). `core / dispatch` (`scripts/dispatch.py`,
+  `issue_llm`) при диспетче передаёт `llm=freellmapi` во вход `work / agent`.
+  Без маркера — прежний NVIDIA-путь, ничего не меняется.
+- **`work / agent`** (`agent.yml`): при `llm=freellmapi` env на шаге агента —
+  `HERMES_BASE_URL` = repo variable `HARNESS_FREELLMAPI_BASE_URL` (default
+  `http://localhost:3001/v1`), `FREELLMAPI_KEY` = secret, `HERMES_CHAIN_FILE` =
+  repo variable `HARNESS_FREELLMAPI_CHAIN_FILE` (default
+  `scripts/model_chain.freellmapi.json`). Без маркера/input все три пустые —
+  поведение побайтово прежнее.
+- **`run_chain.py`**: без `HERMES_BASE_URL` — прежние nvidia-маршруты. С ней
+  провайдеры `freellmapi`/`openai` в цепочке валидны (model — свободный id
+  роутера, `key_env` — любой ключ из окружения); Hermes вызывается с
+  `--provider custom --base-url <url>`; для `host.docker.internal` добавляется
+  `--add-host=host.docker.internal:host-gateway`; в env контейнера и
+  egress-скрипта прокидываются `HERMES_BASE_URL`, `OPENAI_BASE_URL`,
+  `OPENAI_API_KEY` (значение = ключ маршрута).
+- **Preflight** (`preflight_once.py`): без `HERMES_BASE_URL` — как раньше,
+  NVIDIA API; с ней — `POST <base>/chat/completions`, ключ: `FREELLMAPI_KEY`,
+  иначе `NVIDIA_API_KEY`.
+- **Egress-allowlist** (`egress-allowlist.sh`): дополнительно разрешён только
+  `host:port` из `HERMES_BASE_URL`.
+- **Subagent-монитор** (`run_agent.sh`): при `HERMES_BASE_URL` не стартует
+  (он ходит в NVIDIA напрямую и с локальным роутером несовместим).
+- **Цепочка по умолчанию** `scripts/model_chain.freellmapi.json`: одна запись
+  `freellmapi-auto`, `provider: freellmapi`, `model: "auto"` (роутер сам
+  выбирает модель), `key_env: FREELLMAPI_KEY`. Model id брать из
+  `GET <base>/v1/models`; конкретные id при необходимости прописываются в этот
+  файл или в свою цепочку через `HARNESS_FREELLMAPI_CHAIN_FILE`.
+
+### Что завести в `harness-work`
+
+| Где | Имя | Значение |
+|---|---|---|
+| repo variable | `HARNESS_FREELLMAPI_BASE_URL` | публичный HTTPS URL роутера с `/v1` (напр. `https://<host>/v1`); default `http://localhost:3001/v1` — с GitHub Actions runner не сработает |
+| repo secret | `FREELLMAPI_KEY` | unified key роутера; любая непустая строка подойдёт, если роутер без auth |
+| repo variable (опционально) | `HARNESS_FREELLMAPI_CHAIN_FILE` | путь к своей цепочке; default `scripts/model_chain.freellmapi.json` |
 
 ### Шаги владельца (pilot)
 
@@ -604,7 +644,8 @@ endpoint'е. Варианты:
 1. Установка: `curl -fsSL https://freellmapi.co/install.sh | bash`
    (нужен Node 20+; роутер слушает 127.0.0.1:3001 на хосте).
 2. Публичный доступ: VPS (указать `HOST_BIND=0.0.0.0` + reverse proxy HTTPS)
-   или Cloudflare Tunnel на `localhost:3001`.
+   или Cloudflare Tunnel на `localhost:3001`. GitHub-hosted runners требуют
+   именно **публичный HTTPS** — приватный/localhost адрес не подойдёт.
 3. Dashboard `http://localhost:3001` (или публичный URL) → добавить ключи
    провайдеров: `NVIDIA_API_KEY` уже есть; для настоящего failover добавить
    ещё 2–3 ключа (Groq / Cerebras / Z.ai / Mistral / OpenRouter) — с одним
@@ -612,15 +653,42 @@ endpoint'е. Варианты:
 4. Unified key взять на странице Keys дашборда — им ходят агенты.
 5. **Регистрация в freellmapi не нужна** (локальный аккаунт); регистрации нужны
    только у самих провайдеров ключей (Groq, Cerebras, …).
+6. `GET https://<публичный-host>/v1/models` → снять model id; при желании
+   прописать конкретные id в `scripts/model_chain.freellmapi.json` вместо
+   `auto` (PR в `work`).
+7. Завести в `harness-work` variable `HARNESS_FREELLMAPI_BASE_URL` и secret
+   `FREELLMAPI_KEY` (таблица выше).
+8. Тестовая issue с маркером `llm: freellmapi` в теле → дальше обычный путь
+   dispatch → agent → verify → merge. Признак, что пошло через роутер: в
+   командной строке Hermes `--provider custom --base-url ...`, в логах
+   preflight — `OpenAI-compatible API`.
 
-### Opt-in по issue
+### Opt-in для A/B
 
-- Маркер `llm: freellmapi` в теле issue → агент этой задачи идёт через
-  `https://<публичный-host>/v1` (unified key, `HERMES_BASE_URL` из repo
-  variable); без маркера — прежний nvidia-режим, ничего не меняется.
-- Для A/B маркер ставится явно в issue — это и есть дизайн теста.
-- Пока поддержка маркера/`HERMES_BASE_URL` **в реализации**: до merge маркер
-  ни на что не влияет.
+- `llm: freellmapi` в теле issue — то же самое, что для обычной задачи:
+  dispatch прокинет `llm=freellmapi`.
+- `ab_batch.py` принимает `--llm freellmapi` (локально:
+  `python scripts/ab_batch.py --llm freellmapi ...`) и поле `llm` у пары в
+  манифесте (применимо к `pairs` и к `new_pairs`; значение у пары важнее
+  глобального). Значение прокидывается в `agent.yml`; **новые issue,
+  созданные батчем, получают маркер `llm: freellmapi` в теле автоматически**;
+  `llm` попадает в отчёт.
+- ⚠️ В workflow `core / ab-batch` input `llm` на 2026-12-12 **не добавлен**:
+  через Actions `llm` задаётся только полем `llm` в манифесте
+  (`scripts/ab_batch.yml`); input нужно добавлять отдельным изменением
+  workflow.
+- A/B pin (`model_route` + `HERMES_DISABLED_ROUTES`, §5) совместим: failover
+  strict — только внутри группы одной модели.
+
+### Откат и риски
+
+- Откат для одной issue: убрать маркер из тела (или `/harness retry` после
+  правки) — задача пойдёт прежним путём. Для A/B — убрать `llm` из манифеста
+  / запустить без `--llm` (или `--llm ""`).
+- Глобальный откат: удалить `HARNESS_FREELLMAPI_BASE_URL` и `FREELLMAPI_KEY`
+  (или очистить их) — поведение побайтово прежнее.
+- Риски: ещё один moving part (Docker роутера на хосте владельца); free-tier
+  лимиты и качество доп. провайдеров; unified key лежит на хосте владельца.
 
 ### Покрытие моделей нашего стека
 
@@ -632,16 +700,6 @@ endpoint'е. Варианты:
 | Nemotron Super VL | ✅ 1 провайдер |
 | DeepSeek | ✅ |
 | Inkling / Kimi | ❌ — маршруты придётся менять или оставить на прямом NVIDIA |
-
-A/B pin (`model_route` + `HERMES_DISABLED_ROUTES`, §5) совместим: failover
-strict — только внутри группы одной модели.
-
-### Откат и риски
-
-- Откат: убрать маркер из issue и `HERMES_BASE_URL` — агент снова на прямом
-  NVIDIA; `HERMES_DISABLED_ROUTES` вернуть к прежнему значению (§5).
-- Риски: ещё один moving part (Docker роутера на хосте владельца); free-tier
-  лимиты и качество доп. провайдеров; unified key лежит на хосте владельца.
 
 ## Резюме в пяти строках
 
