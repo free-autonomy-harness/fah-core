@@ -572,23 +572,33 @@ github.com → callback → консоль открылась с сессией 
 DeepSeek), единый unified key, ключи провайдеров зашифрованы в SQLite на хосте.
 Внедряем **opt-in по issue**, не глобально: A/B — явным маркером в теле issue.
 
-### Шаги владельца (pilot, на своём хосте)
+### Шаги владельца (pilot)
+
+**Важно: агенты работают на GitHub Actions runners, поэтому `localhost`/`127.0.0.1`
+на машине владельца им НЕ доступен.** Роутер должен быть на публичном HTTPS
+endpoint'е. Варианты:
+- **VPS / Fly.io / Render** — поднять Docker там, получить публичный HTTPS URL;
+- **Cloudflare Tunnel** на своей машине — `cloudflared tunnel` → публичный
+  `https://<...>.trycloudflare.com` (или свой hostname) → проброс на
+  `localhost:3001`. Подходит, если нет VPS.
 
 1. Установка: `curl -fsSL https://freellmapi.co/install.sh | bash`
-   (нужен Node 20+; роутер слушает 127.0.0.1:3001).
-2. Dashboard `http://localhost:3001` → добавить ключи провайдеров:
-   `NVIDIA_API_KEY` уже есть; для настоящего failover добавить ещё 2–3 ключа
-   (Groq / Cerebras / Z.ai / Mistral / OpenRouter) — с одним NVIDIA-ключом
-   роутер просто проксирует NVIDIA, failover не будет.
-3. Unified key взять на странице Keys дашборда — им ходят агенты.
-4. **Регистрация в freellmapi не нужна** (локальный аккаунт); регистрации нужны
+   (нужен Node 20+; роутер слушает 127.0.0.1:3001 на хосте).
+2. Публичный доступ: VPS (указать `HOST_BIND=0.0.0.0` + reverse proxy HTTPS)
+   или Cloudflare Tunnel на `localhost:3001`.
+3. Dashboard `http://localhost:3001` (или публичный URL) → добавить ключи
+   провайдеров: `NVIDIA_API_KEY` уже есть; для настоящего failover добавить
+   ещё 2–3 ключа (Groq / Cerebras / Z.ai / Mistral / OpenRouter) — с одним
+   NVIDIA-ключом роутер просто проксирует NVIDIA, failover не будет.
+4. Unified key взять на странице Keys дашборда — им ходят агенты.
+5. **Регистрация в freellmapi не нужна** (локальный аккаунт); регистрации нужны
    только у самих провайдеров ключей (Groq, Cerebras, …).
 
 ### Opt-in по issue
 
 - Маркер `llm: freellmapi` в теле issue → агент этой задачи идёт через
-  `http://localhost:3001/v1` (unified key); без маркера — прежний
-  nvidia-режим, ничего не меняется.
+  `https://<публичный-host>/v1` (unified key, `HERMES_BASE_URL` из repo
+  variable); без маркера — прежний nvidia-режим, ничего не меняется.
 - Для A/B маркер ставится явно в issue — это и есть дизайн теста.
 - Пока поддержка маркера/`HERMES_BASE_URL` **в реализации**: до merge маркер
   ни на что не влияет.
