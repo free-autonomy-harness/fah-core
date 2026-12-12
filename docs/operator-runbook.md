@@ -110,6 +110,14 @@ Variables → `HARNESS_TARGET_<ALIAS>` → Delete). Если target-репо е�
 создаётся (404), issue откладывается (`deferred`), а не падает —
 следующий dispatch подхватит.
 
+Имя репо — **произвольное** (`a44d376`, CV174, 2026-12-12; решение владельца:
+префикс `harness-` не навязывать): `build_repo_name("oauth-worker")` →
+`oauth-worker`, `fah-xyz`/`harness-xyz` — как есть; `extract_create_repo_name`
+достаёт и голый slug после фразы «создай репо …». Гейты прежние
+(`HARNESS_AUTOCREATE_REPOS=1` + дневной кап `HARNESS_AUTOCREATE_DAILY`),
+валидация `AUTO_SLUG_RE` сохранена. Живой факт: #166 (`oauth-worker`) —
+triage create_repo отработал штатно.
+
 ## 2. Краны управления
 
 Где менять: GitHub → репо `harness-core` → **Settings → Secrets and variables →
@@ -118,7 +126,7 @@ Actions → Variables** (если ниже не сказано иное).
 | Переменная | Что делает | Как выключить / вернуть обычный режим |
 |---|---|---|
 | `HARNESS_PAUSED=true` | dispatch не берёт задачи: `core/scripts/dispatch.py` выходит с `HARNESS_PAUSED=true, skip`, задачи остаются в очереди. Харнес сам ставит паузу на 3-й ошибке в той же issue | `core / resume` или вручную `false`; предупреждение о resume — ниже |
-| `HARNESS_DRY_RUN=true` | dry-run только A/B-issues (маркер `<!-- ab-pair:` в body); обычная задача при переменной=true идёт LIVE (merge) — батч не ломает обычный PR (#66 PR#7). `core / publish`: A/B-issue → PR без merge (`harness:dry-run`), обычная → с merge. Для одного осознанного merge — `core / publish` с `force_merge=true` | вручную `false`; `core / resume` тоже ставит `false` глобально |
+| `HARNESS_DRY_RUN=true` | dry-run только A/B-issues (маркер `<!-- ab-pair:` в body); обычная задача при переменной=true идёт LIVE (merge) — батч не ломает обычный PR (#66: dry-run per-issue `1adfd71` снял конфликт — publish resume, runs success 11:36, PR#7 на merge). `core / publish`: A/B-issue → PR без merge (`harness:dry-run`), обычная → с merge. Для одного осознанного merge — `core / publish` с `force_merge=true` | вручную `false`; `core / resume` тоже ставит `false` глобально |
 | `HARNESS_META_EDIT_PAUSE=true` | **Задаётся не в core**, а в `manage-settings`; merger дополнительно читает её в `harness-work`. Значение `true` в любом месте запрещает `manage / harness-edit-merge` слить PR мета-редактора | снять `true` во всех заданных местах. Не задана = не на паузе; ошибка чтения или значение кроме `true`/`false` = merge запрещён (fail-closed) |
 | `WATCHDOG_MINUTES` (число) | резервный watchdog (hard limit): если `harness:active` завис и notify потерян, после N минут снимаются active/task/continue и ставится `harness:failed` (`core/scripts/dispatch.py`). С `7283d41` — только резерв: основной сброс зависшего active делает idle-watchdog по heartbeat, см. `HARNESS_ACTIVE_IDLE_MINUTES` ниже | default **450**; обычно менять не нужно. Удаление переменной возвращает default в `core/.github/workflows/dispatch.yml` |
 | `HARNESS_ACTIVE_IDLE_MINUTES` (число) | idle-watchdog (`7283d41`): у `harness:active` нет свежего heartbeat в progress-комментарии (`heartbeat_at`) дольше N минут → снимаются active/task/continue, ставится `harness:failed`, слот освобождается. Вернуть issue после сброса — `/harness retry` (или лейбл `harness:task`) | default **90** (запас на длинные модельные вызовы, выбросы до 90 мин по CV108); некорректное или неположительное значение → default. Оговорка: health heartbeat может освежать метку и маскировать зомби-агента — настоящий `last_activity` из run_chain в работе |
@@ -524,12 +532,13 @@ App создаётся только в UI GitHub; client secret GitHub отда�
 шаг 1); если к checkpoint 12-14 решения нет — #74 уходит в буфер, консоль
 остаётся в degraded-режиме.
 
-### 8.3 `exchangeUrl` и serverless OAuth — решение принято: `fah-oauth-worker` (#166)
+### 8.3 `exchangeUrl` и serverless OAuth — решение принято: `oauth-worker` (#166)
 
 - Текущая реализация требует `exchangeUrl` (адрес exchange-прокси): без
   него callback падает с `config_missing`, вход не завершается.
 - **Решение принято 2026-12-12 (`harness-core#166`)**: отдельный репо
-  **`fah-oauth-worker`** — Cloudflare Worker для server-side обмена
+  **`oauth-worker`** (имя как есть, без принудительного префикса —
+  `a44d376`/CV174) — Cloudflare Worker для server-side обмена
   code→token. **Client Secret лежит только в воркере** (секрет воркера),
   во фронтенде/Pages/репо — по-прежнему запрещено (`no-client-secrets` в
   `core/targets/console.yml`).
@@ -542,6 +551,10 @@ App создаётся только в UI GitHub; client secret GitHub отда�
   (open): OAuth-вход + личные хроника/права текущего пользователя.
   Статус: **в работе** — до живого входа консоль остаётся в degraded-режиме
   (§8.1), не считать сделанным.
+- Статусы задач консоли на 2026-12-12 (вечер): #65 — **done** (PR
+  `harness-console#6` merged, закрыта `harness:done`), #80 — **закрыт**;
+  #66 — dry-run per-issue (`1adfd71`) снял конфликт: publish resume,
+  runs success 11:36, PR#7 на merge.
 
 ### 8.4 Критерий готовности OAuth-входа
 
@@ -581,8 +594,9 @@ github.com → callback → консоль открылась с сессией 
 
 ## 10. Пилот freellmapi — failover между LLM-провайдерами (opt-in, `llm: freellmapi`)
 
-Статус: **готово к pilot** (код смержен 2026-12-12: core `e9b2291`,
-work `6631c28`). Живой прогон ещё не проводился — запускать по шагам ниже.
+Статус: **готово к pilot** (код смержен 2026-12-12, CV173: core `e9b2291`,
+work `6631c28`; тесты work 462/462 OK). Живой прогон ещё не проводился —
+осталось поднять роутер на публичном HTTPS, запускать по шагам ниже.
 
 **Зачем.** Боль харнеса — NVIDIA NIM отвечает 429/503, агенты зависают на
 модельном вызове (дальше их снимает idle-watchdog, §6). [freellmapi](https://github.com/tashfeenahmed/freellmapi)
@@ -758,7 +772,7 @@ endpoint'е. Варианты:
 | Хроника: merge PR хроники | раньше — каждый день | **больше не ручной** — с 2026-12-08 автономный режим: cron ежечасно (`17 * * * *`), `sync --merge` мержит свой PR сам; при dirty — fail-soft (PR остаётся открытым, следующий прогон смержит) | Ничего делать не нужно. Если PR завис (fail-soft не сработал) — открыть PR в `harness-chronicle` (ветка `harness/chronicle`), проверить diff, смержить | **сделано** (CV121 = OK, commit `941b52a`) |
 | Запуск мета-редактора `core / harness-edit` | когда в память попал новый урок, который хочется превратить в правку харнеса | **не автоматизировано** — workflow поддерживает `workflow_dispatch` и `repository_dispatch`, но отправителя события типа `harness-edit` в коде нет (в репозиториях встречаются только `meta-review`, `verify-ref`, `verify-live`, `verify-patch`): живой прогон 2026-12-08 (CV122) был ручным запуском | Actions → `core / harness-edit` → Run workflow (`lesson_id`, `component`, `patch_file`/`inline_diff`) → дальше ревьюер и merger отработают сами | **не автоматизировано** (см. кандидат «авто-отправка dispatch после публикации урока») |
 | Ничего в target-репо руками (включая workflow) | всегда | **правило владельца** (CV115): в target-репо пишет только харнес через issue → PR; ручной `news-update.yml` в fain был удалён как нарушение | Любую правку в target оформлять issue в `harness-core` с `target:<alias>`; для fain автообновление ленты — задача `harness-core#54`: workflow `.github/workflows/news-update.yml` живёт в fain и добавляется harness-PR | **сделано** (правило записано в плане, нарушение откачено коммитом `8fe14a44c6`; задача #54 **выполнена** — PR `fain#5` смержен 2026-12-10 через `allow_guard_paths`, CV142) |
-| GitHub OAuth App для console (P6): создать App в GitHub и ввести публичный `clientId` в консоли | один раз, до первого живого login в `harness-console` (сайт live с 2026-12-10, но ручной вход владельцем не проверялся — оговорка CV147/CV155) | **API-невозможно** — OAuth App создаётся только в UI GitHub, client secret GitHub отдаёт только в UI; по контракту кода (`src/auth/appConfig.ts`) во frontend допустимы только публичные `clientId` и `exchangeUrl` — client secret в Pages/репо запрещён | GitHub → Settings → Developer settings → OAuth Apps → **New OAuth App**: Application name `fah-console`; Homepage URL `https://free-autonomy-harness.github.io/harness-console/`; Authorization callback URL тот же — `callbackUrl()` = origin + `BASE_PATH` (`/harness-console/`), то есть `https://free-autonomy-harness.github.io/harness-console/` (`src/auth/oauth.ts`). Client ID скопировать и ввести на странице входа console (публичный `clientId`). Client Secret — **только в exchange-сервис** (серверный обмен code→token), не в Pages/репо/конфиг фронтенда. Scopes: в коде по умолчанию запрашивается `read:user` (`OAUTH_SCOPE`, `GITHUB_AUTHORIZE_URL` в `src/auth/oauth.ts`); для полной console нужны `repo`, `workflow`, при необходимости `read:org`. `exchangeUrl` (адрес exchange-прокси) **обязателен в текущей реализации** — без него callback не завершится (`config_missing` / «exchange endpoint is not configured»). Для чистого static без своего exchange-сервиса надо отдельно оценить Device Flow или внешний exchange — **пока не готовое решение, не выдавать за сделанное**. Проверка после настройки: live login → callback → console открывается, ошибки API 401/403 не маскируются. **2026-12-12:** exchange закроет отдельный репо `fah-oauth-worker` (#166, Cloudflare Worker; `worker.js` + `wrangler.toml` пишет агент, deploy — владелец), см. §8.3 | **не сделано** (2026-12-11): ручной шаг владельца; App `fah-console` создан, clientId в консоль ещё не введён (§8.2) |
+| GitHub OAuth App для console (P6): создать App в GitHub и ввести публичный `clientId` в консоли | один раз, до первого живого login в `harness-console` (сайт live с 2026-12-10, но ручной вход владельцем не проверялся — оговорка CV147/CV155) | **API-невозможно** — OAuth App создаётся только в UI GitHub, client secret GitHub отдаёт только в UI; по контракту кода (`src/auth/appConfig.ts`) во frontend допустимы только публичные `clientId` и `exchangeUrl` — client secret в Pages/репо запрещён | GitHub → Settings → Developer settings → OAuth Apps → **New OAuth App**: Application name `fah-console`; Homepage URL `https://free-autonomy-harness.github.io/harness-console/`; Authorization callback URL тот же — `callbackUrl()` = origin + `BASE_PATH` (`/harness-console/`), то есть `https://free-autonomy-harness.github.io/harness-console/` (`src/auth/oauth.ts`). Client ID скопировать и ввести на странице входа console (публичный `clientId`). Client Secret — **только в exchange-сервис** (серверный обмен code→token), не в Pages/репо/конфиг фронтенда. Scopes: в коде по умолчанию запрашивается `read:user` (`OAUTH_SCOPE`, `GITHUB_AUTHORIZE_URL` в `src/auth/oauth.ts`); для полной console нужны `repo`, `workflow`, при необходимости `read:org`. `exchangeUrl` (адрес exchange-прокси) **обязателен в текущей реализации** — без него callback не завершится (`config_missing` / «exchange endpoint is not configured»). Для чистого static без своего exchange-сервиса надо отдельно оценить Device Flow или внешний exchange — **пока не готовое решение, не выдавать за сделанное**. Проверка после настройки: live login → callback → console открывается, ошибки API 401/403 не маскируются. **2026-12-12:** exchange закроет отдельный репо `oauth-worker` (#166, имя как есть по `a44d376`/CV174; Cloudflare Worker; `worker.js` + `wrangler.toml` пишет агент, deploy — владелец), см. §8.3 | **не сделано** (2026-12-11): ручной шаг владельца; App `fah-console` создан, clientId в консоль ещё не введён (§8.2) |
 
 ## Чек-лист живых сценариев — разметка 2026-12-09
 
