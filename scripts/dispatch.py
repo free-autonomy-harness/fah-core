@@ -745,6 +745,18 @@ TRIAGE_FALLBACK_REASON = (
 )
 
 
+# Маркер opt-in на FreeLLMAPI: строка `llm: freellmapi` в теле issue
+# (регистр неважен, вокруг допустимы пробелы/бэктики). Детерминированно:
+# только целая строка. Другой текст маркером не считается.
+LLM_MARKER_RE = re.compile(r"^\s*`?llm:\s*freellmapi`?\s*$", re.IGNORECASE | re.MULTILINE)
+
+
+def issue_llm(issue: dict[str, Any]) -> str | None:
+    """LLM-роут из тела issue: 'freellmapi' при маркере `llm: freellmapi`, иначе None."""
+    body = str(issue.get("body") or "")
+    return "freellmapi" if LLM_MARKER_RE.search(body) else None
+
+
 def issue_target_from_body(issue: dict[str, Any]) -> str | None:
     """Target из формы ишью (`### Target` + alias) или None.
 
@@ -1619,6 +1631,9 @@ def main() -> int:
                     "verify_json": verify_payload(manifest),
                     # P5.1: слот ключа — work/agent берёт ключ NVIDIA_API_KEY_<slot>.
                     "key_slot": str(slot),
+                    # FreeLLMAPI opt-in: маркер `llm: freellmapi` в теле issue.
+                    # Без маркера ключ не передаём — agent.yml оставляет прежний путь.
+                    **({"llm": llm} if (llm := issue_llm(issue)) else {}),
                 },
             )
         except (GitHubError, HarnessError) as exc:

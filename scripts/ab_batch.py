@@ -61,6 +61,32 @@ AB_LABELS = ("harness:backlog", "harness:dry-run")
 QUEUE_LABELS = ("harness:task", "harness:continue")
 PAIR_MARKER_TEMPLATE = "<!-- ab-pair:{pair} -->"
 PAIR_MARKER_RE = re.compile(r"<!--\s*ab-pair:([A-Za-z0-9_.-]+)\s*-->")
+# Opt-in на FreeLLMAPI: строка `llm: freellmapi` в теле issue (тот же формат
+# понимает core/dispatch). A/B передаёт llm явно во входе agent.yml; маркер
+# в теле нужен для обычной очереди и для новых issue, созданных батчем.
+LLM_MARKER = "llm: freellmapi"
+LLM_MARKER_RE = re.compile(r"^\s*`?llm:\s*freellmapi`?\s*$", re.IGNORECASE | re.MULTILINE)
+LLM_CHOICES = ("", "freellmapi")
+
+
+def normalize_llm(value: object) -> str:
+    llm = str(value or "").strip().lower()
+    if llm not in LLM_CHOICES:
+        raise HarnessError(f"llm должен быть одним из {LLM_CHOICES}, получено: {value!r}")
+    return llm
+
+
+def pair_llm(pair: dict[str, Any], default: str = "") -> str:
+    """llm пары: поле llm у пары важнее --llm батча."""
+    return normalize_llm(pair.get("llm") or default)
+
+
+def ensure_llm_marker(body: str, llm: str) -> str:
+    if not llm:
+        return body
+    if LLM_MARKER_RE.search(body or ""):
+        return body
+    return body.rstrip() + "\n\n" + LLM_MARKER + "\n"
 
 # Копия work/scripts/model_chain.json на 2026-12-11. Используется только если
 # живой список не прочитался из work-репо; pin не должен молча сузиться.
@@ -222,6 +248,9 @@ def parse_new_pairs(data: dict[str, Any], path: Path | str = "<manifest>") -> li
             "body": body,
             "target": target,
         }
+        llm = normalize_llm(item.get("llm"))
+        if llm:
+            entry["llm"] = llm
         if item.get("baseline") is not None or item.get("retrieved") is not None:
             try:
                 entry["baseline"] = int(item["baseline"])
@@ -260,11 +289,15 @@ def load_pairs_file(path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
             if not isinstance(item, dict):
                 raise HarnessError(f"манифест {path}: элемент pairs должен быть mapping, есть {item!r}")
             try:
-                pairs.append({
+                pair = {
                     "pair": str(item["pair"]),
                     "baseline": int(item["baseline"]),
                     "retrieved": int(item["retrieved"]),
-                })
+                }
+                llm = normalize_llm(item.get("llm"))
+                if llm:
+                    pair["llm"] = llm
+                pairs.append(pair)
             except (KeyError, TypeError, ValueError) as exc:
                 raise HarnessError(f"манифест {path}: пара должна иметь pair/baseline/retrieved: {item!r}") from exc
     else:
