@@ -39,6 +39,14 @@ def issue(
 
 
 class PlanClosuresTest(unittest.TestCase):
+    def test_unrun_pair_not_archived(self) -> None:
+        """Непрогнанная A/B-пара (только backlog) не должна архивироваться."""
+        it = issue(99, ["harness:backlog", "target:fain"],
+                   body="held-out\n<!-- ab-pair:pair17 -->")
+        plan = issues_cleanup.plan_closures([it], now=NOW, ab_age_hours=24,
+                                            failed_age_days=3, dry_age_days=3)
+        self.assertEqual(plan, [])
+
     def test_experiment_closed_after_age_with_archive_label(self) -> None:
         it = issue(28, ["harness:dry-run", "target:sandbox"],
                    body="задача\n<!-- ab-pair:pair4 -->")
