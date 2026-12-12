@@ -75,7 +75,8 @@ jobs:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.repository.name }}
+          # PR в core + repository_dispatch независимому reviewer и trusted merger.
+          repositories: ${{ github.event.repository.name }},fah-verify,fah-manage-settings
 
       - uses: actions/checkout@v4
         with:
@@ -147,28 +148,92 @@ jobs:
           fi
           echo "variable $name set (bridge until manifest PR merges)"
 
-      - name: Open pull request
-        if: steps.manifest.outputs.changed == 'true'
+      - name: Open or refresh pull request
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           ALIAS: ${{ inputs.alias }}
           TARGET_REPO: ${{ inputs.repo }}
           ISSUE: ${{ inputs.issue }}
+          RUNNER_TMP: ${{ runner.temp }}
         run: |
           branch="harness/target-register/$ALIAS"
+          variable="HARNESS_TARGET_$(printf '%s' "$ALIAS" | tr 'a-z-' 'A-Z_')"
+          body="$RUNNER_TMP/target-register-pr.md"
+          {
+            echo "Автоматическая регистрация target'а $ALIAS для $TARGET_REPO (triage create_repo)."
+            echo
+            if [ -n "$ISSUE" ]; then
+              echo "Closes https://github.com/$GITHUB_REPOSITORY/issues/$ISSUE"
+              echo
+            fi
+            echo "Мост до merge: variable $variable."
+          } > "$body"
           if gh pr view "$branch" --repo "$GITHUB_REPOSITORY" --json number >/dev/null 2>&1; then
-            echo "PR for $branch already open"
+            echo "PR for $branch already open — refreshing body and automation"
+            gh pr edit "$branch" --repo "$GITHUB_REPOSITORY" --body-file "$body"
           else
             gh pr create \
               --repo "$GITHUB_REPOSITORY" \
               --base main \
               --head "$branch" \
               --title "targets: register $ALIAS" \
-              --body "Автоматическая регистрация target'а $ALIAS для $TARGET_REPO (triage create_repo, issue #88). Мост до merge: variable HARNESS_TARGET_$(printf '%s' "$ALIAS" | tr 'a-z-' 'A-Z_')."
+              --body-file "$body"
           fi
           url="$(gh pr view "$branch" --repo "$GITHUB_REPOSITORY" --json url --jq .url)"
           echo "manifest PR: $url"
           if [ -n "$ISSUE" ]; then
             gh issue comment "$ISSUE" --repo "$GITHUB_REPOSITORY" \
-              --body "Target $ALIAS зарегистрирован автоматически: PR $url (файл targets/$ALIAS.yml). Variable-мост HARNESS_TARGET_$(printf '%s' "$ALIAS" | tr 'a-z-' 'A-Z_') выставлена до merge."
+              --body "Target $ALIAS зарегистрирован автоматически: PR $url (файл targets/$ALIAS.yml). Variable-мост $variable выставлена до merge. Независимый review и trusted merge запрошены автоматически."
           fi
+
+      # У target-register нет agent artifact/publish: merger применяет специальный
+      # строгий сценарий native test + независимый meta-review + ровно один
+      # targets/<alias>.yml. Обычные kernel PR по-прежнему требуют оба verify-status.
+      - name: Request independent review and trusted merge
+        if: inputs.issue != ''
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          ALIAS: ${{ inputs.alias }}
+          ISSUE: ${{ inputs.issue }}
+          TARGET_REPO: free-autonomy-harness/harness-core
+          VERIFY_REPO: free-autonomy-harness/fah-verify
+          MANAGE_REPO: free-autonomy-harness/fah-manage-settings
+        run: |
+          branch="harness/target-register/$ALIAS"
+          pr="$(gh pr view "$branch" --repo "$GITHUB_REPOSITORY" --json number --jq .number)"
+          head_sha="$(gh pr view "$branch" --repo "$GITHUB_REPOSITORY" --json headRefOid --jq .headRefOid)"
+          PR="$pr" HEAD_SHA="$head_sha" python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
+
+          token = os.environ["GH_TOKEN"]
+          target_repo = os.environ["TARGET_REPO"]
+          pr = int(os.environ["PR"])
+          head_sha = os.environ["HEAD_SHA"]
+          issue = int(os.environ["ISSUE"])
+          requests = (
+              (os.environ["VERIFY_REPO"], "meta-review", {
+                  "repo": target_repo, "pr": pr, "head_sha": head_sha,
+              }),
+              (os.environ["MANAGE_REPO"], "kernel-merge", {
+                  "repo": target_repo, "pr": pr, "head_sha": head_sha, "issue": issue,
+              }),
+          )
+          for repo, event_type, client_payload in requests:
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/dispatches",
+                  data=json.dumps({
+                      "event_type": event_type,
+                      "client_payload": client_payload,
+                  }).encode(),
+                  method="POST",
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "Content-Type": "application/json",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=30) as response:
+                  print(f"{event_type} dispatched to {repo}: HTTP {response.status}")
+          PY

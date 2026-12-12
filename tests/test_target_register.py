@@ -72,6 +72,14 @@ class TargetRegisterWorkflowTest(unittest.TestCase):
         self.assertIn("HARNESS_TARGET_", self.text)
         self.assertIn("gh pr create", self.text)
 
+    def test_existing_pr_is_refreshed_and_automation_is_requested(self) -> None:
+        self.assertIn("gh pr edit", self.text)
+        self.assertNotIn("if: steps.manifest.outputs.changed == 'true'", self.text)
+        self.assertIn("Closes https://github.com/$GITHUB_REPOSITORY/issues/$ISSUE", self.text)
+        self.assertIn('os.environ["VERIFY_REPO"], "meta-review"', self.text)
+        self.assertIn('os.environ["MANAGE_REPO"], "kernel-merge"', self.text)
+        self.assertIn("fah-verify,fah-manage-settings", self.text)
+
 
 class LoadTargetBridgeTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -165,6 +173,11 @@ class TriageRegistersTargetTest(unittest.TestCase):
             "repo_name": "harness-notes",
             "labels": ["allow-deps"],
         }
+        # repo-new асинхронен: до dispatch репо ещё нет (404), после — появился.
+        self.api.get_repo.side_effect = [
+            GitHubError(404, "Not Found", "u"),
+            {"default_branch": "main"},
+        ]
         self.env = mock.patch.dict(
             os.environ, {"HARNESS_MANAGE_REPO": "o/fah-manage-settings"}
         )
