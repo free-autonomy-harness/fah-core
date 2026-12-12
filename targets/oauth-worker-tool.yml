@@ -1,0 +1,8 @@
+# Target `oauth-worker-tool`: репозиторий создан харнесом (triage create_repo).
+# Манифест минимальный: verify/профили дополняются по мере bootstrap.
+repo: "free-autonomy-harness/oauth-worker-tool"
+branch: "main"
+mode: "app"
+verify: []
+auto_labels: ["allow-tests"]
+require_external_verify: true
