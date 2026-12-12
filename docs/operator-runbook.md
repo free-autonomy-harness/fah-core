@@ -50,7 +50,7 @@
 | `harness:needs-labels` | не failure: guard ждёт `allow-deps` / `allow-tests` |
 | `harness:publish` | повтор publish для уже созданного PR; для continue-задачи используйте ручной `core / publish` с run_id |
 | `target:<alias>` | какой проект (например `fain`, `core`); без лейбла/префикса target выбирает авто-triage по тексту задачи (CV144) — лейбл или `[alias]` в title это ручной override |
-| `harness:project` | umbrella-родитель проекта (учредительное issue target'а); вне очереди — dispatch его не берёт как задачу. **В реализации** (ниже) |
+| `harness:project` | umbrella-родитель проекта (учредительное issue target'а); вне очереди — dispatch его не берёт как задачу. **Применено** 2026-12-12 (ниже) |
 
 Прогресс внутри issue — один комментарий «Harness: что происходит»
 (`<!-- harness-progress v1 -->`): этапы от «Issue в очереди» до «Итог», у каждого
@@ -58,20 +58,24 @@
 Heartbeat в этом комментарии (`heartbeat_at`) — сигнал жизни для
 idle-watchdog (см. §2, `HARNESS_ACTIVE_IDLE_MINUTES`).
 
-### Один родитель на target (sub-issues) — в реализации
+### Один родитель на target (sub-issues) — применено 2026-12-12
 
-Статус: **дизайн готов, в реализации — не считать сделанным** (2026-12-12,
-`docs/plan/SUBISSUES_DESIGN.md`):
+Статус: **миграция применена** (2026-12-12; дизайн — `docs/plan/SUBISSUES_DESIGN.md`):
 
 - umbrella-родитель = учредительное issue target'а, поле `founding_issue` в
   `core/targets/<alias>.yml` (fain=#25, console=#48); родитель получает лейбл
   `harness:project` и **не dispatch'ится** как задача — он вне очереди;
-- новые issue с `target:<alias>` автоматически линкуются как native sub-issues
-  родителя в точке резолва target в `core / dispatch` (идемпотентно, fail-soft;
-  A/B-пары с маркером `<!-- ab-pair: -->` не привязываются);
-- миграция существующих issue #63–#91 — скрипт-привязка в **dry-run по
-  умолчанию** (только печатает план «issue #N → родитель #M»), реальный attach
-  — по явному флагу после ручного подтверждения плана оператором.
+- 9 существующих issue уже прилинкованы к umbrella: console
+  #66/#68/#75/#77/#81/#91 → #48, fain #79/#85/#86 → #25. Линковка двойная:
+  маркер `Родитель: <core_repo>#N` в body issue + native sub_issues API;
+  родители получили лейбл `harness:project`;
+- миграция проведена скриптом `scripts/migrate_project_parents.py` —
+  **dry-run по умолчанию** (только печатает план «issue #N → родитель #M»),
+  реальная линковка — по флагу `--apply`, опционально `--include-closed`;
+- новые issue с `target:<alias>` линкуются к родителю автоматически в точке
+  резолва target в `core / dispatch` (идемпотентно, fail-soft; A/B-пары с
+  маркером `<!-- ab-pair: -->` не привязываются) — **в реализации** (GLM,
+  2026-12-12).
 
 ### PR и check runs (`fain` / `harness-core`)
 
@@ -287,6 +291,7 @@ dry-run, каждая пара — одна задача, два issue с мар
 | `max_pairs` | максимум пар за один запуск (`--max-pairs`) |
 | `dry_run` | `HARNESS_DRY_RUN=true` на время батча (merge невозможен); `--no-dry-run` выключает; по умолчанию включён |
 | `create_issues=true` | для `new_pairs`: ищет `<!-- ab-pair:pairN -->`, переиспользует/переоткрывает issue, не ставит `harness:task`, не дублирует; несовместимо с `pairs` override |
+| `max_new_pairs` (`--max-new-pairs N`) | потолок числа пар, **создаваемых** через `create_issues=true` за один запуск (`580e2fe`, 2026-12-12); без него создаются все `new_pairs` манифеста. Инцидент 12-12: create-issues создал сразу все pair17–53, лишние закрыты (62 + 12 issue) |
 | `slot_wait_seconds` | сколько ждать свободный слот при `harness:active` (0 = сразу `slot_busy`). Ожидание идёт **отдельным шагом workflow до выдачи App-токена** (`ab_batch.py --wait-only` на `GITHUB_TOKEN`, `issues: read`; exit 0 = свободен, 3 = занят) — TTL App-токена (1 ч) на ожидание не тратится; `> 2700` (45 мин) → warning в логе и `report.warnings` |
 | `confirm=run-ab` | обязательный флаг подтверждения запуска |
 
@@ -370,6 +375,9 @@ retrieved) со статусом `success`; `provider_error` и `slot_busy` ви
 ### Текущее состояние (2026-12-12)
 
 - шаблоны pair17–53 подготовлены в `new_pairs` манифеста `scripts/ab_batch.yml`;
+- 2026-12-12: инцидент create-issues — созданы сразу все pair17–53, закрыто
+  62 + 12 лишних issue; гейт `--max-new-pairs N` (`580e2fe`) ограничивает
+  создаваемые пары, ставьте его всегда вместе с `create_issues=true`;
 - 2026-12-11: pair11 (pair11=46:47) упал дважды — run `48828345405`
   (`slot_busy`) и `48832128829` (App-токен протух в ожидании слота, 401);
   фикс `5f5ad91` (ожидание слота отдельным шагом без App-токена, 401 → явная
@@ -413,7 +421,8 @@ retrieved) со статусом `success`; `provider_error` и `slot_busy` ви
 `harness:blocked` **не** снимает — только ручное снятие лейбла или `core / resume`.
 
 **Anti-loop в промпте агента** (`cd7fa68`, work, 2026-12-12 — сторона work дедлока
-#65; сторона core — стоп-гард stagnation выше): внешние требования из Done-when
+#65, фикс подтверждён: PR#6 смержен, issue #65 done 2026-12-12; сторона core —
+стоп-гард stagnation выше): внешние требования из Done-when
 (OAuth, прод, деплой после merge, права оператора) — **не блокер** `finished=true`,
 агент выносит их в `next` как внешние пункты для оператора/test-user; пустой diff +
 зелёный verify — не повод для нового прогона (запрет повторных верификаций без
@@ -423,7 +432,7 @@ retrieved) со статусом `success`; `provider_error` и `slot_busy` ви
 
 **Если очередь молчит, не ждите cron.** В `core/.github/workflows/dispatch.yml`
 расписание `*/15`, но GitHub реально запускает его с задержкой в часы (org-wide
-cron starvation, #78). Очередь будят события issue `labeled` и `closed` (закрытие
+cron starvation, #78 — закрыт 2026-12-12: fain news + self-kick live). Очередь будят события issue `labeled` и `closed` (закрытие
 активной задачи освобождает слот сразу — живой фикс `core@bcacf66`,
 регрессионный тест `core@dc006bd`) **и self-kick от health** (`7453d32`):
 успешный `core / health` будит `core / dispatch` явным API-kick'ом, а не
@@ -509,20 +518,24 @@ App создаётся только в UI GitHub; client secret GitHub отда�
 шаг 1); если к checkpoint 12-14 решения нет — #74 уходит в буфер, консоль
 остаётся в degraded-режиме.
 
-### 8.3 Нерешённое: `exchangeUrl` и serverless OAuth — в работе
+### 8.3 `exchangeUrl` и serverless OAuth — решение принято: `fah-oauth-worker` (#166)
 
 - Текущая реализация требует `exchangeUrl` (адрес exchange-прокси): без
   него callback падает с `config_missing`, вход не завершается.
-- Решение по `exchangeUrl` не принято: варианты **static-only / внешний
-  exchange / Device Flow**. Задача `harness-core#81` (open, `harness:task`,
-  в очереди на 2026-12-12): основной вариант — Device Flow в
-  `src/auth/oauth.ts` без exchange-сервера и client secret во фронтенде,
-  запасной — минимальный serverless exchange endpoint (client secret
-  только там). Статус: **в работе**, деталей реализации пока нет — не
-  считать сделанным.
-- Задача `harness-core#74` (open, `harness:task` + `harness:backlog`, в
-  очереди): OAuth-вход + личные хроника/права текущего пользователя.
-  Тоже **в работе**.
+- **Решение принято 2026-12-12 (`harness-core#166`)**: отдельный репо
+  **`fah-oauth-worker`** — Cloudflare Worker для server-side обмена
+  code→token. **Client Secret лежит только в воркере** (секрет воркера),
+  во фронтенде/Pages/репо — по-прежнему запрещено (`no-client-secrets` в
+  `core/targets/console.yml`).
+- Агент задачи пишет в репо `worker.js` + `wrangler.toml`; **deploy воркера —
+  руками владельца** (`wrangler deploy`). После deploy публичный URL воркера
+  вводится как `exchangeUrl` в консоль (localStorage `oauth:app-config` на
+  странице входа или repo variable `harness-console`).
+- Задача `harness-core#81` (open, `harness:task`, в очереди на 2026-12-12):
+  реализация воркера и привязка `exchangeUrl`. Задача `harness-core#74`
+  (open): OAuth-вход + личные хроника/права текущего пользователя.
+  Статус: **в работе** — до живого входа консоль остаётся в degraded-режиме
+  (§8.1), не считать сделанным.
 
 ### 8.4 Критерий готовности OAuth-входа
 
@@ -681,7 +694,7 @@ strict — только внутри группы одной модели.
 | Хроника: merge PR хроники | раньше — каждый день | **больше не ручной** — с 2026-12-08 автономный режим: cron ежечасно (`17 * * * *`), `sync --merge` мержит свой PR сам; при dirty — fail-soft (PR остаётся открытым, следующий прогон смержит) | Ничего делать не нужно. Если PR завис (fail-soft не сработал) — открыть PR в `harness-chronicle` (ветка `harness/chronicle`), проверить diff, смержить | **сделано** (CV121 = OK, commit `941b52a`) |
 | Запуск мета-редактора `core / harness-edit` | когда в память попал новый урок, который хочется превратить в правку харнеса | **не автоматизировано** — workflow поддерживает `workflow_dispatch` и `repository_dispatch`, но отправителя события типа `harness-edit` в коде нет (в репозиториях встречаются только `meta-review`, `verify-ref`, `verify-live`, `verify-patch`): живой прогон 2026-12-08 (CV122) был ручным запуском | Actions → `core / harness-edit` → Run workflow (`lesson_id`, `component`, `patch_file`/`inline_diff`) → дальше ревьюер и merger отработают сами | **не автоматизировано** (см. кандидат «авто-отправка dispatch после публикации урока») |
 | Ничего в target-репо руками (включая workflow) | всегда | **правило владельца** (CV115): в target-репо пишет только харнес через issue → PR; ручной `news-update.yml` в fain был удалён как нарушение | Любую правку в target оформлять issue в `harness-core` с `target:<alias>`; для fain автообновление ленты — задача `harness-core#54`: workflow `.github/workflows/news-update.yml` живёт в fain и добавляется harness-PR | **сделано** (правило записано в плане, нарушение откачено коммитом `8fe14a44c6`; задача #54 **выполнена** — PR `fain#5` смержен 2026-12-10 через `allow_guard_paths`, CV142) |
-| GitHub OAuth App для console (P6): создать App в GitHub и ввести публичный `clientId` в консоли | один раз, до первого живого login в `harness-console` (сайт live с 2026-12-10, но ручной вход владельцем не проверялся — оговорка CV147/CV155) | **API-невозможно** — OAuth App создаётся только в UI GitHub, client secret GitHub отдаёт только в UI; по контракту кода (`src/auth/appConfig.ts`) во frontend допустимы только публичные `clientId` и `exchangeUrl` — client secret в Pages/репо запрещён | GitHub → Settings → Developer settings → OAuth Apps → **New OAuth App**: Application name `fah-console`; Homepage URL `https://free-autonomy-harness.github.io/harness-console/`; Authorization callback URL тот же — `callbackUrl()` = origin + `BASE_PATH` (`/harness-console/`), то есть `https://free-autonomy-harness.github.io/harness-console/` (`src/auth/oauth.ts`). Client ID скопировать и ввести на странице входа console (публичный `clientId`). Client Secret — **только в exchange-сервис** (серверный обмен code→token), не в Pages/репо/конфиг фронтенда. Scopes: в коде по умолчанию запрашивается `read:user` (`OAUTH_SCOPE`, `GITHUB_AUTHORIZE_URL` в `src/auth/oauth.ts`); для полной console нужны `repo`, `workflow`, при необходимости `read:org`. `exchangeUrl` (адрес exchange-прокси) **обязателен в текущей реализации** — без него callback не завершится (`config_missing` / «exchange endpoint is not configured»). Для чистого static без своего exchange-сервиса надо отдельно оценить Device Flow или внешний exchange — **пока не готовое решение, не выдавать за сделанное**. Проверка после настройки: live login → callback → console открывается, ошибки API 401/403 не маскируются | **не сделано** (2026-12-11): ручной шаг владельца, OAuth App ещё не создан/не настроен |
+| GitHub OAuth App для console (P6): создать App в GitHub и ввести публичный `clientId` в консоли | один раз, до первого живого login в `harness-console` (сайт live с 2026-12-10, но ручной вход владельцем не проверялся — оговорка CV147/CV155) | **API-невозможно** — OAuth App создаётся только в UI GitHub, client secret GitHub отдаёт только в UI; по контракту кода (`src/auth/appConfig.ts`) во frontend допустимы только публичные `clientId` и `exchangeUrl` — client secret в Pages/репо запрещён | GitHub → Settings → Developer settings → OAuth Apps → **New OAuth App**: Application name `fah-console`; Homepage URL `https://free-autonomy-harness.github.io/harness-console/`; Authorization callback URL тот же — `callbackUrl()` = origin + `BASE_PATH` (`/harness-console/`), то есть `https://free-autonomy-harness.github.io/harness-console/` (`src/auth/oauth.ts`). Client ID скопировать и ввести на странице входа console (публичный `clientId`). Client Secret — **только в exchange-сервис** (серверный обмен code→token), не в Pages/репо/конфиг фронтенда. Scopes: в коде по умолчанию запрашивается `read:user` (`OAUTH_SCOPE`, `GITHUB_AUTHORIZE_URL` в `src/auth/oauth.ts`); для полной console нужны `repo`, `workflow`, при необходимости `read:org`. `exchangeUrl` (адрес exchange-прокси) **обязателен в текущей реализации** — без него callback не завершится (`config_missing` / «exchange endpoint is not configured»). Для чистого static без своего exchange-сервиса надо отдельно оценить Device Flow или внешний exchange — **пока не готовое решение, не выдавать за сделанное**. Проверка после настройки: live login → callback → console открывается, ошибки API 401/403 не маскируются. **2026-12-12:** exchange закроет отдельный репо `fah-oauth-worker` (#166, Cloudflare Worker; `worker.js` + `wrangler.toml` пишет агент, deploy — владелец), см. §8.3 | **не сделано** (2026-12-11): ручной шаг владельца; App `fah-console` создан, clientId в консоль ещё не введён (§8.2) |
 
 ## Чек-лист живых сценариев — разметка 2026-12-09
 
