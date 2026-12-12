@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -438,6 +439,47 @@ def merge_summary_block(
     else:
         lines.append("- —")
     return "\n".join(lines)
+
+
+PAIR_MARKER_RE = re.compile(r"<!--\s*ab-pair:([A-Za-z0-9_.-]+)\s*-->")
+
+
+def is_ab_pair(issue: dict[str, Any]) -> bool:
+    """A/B-пару узнаём по маркеру `<!-- ab-pair:... -->` в теле issue.
+
+    Переменная `HARNESS_DRY_RUN=true` действует только на такие issue:
+    обычные задачи при переменной=true идут LIVE (merge). Старые A/B-issues
+    без маркера в body, но с лейблом `harness:dry-run`, остаются в dry-run
+    через лейбл — эта функция их не трогает (лейбл проверяется отдельно).
+    """
+    return bool(PAIR_MARKER_RE.search(str(issue.get("body") or "")))
+
+
+def compute_issue_dry_run(
+    *,
+    labels: set[str],
+    issue: dict[str, Any],
+    dry_run_var: bool,
+    dry_run_all_var: bool,
+    force_merge: bool,
+) -> bool:
+    """Dry-run за issue (per-issue, не глобально).
+
+    - лейбл `harness:dry-run` — всегда dry-run (оператор / ab_batch);
+    - `HARNESS_DRY_RUN_ALL=true` — явный глобальный dry-run (старое поведение);
+    - `HARNESS_DRY_RUN=true` — только A/B-issues (маркер `<!-- ab-pair:` в body);
+      обычные задачи при переменной=true идут LIVE (merge), не ломаются батчем.
+    `force_merge` выключает любой dry-run.
+    """
+    if force_merge:
+        return False
+    if "harness:dry-run" in labels:
+        return True
+    if dry_run_all_var:
+        return True
+    if dry_run_var and is_ab_pair(issue):
+        return True
+    return False
 
 
 def apply_dry_run_labels(core: GitHub, issue_repo: str, issue_number: int) -> None:
@@ -1731,9 +1773,13 @@ def publish(args: argparse.Namespace) -> int:
             log(f"iteration {iteration} stored, waiting for next run")
             return 0
 
-        dry_run = not truthy(env("FORCE_MERGE")) and (
-            truthy(env("HARNESS_DRY_RUN"))
-            or truthy(core.get_variable(issue_repo, "HARNESS_DRY_RUN"))
+        dry_run = compute_issue_dry_run(
+            labels=labels,
+            issue=issue,
+            dry_run_var=truthy(env("HARNESS_DRY_RUN"))
+            or truthy(core.get_variable(issue_repo, "HARNESS_DRY_RUN")),
+            dry_run_all_var=truthy(env("HARNESS_DRY_RUN_ALL")),
+            force_merge=truthy(env("FORCE_MERGE")),
         )
         if dry_run:
             apply_dry_run_labels(core, issue_repo, args.issue)
