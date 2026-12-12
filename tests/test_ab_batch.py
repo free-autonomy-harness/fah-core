@@ -181,7 +181,11 @@ class FakeGitHub:
     def add_labels(self, repo, number, names):
         names = [name for name in names if name]
         self.label_calls.append(("add", int(number), names))
-        issue = self.issues[int(number)]
+        # issue может отсутствовать в фикстуре (например, A/B-агент помечает
+        # harness:active на issue, которого в тесте нет) — заводим заглушку.
+        issue = self.issues.setdefault(
+            int(number), {"number": int(number), "labels": []}
+        )
         have = {label["name"] for label in issue["labels"]}
         for name in names:
             if name not in have:
@@ -191,7 +195,9 @@ class FakeGitHub:
 
     def remove_label(self, repo, number, name):
         self.label_calls.append(("remove", int(number), [name]))
-        issue = self.issues[int(number)]
+        issue = self.issues.setdefault(
+            int(number), {"number": int(number), "labels": []}
+        )
         issue["labels"] = [label for label in issue["labels"] if label["name"] != name]
         return None
 
@@ -885,9 +891,9 @@ class RunModeActiveSlotTest(unittest.TestCase):
 
     def test_retrieved_agent_marks_and_releases_active_slot(self):
         with tempfile.TemporaryDirectory() as tmp:
-            api = FakeAPI()
+            api = FakeGitHub()
             cfg = make_config(tmp, pairs=[])
-            batch = ab_batch.Batch(cfg, api)
+            batch = ab_batch.Batch(api, cfg)
             batch.dispatch_and_wait = lambda *a, **k: {
                 "id": 1,
                 "conclusion": "success",
