@@ -2225,6 +2225,17 @@ def main() -> int:
             # Umbrella-родитель проекта вне очереди: он не задача, а точка
             # обзора проекта (daily/хроника). Никаких queued-статусов.
             continue
+        if "harness:active" in labels:
+            # Dispatch уже выполнен: активный агент не может одновременно
+            # «ожидать свободный dispatch» (инцидент #180). Эта ветка идёт
+            # перед dry-run/failed, чтобы не откатывать ранний этап.
+            upsert_progress(
+                api,
+                core_repo,
+                number,
+                queued={"state": "done", "detail": "dispatch выполнен, issue в работе"},
+            )
+            continue
         if DRY_RUN_LABEL in labels:
             # dry-run — это не «готов к retry» и не «ожидает dispatch»:
             # PR уже создан, решение за оператором. Проверка стоит ПЕРЕД

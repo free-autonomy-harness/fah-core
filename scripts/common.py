@@ -360,6 +360,31 @@ def previous_run_snapshot(progress: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def normalize_progress_transitions(progress: dict[str, Any]) -> None:
+    """Восстановить монотонность ранних этапов после любого heartbeat.
+
+    Dispatch и work/agent обновляют один progress-комментарий независимо.
+    Поэтому поздний queued-heartbeat не должен откатывать уже выполненный
+    dispatch обратно в «ожидает свободный dispatch» (инцидент #180).
+    """
+    dispatch = progress.get("dispatch") or {}
+    agent = progress.get("agent") or {}
+    dispatch_done = str(dispatch.get("state") or "") == "done"
+    agent_started = str(agent.get("state") or "") in {
+        "running",
+        "done",
+        "failed",
+        "skipped",
+    }
+    if not dispatch_done and not agent_started:
+        return
+    queued = progress.setdefault("queued", {})
+    if str(queued.get("state") or "pending") == "done":
+        return
+    queued["state"] = "done"
+    queued["detail"] = "dispatch выполнен, issue в работе"
+
+
 def upsert_progress(api: GitHub, repo: str, issue: int, **updates: dict[str, Any]) -> None:
     """Обновить один комментарий-статус в issue (не создавать новый каждый раз)."""
     try:
@@ -394,6 +419,7 @@ def upsert_progress(api: GitHub, repo: str, issue: int, **updates: dict[str, Any
         comments = api.issue_comments(repo, issue)
         progress = load_progress(comments, bot_login)
         progress.update(updates)
+        normalize_progress_transitions(progress)
         # Любой существенный переход оставляет видимый heartbeat. Health
         # обновляет тот же комментарий, поэтому оператор видит, что harness жив.
         progress["heartbeat_at"] = utcnow()
