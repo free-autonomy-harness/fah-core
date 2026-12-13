@@ -76,6 +76,41 @@ def load_json(path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def _first(*values: Any) -> Any:
+    """Первое не-None значение (False/0/пустая строка считаются значением)."""
+    for value in values:
+        if value is not None:
+            return value
+    return None
+
+
+def _bool_unknown(value: Any) -> bool | None:
+    """Явный bool, иначе None (отсутствие данных ≠ ложно)."""
+    return value if isinstance(value, bool) else None
+
+
+def _int_unknown(value: Any) -> int | None:
+    """Целое число, иначе None (отсутствие данных ≠ 0)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _str_unknown(value: Any) -> str | None:
+    """Непустая строка, иначе None (отсутствие данных ≠ «»)."""
+    if isinstance(value, str):
+        v = value.strip()
+        return v or None
+    return None
+
+
 def strip_run_summary(body: str) -> str:
     """Убрать блок `<!-- harness-summary v1 -->…<!-- /harness-summary -->`.
 
@@ -293,6 +328,22 @@ def summarize_run(run_dir: Path, outcomes: dict[str, Any]) -> dict[str, Any] | N
         "reverted": oc.get("reverted"),
         "pr_iterations": oc.get("iterations"),
         "memory_error": memory.get("error"),
+        # Детерминированные quality-поля: берутся только из артефактов прогона
+        # (meta.json / outcomes.json). Отсутствующие данные — None ("unknown"),
+        # никогда не подменяются ложным True/False/0/«».
+        "valid_pr": _bool_unknown(_first(oc.get("valid_pr"), meta.get("valid_pr"))),
+        "verify_passed": _bool_unknown(
+            _first(oc.get("verify_passed"), meta.get("verify_passed"))
+        ),
+        "retry_reason": _str_unknown(
+            _first(meta.get("retry_reason"), oc.get("retry_reason"))
+        ),
+        "patch_size": _int_unknown(
+            _first(meta.get("patch_size"), oc.get("patch_size"))
+        ),
+        "merge_sha": _str_unknown(
+            _first(meta.get("merge_sha"), oc.get("merge_sha"))
+        ),
     }
     return row
 
@@ -379,6 +430,12 @@ def _fmt_merged(value: Any) -> str:
     return "да" if value else "нет"
 
 
+def _fmt_quality(value: Any) -> str:
+    if isinstance(value, bool):
+        return "да" if value else "нет"
+    return "unknown"
+
+
 def render_markdown(report: dict[str, Any]) -> str:
     lines = ["# A/B: память агента (baseline vs shadow vs playbook vs retrieved)", ""]
     lines.append("| режим | прогонов | merge rate | revert rate | avg attempts | avg wall, с | cost, $ | уроков в промпте |")
@@ -405,8 +462,13 @@ def render_markdown(report: dict[str, Any]) -> str:
     by_pair = report.get("by_pair") or {}
     if by_pair:
         lines += ["", "## Пары: один issue на набор режимов (P-H2.1)", ""]
-        lines.append("| пара | режим | прогон | merged | attempts | wall, с | cost, $ | PR iter | body |")
-        lines.append("|---|---|---|---|---|---|---|---|---|")
+        lines.append(
+            "| пара | режим | прогон | merged | valid_pr | verify_passed | "
+            "attempts | wall, с | cost, $ | PR iter | retry_reason | patch_size | merge_sha | body |"
+        )
+        lines.append(
+            "|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+        )
         for pair_id in sorted(by_pair):
             entry = by_pair[pair_id]
             mismatch = bool(entry.get("body_mismatch"))
@@ -421,10 +483,15 @@ def render_markdown(report: dict[str, Any]) -> str:
                 lines.append(
                     f"| {pair_id if first else ''} | {mode} | {row['run']} "
                     f"| {_fmt_merged(row.get('merged'))} "
+                    f"| {_fmt_quality(row.get('valid_pr'))} "
+                    f"| {_fmt_quality(row.get('verify_passed'))} "
                     f"| {row.get('attempts')} "
                     f"| {row.get('wall_time_s')} "
                     f"| {row.get('cost_usd')} "
                     f"| {'—' if pr is None else pr} "
+                    f"| {row.get('retry_reason') or '—'} "
+                    f"| {row.get('patch_size') if row.get('patch_size') is not None else '—'} "
+                    f"| {(row.get('merge_sha') or '')[:12] or '—'} "
                     f"| {body_cell if first else ''} |"
                 )
                 first = False
@@ -436,16 +503,21 @@ def render_markdown(report: dict[str, Any]) -> str:
                     lines.append(
                         f"| {pair_id if first else ''} | {mode} (dup) | {dup['run']} "
                         f"| {_fmt_merged(dup.get('merged'))} "
+                        f"| {_fmt_quality(dup.get('valid_pr'))} "
+                        f"| {_fmt_quality(dup.get('verify_passed'))} "
                         f"| {dup.get('attempts')} "
                         f"| {dup.get('wall_time_s')} "
                         f"| {dup.get('cost_usd')} "
                         f"| {'—' if pr is None else pr} "
+                        f"| {dup.get('retry_reason') or '—'} "
+                        f"| {dup.get('patch_size') if dup.get('patch_size') is not None else '—'} "
+                        f"| {(dup.get('merge_sha') or '')[:12] or '—'} "
                         f"| {body_cell if first else ''} |"
                     )
                     first = False
             if first:  # пара без распознанных режимов — всё равно видна
                 lines.append(
-                    f"| {pair_id} | — | нет строк | — | — | — | — | — "
+                    f"| {pair_id} | — | нет строк | — | unknown | unknown | — | — | — | — | — | — | — "
                     f"| {body_cell} |"
                 )
 

@@ -161,6 +161,55 @@ class AbReportTest(unittest.TestCase):
         self.assertIn("| shadow | 1 |", text)
         self.assertIn("Вердикт", text)
 
+    def test_quality_fields_extracted_from_artefacts(self) -> None:
+        """Quality-поля берутся из meta.json / outcomes.json, без выдумок."""
+        make_run(self.dir, "run-1", status="success", memory={})
+        outcomes = {
+            "run-1": {
+                "merged": True,
+                "valid_pr": True,
+                "verify_passed": False,
+                "merge_sha": "abcdef1234567890abcdef1234567890abcdef12",
+                "retry_reason": "conflict",
+                "patch_size": 142,
+            }
+        }
+        (self.dir.parent / "outcomes.json").write_text(json.dumps(outcomes),
+                                                       encoding="utf-8")
+        report = build_report(self.dir, self.dir.parent / "outcomes.json")
+        row = report["rows"][0]
+        self.assertIs(row["valid_pr"], True)
+        self.assertIs(row["verify_passed"], False)
+        self.assertEqual(row["retry_reason"], "conflict")
+        self.assertEqual(row["patch_size"], 142)
+        self.assertEqual(row["merge_sha"],
+                         "abcdef1234567890abcdef1234567890abcdef12")
+        self.assertIs(row["merged"], True)
+
+    def test_quality_fields_unknown_when_missing(self) -> None:
+        """Отсутствующие данные — None ("unknown"), а не ложный вывод."""
+        make_run(self.dir, "run-1", status="success", memory={})
+        report = build_report(self.dir, None)
+        row = report["rows"][0]
+        self.assertIsNone(row["valid_pr"])
+        self.assertIsNone(row["verify_passed"])
+        self.assertIsNone(row["retry_reason"])
+        self.assertIsNone(row["patch_size"])
+        self.assertIsNone(row["merge_sha"])
+        # merge_rate по режиму без исходов — не определена, а не 0.0.
+        self.assertIsNone(report["by_mode"]["baseline"]["merged_rate"])
+
+    def test_quality_fields_render_unknown_when_missing(self) -> None:
+        """В markdown отсутствующие quality-поля — unknown, а не «нет»/0."""
+        make_run(self.dir, "pair1-baseline", status="success", memory={},
+                 issue_body="same body")
+        make_run(self.dir, "pair1-retrieved", status="success",
+                 memory={"enabled": True}, issue_body="same body")
+        report = build_report(self.dir, None)
+        text = render_markdown(report)
+        self.assertIn("| pair1 | baseline | pair1-baseline | — | unknown | unknown |", text)
+        self.assertNotIn("| pair1 | baseline | pair1-baseline | — | нет |", text)
+
 
 class AbPairGroupingTest(unittest.TestCase):
     """P-H2.1: парная группировка A/B-отчёта, хэши тел issue, baseline-проверка."""
