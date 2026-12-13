@@ -187,6 +187,11 @@ class DirtyPrFlowTest(unittest.TestCase):
                     publish_run, "wait_for_checks", return_value=(True, "ok")
                 )
             )
+            stack.enter_context(
+                mock.patch.object(
+                    publish_run, "premerge_gate", return_value=(True, [])
+                )
+            )
             merge = stack.enter_context(
                 mock.patch.object(
                     publish_run, "merge_pr", return_value={"sha": "c" * 40}
