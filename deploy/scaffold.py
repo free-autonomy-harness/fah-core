@@ -482,16 +482,21 @@ def scaffold_target(
         )
         gate_ok, gate_reasons = premerge_gate(gate_inputs)
         reasons = [str(reason) for reason in gate_reasons]
-        result["premerge_gate"] = {
+        verdict = {
             "ok": bool(gate_ok),
             "forced": force_merge,
             "reasons": reasons,
         }
+        result["premerge_gate"] = verdict
         if not gate_ok:
             detail = "; ".join(reasons) or "unknown reason"
+            # Структурированный вердикт gate не теряется при блокировке:
+            # ok/forced/reasons выводятся в stderr до raise и дублируются в
+            # сообщении исключения, чтобы лог прогона содержал полную картину.
+            print(json.dumps(result, ensure_ascii=False), file=sys.stderr)
             raise HarnessError(
                 f"{repo}: premerge gate blocked merge of scaffold PR "
-                f"#{pr_number}: {detail}"
+                f"#{pr_number}: {detail} | premerge_gate={json.dumps(verdict, ensure_ascii=False)}"
             )
         merge_message = (
             "Premerge gate: forced merge (FORCE_MERGE)." if force_merge else None

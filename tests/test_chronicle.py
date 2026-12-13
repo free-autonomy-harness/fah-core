@@ -17,6 +17,8 @@
 """
 from __future__ import annotations
 
+import argparse
+import io
 import json
 import os
 import sys
@@ -1134,6 +1136,46 @@ class VerdictIssueLinkTest(unittest.TestCase):
             text = chronicle.build_site(root).read_text(encoding="utf-8")
         self.assertIn("<li>continue ⚠️", text)
         self.assertNotIn('<a href="https://github.com/o/core/issues/0">', text)
+
+
+class SyncGateBlockedTest(unittest.TestCase):
+    def test_blocked_merge_outputs_structured_verdict(self) -> None:
+        """premerge_gate-вердикт (ok/forced/reasons) не теряется при блокировке."""
+        args = argparse.Namespace(
+            merge=True,
+            repo="o/chronicle",
+            issue_repo="o/core",
+            out=Path(tempfile.mkdtemp()),
+            base="",
+            branch="harness/chronicle",
+            title="",
+            dry_run=False,
+            prune=False,
+        )
+        with (
+            mock.patch(
+                "scripts.chronicle.sync_tree",
+                return_value={"pr_number": 7, "commit_sha": "a" * 40},
+            ),
+            mock.patch("scripts.chronicle.collect_premerge_inputs", return_value={}),
+            mock.patch(
+                "scripts.chronicle.premerge_gate",
+                return_value=(False, ["review_success is not true"]),
+            ),
+            mock.patch("sys.stderr", new_callable=io.StringIO) as err,
+        ):
+            with self.assertRaises(HarnessError) as ctx:
+                chronicle._cmd_sync(args)
+
+        output = err.getvalue().strip()
+        self.assertTrue(output, "stderr должен содержать вердикт до raise")
+        data = json.loads(output)
+        self.assertEqual(data["pr_number"], 7)
+        verdict = data["premerge_gate"]
+        self.assertFalse(verdict["ok"])
+        self.assertFalse(verdict["forced"])
+        self.assertEqual(verdict["reasons"], ["review_success is not true"])
+        self.assertIn("premerge_gate=", str(ctx.exception))
 
 
 class TargetManifestTest(unittest.TestCase):
