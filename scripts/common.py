@@ -379,7 +379,14 @@ def normalize_progress_transitions(progress: dict[str, Any]) -> None:
     if not dispatch_done and not agent_started:
         return
     queued = progress.setdefault("queued", {})
-    if str(queued.get("state") or "pending") == "done":
+    # Чиним только конкретный зависший queued-heartbeat. Явные состояния
+    # dry-run/failed/blocked/retry имеют собственный смысл и не наследуют
+    # dispatch предыдущего прогона.
+    stale_queue = (
+        str(queued.get("state") or "") == "running"
+        and str(queued.get("detail") or "") == "ожидает свободный dispatch"
+    )
+    if not stale_queue:
         return
     queued["state"] = "done"
     queued["detail"] = "dispatch выполнен, issue в работе"
@@ -419,7 +426,8 @@ def upsert_progress(api: GitHub, repo: str, issue: int, **updates: dict[str, Any
         comments = api.issue_comments(repo, issue)
         progress = load_progress(comments, bot_login)
         progress.update(updates)
-        normalize_progress_transitions(progress)
+        if "queued" not in updates and ({"dispatch", "agent"} & set(updates)):
+            normalize_progress_transitions(progress)
         # Любой существенный переход оставляет видимый heartbeat. Health
         # обновляет тот же комментарий, поэтому оператор видит, что harness жив.
         progress["heartbeat_at"] = utcnow()

@@ -119,6 +119,57 @@ class ActiveIssueProgressTest(unittest.TestCase):
 
         self.assertEqual(api.progress()["queued"]["state"], "running")
 
+    def test_explicit_pending_states_survive_stale_dispatch(self) -> None:
+        """dry-run/failed/blocked не наследуют dispatch предыдущего прогона."""
+        for detail in (
+            "PR ждёт решения оператора (harness:dry-run)",
+            "continue после failed требует retry или core / resume",
+            "ожидает core / resume: harness:blocked",
+        ):
+            with self.subTest(detail=detail):
+                api = ProgressApi(
+                    {
+                        "queued": {"state": "done"},
+                        "dispatch": {"state": "done"},
+                        "agent": {"state": "running"},
+                    }
+                )
+                upsert_progress(
+                    api,
+                    "o/r",
+                    182,
+                    queued={"state": "pending", "detail": detail},
+                )
+                queued = api.progress()["queued"]
+                self.assertEqual(queued["state"], "pending")
+                self.assertEqual(queued["detail"], detail)
+
+    def test_explicit_retry_survives_stale_dispatch(self) -> None:
+        api = ProgressApi(
+            {
+                "queued": {"state": "done"},
+                "dispatch": {"state": "done"},
+                "agent": {"state": "running"},
+            }
+        )
+        retry = {"state": "running", "detail": "ручной retry по `harness:task`"}
+
+        upsert_progress(api, "o/r", 183, queued=retry)
+
+        self.assertEqual(api.progress()["queued"], retry)
+
+    def test_unrelated_update_does_not_rewrite_queue(self) -> None:
+        api = ProgressApi(
+            {
+                "queued": {"state": "running", "detail": "ожидает свободный dispatch"},
+                "dispatch": {"state": "done"},
+            }
+        )
+
+        upsert_progress(api, "o/r", 184, patch={"state": "pending"})
+
+        self.assertEqual(api.progress()["queued"]["state"], "running")
+
 
 if __name__ == "__main__":
     unittest.main()
