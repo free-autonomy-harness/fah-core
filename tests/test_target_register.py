@@ -169,6 +169,108 @@ class NewTargetManifestTest(unittest.TestCase):
         self.assertTrue(manifest["require_external_verify"])
 
 
+class TargetRegisteredGuardTest(unittest.TestCase):
+    """Async-fail guard: variable без registration PR не подтверждает target."""
+
+    def setUp(self) -> None:
+        self.api = mock.MagicMock()
+        self.api.get_variable.return_value = json.dumps(BRIDGE_MANIFEST)
+        self.api.list_pulls.return_value = []
+
+    @staticmethod
+    def _pr(*, state: str = "open", merged_at: str | None = None) -> dict:
+        return {
+            "number": 42,
+            "state": state,
+            "merged_at": merged_at,
+            "head": {"ref": "harness/target-register/notes"},
+            "title": "targets: register notes",
+        }
+
+    def test_empty_variable_is_not_registered(self) -> None:
+        self.api.get_variable.return_value = ""
+        self.api.list_pulls.return_value = [self._pr()]
+
+        self.assertFalse(dispatch._target_registered(self.api, "o/core", "notes"))
+        self.api.list_pulls.assert_not_called()
+
+    def test_open_registration_pr_confirms_registration(self) -> None:
+        self.api.list_pulls.return_value = [self._pr()]
+
+        self.assertTrue(dispatch._target_registered(self.api, "o/core", "notes"))
+        self.api.list_pulls.assert_called_once_with(
+            "o/core",
+            state="all",
+            head="o:harness/target-register/notes",
+        )
+
+    def test_merged_registration_pr_confirms_registration(self) -> None:
+        self.api.list_pulls.return_value = [
+            self._pr(state="closed", merged_at="2026-12-13T12:00:00Z")
+        ]
+
+        self.assertTrue(dispatch._target_registered(self.api, "o/core", "notes"))
+
+    def test_variable_without_registration_pr_is_not_registered(self) -> None:
+        with mock.patch.object(dispatch, "log") as log:
+            self.assertFalse(dispatch._target_registered(self.api, "o/core", "notes"))
+
+        message = log.call_args.args[0]
+        self.assertIn("ERROR", message)
+        self.assertIn("registration PR", message)
+        self.assertIn("notes", message)
+
+    def test_bridge_without_pr_retries_registration(self) -> None:
+        self.api.get_issue.return_value = {"labels": []}
+        decision = {
+            "action": "create_repo",
+            "target": "",
+            "repo_name": "harness-notes",
+            "labels": [],
+        }
+
+        with mock.patch.object(dispatch, "register_target") as register, mock.patch.object(
+            dispatch, "log"
+        ):
+            dispatch._finish_created_repo(
+                self.api,
+                "o/core",
+                7,
+                "notes",
+                "o/harness-notes",
+                decision,
+                "LLM",
+            )
+
+        register.assert_called_once_with(
+            self.api,
+            "o/core",
+            "notes",
+            "o/harness-notes",
+            7,
+        )
+
+    def test_closed_unmerged_registration_pr_is_not_registered(self) -> None:
+        self.api.list_pulls.return_value = [self._pr(state="closed")]
+
+        with mock.patch.object(dispatch, "log") as log:
+            self.assertFalse(dispatch._target_registered(self.api, "o/core", "notes"))
+
+        message = log.call_args.args[0]
+        self.assertIn("ERROR", message)
+        self.assertIn("закрыт без merge", message)
+
+    def test_registration_pr_lookup_error_is_not_registered(self) -> None:
+        self.api.list_pulls.side_effect = HarnessError("API unavailable")
+
+        with mock.patch.object(dispatch, "log") as log:
+            self.assertFalse(dispatch._target_registered(self.api, "o/core", "notes"))
+
+        message = log.call_args.args[0]
+        self.assertIn("ERROR", message)
+        self.assertIn("не прочитать", message)
+
+
 class TriageRegistersTargetTest(unittest.TestCase):
     def setUp(self) -> None:
         self.api = mock.MagicMock()

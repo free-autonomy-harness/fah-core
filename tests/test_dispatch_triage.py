@@ -693,6 +693,7 @@ class FakeRepoCreateApi:
         self.comments: list[str] = []
         self.variables: dict[str, str] = {"HARNESS_AUTOCREATE_REPOS": "1"}
         self.dispatches: list[tuple[str, str, str, dict]] = []
+        self.pulls: list[dict] = []
         self.repo_exists = repo_exists
 
     def get_variable(self, repo: str, name: str) -> str | None:
@@ -723,6 +724,31 @@ class FakeRepoCreateApi:
 
     def dispatch_workflow(self, repo: str, workflow: str, ref: str, inputs: dict) -> None:
         self.dispatches.append((repo, workflow, ref, inputs))
+        if workflow == dispatch.TARGET_REGISTER_WORKFLOW:
+            alias = str(inputs["alias"])
+            branch = f"{dispatch.TARGET_REGISTER_BRANCH_PREFIX}{alias}"
+            if not any(
+                (pr.get("head") or {}).get("ref") == branch for pr in self.pulls
+            ):
+                self.pulls.append(
+                    {
+                        "number": len(self.pulls) + 1,
+                        "state": "open",
+                        "merged_at": None,
+                        "head": {"ref": branch},
+                        "title": f"targets: register {alias}",
+                    }
+                )
+
+    def list_pulls(
+        self,
+        repo: str,
+        *,
+        state: str = "open",
+        head: str | None = None,
+        base: str | None = None,
+    ) -> list[dict]:
+        return list(self.pulls)
 
     def get_repo(self, repo: str) -> dict:
         if self.repo_exists:

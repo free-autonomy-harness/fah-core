@@ -936,6 +936,8 @@ MANAGE_REPO_ENV = "HARNESS_MANAGE_REPO"
 # открывает PR с core/targets/<alias>.yml, variable HARNESS_TARGET_<ALIAS> —
 # временный мост, пока PR не смержен (ручной коммит манифеста больше не нужен).
 TARGET_REGISTER_WORKFLOW = "target-register.yml"
+# Ветка, которую target-register использует для registration-only PR.
+TARGET_REGISTER_BRANCH_PREFIX = "harness/target-register/"
 TRIAGE_FALLBACK_REASON = (
     "модель triage недоступна или вернула невалидный ответ "
     "(нет NVIDIA_API_KEY / ошибка сети / не строгий JSON)"
@@ -1391,17 +1393,62 @@ def _repo_exists(api: GitHub, repo: str) -> bool:
 
 
 def _target_registered(api: GitHub, core_repo: str, alias: str) -> bool:
-    """Variable-мост target'а уже выставлен → target-register уже отработал.
+    """Target зарегистрирован только вместе с variable и registration PR.
 
-    Мост ставит сам `register_target` и сам workflow `target-register.yml`.
-    Его наличие — durable-признак, что повторный dispatch не нужен.
+    Одной variable-моста недостаточно: `register_target` выставляет её даже
+    тогда, когда асинхронный workflow target-register не запустился. Без PR
+    такой target ошибочно считался бы зарегистрированным, и повторный dispatch
+    уже не пытался бы восстановить регистрацию.
+
+    Открытый registration PR означает, что workflow дошёл до создания PR;
+    смерженный PR остаётся валидным подтверждением. Закрытый без merge PR
+    подтверждением не является.
     """
+    variable_name = target_variable_name(alias)
     try:
-        value = api.get_variable(core_repo, target_variable_name(alias))
+        value = api.get_variable(core_repo, variable_name)
     except (GitHubError, HarnessError) as exc:
-        log(f"target-register: variable {alias} не прочитать ({exc})")
+        log(f"target-register: ERROR: variable {alias} не прочитать ({exc})")
         return False
-    return bool(value)
+    if not str(value or "").strip():
+        return False
+
+    branch = f"{TARGET_REGISTER_BRANCH_PREFIX}{alias}"
+    owner = core_repo.split("/", 1)[0]
+    try:
+        pulls = api.list_pulls(
+            core_repo,
+            state="all",
+            head=f"{owner}:{branch}",
+        )
+    except (GitHubError, HarnessError) as exc:
+        log(
+            f"target-register: ERROR: registration PR для {alias} не прочитать "
+            f"({exc})"
+        )
+        return False
+
+    registration_prs = [pr for pr in (pulls or []) if isinstance(pr, dict)]
+    if not registration_prs:
+        log(
+            f"target-register: ERROR: registration PR для {alias} не найден "
+            f"(ветка {branch}); непустая variable {variable_name} без PR "
+            "не считается регистрацией"
+        )
+        return False
+
+    for pr in registration_prs:
+        state = str(pr.get("state") or "").strip().lower()
+        merged = bool(pr.get("merged_at") or pr.get("merged") is True)
+        if state != "closed" or merged:
+            return True
+
+    log(
+        f"target-register: ERROR: registration PR для {alias} закрыт без merge; "
+        f"непустая variable {variable_name} без подтверждённой регистрации "
+        "не считается регистрацией"
+    )
+    return False
 
 
 def _repo_create_marker(
