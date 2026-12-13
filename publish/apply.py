@@ -100,46 +100,52 @@ def force_allowed(branch: str) -> bool:
     resume обязан уметь её обновить. Основные ветки (main/master/…) — нет,
     включая `harness/main` и прочие `harness/<protected>`: случайный force
     туда потерял бы чужие merge.
+
+    Сравнение сегментов пути — case-insensitive: `MAIN`, `Main`, `Release`
+    и т. п. тоже защищены.
     """
     name = branch.strip()
     if not name:
         return False
     # Ни один сегмент пути не может быть защищённым именем: закрывает
     # и `main`, и `harness/main` (а также `harness/x/release`).
-    if any(segment in PROTECTED_BRANCHES for segment in name.split("/")):
+    # Регистр не важен: `MAIN`, `Release`, `Harness/MAIN` — тоже защищены.
+    if any(segment.lower() in PROTECTED_BRANCHES for segment in name.split("/")):
         return False
     return name.startswith("harness/")
 
 
-# Маркеры «ветки нет» в stderr fetch. Всё остальное (сеть, auth, битый
-# origin) — не «ветки нет», а ошибка: её нельзя проглатывать молча.
-_MISSING_REF_MARKERS = (
-    "couldn't find remote ref",
-    "could not find remote ref",
-    "remote ref does not exist",
-)
-
-
 def remote_branch_sha(repo_dir: Path, branch: str, token: str) -> str:
-    """SHA удалённой ветки через fetch; пустая строка — ветки нет.
+    """SHA удалённой ветки через ls-remote; пустая строка — ветки нет.
 
-    Ошибка fetch (сеть/auth/битый origin) — НЕ «ветки нет»: бросаем
-    HarnessError, чтобы resume не затирал удалённую работу из-за сбоя сети.
+    `git ls-origin` не зависит от локализации git: вывод машиночитаемый
+    (SHA + ref), локальные сообщения в stderr не парсятся. Ошибка
+    (сеть/auth/битый origin) — НЕ «ветки нет»: бросаем HarnessError,
+    чтобы resume не затирал удалённую работу из-за сбоя сети.
     Пустая строка возвращается только при явном missing ref.
+
+    После подтверждения существования ref делается fetch, чтобы объект был
+    доступен локально для merge-base/reset в reconcile_with_remote.
     """
     proc = git(
         repo_dir,
-        "fetch", "--no-tags", "origin", f"refs/heads/{branch}",
+        "ls-remote", "origin", f"refs/heads/{branch}",
         token=token, check=False, timeout=300,
     )
     if proc.returncode != 0:
-        stderr = (proc.stderr or "").lower()
-        if any(marker in stderr for marker in _MISSING_REF_MARKERS):
-            return ""
         raise HarnessError(
-            f"cannot fetch {branch!r} from origin: {(proc.stderr or '')[-4000:]}"
+            f"cannot ls-remote {branch!r} from origin: {(proc.stderr or '')[-4000:]}"
         )
-    return git(repo_dir, "rev-parse", "FETCH_HEAD").stdout.strip()
+    output = (proc.stdout or "").strip()
+    if not output:
+        return ""
+    remote_sha = output.split()[0]
+    git(
+        repo_dir,
+        "fetch", "--no-tags", "origin", f"refs/heads/{branch}",
+        token=token, check=True, timeout=300,
+    )
+    return remote_sha
 
 
 def _is_ancestor(repo_dir: Path, ancestor: str, descendant: str) -> bool:
@@ -196,11 +202,14 @@ def reconcile_with_remote(repo_dir: Path, branch: str, token: str) -> str:
 def push_branch(repo_dir: Path, branch: str, token: str, *, force: bool = False) -> str:
     """Опубликовать HEAD в ветку, безопасно продолжая существующую continue-ветку.
 
-    `force=True` больше не означает `git push --force`: основной путь —
-    fetch + reconcile (см. ``reconcile_with_remote``), затем обычный push;
-    при отказе non-fast-forward — до 3 попыток push+reconcile.
-    Force-переписывание защищённых веток запрещено. Возвращает фактический
-    HEAD (после resume он может стать удалённым коммитом).
+    `force=True` никогда не означает `git push --force`: force-push не
+    выполняется ни при каких условиях. Параметр `force` только разрешает
+    resume (повторный push с сопоставлением истории) для веток harness/*;
+    защищённые ветки (main/master/…) и все остальные — под запретом.
+    Основной путь — fetch + reconcile (см. ``reconcile_with_remote``),
+    затем обычный push; при отказе non-fast-forward — до 3 попыток
+    push+reconcile. Возвращает фактический HEAD (после resume он может
+    стать удалённым коммитом).
     """
     if force and not force_allowed(branch):
         raise HarnessError(

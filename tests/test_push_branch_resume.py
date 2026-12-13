@@ -115,6 +115,20 @@ class PushBranchResumeTest(unittest.TestCase):
         ):
             self.assertFalse(force_allowed(name), name)
 
+    def test_force_allowed_case_insensitive(self) -> None:
+        """Сравнение сегментов пути — case-insensitive: MAIN/Release/MAIN тоже защищены."""
+        self.assertFalse(force_allowed("MAIN"))
+        self.assertFalse(force_allowed("Main"))
+        self.assertFalse(force_allowed("Release"))
+        self.assertFalse(force_allowed("RELEASE"))
+        self.assertFalse(force_allowed("harness/MAIN"))
+        self.assertFalse(force_allowed("harness/Main"))
+        self.assertFalse(force_allowed("HARNESS/main"))
+        self.assertFalse(force_allowed("Harness/Issue-175-Continue"))
+        # harness/* с не-защищённым именем в любом регистре — разрешено.
+        self.assertTrue(force_allowed("harness/issue-175-continue"))
+        self.assertTrue(force_allowed("harness/ISSUE-175-CONTINUE"))
+
     def test_plain_push_returns_head_sha(self) -> None:
         work = clone(self.origin, self.root / "a")
         sha = self.commit(work, {"README.md": "v1\n"}, "harness: first")
