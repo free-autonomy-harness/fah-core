@@ -831,23 +831,101 @@ class RepoCreateDispatchHardeningTest(unittest.TestCase):
         bodies = [call.args[2] for call in self.api.comment.call_args_list]
         self.assertTrue(any("marker repo-new" in body for body in bodies), bodies)
 
-    def test_find_run_requires_matching_bootstrap_artifact(self) -> None:
-        run = {"id": 901, "created_at": dispatch.utcnow()}
+    def test_find_run_does_not_require_artifact_before_success(self) -> None:
+        # Production-marker пишется ДО dispatch и сначала не имеет run_id.
+        # Running/failed run обязан находиться по времени без artifact.
+        run = {"id": 901, "created_at": dispatch.utcnow(), "status": "in_progress"}
         with mock.patch.object(dispatch, "_repo_new_runs", return_value=[run]), \
-             mock.patch.object(dispatch, "_repo_new_run_artifact_repo", return_value=None):
-            self.assertIsNone(
-                dispatch._find_repo_new_run(
-                    self.api, "o/fah-manage-settings", "o/harness-notes", None
-                )
-            )
-        with mock.patch.object(dispatch, "_repo_new_runs", return_value=[run]), \
-             mock.patch.object(
-                 dispatch, "_repo_new_run_artifact_repo", return_value="o/harness-notes"
-             ):
+             mock.patch.object(dispatch, "_repo_new_run_artifact") as artifact:
             found = dispatch._find_repo_new_run(
                 self.api, "o/fah-manage-settings", "o/harness-notes", None
             )
         self.assertEqual(found, run)
+        artifact.assert_not_called()
+
+    def test_fallback_running_and_failed_without_run_id_or_artifact(self) -> None:
+        marker = {
+            "state": "pending", "repo": "o/harness-notes", "attempts": 1,
+            "at": dispatch.utcnow(),
+        }
+        for status, conclusion, expected in (
+            ("in_progress", None, "running"),
+            ("completed", "failure", "failed"),
+            ("completed", "cancelled", "failed"),
+        ):
+            with self.subTest(expected=expected, conclusion=conclusion):
+                run = {
+                    "id": 901, "created_at": dispatch.utcnow(),
+                    "status": status, "conclusion": conclusion,
+                }
+                with mock.patch.object(dispatch, "_repo_new_runs", return_value=[run]), \
+                     mock.patch.object(dispatch, "_repo_new_run_artifact") as artifact:
+                    info = dispatch._repo_new_attempt_state(
+                        self.api, "o/fah-manage-settings", "o/harness-notes", marker
+                    )
+                self.assertEqual(info["kind"], expected)
+                self.assertEqual(info["run_id"], 901)
+                artifact.assert_not_called()
+
+    def test_actions_and_artifact_api_errors_are_unavailable_not_failed(self) -> None:
+        marker = {
+            "state": "pending", "repo": "o/harness-notes", "attempts": 1,
+            "at": dispatch.utcnow(), "run_id": 902,
+        }
+        self.api.get_workflow_run.side_effect = HarnessError("actions unavailable")
+        info = dispatch._repo_new_attempt_state(
+            self.api, "o/fah-manage-settings", "o/harness-notes", marker
+        )
+        self.assertEqual(info["kind"], "unavailable")
+
+        self.api.get_workflow_run.side_effect = None
+        self.api.get_workflow_run.return_value = {
+            "id": 902, "status": "completed", "conclusion": "success",
+        }
+        with mock.patch.object(
+            dispatch, "_repo_new_run_artifact", side_effect=HarnessError("artifact unavailable")
+        ):
+            info = dispatch._repo_new_attempt_state(
+                self.api, "o/fah-manage-settings", "o/harness-notes", marker
+            )
+        self.assertEqual(info["kind"], "unavailable")
+
+    def test_unavailable_attempt_never_redispatches_after_wait_timeout(self) -> None:
+        old = datetime.now(timezone.utc) - timedelta(hours=2)
+        self.api.issue_comments.return_value = [
+            progress_comment(repo_create_payload("o/harness-notes", old))
+        ]
+        with mock.patch.object(
+            dispatch,
+            "_repo_new_attempt_state",
+            return_value={"kind": "unavailable", "detail": "API down", "age": 120.0},
+        ):
+            result = self._create()
+        self.assertIs(result, dispatch.TRIAGE_DEFERRED)
+        self.api.dispatch_workflow.assert_not_called()
+        self.assertFalse(any("репозиторий создан" in b for b in [
+            call.args[2] for call in self.api.comment.call_args_list
+        ]))
+
+    def test_only_create_or_exists_artifact_confirms_repo(self) -> None:
+        run = {"id": 903, "status": "completed", "conclusion": "success"}
+        for status, expected in (
+            ("created", "o/harness-notes"),
+            ("exists", "o/harness-notes"),
+            ("deleted", None),
+            (None, None),
+        ):
+            with self.subTest(repo_status=status):
+                payload = {"repo": "o/harness-notes"}
+                if status is not None:
+                    payload["repo_status"] = status
+                with mock.patch.object(dispatch, "_repo_new_run_artifact", return_value=payload):
+                    self.assertEqual(
+                        dispatch._repo_new_run_artifact_repo(
+                            self.api, "o/fah-manage-settings", run
+                        ),
+                        expected,
+                    )
 
     def test_successful_run_without_matching_artifact_is_not_success(self) -> None:
         marker = {

@@ -1516,12 +1516,13 @@ def _repo_new_runs(api: GitHub, manage_repo: str, limit: int = 30) -> list[dict[
 
 
 def _repo_new_run(api: GitHub, manage_repo: str, run_id: int | str) -> dict[str, Any] | None:
-    """Прогон repo-new по id (None — не прочитали)."""
+    """Прогон по id; 404 — искать по marker'у, сбой API — не маскировать."""
     try:
         run = api.get_workflow_run(manage_repo, run_id) or {}
-    except (GitHubError, HarnessError) as exc:
-        log(f"repo-new: прогон {run_id} не прочитать ({exc})")
-        return None
+    except GitHubError as exc:
+        if exc.status == 404:
+            return None
+        raise
     return run if isinstance(run, dict) else None
 
 
@@ -1531,10 +1532,14 @@ def _repo_new_run_state(run: dict[str, Any]) -> tuple[str, str]:
     return status, conclusion
 
 
-def _repo_new_run_artifact_repo(
+def _repo_new_run_artifact(
     api: GitHub, manage_repo: str, run: dict[str, Any]
-) -> str | None:
-    """Репозиторий из артефакта bootstrap-result (None — артефакта нет/не прочитан)."""
+) -> dict[str, Any] | None:
+    """JSON bootstrap-result; None — файла нет или он некорректен.
+
+    Сбой Actions/artifact API пробрасывается: вызывающий обязан отложить
+    попытку, а не принять временную недоступность за неуспешный bootstrap.
+    """
     run_id = run.get("id")
     if not run_id:
         return None
@@ -1545,10 +1550,21 @@ def _repo_new_run_artifact_repo(
             dest = Path(tmp) / "bootstrap-result"
             api.download_artifact_named(manage_repo, run_id, REPO_NEW_ARTIFACT, dest)
             data = json.loads((dest / "bootstrap-result.json").read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
-                raise HarnessError("bootstrap-result artifact is not a JSON object")
-    except (GitHubError, HarnessError, OSError, ValueError) as exc:
-        log(f"repo-new: артефакт прогона {run_id} не прочитан ({exc})")
+    except (GitHubError, HarnessError) as exc:
+        log(f"repo-new: artifact API прогона {run_id} недоступен ({exc})")
+        raise
+    except (OSError, ValueError) as exc:
+        log(f"repo-new: артефакт прогона {run_id} некорректен ({exc})")
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _repo_new_run_artifact_repo(
+    api: GitHub, manage_repo: str, run: dict[str, Any]
+) -> str | None:
+    """Repo только из успешного create/exists bootstrap, не из delete/test."""
+    data = _repo_new_run_artifact(api, manage_repo, run)
+    if not data or data.get("repo_status") not in {"created", "exists"}:
         return None
     repo = str(data.get("repo") or "").strip()
     return repo or None
@@ -1557,25 +1573,16 @@ def _repo_new_run_artifact_repo(
 def _find_repo_new_run(
     api: GitHub, manage_repo: str, target_repo: str, since: datetime | None
 ) -> dict[str, Any] | None:
-    """Найти подтверждённый прогон repo-new, запущенный нашим dispatch.
+    """Найти run нашей попытки по durable marker'у времени.
 
-    GitHub не отдаёт inputs запуска, поэтому прогон ищем по времени: наш
-    dispatch — первый триггер после отметки `since`, значит берём самый
-    ранний прогон, созданный не раньше `since`. Имя репозитория сверяем по
-    артефакту `bootstrap-result` — чужой прогон нам не подходит.
-
-    Артефакт обязателен: его записывает только завершившийся bootstrap с
-    результатом для конкретного репозитория. Run без артефакта не считается
-    ни нашим, ни завершённым — иначе cancelled/failed/in-progress прогон
-    можно ошибочно принять за успешное создание.
+    GitHub не отдаёт inputs запуска. Перед dispatch активные repo-new уже
+    проверены, поэтому самый ранний run после ``since`` — наша попытка.
+    Artifact здесь не требуем: у running/cancelled/failed его может ещё или
+    уже не быть. Для ``success`` соответствие repo и create/exists отдельно
+    проверяет ``_repo_new_attempt_state``.
     """
-    try:
-        runs = _repo_new_runs(api, manage_repo)
-    except (GitHubError, HarnessError) as exc:
-        log(f"repo-new: список прогонов не прочитать ({exc})")
-        return None
-    if not runs:
-        return None
+    del target_repo  # соответствие target проверяется только для success-artifact
+    runs = _repo_new_runs(api, manage_repo)
     floor = None
     if since is not None:
         floor = since - timedelta(seconds=REPO_NEW_RUN_LOOKUP_TOLERANCE_SECONDS)
@@ -1589,11 +1596,7 @@ def _find_repo_new_run(
     if not candidates:
         return None
     candidates.sort(key=lambda item: item[0])
-    for _, run in candidates[:5]:
-        artifact_repo = _repo_new_run_artifact_repo(api, manage_repo, run)
-        if artifact_repo == target_repo:
-            return run
-    return None
+    return candidates[0][1]
 
 
 def _repo_new_active_run(
@@ -1630,23 +1633,27 @@ def _repo_new_attempt_state(
     """Классифицировать текущую попытку repo-new.
 
     kind:
-      running — прогон ещё выполняется (ждём следующий dispatch);
-      success — прогон успешно завершён и его bootstrap-result подтверждает
-                именно нужный target (репо проверяет вызывающий);
-      failed  — прогон отменён или упал (нужен повтор);
-      unknown — прогон не найден, список недоступен или нет подтверждающего
-                артефакта bootstrap-result.
+      running     — прогон ещё выполняется (ждём следующий dispatch);
+      success     — success + create/exists artifact именно нужного target;
+      failed      — прогон отменён или упал (bounded-повтор);
+      unknown     — прогон/artifact не найден (ожидание, затем bounded-повтор);
+      unavailable — Actions/artifact API недоступен (только defer, не повтор).
     """
     run_id = marker.get("run_id")
-    run = _repo_new_run(api, manage_repo, run_id) if run_id else None
-    confirmed_by_artifact = False
-    if run is None:
-        run = _find_repo_new_run(
-            api, manage_repo, target_repo, _parse_ts(str(marker.get("at") or ""))
-        )
-        # _find_repo_new_run возвращает только run с артефактом нужного repo.
-        confirmed_by_artifact = run is not None
     age = _repo_create_pending_age(marker) or 0.0
+    try:
+        run = _repo_new_run(api, manage_repo, run_id) if run_id else None
+        if run is None:
+            run = _find_repo_new_run(
+                api, manage_repo, target_repo, _parse_ts(str(marker.get("at") or ""))
+            )
+    except (GitHubError, HarnessError) as exc:
+        return {
+            "kind": "unavailable",
+            "run": None,
+            "detail": f"состояние repo-new временно недоступно: {exc}",
+            "age": age,
+        }
     info: dict[str, Any] = {"kind": "unknown", "run": run, "detail": "", "age": age}
     if run is None:
         info["detail"] = "прогон repo-new не найден"
@@ -1666,13 +1673,16 @@ def _repo_new_attempt_state(
             )
         return info
     if conclusion == "success":
-        if not confirmed_by_artifact:
+        try:
             artifact_repo = _repo_new_run_artifact_repo(api, manage_repo, run)
-            confirmed_by_artifact = artifact_repo == target_repo
-        if not confirmed_by_artifact:
+        except (GitHubError, HarnessError) as exc:
+            info["kind"] = "unavailable"
+            info["detail"] = f"bootstrap-result временно недоступен: {exc}"
+            return info
+        if artifact_repo != target_repo:
             info["detail"] = (
                 f"прогон repo-new #{run.get('id')} успешно завершён, но "
-                "bootstrap-result не подтверждает нужный репозиторий"
+                "bootstrap-result не подтверждает create/exists нужного репозитория"
             )
             return info
         info["kind"] = "success"
@@ -1704,19 +1714,25 @@ def _defer_repo_create(
     """Отложить issue до следующего dispatch (репо ещё создаётся)."""
     attempts = _repo_create_attempts(marker)
     at = str(marker.get("at") or "") or None
-    _write_repo_create_marker(
-        api,
-        core_repo,
-        number,
-        target_repo,
-        attempts or 1,
-        "pending",
-        at=at,
-        run_id=info.get("run_id") or marker.get("run_id"),
-        run_url=info.get("run_url") or marker.get("run_url"),
-        conclusion=info.get("conclusion"),
-        detail=str(info.get("detail") or ""),
-    )
+    try:
+        _write_repo_create_marker(
+            api,
+            core_repo,
+            number,
+            target_repo,
+            attempts or 1,
+            "pending",
+            at=at,
+            run_id=info.get("run_id") or marker.get("run_id"),
+            run_url=info.get("run_url") or marker.get("run_url"),
+            conclusion=info.get("conclusion"),
+            detail=str(info.get("detail") or ""),
+        )
+    except (GitHubError, HarnessError) as exc:
+        # Строгий marker обязателен только ДО нового dispatch. Здесь workflow
+        # уже запущен: временный сбой comment API не должен ронять остальную
+        # очередь; исходный durable marker сохранился и будет прочитан повторно.
+        log(f"issue #{number}: не удалось обновить defer-marker ({exc}) — повтор позже")
     log(
         f"issue #{number}: repo-new ещё не завершён ({info.get('detail')}) — "
         "deferred to a later dispatch"
@@ -2057,6 +2073,10 @@ def _triage_create_repo(
                 detail=str(info.get("detail") or ""),
             )
             return result
+        if kind == "unavailable":
+            # Временный сбой API не является неуспешной попыткой: повторный
+            # workflow может отменить/продублировать живой bootstrap.
+            return _defer_repo_create(api, core_repo, number, target_repo, marker, info)
         if kind == "running":
             if age < repo_create_run_wait_minutes(api, core_repo):
                 return _defer_repo_create(api, core_repo, number, target_repo, marker, info)
