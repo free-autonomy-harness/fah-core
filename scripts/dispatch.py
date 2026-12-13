@@ -2241,11 +2241,14 @@ def main() -> int:
         log(f"resumed {resumed} publish(es)")
 
     slots = key_slots_limit()
-    active = api.list_issues(core_repo, labels="harness:active")
+    # Closed issue с оставшимся harness:active всё ещё занимает слот.
+    # Считаем его busy до явного снятия лейбла, иначе cleanup закрытой issue
+    # может ошибочно освободить слот ещё живого A/B-прогона.
+    active = api.list_issues(core_repo, labels="harness:active", state="all")
     if active and watchdog(api, core_repo, active):
         # Часть active могла быть снята watchdog'ом — перечитываем,
         # чтобы освободившиеся слоты сразу занялись.
-        active = api.list_issues(core_repo, labels="harness:active")
+        active = api.list_issues(core_repo, labels="harness:active", state="all")
     # P5.1: свободный слот = слот, который не занят active-прогоном.
     # Два issue с одним слотом в одном прогоне не диспетчеризуем: вторая
     # попала бы в ту же concurrency-группу GitHub, и pending-прогон был бы

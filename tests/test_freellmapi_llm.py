@@ -85,7 +85,7 @@ def run_dispatch(api, issue: dict) -> dict:
 def dispatch_api(issue: dict):
     api = mock.Mock()
     api.get_variable.return_value = "false"
-    api.list_issues.side_effect = lambda repo, labels: (
+    api.list_issues.side_effect = lambda repo, labels, **kwargs: (
         [issue] if labels == "harness:task" else []
     )
     api.issue_comments.return_value = []
