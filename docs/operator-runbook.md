@@ -122,7 +122,8 @@ checks:
 Новый пользовательский репо заводится одной issue в `fah-core` (или
 `[slug]` / `target:<alias>` в title). Дальше цепочка автоматическая:
 triage `create_repo` (гейты: `HARNESS_AUTOCREATE_REPOS=1` + дневной кап
-`HARNESS_AUTOCREATE_DAILY`) → доверенный `manage / repo-new` создаёт репо →
+`HARNESS_AUTOCREATE_DAILY`) → доверенный `manage / repo-new` создаёт репо
+(public по умолчанию — см. ниже [«Target-репо: public по умолчанию»](#target-репо-public-по-умолчанию)) →
 **авто-регистрация target**: workflow `core / target-register` открывает PR с
 манифестом `core/targets/<alias>.yml` (минимальный: `mode: app`,
 `auto_labels: [allow-tests]`, `require_external_verify: true`) и ставит repo
@@ -155,7 +156,25 @@ bootstrap, младшие дубли закрывает; `core / issues-cleanup`
 достаёт и голый slug после фразы «создай репо …». Гейты прежние
 (`HARNESS_AUTOCREATE_REPOS=1` + дневной кап `HARNESS_AUTOCREATE_DAILY`),
 валидация `AUTO_SLUG_RE` сохранена. Живой факт: #166 (`oauth-worker`) —
-triage create_repo отработал штатно.
+triage create_repo отработал штатно. Public по умолчанию и запрет ручного
+visibility-патча — см. [«Target-репо: public по умолчанию»](#target-репо-public-по-умолчанию).
+
+### Target-репо: public по умолчанию
+
+`manage / repo-new` создаёт репо только public — `"private": False` захардкожен
+в обоих планах (`vite` target и `leaf`, `core/scripts/repo_new.py`): внешний
+`external/verify` из `fah-verify` читает PR/head target-репо своим токеном
+и без public-доступа merge-гейт не поставится, а Pages (`*.github.io` и project
+pages) приватные репо не публикует. Единственный штатный путь — цепочка выше:
+issue → triage `create_repo` (CV174) → доверенный `manage / repo-new`
+(`mode=create`) → `core / target-register`. Если target вдруг оказался private —
+**не** чиним это ручным visibility-патчем (`PATCH /repos {"private": false}`):
+удаляем репо доверенным `manage / repo-new mode=delete` и пересоздаём штатной
+цепочкой (живой факт #166: мусорный `oauth-worker` удалён именно так).
+Инварианты: никаких ручных правок в target-репо, `core/targets/*.yml`,
+target-лейблов и variables — только issue + штатный цикл; ручной `repo-new`
+только когда автоматический путь объективно невозможен и это объяснено
+владельцу.
 
 ## 2. Краны управления
 
@@ -876,7 +895,7 @@ endpoint'е. Варианты:
 | `core / resume` | после глобальной паузы (`HARNESS_PAUSED=true`) или серии блокировок | **не автоматизировано** — действие глобальное (снимает паузу, сбрасывает счётчики, возвращает failed/blocked/dry-run в очередь), решение «сейчас чинить всё» — за владельцем | Actions → `core / resume` → Run workflow. Перед запуском: понимать, что это снимает `HARNESS_DRY_RUN=false` глобально | **сделано** (инструмент есть; вызывается по факту сбоя) |
 | `/harness retry` в issue | после падения задачи (`harness:failed`) | **не автоматизировано** — команда в issue от автора-участника org; решение «повторить» за владельцем | Комментарий `/harness retry` в issue задачи (или добавить лейбл `harness:task` вручную). Внимание: в dry-run-состоянии команда игнорируется — там нужен `core / resume` | **сделано** (команда разбирается в `core/scripts/dispatch.py`) |
 | Лейблы `allow-tests` / `allow-deps` (`harness:needs-labels`) | guard требует явного разрешения менять тесты/зависимости | **не автоматизировано** — это разовое решение по конкретному патчу; манифест target может разрешить заранее через `auto_labels` (для fain — `allow-tests`/`allow-assets`), иначе лейбл ставит оператор | Добавить нужный лейбл в issue → повторить `core / publish` с тем же `run_id` | **сделано** (живой пример: fain — publish `47895214928` потребовал `allow-deps`) |
-| Новый target: запись в `fah-manage-settings/settings.yml` | при создании нового проекта | **частично автоматизировано (#88, `6039d97`, 2026-12-12)**: репо и первое issue создаёт `manage / repo-new` (`mode=create`), protection подхватывается сам (`discover_repositories: true` → `default_protection`), манифест `core/targets/<alias>.yml` — тоже автоматом: `core / target-register` открывает PR + ставит variable-мост `HARNESS_TARGET_<ALIAS>` (см. §1, «создай репо»); PR мержится штатным контуром, после merge мост удаляется. Остаётся руками: `fah-manage-settings/settings.yml` не может менять агент (репо иммунно) → PR в fah-manage-settings делает человек; Pages-блок нового репо в `apply_pages` не покрывает (только явные записи списка) | 1) issue «создай репо …» в `fah-core` → triage → `manage / repo-new` → PR манифеста смержен контуром → 2) PR в `fah-manage-settings` с блоком репо в `settings.yml` (protection + `pages: enabled, build_type: workflow`) → merge → 3) scaffold доставляет deploy-workflow | **частично сделано** (2026-12-12, #88 закрыт `harness:done`): авто-регистрация манифеста работает; блок `settings.yml` — пока ручной PR |
+| Новый target: запись в `fah-manage-settings/settings.yml` | при создании нового проекта | **частично автоматизировано (#88, `6039d97`, 2026-12-12)**: репо и первое issue создаёт `manage / repo-new` (`mode=create`), protection подхватывается сам (`discover_repositories: true` → `default_protection`), манифест `core/targets/<alias>.yml` — тоже автоматом: `core / target-register` открывает PR + ставит variable-мост `HARNESS_TARGET_<ALIAS>` (см. §1, «создай репо»; репо всегда public — см. §1 [«Target-репо: public по умолчанию»](#target-репо-public-по-умолчанию)); PR мержится штатным контуром, после merge мост удаляется. Остаётся руками: `fah-manage-settings/settings.yml` не может менять агент (репо иммунно) → PR в fah-manage-settings делает человек; Pages-блок нового репо в `apply_pages` не покрывает (только явные записи списка) | 1) issue «создай репо …» в `fah-core` → triage → `manage / repo-new` → PR манифеста смержен контуром → 2) PR в `fah-manage-settings` с блоком репо в `settings.yml` (protection + `pages: enabled, build_type: workflow`) → merge → 3) scaffold доставляет deploy-workflow | **частично сделано** (2026-12-12, #88 закрыт `harness:done`): авто-регистрация манифеста работает; блок `settings.yml` — пока ручной PR |
 | Служебный лист (хроника, будущие интеграции): создать репо + Pages | при появлении нового служебного листа | **API-возможно** — `manage / repo-new` с `template=leaf` делает всё: public-репо с `auto_init` (README) + Pages «Deploy from a branch» (`main`, `/`); без first_issue, target-лейблов/variables и манифеста `core/targets/<alias>.yml` | `manage / repo-new` (`template=leaf`, `name`) | **сделано** (CV123 → OK: живой прогон `harness-leaf-test` — репо создан, Pages source main /, target-обвязки нет; тестовый репо после проверки удалён) |
 | Хроника (P4.1): создать `fah-chronicle` (создан 2026-12-08 как `harness-chronicle`, затем переименован), поставить App, включить Pages | один раз | **API-возможно** через `manage / repo-new` (`template=leaf`); установка App — UI | `manage / repo-new` (`template=leaf`) → Install App на `fah-chronicle` (`contents: write`, `pull_requests: write`) → Pages | **сделано** (2026-12-08): репо создано, App установлен, Pages живёт — https://free-autonomy-harness.github.io/fah-chronicle/ (актуальный адрес после rename; прежний `…/harness-chronicle/` на Pages теперь 404); PR #1 смержен, в дереве main `2026-12/2026-12-08.md` и `index.html` (CV117) |
 | Хроника: merge PR хроники | раньше — каждый день | **больше не ручной** — с 2026-12-08 автономный режим: cron ежечасно (`17 * * * *`), `sync --merge` мержит свой PR сам; при dirty — fail-soft (PR остаётся открытым, следующий прогон смержит) | Ничего делать не нужно. Если PR завис (fail-soft не сработал) — открыть PR в `fah-chronicle` (ветка `harness/chronicle`), проверить diff, смержить | **сделано** (CV121 = OK, commit `941b52a`) |
