@@ -64,6 +64,7 @@ on:
 
 permissions:
   contents: read
+  actions: read  # шаг ожидания слота читает variable HARNESS_SLOT_LEASE (repo variable API)
   issues: read  # для шага ожидания слота: список harness:active через GITHUB_TOKEN (без App-токена)
 
 concurrency:

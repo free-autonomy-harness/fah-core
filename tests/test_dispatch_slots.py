@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts import dispatch  # noqa: E402
+from scripts import dispatch, slot_lease  # noqa: E402
 from scripts.common import PROGRESS_MARKER  # noqa: E402
 
 
@@ -72,7 +72,19 @@ class KeySlotUnitTest(unittest.TestCase):
 class DispatchSlotsTest(unittest.TestCase):
     def _api(self, issues_by_label: dict[str, list[dict]], comments: dict[int, list[dict]] | None = None):
         api = mock.Mock()
-        api.get_variable.return_value = "false"
+        variables: dict[tuple[str, str], str] = {}
+
+        def get_variable(repo: str, name: str) -> str | None:
+            if (repo, name) in variables:
+                return variables[(repo, name)]
+            return "false" if name == "HARNESS_PAUSED" else None
+
+        def set_variable(repo: str, name: str, value: str) -> None:
+            variables[(repo, name)] = value
+
+        api.get_variable.side_effect = get_variable
+        api.set_variable.side_effect = set_variable
+        api.variable_store = variables
 
         def list_issues(repo, labels, state="open"):
             issues = list(issues_by_label.get(labels, []))
@@ -159,6 +171,58 @@ class DispatchSlotsTest(unittest.TestCase):
             all(call.kwargs.get("state") == "all" for call in active_calls),
             active_calls,
         )
+
+    def test_live_foreign_lease_defers_without_dispatch(self) -> None:
+        api = self._api(
+            {"harness:task": [make_issue(91, ["harness:task", "target:sandbox"])]}
+        )
+        api.variable_store[("o/r", slot_lease.ACTIVE_IDLE_MINUTES_VAR)] = "2"
+        api.variable_store[("o/r", slot_lease.SLOT_LEASE_VAR)] = json.dumps(
+            {
+                "holder": "ab-batch:other",
+                "issue": 72,
+                "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "ttl_seconds": 120,
+            }
+        )
+
+        code, out = self._run_dispatch(api, None)
+
+        self.assertEqual(code, 0)
+        api.dispatch_workflow.assert_not_called()
+        api.add_labels.assert_not_called()
+        self.assertIn("slot busy", out)
+        # The foreign lease stays untouched for its owner.
+        self.assertEqual(
+            json.loads(api.variable_store[("o/r", slot_lease.SLOT_LEASE_VAR)])[
+                "holder"
+            ],
+            "ab-batch:other",
+        )
+
+    def test_expired_lease_restores_slot_for_dispatch(self) -> None:
+        api = self._api(
+            {"harness:task": [make_issue(91, ["harness:task", "target:sandbox"])]}
+        )
+        api.variable_store[("o/r", slot_lease.ACTIVE_IDLE_MINUTES_VAR)] = "2"
+        api.variable_store[("o/r", slot_lease.SLOT_LEASE_VAR)] = json.dumps(
+            {
+                "holder": "dead-owner",
+                "issue": 72,
+                "at": (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat(
+                    timespec="seconds"
+                ),
+                "ttl_seconds": 60,
+            }
+        )
+
+        code, _ = self._run_dispatch(api, None)
+
+        self.assertEqual(code, 0)
+        api.dispatch_workflow.assert_called_once()
+        own = json.loads(api.variable_store[("o/r", slot_lease.SLOT_LEASE_VAR)])
+        self.assertEqual(own["issue"], 91)
+        self.assertEqual(own["ttl_seconds"], 120)
 
     def test_three_slots_fill_all_free_slots_oldest_first(self) -> None:
         api = self._api(

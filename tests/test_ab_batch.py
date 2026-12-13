@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from collections import deque
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -13,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts import ab_batch  # noqa: E402
+from scripts import ab_batch, slot_lease  # noqa: E402
 from scripts.common import GitHubError, HarnessError  # noqa: E402
 
 CORE = "o/harness-core"
@@ -370,6 +371,8 @@ class BatchTest(unittest.TestCase):
         pin = agent0["variables"][(WORK, "HERMES_DISABLED_ROUTES")]
         self.assertNotIn("glm-5.3-flash-nvidia", pin.split(","))
         self.assertIn("kimi-k31-pro-nvidia", pin.split(","))
+        # слот-lease снят после обеих agent-фаз
+        self.assertNotIn((CORE, slot_lease.SLOT_LEASE_VAR), self.fake.variables)
         # отчёт содержит метрики
         pair = report["pairs"][0]
         self.assertEqual(pair["status"], "done")
@@ -434,6 +437,57 @@ class BatchTest(unittest.TestCase):
         self.assertEqual(report["busy_issues"], [issue])
         self.assertEqual(self.fake.dispatch_log, [])
         self.assertEqual(self.fake.issue_create_log, [])
+
+    def test_live_foreign_lease_blocks_batch_before_preflight(self):
+        self.fake.variables[(CORE, slot_lease.ACTIVE_IDLE_MINUTES_VAR)] = "2"
+        self.fake.variables[(CORE, slot_lease.SLOT_LEASE_VAR)] = json.dumps(
+            {
+                "holder": "dispatch:other",
+                "issue": 72,
+                "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "ttl_seconds": 120,
+            }
+        )
+        before = self.fake.variables[(CORE, slot_lease.SLOT_LEASE_VAR)]
+        cfg = make_config(self.tmp.name, PAIRS[:1], skip_preflight=True)
+        report = run_batch(self.fake, cfg)
+
+        self.assertEqual(report["status"], "slot_busy")
+        self.assertEqual(report["busy_issues"], [72])
+        self.assertEqual(self.fake.dispatch_log, [])
+        self.assertEqual(self.fake.variables[(CORE, slot_lease.SLOT_LEASE_VAR)], before)
+
+    def test_expired_lease_restores_slot_for_batch(self):
+        self.good_artifacts()
+        self.fake.variables[(CORE, slot_lease.ACTIVE_IDLE_MINUTES_VAR)] = "2"
+        self.fake.variables[(CORE, slot_lease.SLOT_LEASE_VAR)] = json.dumps(
+            {
+                "holder": "dead-owner",
+                "issue": 72,
+                "at": (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat(
+                    timespec="seconds"
+                ),
+                "ttl_seconds": 60,
+            }
+        )
+        cfg = make_config(self.tmp.name, PAIRS[:1])
+        report = run_batch(self.fake, cfg)
+
+        self.assertEqual(report["status"], "completed")
+        self.assertNotIn((CORE, slot_lease.SLOT_LEASE_VAR), self.fake.variables)
+
+    def test_lease_released_when_agent_fails(self):
+        self.fake.agent_conclusions.append("failure")
+        self.fake.artifacts[1002] = fake_artifact(make_meta(error="boom"))
+        cfg = make_config(self.tmp.name, PAIRS[:1])
+        report = run_batch(self.fake, cfg)
+
+        self.assertEqual(report["status"], "failed")
+        self.assertNotIn((CORE, slot_lease.SLOT_LEASE_VAR), self.fake.variables)
+        self.assertNotIn(
+            "harness:active",
+            {label["name"] for label in self.fake.issues[46]["labels"]},
+        )
 
     def test_slot_wait_starts_after_active_issue_clears(self):
         active = self.fake.add_issue("временная задача", "освободит слот", ["harness:active"])

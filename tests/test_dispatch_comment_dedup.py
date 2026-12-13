@@ -170,10 +170,19 @@ class MainIssueCommentAppliesOnceTest(unittest.TestCase):
 
     def _api(self, watermark: str) -> mock.Mock:
         api = mock.Mock()
-        api.get_variable.side_effect = lambda repo, name: {
-            "HARNESS_PAUSED": "false",
-            WATERMARK_VAR: watermark,
-        }.get(name)
+        variables = {
+            ("o/r", "HARNESS_PAUSED"): "false",
+            ("o/r", WATERMARK_VAR): watermark,
+        }
+
+        def get_variable(repo: str, name: str) -> str | None:
+            return variables.get((repo, name))
+
+        def set_variable(repo: str, name: str, value: str) -> None:
+            variables[(repo, name)] = value
+
+        api.get_variable.side_effect = get_variable
+        api.set_variable.side_effect = set_variable
         api.list_issues.return_value = []
         api.issue_comments.return_value = []
         api.get_issue.side_effect = lambda repo, number: {

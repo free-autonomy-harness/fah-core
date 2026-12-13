@@ -974,26 +974,42 @@ class GitHub:
 
     def remove_label(self, repo: str, number: int, name: str) -> None:
         quoted = urllib.parse.quote(name, safe="")
+        removed = False
         try:
             self.delete(f"/repos/{repo}/issues/{number}/labels/{quoted}")
-            return
+            removed = True
         except GitHubError as exc:
             if exc.status == 404:
-                return
-            if exc.status < 500:
+                removed = True
+            elif exc.status < 500:
                 raise
-        # GitHub отдаёт 500 на DELETE метки с ':' (живой факт 2026-12-10:
-        # `harness:failed` в issue #51 — падал весь dispatch comment-команд).
-        # Удаляем через PATCH списка меток: тот же результат без битого
-        # endpoint'а. Гонка с параллельным добавлением метки теоретически
-        # возможна, но короче, чем оставлять команду невыполненной.
-        issue = self.get_issue(repo, number)
-        labels = [
-            label["name"]
-            for label in issue.get("labels") or []
-            if isinstance(label, dict) and label.get("name") != name
-        ]
-        self.update_issue(repo, number, labels=labels)
+        if not removed:
+            # GitHub отдаёт 500 на DELETE метки с ':' (живой факт 2026-12-10:
+            # `harness:failed` в issue #51 — падал весь dispatch comment-команд).
+            # Удаляем через PATCH списка меток: тот же результат без битого
+            # endpoint'а. Гонка с параллельным добавлением метки теоретически
+            # возможна, но короче, чем оставлять команду невыполненной.
+            issue = self.get_issue(repo, number)
+            labels = [
+                label["name"]
+                for label in issue.get("labels") or []
+                if isinstance(label, dict) and label.get("name") != name
+            ]
+            self.update_issue(repo, number, labels=labels)
+            removed = True
+        if removed and name == "harness:active":
+            # Снятие active освобождает slot lease — fail/watchdog/complete/
+            # publish/notify сходятся сюда. Ошибка lease не должна ломать
+            # удаление метки: мёртвого владельца всё равно снимет TTL.
+            try:
+                from scripts.slot_lease import release_slot_lease
+
+                release_slot_lease(self, repo, number)
+            except Exception as exc:  # noqa: BLE001 — TTL освободит lease позже
+                print(
+                    f"warning: cannot release slot lease for {repo}#{number}: {exc}",
+                    file=sys.stderr,
+                )
 
     # ----------------------------------------------------------------- actions
     def dispatch_workflow(self, repo: str, workflow: str, ref: str, inputs: dict[str, Any]) -> None:

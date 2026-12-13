@@ -292,10 +292,19 @@ class MainRunsRescueTest(unittest.TestCase):
 
     def _queued_api(self, watermark: str) -> mock.Mock:
         api = mock.Mock()
-        api.get_variable.side_effect = lambda repo, name: {
-            "HARNESS_PAUSED": "false",
-            WATERMARK_VAR: watermark,
-        }.get(name)
+        variables = {
+            ("o/r", "HARNESS_PAUSED"): "false",
+            ("o/r", WATERMARK_VAR): watermark,
+        }
+
+        def get_variable(repo: str, name: str) -> str | None:
+            return variables.get((repo, name))
+
+        def set_variable(repo: str, name: str, value: str) -> None:
+            variables[(repo, name)] = value
+
+        api.get_variable.side_effect = get_variable
+        api.set_variable.side_effect = set_variable
         api.list_issues.side_effect = lambda repo, labels, **kwargs: {
             "harness:backlog": [],
             "harness:task": [make_issue(48, ["harness:task", "target:core"])],
@@ -351,7 +360,7 @@ class MainRunsRescueTest(unittest.TestCase):
         payload = api.dispatch_workflow.call_args.args[3]
         self.assertEqual(payload["issue"], 48)
         # Watermark продвинут — следующий прогон команду не повторит.
-        api.set_variable.assert_called_once_with("o/r", WATERMARK_VAR, "130")
+        api.set_variable.assert_any_call("o/r", WATERMARK_VAR, "130")
 
     def test_rescue_runs_on_workflow_dispatch_and_issues_events(self) -> None:
         for event_name in ("workflow_dispatch", "issues"):
@@ -367,7 +376,7 @@ class MainRunsRescueTest(unittest.TestCase):
                 api.issue_comments.return_value = []
                 self.assertEqual(self._run_main(api, event_name=event_name), 0)
                 api.remove_label.assert_any_call("o/r", 48, "harness:failed")
-                api.set_variable.assert_called_once_with(
+                api.set_variable.assert_any_call(
                     "o/r", WATERMARK_VAR, "130"
                 )
 
@@ -385,7 +394,12 @@ class MainRunsRescueTest(unittest.TestCase):
         api = self._queued_api("120")
         api.repo_issue_comments.return_value = []
         self.assertEqual(self._run_main(api), 0)
-        api.set_variable.assert_not_called()
+        self.assertFalse(
+            any(
+                call.args[1] == WATERMARK_VAR
+                for call in api.set_variable.call_args_list
+            )
+        )
 
 
 class CommentParsingSharedTest(unittest.TestCase):
