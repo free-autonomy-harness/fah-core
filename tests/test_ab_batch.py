@@ -420,6 +420,21 @@ class BatchTest(unittest.TestCase):
         self.assertEqual(self.fake.variables[(CORE, "HARNESS_DRY_RUN")], "false")
         self.assertEqual(self.fake.variables[(WORK, "HERMES_DISABLED_ROUTES")], "kimi-k31-pro-nvidia")
 
+    def test_closed_active_issue_still_blocks_batch(self):
+        """Cleanup закрыл issue, но harness:active ещё держит слот."""
+        issue = self.fake.add_issue(
+            "закрытая активная задача",
+            "active не должен освобождать слот до снятия label",
+            ["harness:active"],
+            state="closed",
+        )
+        cfg = make_config(self.tmp.name, PAIRS[:1], create_issues=True, skip_preflight=True)
+        report = run_batch(self.fake, cfg)
+        self.assertEqual(report["status"], "slot_busy")
+        self.assertEqual(report["busy_issues"], [issue])
+        self.assertEqual(self.fake.dispatch_log, [])
+        self.assertEqual(self.fake.issue_create_log, [])
+
     def test_slot_wait_starts_after_active_issue_clears(self):
         active = self.fake.add_issue("временная задача", "освободит слот", ["harness:active"])
         self.good_artifacts()

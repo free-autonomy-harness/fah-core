@@ -356,8 +356,13 @@ def slot_wait_warning(wait_seconds: int) -> str | None:
 
 
 def busy_active_issues(api: GitHub, issue_repo: str) -> list[int]:
-    """Номера open harness:active issue в очереди (слот занят)."""
-    issues = api.list_issues(issue_repo, labels="harness:active", state="open", limit=50)
+    """Номера harness:active issue в очереди (слот занят независимо от state).
+
+    Closed issue может остаться с ``harness:active`` после cleanup. Пока лейбл
+    не снят, он обязан занимать слот: иначе следующий batch/dispatch запустится
+    поверх ещё живого A/B-прогона.
+    """
+    issues = api.list_issues(issue_repo, labels="harness:active", state="all", limit=50)
     return sorted(
         int(issue["number"])
         for issue in issues

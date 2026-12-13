@@ -27,7 +27,13 @@ from scripts import dispatch  # noqa: E402
 from scripts.common import PROGRESS_MARKER  # noqa: E402
 
 
-def make_issue(number: int, labels: list[str], *, association: str = "OWNER") -> dict:
+def make_issue(
+    number: int,
+    labels: list[str],
+    *,
+    association: str = "OWNER",
+    state: str = "open",
+) -> dict:
     return {
         "number": number,
         "title": f"[sandbox] задача {number}",
@@ -36,6 +42,7 @@ def make_issue(number: int, labels: list[str], *, association: str = "OWNER") ->
         "author_association": association,
         "user": {"login": "alice"},
         "labels": [{"name": name} for name in labels],
+        "state": state,
     }
 
 
@@ -66,7 +73,17 @@ class DispatchSlotsTest(unittest.TestCase):
     def _api(self, issues_by_label: dict[str, list[dict]], comments: dict[int, list[dict]] | None = None):
         api = mock.Mock()
         api.get_variable.return_value = "false"
-        api.list_issues.side_effect = lambda repo, labels: list(issues_by_label.get(labels, []))
+
+        def list_issues(repo, labels, state="open"):
+            issues = list(issues_by_label.get(labels, []))
+            wanted = {
+                "open": {"open"},
+                "closed": {"closed"},
+                "all": {"open", "closed"},
+            }.get(state, {"open"})
+            return [issue for issue in issues if issue.get("state", "open") in wanted]
+
+        api.list_issues.side_effect = list_issues
         comments = comments or {}
         api.issue_comments.side_effect = lambda repo, number: list(comments.get(number, []))
         api.default_branch.return_value = "main"
@@ -107,6 +124,41 @@ class DispatchSlotsTest(unittest.TestCase):
         self.assertEqual(code, 0)
         api.dispatch_workflow.assert_not_called()
         self.assertIn("slots busy", out)
+
+    def test_closed_active_issue_still_blocks_slot(self) -> None:
+        """Cleanup закрыл issue, но active-label продолжает держать слот."""
+        closed_active = make_issue(
+            72,
+            ["harness:active", "target:sandbox"],
+            state="closed",
+        )
+        # Свежий active не должен сниматься watchdog'ом: проверяем именно
+        # выбор state=all, а не аварийное освобождение слота.
+        closed_active["updated_at"] = datetime.now(timezone.utc).isoformat(
+            timespec="seconds"
+        )
+        api = self._api(
+            {
+                "harness:active": [closed_active],
+                "harness:task": [
+                    make_issue(73, ["harness:task", "target:sandbox"])
+                ],
+            }
+        )
+        code, out = self._run_dispatch(api, "1")
+        self.assertEqual(code, 0)
+        api.dispatch_workflow.assert_not_called()
+        self.assertIn("slots busy", out)
+        active_calls = [
+            call
+            for call in api.list_issues.call_args_list
+            if call.kwargs.get("labels") == "harness:active"
+        ]
+        self.assertTrue(active_calls)
+        self.assertTrue(
+            all(call.kwargs.get("state") == "all" for call in active_calls),
+            active_calls,
+        )
 
     def test_three_slots_fill_all_free_slots_oldest_first(self) -> None:
         api = self._api(
@@ -222,7 +274,7 @@ class DispatchSlotsTest(unittest.TestCase):
         # (до и после снятия застрявшего).
         calls = {"n": 0}
 
-        def list_issues(repo, labels):
+        def list_issues(repo, labels, state="open"):
             if labels == "harness:active":
                 calls["n"] += 1
                 return [make_issue(1, ["harness:active", "target:sandbox"])] if calls["n"] == 1 else []

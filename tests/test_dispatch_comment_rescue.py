@@ -296,7 +296,7 @@ class MainRunsRescueTest(unittest.TestCase):
             "HARNESS_PAUSED": "false",
             WATERMARK_VAR: watermark,
         }.get(name)
-        api.list_issues.side_effect = lambda repo, labels: {
+        api.list_issues.side_effect = lambda repo, labels, **kwargs: {
             "harness:backlog": [],
             "harness:task": [make_issue(48, ["harness:task", "target:core"])],
             "harness:continue": [],
