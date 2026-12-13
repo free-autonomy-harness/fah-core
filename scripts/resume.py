@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Resume: снять HARNESS_PAUSED/dry-run, сбросить failures, вернуть blocked -> task.
 
+Terminal `harness:give-up` resume не обходит: его снимает оператор, после
+чего задача возвращается в очередь отдельным task/continue или следующим
+запуском resume.
+
 Про `harness:dry-run` (per-issue лейбл A/B-эксперимента): resume снимает его
 вместе с failed/blocked и возвращает задачу в обычную очередь — снятие лейбла
 оператором вручную делает то же самое (dispatch подхватит задачу по cron или
@@ -16,10 +20,13 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.common import (  # noqa: E402
+    GIVE_UP_LABEL,
     MAX_ITERATIONS,
     GitHub,
     HarnessError,
     env,
+    issue_labels,
+    live_issue_labels,
     parse_state_comment,
     truthy,
     upsert_progress,
@@ -40,6 +47,21 @@ def latest_bot_state(api: GitHub, repo: str, issue: int) -> dict | None:
     return None
 
 
+def _resume_blocked_by_give_up(
+    api: GitHub, repo: str, number: int, context: str
+) -> bool:
+    """Terminal guard для resume; ошибка live-read также запрещает requeue."""
+    try:
+        live = live_issue_labels(api, repo, number)
+    except Exception as exc:  # noqa: BLE001 — stale snapshot не разрешает requeue
+        print(
+            f"[resume] #{number}: cannot verify give-up state ({context}): {exc}; skip",
+            file=sys.stderr,
+        )
+        return True
+    return GIVE_UP_LABEL in live
+
+
 def main() -> int:
     repo = env("GITHUB_REPOSITORY", required=True)
     api = GitHub()
@@ -56,11 +78,28 @@ def main() -> int:
     # (HARNESS_DRY_RUN=false выше), поэтому per-issue лейбл тоже снимаем —
     # иначе dispatch снова пропустит задачу как dry-run.
     targets: dict[int, dict] = {}
-    for label_name in ("harness:blocked", "harness:failed", "harness:dry-run"):
+    for label_name in (
+        "harness:blocked",
+        "harness:failed",
+        "harness:dry-run",
+        GIVE_UP_LABEL,
+    ):
         for issue in api.list_issues(repo, labels=label_name):
             targets[int(issue["number"])] = issue
     requeued = False
     for number in sorted(targets):
+        issue = targets[number]
+        if GIVE_UP_LABEL in issue_labels(issue):
+            # Resume не имеет права обходить terminal give-up. Оператор сначала
+            # снимает harness:give-up; только после этого следующий resume
+            # (или новый task/continue) возвращает задачу в очередь.
+            print(f"[resume] #{number}: give-up, skip")
+            continue
+        # list_issues — stale snapshot. До мутаций перечитываем live-labels:
+        # give-up мог появиться после построения очереди resume.
+        if _resume_blocked_by_give_up(api, repo, number, "before state"):
+            print(f"[resume] #{number}: give-up or unknown state, skip")
+            continue
         state = latest_bot_state(api, repo, number)
         try:
             iteration = int(state.get("iteration") or 1) if state else 0
@@ -89,6 +128,11 @@ def main() -> int:
             if state and not truthy(str(state.get("finished")))
             else "harness:task"
         )
+        # Последний live-guard непосредственно перед снятием terminal-лейблов
+        # и возвратом task/continue: give-up мог появиться во время чтения state.
+        if _resume_blocked_by_give_up(api, repo, number, "before requeue"):
+            print(f"[resume] #{number}: give-up or unknown state, skip")
+            continue
         # Resume тоже атомарно завершает старое состояние до queue-label.
         # harness:dry-run снимается вместе с failed: иначе задача вернётся
         # в очередь с лейблом эксперимента и dispatch её снова пропустит.

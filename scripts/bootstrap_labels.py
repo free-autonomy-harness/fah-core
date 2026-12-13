@@ -21,6 +21,7 @@ LABELS = {
     "harness:active": "Взята в работу",
     "harness:failed": "Была ошибка",
     "harness:blocked": "Вторая ошибка, не брать",
+    "harness:give-up": "Терминальная остановка; снимает оператор",
     "harness:done": "Закрыта",
     PROJECT_LABEL: "Umbrella-ишью проекта (родитель sub-issues)",
     "harness:needs-approval": "Kernel PR ждёт ручного approve",

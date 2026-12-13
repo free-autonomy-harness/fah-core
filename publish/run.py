@@ -51,12 +51,15 @@ from publish.pr import (  # noqa: E402
 from publish.prepare import load_meta, load_patch, validate_meta  # noqa: E402
 from publish.revert import revert_merge  # noqa: E402
 from scripts.common import (  # noqa: E402
+    GIVE_UP_DETAIL,
+    GIVE_UP_LABEL,
     MAX_ITERATIONS,
     GitHub,
     HarnessError,
     auto_grant_labels,
     env,
     issue_labels,
+    live_issue_labels,
     load_target,
     normalize_state,
     parse_state_comment,
@@ -80,6 +83,7 @@ from scripts.failures import (  # noqa: E402
     increment_failure,
     reset_failures,
 )
+from scripts.slot_lease import release_slot_lease  # noqa: E402
 from verify.run import verify  # noqa: E402
 
 FAILURE_VAR = "HARNESS_FAILURES"
@@ -88,6 +92,41 @@ PAUSE_VAR = "HARNESS_PAUSED"
 
 def log(message: str) -> None:
     print(f"[publish] {message}", flush=True)
+
+
+def give_up_is_active(
+    core: GitHub,
+    repo: str,
+    issue: int,
+    *,
+    labels: set[str] | None = None,
+) -> bool:
+    """Проверить terminal give-up по live-labels; ошибка чтения — fail-closed.
+
+    Проверка кэшированного snapshot недостаточна: give-up может появиться,
+    пока publish уже выполняет verify или ждёт checks.  Если live-read не
+    удался, merge/dispatch запрещаются — отсутствие доказательства не должно
+    превращаться в разрешение на запись в main.
+    """
+    if labels is not None:
+        return GIVE_UP_LABEL in labels
+    try:
+        live = live_issue_labels(core, repo, issue)
+    except Exception as exc:  # noqa: BLE001 — terminal guard обязан быть fail-closed
+        log(
+            f"issue #{issue}: cannot verify {GIVE_UP_LABEL} live labels "
+            f"({exc}); fail-closed"
+        )
+        return True
+    return GIVE_UP_LABEL in live
+
+
+def release_give_up_slot(core: GitHub, repo: str, issue: int) -> None:
+    """Fallback-освобождение lease, даже если снятие active-label упало."""
+    try:
+        release_slot_lease(core, repo, issue)
+    except Exception as exc:  # noqa: BLE001 — TTL останется последним страховочным
+        log(f"issue #{issue}: slot lease не освобождён ({exc}) — освободит TTL")
 
 
 def external_verify_enabled(manifest: dict[str, Any]) -> bool:
@@ -112,18 +151,31 @@ def record_failure(
     pr: dict[str, Any] | None = None,
     branch: str | None = None,
 ) -> int:
+    # Give-up — терминальный результат, а не transient failure.  In-flight
+    # publish не имеет права превращать его в failed/blocked, закрывать PR или
+    # удалять накопленную ветку.  Ошибка чтения live-labels также означает
+    # fail-closed: не трогаем issue, который не можем безопасно классифицировать.
+    if give_up_is_active(core, issue_repo, issue_number):
+        log(f"issue #{issue_number}: failure skipped because give-up is terminal")
+        return 1
     if target_api and target_repo and head:
         try:
             set_status(target_api, target_repo, head, "failure", "harness publish failed", run_url)
         except HarnessError as exc:
             log(f"cannot set failure status: {exc}")
     if target_api and target_repo and pr:
+        if give_up_is_active(core, issue_repo, issue_number):
+            log(f"issue #{issue_number}: PR left open because give-up is terminal")
+            return 1
         try:
             close_pr(target_api, target_repo, int(pr["number"]))
         except HarnessError as exc:
             log(f"cannot close PR: {exc}")
     # Ветку многошаговой задачи сохраняем: в ней лежит накопленный патч.
     if target_api and target_repo and branch and not branch.endswith("-continue"):
+        if give_up_is_active(core, issue_repo, issue_number):
+            log(f"issue #{issue_number}: branch left intact because give-up is terminal")
+            return 1
         try:
             target_api.delete_branch(target_repo, branch)
         except HarnessError as exc:
@@ -137,6 +189,11 @@ def record_failure(
         failed_stage = "merge"
     elif "verify failed" in lowered:
         failed_stage = "verify"
+    # Повторная live-проверка непосредственно перед записью failed-state:
+    # give-up мог появиться во время закрытия PR/удаления ветки.
+    if give_up_is_active(core, issue_repo, issue_number):
+        log(f"issue #{issue_number}: failed progress skipped because give-up is terminal")
+        return 1
     upsert_progress(
         core,
         issue_repo,
@@ -156,6 +213,9 @@ def record_failure(
         )
     if run_url:
         body += f"\nRun: {run_url}\n"
+    if give_up_is_active(core, issue_repo, issue_number):
+        log(f"issue #{issue_number}: failed labels skipped because give-up is terminal")
+        return 1
     try:
         core.add_labels(issue_repo, issue_number, ["harness:failed"])
         for label in ("harness:active", "harness:task", "harness:continue", "harness:dry-run", "harness:needs-labels"):
@@ -167,6 +227,9 @@ def record_failure(
     try:
         # P2.1: счётчик ошибок — per issue (в её state-комментарии).
         # Ошибка в issue A больше не двигает счётчик issue B.
+        if give_up_is_active(core, issue_repo, issue_number):
+            log(f"issue #{issue_number}: failure counter skipped because give-up is terminal")
+            return 1
         failures = increment_failure(core, issue_repo, issue_number)
         # Глобальная переменная — агрегат для health, не триггер блокировки.
         # Значение переменной оператор мог испортить вручную: мусор в ней не
@@ -230,6 +293,9 @@ def record_needs_labels(
     Не увеличивает HARNESS_FAILURES и не ставит harness:failed/harness:blocked:
     две такие задачи подряд не должны останавливать весь харнес.
     """
+    if give_up_is_active(core, issue_repo, issue_number):
+        log(f"issue #{issue_number}: needs-labels skipped because give-up is terminal")
+        return 0
     upsert_progress(
         core,
         issue_repo,
@@ -513,6 +579,11 @@ def record_success(
     merge_sha: str = "",
     manual_evidence: str = "",
 ) -> None:
+    # Даже если give-up появился буквально после merge, issue не должна быть
+    # переведена в done/closed поверх терминального состояния.
+    if give_up_is_active(core, issue_repo, issue_number):
+        log(f"issue #{issue_number}: success finalization skipped because give-up is terminal")
+        return
     success_updates: dict[str, Any] = {
         "merge": {"state": "done", "detail": f"PR #{pr['number']} замержен"},
     }
@@ -596,6 +667,9 @@ def record_approval(
     approval_paths: list[str],
     run_url: str | None,
 ) -> None:
+    if give_up_is_active(core, issue_repo, issue_number):
+        log(f"issue #{issue_number}: approval skipped because give-up is terminal")
+        return
     body = (
         "## Harness: нужен approve\n\n"
         f"PR: {pr.get('html_url')}\n\n"
@@ -682,6 +756,9 @@ def dispatch_kernel_merge(
     pr_number = int(pr["number"])
     pr_url = str(pr.get("html_url") or "")
     head_sha = str(head)
+    if give_up_is_active(core, issue_repo, issue_number):
+        log(f"issue #{issue_number}: meta-review skipped because give-up is terminal")
+        return False
     try:
         GitHub(verify_token).post(
             f"/repos/{verify_repo}/dispatches",
@@ -697,6 +774,12 @@ def dispatch_kernel_merge(
         log(f"meta-review dispatched: {verify_repo} for {target_repo}#{pr_number} @ {head_sha[:12]}")
     except Exception as exc:  # noqa: BLE001 — dispatch не должен ронять publish
         log(f"cannot dispatch meta-review for {target_repo}#{pr_number}: {exc}")
+        return False
+    # Trusted merge — запись в main. Между review и merge terminal мог
+    # появиться, поэтому проверяем live-labels ещё раз непосредственно перед
+    # kernel-merge dispatch.
+    if give_up_is_active(core, issue_repo, issue_number):
+        log(f"issue #{issue_number}: kernel-merge skipped because give-up is terminal")
         return False
     try:
         GitHub(manage_token).post(
@@ -716,6 +799,16 @@ def dispatch_kernel_merge(
     except Exception as exc:  # noqa: BLE001 — dispatch не должен ронять publish
         log(f"cannot dispatch kernel-merge for {target_repo}#{pr_number}: {exc}")
         return False
+
+    # Merge dispatch уже отправлен, но issue-level state нельзя переписывать
+    # поверх появившегося give-up. Возвращаем True: fallback в needs-approval
+    # не нужен, потому что trusted-merge contour уже запущен.
+    if give_up_is_active(core, issue_repo, issue_number):
+        log(
+            f"issue #{issue_number}: kernel merge comments skipped because "
+            "give-up is terminal"
+        )
+        return True
 
     paths = "\n".join(f"- `{p}`" for p in approval_paths) or "- (не определены)"
     body = (
@@ -849,6 +942,9 @@ def dispatch_next_iteration(core: GitHub, repo: str, issue: int, iteration: int)
 
 
 def record_iteration_limit(core: GitHub, repo: str, issue: int, iteration: int, run_url: str | None) -> int:
+    if give_up_is_active(core, repo, issue):
+        log(f"issue #{issue}: iteration limit skipped because give-up is terminal")
+        return 1
     body = (
         f"## Harness: запасной лимит продолжений\n\n"
         f"Задача не завершена за {MAX_ITERATIONS} продолжений (текущее: {iteration}). "
@@ -946,6 +1042,112 @@ def next_nochange_streak(
     return previous + 1
 
 
+GIVE_UP_CLEANUP_LABELS = (
+    "harness:active",
+    "harness:task",
+    "harness:continue",
+    "harness:failed",
+    "harness:dry-run",
+    "harness:needs-labels",
+    "harness:publish",
+    "harness:blocked",
+    "harness:needs-approval",
+)
+
+
+def _rollback_give_up_label(core: GitHub, repo: str, issue: int) -> None:
+    """Убрать невалидный terminal, если обязательное объяснение не записалось."""
+    try:
+        core.remove_label(repo, issue, GIVE_UP_LABEL)
+    except Exception as exc:  # noqa: BLE001 — о невозможности rollback сообщаем в лог
+        log(f"cannot roll back invalid give-up label on issue #{issue}: {exc}")
+
+
+def _cleanup_give_up_issue(core: GitHub, repo: str, issue: int) -> None:
+    """Снять queue/lifecycle-лейблы и гарантированно попытаться освободить slot."""
+    for label in GIVE_UP_CLEANUP_LABELS:
+        try:
+            core.remove_label(repo, issue, label)
+        except Exception as exc:  # noqa: BLE001 — cleanup каждого label независим
+            log(f"cannot remove {label} from give-up issue #{issue}: {exc}")
+    # remove_label(active) уже пытается release_slot_lease, но его hook
+    # fail-soft.  Явный fallback гарантирует попытку даже после ошибки DELETE.
+    release_give_up_slot(core, repo, issue)
+
+
+def give_up_issue(
+    core: GitHub,
+    repo: str,
+    issue: int,
+    reason: str,
+    *,
+    run_url: str | None = None,
+) -> int:
+    """Перевести issue в терминальное состояние ``harness:give-up``.
+
+    Это управляемый safe exit, а не ошибка пайплайна.  Терминал валиден только
+    вместе с непустой причиной в issue и progress ``done.state="give-up"``.
+    Если обязательное объяснение записать не удалось, terminal-лейбл откатывается;
+    queue cleanup и освобождение slot всё равно выполняются (fail-closed).
+    """
+    reason_text = str(reason or "").strip()
+    if not reason_text:
+        raise ValueError("give-up reason must not be blank")
+    reason_text = redact_secrets(truncate(reason_text, 6000)).strip()
+    if not reason_text:
+        raise ValueError("give-up reason is blank after redaction")
+
+    body = (
+        "## Harness: give-up\n\n"
+        f"{reason_text}\n\n"
+        f"Добавлен `{GIVE_UP_LABEL}`; задача оставлена открытой, но следующий "
+        "dispatch её не возьмёт. Чтобы вернуть задачу в очередь, оператор должен "
+        f"снять `{GIVE_UP_LABEL}` и добавить `harness:task` или "
+        "`harness:continue`."
+    )
+    if run_url:
+        body += f"\n\nRun: {run_url}"
+
+    try:
+        # Terminal-лейбл ставится первым: он немедленно блокирует dispatch,
+        # publish и retry, пока причина/progress записываются.
+        core.add_labels(repo, issue, [GIVE_UP_LABEL])
+    except Exception as exc:  # noqa: BLE001 — без terminal safe exit не состоялся
+        log(f"cannot set give-up label on issue #{issue}: {exc}")
+        _cleanup_give_up_issue(core, repo, issue)
+        return 1
+
+    try:
+        core.comment(repo, issue, body)
+    except Exception as exc:  # noqa: BLE001 — без объяснения terminal невалиден
+        log(f"cannot comment give-up issue #{issue}: {exc}")
+        _rollback_give_up_label(core, repo, issue)
+        _cleanup_give_up_issue(core, repo, issue)
+        return 1
+
+    try:
+        persisted = upsert_progress(
+            core,
+            repo,
+            issue,
+            queued={"state": "done", "detail": GIVE_UP_DETAIL},
+            done={"state": "give-up", "detail": truncate(reason_text, 180)},
+        )
+    except Exception as exc:  # noqa: BLE001 — strict terminal transition
+        log(f"cannot persist give-up progress on issue #{issue}: {exc}")
+        persisted = False
+    if persisted is False:
+        # upsert_progress теперь сообщает об ошибке; старые mock/обёртки могли
+        # вернуть None — это считаем успехом, а явный False — отказом записи.
+        log(f"give-up progress was not persisted on issue #{issue}")
+        _rollback_give_up_label(core, repo, issue)
+        _cleanup_give_up_issue(core, repo, issue)
+        return 1
+
+    _cleanup_give_up_issue(core, repo, issue)
+    return 1
+
+
 def record_stagnation(
     core: GitHub,
     repo: str,
@@ -955,49 +1157,26 @@ def record_stagnation(
     next_step: str,
     run_url: str | None,
 ) -> int:
-    """Остановить цикл без изменений кода, не закрывая issue.
+    """Остановить цикл без изменений кода через терминальный give-up.
 
     Это не ошибка агента и не auto-merge: внешние пункты (live-проверка после
     деплоя, merge, ручное подтверждение) решает оператор/test-user. Задача
     остаётся открытой, следующая итерация не диспатчится.
     """
     next_text = next_step or "внешние пункты Done when (см. issue)"
-    body = (
-        "## Harness: остановка по стагнации\n\n"
+    reason = (
         f"Код не менялся {streak} итерации подряд, verify зелёный, "
         "`finished=false`. Следующая итерация не запускается: повторная проверка "
         "без изменений кода не приближает задачу.\n\n"
-        f"Остались внешние пункты: {next_text}\n\n"
-        "Добавлен `harness:blocked`, issue оставлен открытым — закрытие и внешние "
-        "шаги решает оператор или test-user. Если пункт требует merge/деплоя, "
-        "выполните его и переформулируйте Done when так, чтобы проверка была "
-        "доступна до merge; затем снимите `harness:blocked` и продолжите "
-        "(`core / resume`)."
+        f"Остались внешние пункты: {next_text}"
     )
-    if run_url:
-        body += f"\n\nRun: {run_url}"
-    upsert_progress(
+    return give_up_issue(
         core,
         repo,
         issue,
-        done={
-            "state": "failed",
-            "detail": f"стагнация: нет изменений кода {streak} итерации подряд",
-        },
+        reason,
+        run_url=run_url,
     )
-    try:
-        core.add_labels(repo, issue, ["harness:blocked"])
-        for label in (
-            "harness:active",
-            "harness:task",
-            "harness:continue",
-            "harness:dry-run",
-        ):
-            core.remove_label(repo, issue, label)
-        core.comment(repo, issue, body)
-    except HarnessError as exc:
-        log(f"cannot update issue on stagnation: {exc}")
-    return 0
 
 
 def verify_in_copy(target_dir: Path, manifest: dict[str, Any]) -> dict[str, Any]:
@@ -1195,6 +1374,9 @@ def publish(args: argparse.Namespace) -> int:
 
     issue = core.get_issue(issue_repo, args.issue)
     labels = set(issue_labels(issue))
+    if give_up_is_active(core, issue_repo, args.issue, labels=labels):
+        log(f"issue #{args.issue}: publish skipped because give-up is terminal")
+        return 0
     # Авто-выдача allow-deps по телу задачи (явное намерение оператора):
     # publish больше не встаёт в needs-labels там, где задача сама просит
     # правки dependency-файлов. allow-tests остаётся ручным (анти-чит).
@@ -1298,8 +1480,11 @@ def publish(args: argparse.Namespace) -> int:
             message = f"harness [partial]: {title} (#{args.issue})"
 
         # Перечитываем labels: пользователь мог добавить allow-tests/allow-deps
-        # уже после dispatch.
+        # уже после dispatch; give-up здесь уже означает запрет verify/merge.
         labels = set(issue_labels(core.get_issue(issue_repo, args.issue)))
+        if give_up_is_active(core, issue_repo, args.issue, labels=labels):
+            log(f"issue #{args.issue}: publish stopped before verify because give-up is terminal")
+            return 0
         # Политика target: sandbox одобряет deps/ассеты сам, core — только вручную.
         labels |= {
             str(name).strip()
@@ -1334,6 +1519,12 @@ def publish(args: argparse.Namespace) -> int:
             reason = "guard failed:\n" + "\n".join(guard_report["violations"])
             needed = label_only_violations(list(guard_report["violations"]))
             if needed:
+                if give_up_is_active(core, issue_repo, args.issue):
+                    log(
+                        f"issue #{args.issue}: needs-labels transition skipped "
+                        "because give-up is terminal"
+                    )
+                    return 0
                 return record_needs_labels(
                     core,
                     issue_repo,
@@ -1345,8 +1536,16 @@ def publish(args: argparse.Namespace) -> int:
                 )
             raise HarnessError(reason)
 
+        # Последний guard непосредственно перед verify: terminal не должен
+        # запускать даже проверки, не говоря о merge.
+        if give_up_is_active(core, issue_repo, args.issue):
+            log(f"issue #{args.issue}: verify skipped because give-up is terminal")
+            return 0
         verify_report = verify_in_copy(target_dir, manifest)
         write_json(workdir / "verify.json", verify_report)
+        if give_up_is_active(core, issue_repo, args.issue):
+            log(f"issue #{args.issue}: publish stopped after verify because give-up is terminal")
+            return 0
         checks_short = ", ".join(
             f"{c['name']}={'ok' if c['ok'] else 'fail'}"
             for c in verify_report.get("checks", [])
@@ -1393,9 +1592,21 @@ def publish(args: argparse.Namespace) -> int:
                         verify={"state": "running",
                                 "detail": f"финальные тесты на PR head {head[:12]}"},
                     )
+                    if give_up_is_active(core, issue_repo, args.issue):
+                        log(
+                            f"issue #{args.issue}: final PR-head verify skipped "
+                            "because give-up is terminal"
+                        )
+                        return 0
                     checkout_ref(target_dir, head, target_token)
                     final_verify = verify_in_copy(target_dir, manifest)
                     write_json(workdir / "verify-final.json", final_verify)
+                    if give_up_is_active(core, issue_repo, args.issue):
+                        log(
+                            f"issue #{args.issue}: publish stopped after final verify "
+                            "because give-up is terminal"
+                        )
+                        return 0
                     final_short = ", ".join(
                         f"{c['name']}={'ok' if c['ok'] else 'fail'}"
                         for c in final_verify.get("checks", [])
@@ -1544,7 +1755,19 @@ def publish(args: argparse.Namespace) -> int:
                         core, issue_repo, args.issue, iteration, streak,
                         next_step, run_url,
                     )
+                if give_up_is_active(core, issue_repo, args.issue):
+                    log(
+                        f"issue #{args.issue}: continue transition skipped "
+                        "because give-up is terminal"
+                    )
+                    return 0
                 transition_to_continue(core, issue_repo, args.issue)
+                if give_up_is_active(core, issue_repo, args.issue):
+                    log(
+                        f"issue #{args.issue}: publish stopped after continue "
+                        "transition because give-up is terminal"
+                    )
+                    return 0
                 post_state(
                     core, issue_repo, args.issue, state, iteration,
                     pr_url=state.get("pr"), head=head or None, run_id=str(args.run_id),
@@ -1671,6 +1894,9 @@ def publish(args: argparse.Namespace) -> int:
         except HarnessError as exc:
             log(f"cannot post verify report to PR: {exc}")
 
+        if give_up_is_active(core, issue_repo, args.issue):
+            log(f"issue #{args.issue}: external verify skipped because give-up is terminal")
+            return 0
         verify_repo = env("VERIFY_REPO") or ""
         external_since = None
         if external_enabled:
@@ -1725,7 +1951,19 @@ def publish(args: argparse.Namespace) -> int:
                     "и добиться полного успеха маршрута."
                 ),
             }
+            if give_up_is_active(core, issue_repo, args.issue):
+                log(
+                    f"issue #{args.issue}: partial transition skipped because "
+                    "give-up is terminal"
+                )
+                return 0
             transition_to_continue(core, issue_repo, args.issue)
+            if give_up_is_active(core, issue_repo, args.issue):
+                log(
+                    f"issue #{args.issue}: publish stopped after partial "
+                    "transition because give-up is terminal"
+                )
+                return 0
             post_state(
                 core, issue_repo, args.issue, state, iteration,
                 pr_url=pr.get("html_url"), head=head, run_id=str(args.run_id),
@@ -1765,7 +2003,19 @@ def publish(args: argparse.Namespace) -> int:
         # Многошаговая задача: PR остаётся открытым, состояние уходит в issue,
         # а после ближайшего прогона с finished=true пройдёт обычный merge.
         if state and not truthy(str(state.get("finished"))):
+            if give_up_is_active(core, issue_repo, args.issue):
+                log(
+                    f"issue #{args.issue}: continue transition skipped "
+                    "because give-up is terminal"
+                )
+                return 0
             transition_to_continue(core, issue_repo, args.issue)
+            if give_up_is_active(core, issue_repo, args.issue):
+                log(
+                    f"issue #{args.issue}: publish stopped after continue "
+                    "transition because give-up is terminal"
+                )
+                return 0
             post_state(
                 core, issue_repo, args.issue, state, iteration,
                 pr_url=pr.get("html_url"), head=head, run_id=str(args.run_id),
@@ -1790,6 +2040,11 @@ def publish(args: argparse.Namespace) -> int:
             dry_run_all_var=truthy(env("HARNESS_DRY_RUN_ALL")),
             force_merge=truthy(env("FORCE_MERGE")),
         )
+        # Guard перед любым merge-путём: dry-run, kernel trusted merge и
+        # обычный merge ниже не должны запускаться после give-up.
+        if give_up_is_active(core, issue_repo, args.issue):
+            log(f"issue #{args.issue}: merge path skipped because give-up is terminal")
+            return 0
         if dry_run:
             apply_dry_run_labels(core, issue_repo, args.issue)
             upsert_progress(
@@ -1807,6 +2062,14 @@ def publish(args: argparse.Namespace) -> int:
             return 0
 
         if guard_report.get("requires_approval"):
+            # Trusted kernel-merge — отдельный путь записи в main, поэтому
+            # terminal проверяется непосредственно перед его dispatch.
+            if give_up_is_active(core, issue_repo, args.issue):
+                log(
+                    f"issue #{args.issue}: kernel merge skipped because "
+                    "give-up is terminal"
+                )
+                return 0
             if kernel_auto_merge_enabled() and dispatch_kernel_merge(
                 core,
                 target_api,
@@ -1820,7 +2083,14 @@ def publish(args: argparse.Namespace) -> int:
             ):
                 return 0
             # Fallback: kernel auto-merge отключён или dispatch не удался —
-            # контур не должен зависать молча.
+            # контур не должен зависать молча. Но give-up остаётся terminal:
+            # needs-approval/progress поверх него не записываем.
+            if give_up_is_active(core, issue_repo, args.issue):
+                log(
+                    f"issue #{args.issue}: approval fallback skipped because "
+                    "give-up is terminal"
+                )
+                return 0
             record_approval(
                 core,
                 issue_repo,
@@ -1842,6 +2112,11 @@ def publish(args: argparse.Namespace) -> int:
         )
         if not ok:
             raise HarnessError(f"checks failed: {message_checks}")
+        # wait_for_checks может длиться минуты.  Финальный live-guard стоит
+        # непосредственно перед записью в main.
+        if give_up_is_active(core, issue_repo, args.issue):
+            log(f"issue #{args.issue}: merge skipped because give-up is terminal")
+            return 0
 
         merge_result = merge_pr(
             target_api,

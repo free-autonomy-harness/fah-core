@@ -75,6 +75,7 @@ class FlowTest(unittest.TestCase):
 
     def test_dispatch_failure_leaves_failed_without_queue_label(self) -> None:
         api = mock.Mock()
+        api.get_issue.return_value = {"number": 9, "labels": []}
         api.issue_comments.return_value = []
         fail_issue(api, "o/r", 9, "boom")
         api.add_labels.assert_called_once_with("o/r", 9, ["harness:failed"])
@@ -576,6 +577,10 @@ class FlowTest(unittest.TestCase):
         api.default_branch.return_value = "main"
         api.dispatch_workflow.side_effect = HarnessError("boom")
         api.issue_comments.return_value = []
+        api.get_issue.return_value = {
+            "number": 9,
+            "labels": [{"name": "harness:active"}],
+        }
         with mock.patch.object(notify, "GitHub", return_value=api):
             result = notify.main(
                 [
@@ -689,6 +694,7 @@ class ParentClosureTest(unittest.TestCase):
         # Вторая точка интеграции: обычное закрытие после merge (record_success).
         core = mock.Mock()
         core.issue_comments.return_value = []
+        core.get_issue.return_value = {"number": 9, "labels": []}
         with mock.patch("scripts.subissues.sync_parent_closure") as sync_parent:
             publish_run.record_success(
                 core,

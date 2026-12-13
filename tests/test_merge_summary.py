@@ -261,6 +261,7 @@ class RecordSuccessTest(unittest.TestCase):
     def test_posts_human_block_and_redacts_tokens(self) -> None:
         core = mock.Mock()
         core.issue_comments.return_value = []
+        core.get_issue.return_value = {"number": 9, "labels": []}
         token = "ghp_" + "a" * 36
         publish_run.record_success(
             core,
@@ -285,6 +286,7 @@ class RecordSuccessTest(unittest.TestCase):
     def test_summary_failure_does_not_block_closing(self) -> None:
         core = mock.Mock()
         core.issue_comments.return_value = []
+        core.get_issue.return_value = {"number": 9, "labels": []}
         with mock.patch.object(
             publish_run,
             "merge_summary_block",

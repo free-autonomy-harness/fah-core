@@ -30,6 +30,10 @@ DEFAULT_BOT_LOGIN = "free-autonomy-harness-bot[bot]"
 # `Родитель: owner/repo#N` (его же ищет promote_subissues) и линкуются
 # нативным sub_issues API. A/B-пары (ab_batch) к родителю не привязываются.
 PROJECT_LABEL = "harness:project"
+# Терминальная остановка задачи. Снимать этот лейбл может только оператор;
+# автоматические retry/resume не возвращают такую задачу в очередь.
+GIVE_UP_LABEL = "harness:give-up"
+GIVE_UP_DETAIL = "give-up: задача остановлена; вернуть в очередь может только оператор"
 PARENT_MARK = "Родитель: "
 AB_PAIR_MARK = "<!-- ab-pair:"
 # A2/A4: итерации как концепция уходят — закрытие задачи решает тестирующий
@@ -304,6 +308,7 @@ def render_progress(progress: dict[str, Any]) -> str:
         "running": "🔄",
         "failed": "❌",
         "skipped": "⏭️",
+        "give-up": "⏹️",
         "pending": "⏳",
     }
     lines = ["## Harness: что происходит", ""]
@@ -360,8 +365,14 @@ def previous_run_snapshot(progress: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def upsert_progress(api: GitHub, repo: str, issue: int, **updates: dict[str, Any]) -> None:
-    """Обновить один комментарий-статус в issue (не создавать новый каждый раз)."""
+def upsert_progress(api: GitHub, repo: str, issue: int, **updates: dict[str, Any]) -> bool:
+    """Обновить один комментарий-статус в issue (не создавать новый каждый раз).
+
+    Возвращает ``True`` при успешной записи и ``False`` при ошибке API.  Большинство
+    вызывающих путей намеренно fail-soft и игнорирует результат, но терминальные
+    переходы (например ``harness:give-up``) обязаны отличать успешно записанную
+    причину от молча проглоченной ошибки.
+    """
     try:
         # Installation token не имеет права GET /user (403). Логин бота фиксирован.
         bot_login = env("HARNESS_BOT_LOGIN") or "free-autonomy-harness-bot[bot]"
@@ -406,8 +417,10 @@ def upsert_progress(api: GitHub, repo: str, issue: int, **updates: dict[str, Any
             api.update_comment(repo, int(existing["id"]), body)
         else:
             api.comment(repo, issue, body)
+        return True
     except HarnessError as exc:
         print(f"[progress] cannot update issue: {exc}", file=sys.stderr)
+        return False
 
 
 SUMMARY_START = "<!-- harness-summary v1 -->"
@@ -1247,6 +1260,23 @@ def issue_labels(issue: dict[str, Any]) -> list[str]:
     return [x["name"] if isinstance(x, dict) else str(x) for x in issue.get("labels", [])]
 
 
+def live_issue_labels(api: Any, repo: str, issue: int) -> set[str]:
+    """Прочитать **живые** лейблы issue или выбросить ``HarnessError``.
+
+    Снимок очереди может устареть: пока dispatch разбирает issue, оператор или
+    safe-exit может поставить терминальный лейбл.  Все guard'ы перед lease,
+    active-label и workflow-dispatch обязаны использовать этот fresh-read.
+    Невалидный ответ API считается ошибкой, а не «лейблов нет».
+    """
+    data = api.get_issue(repo, int(issue))
+    if not isinstance(data, dict):
+        raise HarnessError(f"invalid issue response for {repo}#{issue}")
+    try:
+        return set(issue_labels(data))
+    except (KeyError, TypeError) as exc:
+        raise HarnessError(f"invalid issue labels for {repo}#{issue}: {exc}") from exc
+
+
 def target_alias(labels: Iterable[str]) -> str | None:
     for label in labels:
         if label.startswith("target:"):
@@ -1576,6 +1606,7 @@ def label_color(name: str) -> str:
         "harness:active": "FBCA04",
         "harness:failed": "D93F0B",
         "harness:blocked": "B60205",
+        "harness:give-up": "B60205",
         "harness:done": "0E8A16",
         "harness:needs-approval": "5319E7",
         "harness:needs-labels": "FBCA04",
