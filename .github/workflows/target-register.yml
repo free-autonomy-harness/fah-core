@@ -104,6 +104,9 @@ jobs:
               "verify": [],
               "auto_labels": ["allow-tests"],
               "require_external_verify": True,
+              # До первого bootstrap PR native CI ещё не существует; иначе
+              # publish падает `native CI checks are missing` до scaffold.
+              "require_native_ci": False,
           }
           with open(sys.argv[1], "w", encoding="utf-8") as fh:
               json.dump(manifest, fh, ensure_ascii=False)

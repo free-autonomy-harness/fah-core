@@ -1268,6 +1268,10 @@ def new_target_manifest(alias: str, repo: str, branch: str = "main") -> dict[str
         "verify": [],
         "auto_labels": ["allow-tests"],
         "require_external_verify": True,
+        # Первый bootstrap-PR ещё не имеет native CI workflow (guard запрещает
+        # агенту создавать `.github/workflows/**`). Иначе publish падает с
+        # `native CI checks are missing` до того, как scaffold сможет доставить CI.
+        "require_native_ci": False,
     }
 
 

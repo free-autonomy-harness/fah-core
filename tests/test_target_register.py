@@ -32,6 +32,7 @@ BRIDGE_MANIFEST = {
     "verify": [],
     "auto_labels": ["allow-tests"],
     "require_external_verify": True,
+    "require_native_ci": False,
 }
 
 
@@ -86,6 +87,9 @@ class TargetRegisterWorkflowTest(unittest.TestCase):
         self.assertIn('"require_external_verify": True', self.text)
         self.assertNotIn('"require_external_verify": False', self.text)
 
+    def test_new_target_manifest_does_not_require_native_ci_before_scaffold(self) -> None:
+        self.assertIn('"require_native_ci": False', self.text)
+
 
 class LoadTargetBridgeTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -122,7 +126,7 @@ class LoadTargetBridgeTest(unittest.TestCase):
         self.assertEqual(manifest["mode"], "app")
         self.assertEqual(manifest["verify"], [])
         self.assertEqual(manifest["auto_labels"], ["allow-tests"])
-        self.assertTrue(manifest["require_native_ci"])  # alias != sandbox
+        self.assertFalse(manifest["require_native_ci"])  # до первого bootstrap PR native CI ещё нет
         self.assertTrue(manifest["require_external_verify"])
 
     def test_empty_variable_raises_harness_error(self) -> None:
