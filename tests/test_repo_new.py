@@ -212,6 +212,22 @@ class PlanRepoBootstrapTest(unittest.TestCase):
         plan = plan_repo_bootstrap("app-vite", org="acme", alias="t")
         self.assertEqual(plan["template"], "vite")
 
+    def test_create_repo_step_private_by_template(self) -> None:
+        # template='vite': публичный репо, без auto_init (листовое поведение
+        # не распространяется на обычные target-репо).
+        vite = plan_repo_bootstrap("app-vite", org="acme", alias="vite-app")
+        vite_step = next(s for s in vite["steps"] if s["id"] == "create_repo")
+        self.assertIs(vite_step["private"], False)
+        self.assertNotIn("auto_init", vite_step)
+
+        # template='leaf': публичный репо с auto_init (default-ветка + README).
+        leaf = plan_repo_bootstrap(
+            "fah-chronicle", org="acme", alias="chronicle", template="leaf"
+        )
+        leaf_step = next(s for s in leaf["steps"] if s["id"] == "create_repo")
+        self.assertIs(leaf_step["private"], False)
+        self.assertIs(leaf_step["auto_init"], True)
+
     def test_without_org_full_name_is_bare_name(self) -> None:
         plan = plan_repo_bootstrap("app-vite", org="", alias="t")
         self.assertEqual(plan["full_name"], "app-vite")
