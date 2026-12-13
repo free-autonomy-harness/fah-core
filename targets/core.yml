@@ -23,6 +23,7 @@ kernel_paths:
   - "scripts/usage.py"
   - "scripts/bootstrap_labels.py"
   - "scripts/check_config.py"
+  - "scripts/premerge_gate.py"
 verify:
   - name: unit-tests
     run: python -m unittest discover -s tests -v
