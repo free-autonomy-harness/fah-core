@@ -2,10 +2,11 @@
 
 Дедлок issue #65: Done when требует live-проверку после деплоя, а деплой —
 после merge, merge — только при finished=true. Агент крутит ре-верификации без
-изменений кода, publish каждый раз ставит harness:continue и диспатчит новую
+изменений кода, publish каждый раз ставил harness:continue и диспатчил новую
 итерацию. Здесь проверяется, что две пустые итерации подряд (verify зелёный,
-finished=false) эскалируются в harness:blocked без dispatch, а номер итерации
-считает core по опубликованному state, а не по самоотчёту модели.
+finished=false) переводят issue в терминальный harness:give-up без dispatch,
+а номер итерации считает core по опубликованному state, а не по самоотчёту
+модели.
 """
 from __future__ import annotations
 
@@ -138,7 +139,7 @@ class StagnationTest(unittest.TestCase):
             rc = publish_run.publish(args)
         return rc, core, post_state
 
-    def test_second_nochange_iteration_blocks_without_dispatch(self) -> None:
+    def test_second_nochange_iteration_gives_up_without_dispatch(self) -> None:
         previous = {
             "iteration": 5,
             "finished": False,
@@ -152,10 +153,17 @@ class StagnationTest(unittest.TestCase):
             has_changes=False,
         )
 
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, 1)
         # Issue не закрыт и не помечен failed: внешний пункт решает оператор.
         core.close_issue.assert_not_called()
-        core.add_labels.assert_any_call(ISSUE_REPO, 9, ["harness:blocked"])
+        core.add_labels.assert_any_call(ISSUE_REPO, 9, ["harness:give-up"])
+        self.assertFalse(
+            any(
+                call.args[2] == ["harness:blocked"]
+                for call in core.add_labels.call_args_list
+            ),
+            "give-up не должен подменяться старым blocked",
+        )
         self.assertFalse(
             any(
                 call.args[2] == ["harness:continue"]

@@ -30,6 +30,10 @@ DEFAULT_BOT_LOGIN = "free-autonomy-harness-bot[bot]"
 # `Родитель: owner/repo#N` (его же ищет promote_subissues) и линкуются
 # нативным sub_issues API. A/B-пары (ab_batch) к родителю не привязываются.
 PROJECT_LABEL = "harness:project"
+# Терминальная остановка задачи. Снимать этот лейбл может только оператор;
+# автоматические retry/resume не возвращают такую задачу в очередь.
+GIVE_UP_LABEL = "harness:give-up"
+GIVE_UP_DETAIL = "give-up: задача остановлена; вернуть в очередь может только оператор"
 PARENT_MARK = "Родитель: "
 AB_PAIR_MARK = "<!-- ab-pair:"
 # A2/A4: итерации как концепция уходят — закрытие задачи решает тестирующий
@@ -304,6 +308,7 @@ def render_progress(progress: dict[str, Any]) -> str:
         "running": "🔄",
         "failed": "❌",
         "skipped": "⏭️",
+        "give-up": "⏹️",
         "pending": "⏳",
     }
     lines = ["## Harness: что происходит", ""]
@@ -1576,6 +1581,7 @@ def label_color(name: str) -> str:
         "harness:active": "FBCA04",
         "harness:failed": "D93F0B",
         "harness:blocked": "B60205",
+        "harness:give-up": "B60205",
         "harness:done": "0E8A16",
         "harness:needs-approval": "5319E7",
         "harness:needs-labels": "FBCA04",

@@ -51,6 +51,8 @@ from publish.pr import (  # noqa: E402
 from publish.prepare import load_meta, load_patch, validate_meta  # noqa: E402
 from publish.revert import revert_merge  # noqa: E402
 from scripts.common import (  # noqa: E402
+    GIVE_UP_DETAIL,
+    GIVE_UP_LABEL,
     MAX_ITERATIONS,
     GitHub,
     HarnessError,
@@ -946,6 +948,62 @@ def next_nochange_streak(
     return previous + 1
 
 
+def give_up_issue(
+    core: GitHub,
+    repo: str,
+    issue: int,
+    reason: str,
+    *,
+    run_url: str | None = None,
+) -> int:
+    """Перевести issue в терминальное состояние ``harness:give-up``.
+
+    Это управляемый safe exit, а не ошибка пайплайна: лейбл ставится до
+    снятия queue-лейблов, причина остаётся в issue, а progress явно хранит
+    ``done.state="give-up"``. Вернуть задачу в очередь можно только после
+    ручного снятия ``harness:give-up`` оператором.
+    """
+    reason_text = redact_secrets(
+        truncate(str(reason or "причина остановки не указана"), 6000)
+    )
+    body = (
+        "## Harness: give-up\n\n"
+        f"{reason_text}\n\n"
+        f"Добавлен `{GIVE_UP_LABEL}`; задача оставлена открытой, но следующий "
+        "dispatch её не возьмёт. Чтобы вернуть задачу в очередь, оператор должен "
+        f"снять `{GIVE_UP_LABEL}` и добавить `harness:task` или "
+        "`harness:continue`."
+    )
+    if run_url:
+        body += f"\n\nRun: {run_url}"
+
+    try:
+        # Сначала terminal-лейбл, затем progress/queue cleanup: параллельный
+        # dispatch либо не увидит очередь, либо увидит give-up и тоже пропустит
+        # issue.
+        core.add_labels(repo, issue, [GIVE_UP_LABEL])
+    except HarnessError as exc:
+        log(f"cannot set give-up label on issue #{issue}: {exc}")
+        return 1
+    upsert_progress(
+        core,
+        repo,
+        issue,
+        queued={"state": "done", "detail": GIVE_UP_DETAIL},
+        done={"state": "give-up", "detail": truncate(reason_text, 180)},
+    )
+    for label in ("harness:active", "harness:task", "harness:continue"):
+        try:
+            core.remove_label(repo, issue, label)
+        except HarnessError as exc:
+            log(f"cannot remove {label} from give-up issue #{issue}: {exc}")
+    try:
+        core.comment(repo, issue, body)
+    except HarnessError as exc:
+        log(f"cannot comment give-up issue #{issue}: {exc}")
+    return 1
+
+
 def record_stagnation(
     core: GitHub,
     repo: str,
@@ -955,49 +1013,26 @@ def record_stagnation(
     next_step: str,
     run_url: str | None,
 ) -> int:
-    """Остановить цикл без изменений кода, не закрывая issue.
+    """Остановить цикл без изменений кода через терминальный give-up.
 
     Это не ошибка агента и не auto-merge: внешние пункты (live-проверка после
     деплоя, merge, ручное подтверждение) решает оператор/test-user. Задача
     остаётся открытой, следующая итерация не диспатчится.
     """
     next_text = next_step or "внешние пункты Done when (см. issue)"
-    body = (
-        "## Harness: остановка по стагнации\n\n"
+    reason = (
         f"Код не менялся {streak} итерации подряд, verify зелёный, "
         "`finished=false`. Следующая итерация не запускается: повторная проверка "
         "без изменений кода не приближает задачу.\n\n"
-        f"Остались внешние пункты: {next_text}\n\n"
-        "Добавлен `harness:blocked`, issue оставлен открытым — закрытие и внешние "
-        "шаги решает оператор или test-user. Если пункт требует merge/деплоя, "
-        "выполните его и переформулируйте Done when так, чтобы проверка была "
-        "доступна до merge; затем снимите `harness:blocked` и продолжите "
-        "(`core / resume`)."
+        f"Остались внешние пункты: {next_text}"
     )
-    if run_url:
-        body += f"\n\nRun: {run_url}"
-    upsert_progress(
+    return give_up_issue(
         core,
         repo,
         issue,
-        done={
-            "state": "failed",
-            "detail": f"стагнация: нет изменений кода {streak} итерации подряд",
-        },
+        reason,
+        run_url=run_url,
     )
-    try:
-        core.add_labels(repo, issue, ["harness:blocked"])
-        for label in (
-            "harness:active",
-            "harness:task",
-            "harness:continue",
-            "harness:dry-run",
-        ):
-            core.remove_label(repo, issue, label)
-        core.comment(repo, issue, body)
-    except HarnessError as exc:
-        log(f"cannot update issue on stagnation: {exc}")
-    return 0
 
 
 def verify_in_copy(target_dir: Path, manifest: dict[str, Any]) -> dict[str, Any]:

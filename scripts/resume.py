@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Resume: снять HARNESS_PAUSED/dry-run, сбросить failures, вернуть blocked -> task.
 
+Terminal `harness:give-up` resume не обходит: его снимает оператор, после
+чего задача возвращается в очередь отдельным task/continue или следующим
+запуском resume.
+
 Про `harness:dry-run` (per-issue лейбл A/B-эксперимента): resume снимает его
 вместе с failed/blocked и возвращает задачу в обычную очередь — снятие лейбла
 оператором вручную делает то же самое (dispatch подхватит задачу по cron или
@@ -16,10 +20,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.common import (  # noqa: E402
+    GIVE_UP_LABEL,
     MAX_ITERATIONS,
     GitHub,
     HarnessError,
     env,
+    issue_labels,
     parse_state_comment,
     truthy,
     upsert_progress,
@@ -56,11 +62,23 @@ def main() -> int:
     # (HARNESS_DRY_RUN=false выше), поэтому per-issue лейбл тоже снимаем —
     # иначе dispatch снова пропустит задачу как dry-run.
     targets: dict[int, dict] = {}
-    for label_name in ("harness:blocked", "harness:failed", "harness:dry-run"):
+    for label_name in (
+        "harness:blocked",
+        "harness:failed",
+        "harness:dry-run",
+        GIVE_UP_LABEL,
+    ):
         for issue in api.list_issues(repo, labels=label_name):
             targets[int(issue["number"])] = issue
     requeued = False
     for number in sorted(targets):
+        issue = targets[number]
+        if GIVE_UP_LABEL in issue_labels(issue):
+            # Resume не имеет права обходить terminal give-up. Оператор сначала
+            # снимает harness:give-up; только после этого следующий resume
+            # (или новый task/continue) возвращает задачу в очередь.
+            print(f"[resume] #{number}: give-up, skip")
+            continue
         state = latest_bot_state(api, repo, number)
         try:
             iteration = int(state.get("iteration") or 1) if state else 0

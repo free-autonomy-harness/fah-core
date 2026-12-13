@@ -26,6 +26,8 @@ if str(ROOT) not in sys.path:
 from scripts.common import (  # noqa: E402
     AB_PAIR_MARK,
     DEFAULT_BOT_LOGIN,
+    GIVE_UP_DETAIL,
+    GIVE_UP_LABEL,
     GitHub,
     GitHubError,
     HarnessError,
@@ -236,6 +238,18 @@ def apply_issue_command(api: GitHub, repo: str, number: int, label: str) -> bool
     """Применить разобранную команду: общий путь event-прогона и rescue-скана."""
     issue = api.get_issue(repo, number)
     labels = set(issue_labels(issue))
+    if GIVE_UP_LABEL in labels:
+        # Терминальный give-up не обходится командой retry/continue/publish.
+        # Сначала оператор должен явно снять harness:give-up, затем задать
+        # harness:task или harness:continue.
+        upsert_progress(
+            api,
+            repo,
+            number,
+            queued={"state": "done", "detail": GIVE_UP_DETAIL},
+        )
+        log(f"issue #{number}: {label} command ignored in give-up state")
+        return True
     if label in QUEUE_LABELS and DRY_RUN_LABEL in labels:
         # dry-run задача A/B-эксперимента: команда не должна ни ретраить её
         # (снимать harness:failed), ни ставить queued=running. Возврат в
@@ -555,7 +569,11 @@ def acknowledge_manual_retry(
     """Явный `harness:task` снимает terminal failed и возвращает issue в очередь.
 
     `harness:blocked` по-прежнему обрабатывается отдельно и не обходится retry.
+    `harness:give-up` — ещё более строгий terminal: retry не снимает failure и
+    не меняет состояние, пока оператор явно не снимет give-up.
     """
+    if GIVE_UP_LABEL in labels:
+        return labels
     if "harness:failed" not in labels or "harness:task" not in labels:
         return labels
     api.remove_label(repo, issue, "harness:failed")
@@ -2179,6 +2197,9 @@ def main() -> int:
     api.ensure_label(core_repo, "harness:publish", "0e8a16", "replay publish для открытого PR")
     api.ensure_label(core_repo, "harness:continue", "fbca04", "продолжить многошаговую задачу")
     api.ensure_label(
+        core_repo, GIVE_UP_LABEL, "b60205", "терминальная остановка; снимает оператор"
+    )
+    api.ensure_label(
         core_repo, "harness:needs-labels", "fbca04", "guard ждёт allow-deps / allow-tests"
     )
     # Umbrella-родители проектов (founding_issue target'ов) получают лейбл
@@ -2224,6 +2245,16 @@ def main() -> int:
         if "harness:project" in labels:
             # Umbrella-родитель проекта вне очереди: он не задача, а точка
             # обзора проекта (daily/хроника). Никаких queued-статусов.
+            continue
+        if GIVE_UP_LABEL in labels:
+            # Терминальный give-up не ждёт свободный слот и не является
+            # ручным retry. Оставляем явный terminal-статус в progress.
+            upsert_progress(
+                api,
+                core_repo,
+                number,
+                queued={"state": "done", "detail": GIVE_UP_DETAIL},
+            )
             continue
         if DRY_RUN_LABEL in labels:
             # dry-run — это не «готов к retry» и не «ожидает dispatch»:
@@ -2296,6 +2327,12 @@ def main() -> int:
             # Guard родителя проекта: umbrella никогда не dispatch'ится —
             # даже если на нём вручную поставили harness:task.
             log(f"issue #{number}: harness:project — umbrella вне очереди, skip")
+            continue
+        if GIVE_UP_LABEL in labels:
+            # Даже task+failed+give-up не является ручным retry: terminal
+            # снимается только оператором, после чего задача снова попадёт
+            # в очередь через task/continue.
+            log(f"issue #{number}: harness:give-up — terminal state, skip")
             continue
         if DRY_RUN_LABEL in labels:
             # Задача A/B-эксперимента: PR существует, обычный прогон создал бы
