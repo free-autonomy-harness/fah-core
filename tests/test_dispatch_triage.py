@@ -890,6 +890,17 @@ class RepoCreateDispatchHardeningTest(unittest.TestCase):
             )
         self.assertEqual(info["kind"], "unavailable")
 
+    def test_repo_new_dispatch_creates_public_target_repo(self) -> None:
+        # Репо, созданное харнесом, должно быть публичным: external verify и
+        # Pages не работают в приватном target (#191).
+        self.api.issue_comments.return_value = []
+        result = self._create()
+        self.assertIs(result, dispatch.TRIAGE_DEFERRED)
+        calls = self.api.dispatch_workflow.call_args_list
+        self.assertEqual([call.args[1] for call in calls], ["repo-new.yml"])
+        inputs = calls[0].args[3]
+        self.assertEqual(str(inputs.get("private")).lower(), "false")
+
     def test_unavailable_attempt_never_redispatches_after_wait_timeout(self) -> None:
         old = datetime.now(timezone.utc) - timedelta(hours=2)
         self.api.issue_comments.return_value = [

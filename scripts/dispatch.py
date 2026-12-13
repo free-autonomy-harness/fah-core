@@ -1889,7 +1889,15 @@ def _dispatch_repo_new(
             manage_repo,
             REPO_NEW_WORKFLOW,
             api.default_branch(manage_repo),
-            {"mode": "create", "name": alias, "alias": alias, "template": "vite"},
+            {
+                "mode": "create",
+                "name": alias,
+                "alias": alias,
+                "template": "vite",
+                # Target-репо публикуется Pages и проверяется внешним verify:
+                # приватное репо делает verify/Pages невозможными (#191).
+                "private": "false",
+            },
         )
     except (GitHubError, HarnessError) as exc:
         log(f"issue #{number}: repo-new dispatch не удался ({exc})")
