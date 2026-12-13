@@ -1,8 +1,14 @@
-# Target `fah-docs`: репозиторий создан харнесом (triage create_repo).
-# Манифест минимальный: verify/профили дополняются по мере bootstrap.
+# Target `fah-docs`: публичная документация и её валидатор, не node-app.
 repo: "free-autonomy-harness/fah-docs"
 branch: "main"
-mode: "app"
-verify: []
-auto_labels: ["allow-tests"]
+require_native_ci: true
 require_external_verify: true
+mode: "python"
+auto_labels: ["allow-tests"]
+verify:
+  - name: unit-tests
+    run: python -m unittest discover -s tests -v
+    timeout_seconds: 120
+  - name: docs-check
+    run: python scripts/check_docs.py
+    timeout_seconds: 120
