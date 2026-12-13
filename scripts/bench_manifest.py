@@ -20,8 +20,7 @@
                               k      int — обязан быть равен 1.
 
 Fail-closed (всё перечисленное — BenchManifestError): неизвестные ключи на
-любом уровне, неверные типы (в т.ч. ``seed: "1"``-строки вместо int и
-``enabled: true`` вместо bool), дубликаты task_id, отсутствующие обязательные
+любом уровне, неверные типы (в т.ч. ``seed: "1"``-строки вместо int), дубликаты task_id, отсутствующие обязательные
 поля, некорректные SHA/хеши, traversal-пути, ``k != 1``.
 
 ЗДЕСЬ НЕТ сетевых вызовов и НЕТ запуска verify-команды — только чтение и
@@ -53,7 +52,7 @@ class BenchManifestError(HarnessError):
 # --- Константы контракта -----------------------------------------------------
 
 BENCH_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,62}$")
-SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 PIN_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 ALLOWED_TOP_KEYS = frozenset(
@@ -200,7 +199,7 @@ def validate_bench_manifest(data: Any) -> dict[str, Any]:
         raise BenchManifestError(f"{where}.model: отсутствует обязательное поле name")
     model_name = _require_str(model["name"], "name", f"{where}.model")
 
-    seed = _require_int(data["seed"], "seed", where)
+    seed = _require_int(data["seed"], "seed", where, low=0)
 
     lab_dir = _require_str(data["lab_dir"], "lab_dir", where)
     _check_no_traversal(lab_dir, "lab_dir", where)
@@ -208,6 +207,11 @@ def validate_bench_manifest(data: Any) -> dict[str, Any]:
         raise BenchManifestError(
             f"{where}: lab_dir {lab_dir!r} должен быть внутри "
             f"{LAB_DIR_PREFIX.rstrip('/')}/ (fail-closed)"
+        )
+    if lab_dir.endswith("/"):
+        raise BenchManifestError(
+            f"{where}: lab_dir {lab_dir!r} не должен заканчиваться на '/' "
+            f"(fail-closed)"
         )
 
     verify = data["verify"]

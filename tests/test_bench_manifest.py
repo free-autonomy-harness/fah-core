@@ -86,12 +86,16 @@ class ValidateBenchManifestTest(unittest.TestCase):
                     validate_bench_manifest(m)
 
     def test_base_sha_must_be_40_hex(self) -> None:
-        for bad_sha in ("", "a" * 39, "a" * 41, "g" * 40, "A" * 40):
+        for bad_sha in ("", "a" * 39, "a" * 41, "g" * 40):
             with self.subTest(bad_sha=bad_sha):
                 m = valid_manifest()
                 m["base_sha"] = bad_sha
                 with self.assertRaises(BenchManifestError):
                     validate_bench_manifest(m)
+        # верхний регистр A-F допустим
+        m = valid_manifest()
+        m["base_sha"] = "A" * 40
+        validate_bench_manifest(m)
 
     def test_model_name_required_and_no_extra_keys(self) -> None:
         m = valid_manifest()
@@ -106,17 +110,21 @@ class ValidateBenchManifestTest(unittest.TestCase):
             validate_bench_manifest(m)
 
     def test_seed_int_not_bool(self) -> None:
-        for bad_seed in ("42", 3.14, True, None):
+        for bad_seed in ("42", 3.14, True, None, -1):
             with self.subTest(bad_seed=bad_seed):
                 m = valid_manifest()
                 m["seed"] = bad_seed
                 with self.assertRaises(BenchManifestError):
                     validate_bench_manifest(m)
+        # ноль допустим
+        m = valid_manifest()
+        m["seed"] = 0
+        validate_bench_manifest(m)
 
     def test_lab_dir_only_under_harness_state(self) -> None:
         for bad_dir in ("harness-state/x", ".harness-state", ".harness-state/../x",
                         "/abs/.harness-state/x", "./.harness-state/x", "..\\x",
-                        ".harness-state/x\\y", ""):
+                        ".harness-state/x\\y", ".harness-state/x/", ""):
             with self.subTest(bad_dir=bad_dir):
                 m = valid_manifest()
                 m["lab_dir"] = bad_dir
