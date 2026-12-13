@@ -26,6 +26,7 @@ Issue в очереди → Диспетчер → work/agent → Агент и 
 | Незавершённая итерация | Publish ставит `harness:continue`, снимает active/task/failed, сохраняет state/progress и явно запускает следующий dispatch. Ранний `issues:labeled` ещё видит active и выходит, поэтому запуск не зависит только от гонки событий. |
 | `harness:failed` | Terminal до явного retry: добавьте `harness:task` (для продолжения по незавершённому state можно `core / resume`). |
 | `harness:blocked` | Не обходится лейблом task; требуется разбор и `core / resume`. |
+| `harness:give-up` | Safe exit: агент явно «сдался» по нетранзиентной причине (причина обязательна в issue). Active/task/continue сняты, слот свободен, PR не мержится. Не снимается retry/лейблом `task` — только ручное снятие после разбора. Транзиентные сбои — обычный `harness:failed`. |
 | `harness:needs-labels` | Не failure: добавьте указанные allow-labels и повторите publish с тем же run_id. Actions job может быть green — итог смотрите в live progress. |
 | Завершение | `harness:done`; dry-run и kernel approval являются отдельными состояниями ожидания оператора. |
 
