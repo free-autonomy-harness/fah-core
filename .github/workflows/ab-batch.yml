@@ -57,6 +57,14 @@ on:
         required: false
         type: string
         default: "0"
+      llm:
+        description: "LLM endpoint для агента: freellmapi = локальный OpenAI-compatible роутер (HARNESS_BASE_URL); пусто = обычный путь (NVIDIA). Переопределяется полем llm в манифесте пары"
+        required: false
+        type: choice
+        options:
+          - ""
+          - "freellmapi"
+        default: ""
       confirm:
         description: "Обязательное подтверждение: впишите run-ab"
         required: true
@@ -122,6 +130,10 @@ jobs:
         id: slot-wait
         env:
           GH_TOKEN: ${{ github.token }}
+          # Lease живёт в repository variable: GITHUB_TOKEN получает 403 на
+          # actions/variables. Скрипт wait-only использует свежий App-токен.
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
           SLOT_WAIT_SECONDS: ${{ inputs.slot_wait_seconds }}
         run: |
           if ! [[ "$SLOT_WAIT_SECONDS" =~ ^[0-9]+$ ]]; then
@@ -177,6 +189,7 @@ jobs:
           MAX_PAIRS: ${{ inputs.max_pairs }}
           DRY_RUN: ${{ inputs.dry_run }}
           CREATE_ISSUES: ${{ inputs.create_issues }}
+          LLM: ${{ inputs.llm }}
           # Ожидание уже выполнено отдельным шагом без App-токена; здесь не ждём.
           SLOT_WAIT_SECONDS: "0"
         run: |
@@ -206,6 +219,9 @@ jobs:
           fi
           if [ "$CREATE_ISSUES" = "true" ]; then
             args+=(--create-issues)
+          fi
+          if [ -n "$LLM" ]; then
+            args+=(--llm "$LLM")
           fi
           python scripts/ab_batch.py "${args[@]}" 2>&1 | tee ab_batch.log
 

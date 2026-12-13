@@ -983,6 +983,42 @@ class WaitOnlyModeTest(unittest.TestCase):
             rc = ab_batch.main(["--wait-only", "--slot-wait-seconds", "0"])
         self.assertEqual(rc, 2)
 
+    def test_wait_only_uses_app_token_for_lease(self):
+        refreshing = mock.Mock()
+        refreshing.refresh.return_value = True
+        refreshing.list_issues.return_value = []
+        with mock.patch.object(ab_batch, "GitHub", lambda: self.fake), \
+                mock.patch.object(ab_batch, "AppTokenSource") as source_cls, \
+                mock.patch.object(ab_batch, "RefreshingGitHub", return_value=refreshing) as refresh_cls, \
+                mock.patch.dict(os.environ, {
+                    "GITHUB_REPOSITORY": CORE,
+                    "GH_TOKEN": "x",
+                    "APP_ID": "app",
+                    "APP_PRIVATE_KEY": "key",
+                }, clear=False):
+            rc = ab_batch.main(["--wait-only", "--slot-wait-seconds", "0"])
+        self.assertEqual(rc, 0)
+        source_cls.assert_called_once_with("app", "key", [CORE])
+        refresh_cls.assert_called_once()
+        refreshing.refresh.assert_called_once_with("wait-for-slot App token")
+
+    def test_wait_only_app_token_failure_is_not_slot_free(self):
+        refreshing = mock.Mock()
+        refreshing.refresh.return_value = False
+        with mock.patch.object(ab_batch, "GitHub", lambda: self.fake), \
+                mock.patch.object(ab_batch, "AppTokenSource"), \
+                mock.patch.object(ab_batch, "RefreshingGitHub", return_value=refreshing), \
+                mock.patch.object(ab_batch, "wait_for_free_slot") as wait_mock, \
+                mock.patch.dict(os.environ, {
+                    "GITHUB_REPOSITORY": CORE,
+                    "GH_TOKEN": "x",
+                    "APP_ID": "app",
+                    "APP_PRIVATE_KEY": "key",
+                }, clear=False):
+            rc = ab_batch.main(["--wait-only", "--slot-wait-seconds", "0"])
+        self.assertEqual(rc, 2)
+        wait_mock.assert_not_called()
+
 
 class RunModeActiveSlotTest(unittest.TestCase):
     """A/B-агент должен маркировать harness:active на agent-фазу (1 ключ = 1 слот)."""

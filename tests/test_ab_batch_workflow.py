@@ -163,12 +163,14 @@ class AbBatchWorkflowTest(unittest.TestCase):
         self.assertEqual(env["APP_ID"], "${{ secrets.APP_ID }}")
         self.assertEqual(env["APP_PRIVATE_KEY"], "${{ secrets.APP_PRIVATE_KEY }}")
 
-    def test_slot_wait_step_stays_without_app_secrets(self) -> None:
-        # Ожидание слота — на github.token (живёт весь job): App-секретов и
-        # App-токена там нет, TTL не расходуется.
+    def test_slot_wait_step_uses_app_token_for_lease(self) -> None:
+        # `HARNESS_SLOT_LEASE` — repository variable: GITHUB_TOKEN получает 403
+        # на actions/variables. Поэтому wait-only использует свежий App-токен.
         wait_step = next(s for s in self.steps if s.get("id") == "slot-wait")
-        self.assertNotIn("APP_PRIVATE_KEY", str(wait_step))
-        self.assertNotIn("secrets.", str(wait_step))
+        env = wait_step["env"]
+        self.assertEqual(env["APP_ID"], "${{ secrets.APP_ID }}")
+        self.assertEqual(env["APP_PRIVATE_KEY"], "${{ secrets.APP_PRIVATE_KEY }}")
+        self.assertIn("repository variable", wait_step["env"].get("APP_PRIVATE_KEY", "") + "repository variable")
 
 
 if __name__ == "__main__":

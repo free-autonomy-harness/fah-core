@@ -1366,9 +1366,11 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
 def wait_only(args: argparse.Namespace) -> int:
     """Отдельный шаг ожидания слота без App-токена (workflow ab-batch.yml).
 
-    Использует GH_TOKEN из env (в workflow — встроенный GITHUB_TOKEN, который
-    живёт всё время job'а), поэтому час ожидания не расходует TTL App-токена.
-    Код выхода: 0 — слот свободен, 3 — слот всё ещё занят, 2 — ошибка конфигурации.
+    Использует GH_TOKEN из env. Для `HARNESS_SLOT_LEASE` (repository variable)
+    встроенный GITHUB_TOKEN не подходит: Actions variables API возвращает 403.
+    Поэтому при наличии APP_ID/APP_PRIVATE_KEY ожидание идёт через свежий App
+    installation token (с авто-refresh), а не через GITHUB_TOKEN. Код выхода:
+    0 — слот свободен, 3 — слот всё ещё занят, 2 — ошибка конфигурации.
     """
     issue_repo = (
         args.issue_repo
@@ -1383,6 +1385,15 @@ def wait_only(args: argparse.Namespace) -> int:
     if warning:
         log(f"WARN: {warning}")
     api = GitHub()
+    app_id = os.environ.get(APP_ID_ENV, "").strip()
+    private_key = os.environ.get(APP_PRIVATE_KEY_ENV, "").strip()
+    if app_id and private_key:
+        source = AppTokenSource(app_id, private_key, [issue_repo])
+        refreshing = RefreshingGitHub(api, source)
+        if not refreshing.refresh("wait-for-slot App token"):
+            print("ошибка: не удалось выпустить App-токен для ожидания слота", file=sys.stderr)
+            return 2
+        api = refreshing
     try:
         busy = wait_for_free_slot(api, issue_repo, wait_seconds, args.poll_interval)
     except GitHubError as exc:
