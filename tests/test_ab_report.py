@@ -12,6 +12,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.ab_report import (  # noqa: E402
+    _bool_unknown,
     baseline_prompt_check,
     build_report,
     derive_mode,
@@ -200,15 +201,79 @@ class AbReportTest(unittest.TestCase):
         self.assertIsNone(report["by_mode"]["baseline"]["merged_rate"])
 
     def test_quality_fields_render_unknown_when_missing(self) -> None:
-        """В markdown отсутствующие quality-поля — unknown, а не «нет»/0."""
+        """В markdown отсутствующие quality-поля — unknown, в конце строки."""
         make_run(self.dir, "pair1-baseline", status="success", memory={},
                  issue_body="same body")
         make_run(self.dir, "pair1-retrieved", status="success",
                  memory={"enabled": True}, issue_body="same body")
         report = build_report(self.dir, None)
         text = render_markdown(report)
-        self.assertIn("| pair1 | baseline | pair1-baseline | — | unknown | unknown |", text)
+        # Позиционный порядок не ломается: merged сразу после прогона,
+        # за ним attempts/wall/cost/iterations/…/body, а quality-колонки — в конце.
+        self.assertIn("| pair1 | baseline | pair1-baseline | — | 2 |", text)
+        self.assertIn("| ok | unknown | unknown |", text)
+        self.assertNotIn("| pair1 | baseline | pair1-baseline | — | unknown |", text)
         self.assertNotIn("| pair1 | baseline | pair1-baseline | — | нет |", text)
+
+    def test_bool_unknown_accepts_int_one_zero(self) -> None:
+        """int 1/0 — известные булевы значения, а не «unknown»."""
+        self.assertIs(_bool_unknown(1), True)
+        self.assertIs(_bool_unknown(0), False)
+        self.assertIs(_bool_unknown(True), True)
+        self.assertIs(_bool_unknown(False), False)
+        self.assertIsNone(_bool_unknown(None))
+        self.assertIsNone(_bool_unknown(2))
+        self.assertIsNone(_bool_unknown(-1))
+        self.assertIsNone(_bool_unknown("1"))
+        self.assertIsNone(_bool_unknown("true"))
+
+    def test_merge_and_revert_rate_with_int_flags(self) -> None:
+        """int 1/0 в outcomes — известный исход, не разбавляется «unknown»."""
+        make_run(self.dir, "run-1", status="success", memory={"enabled": True})
+        make_run(self.dir, "run-2", status="success", memory={"enabled": True})
+        outcomes = {
+            "run-1": {"merged": 1, "reverted": 0},
+            "run-2": {"merged": 0, "reverted": 1},
+        }
+        (self.dir.parent / "outcomes.json").write_text(json.dumps(outcomes))
+        report = build_report(self.dir, self.dir.parent / "outcomes.json")
+        self.assertEqual(report["by_mode"]["retrieved"]["merged_rate"], 0.5)
+        self.assertEqual(report["by_mode"]["retrieved"]["revert_rate"], 0.5)
+        rows = {r["run"]: r for r in report["rows"]}
+        self.assertIs(rows["run-1"]["merged"], True)
+        self.assertIs(rows["run-1"]["reverted"], False)
+        self.assertIs(rows["run-2"]["merged"], False)
+        self.assertIs(rows["run-2"]["reverted"], True)
+
+    def test_quality_columns_at_end_of_markdown_row(self) -> None:
+        """valid_pr/verify_passed — в конце строки пары, не между позиционными полями."""
+        make_run(self.dir, "pair1-baseline", status="success", memory={},
+                 issue_body="same body")
+        make_run(self.dir, "pair1-retrieved", status="success",
+                 memory={"enabled": True}, issue_body="same body")
+        outcomes = {
+            "pair1-baseline": {"merged": True, "reverted": False, "iterations": 1,
+                               "valid_pr": True, "verify_passed": True},
+            "pair1-retrieved": {"merged": False, "reverted": True, "iterations": 2,
+                                "valid_pr": False, "verify_passed": True},
+        }
+        (self.dir.parent / "outcomes.json").write_text(json.dumps(outcomes))
+        report = build_report(self.dir, self.dir.parent / "outcomes.json")
+        text = render_markdown(report)
+        # Новый порядок колонок: пара, режим, прогон, merged, attempts, …, body,
+        # valid_pr и verify_passed — последними.
+        self.assertIn("| пара | режим | прогон | merged | attempts |", text)
+        self.assertNotIn("merged | valid_pr | verify_passed | attempts", text)
+        self.assertIn(
+            "| pair1 | baseline | pair1-baseline | да | 2 | 91.0 | 0.5 | 1 | — | — | — | "
+            "ok | да | да |",
+            text,
+        )
+        self.assertIn(
+            "|  | retrieved | pair1-retrieved | нет | 2 | 91.0 | 0.5 | 2 | — | — | — |  | "
+            "нет | да |",
+            text,
+        )
 
 
 class AbPairGroupingTest(unittest.TestCase):

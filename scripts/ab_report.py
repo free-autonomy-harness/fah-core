@@ -85,8 +85,17 @@ def _first(*values: Any) -> Any:
 
 
 def _bool_unknown(value: Any) -> bool | None:
-    """Явный bool, иначе None (отсутствие данных ≠ ложно)."""
-    return value if isinstance(value, bool) else None
+    """Явный bool или int 1/0, иначе None (отсутствие данных ≠ ложно).
+
+    outcomes/meta иногда хранят флаги как 1/0 (не JSON-bool) — такое не
+    должно считаться «unknown». Любое другое значение (строка "1", 2, …)
+    остаётся неизвестным, никогда не подменяется ложным True/False.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    return None
 
 
 def _int_unknown(value: Any) -> int | None:
@@ -324,8 +333,8 @@ def summarize_run(run_dir: Path, outcomes: dict[str, Any]) -> dict[str, Any] | N
         "playbook": bool(memory.get("playbook")),
         "playbook_sha256": str(memory.get("playbook_sha256") or ""),
         "issue_sha256": issue_body_sha256(meta),
-        "merged": oc.get("merged"),
-        "reverted": oc.get("reverted"),
+        "merged": _bool_unknown(oc.get("merged")),
+        "reverted": _bool_unknown(oc.get("reverted")),
         "pr_iterations": oc.get("iterations"),
         "memory_error": memory.get("error"),
         # Детерминированные quality-поля: берутся только из артефактов прогона
@@ -386,18 +395,22 @@ def build_report(
         by_mode.setdefault(row["mode"], []).append(row)
 
     def merge_rate(items: list[dict[str, Any]]) -> float | None:
-        known = [i for i in items if isinstance(i.get("merged"), bool)]
+        known = [_bool_unknown(i.get("merged")) for i in items]
+        known = [v for v in known if v is not None]
         if not known:
             return None
-        return sum(1 for i in known if i["merged"]) / len(known)
+        return sum(1 for v in known if v) / len(known)
 
     def revert_rate(items: list[dict[str, Any]]) -> float | None:
         # Знаменатель — только прогоны с известным исходом: иначе неполный
         # outcomes.json занижает долю откатов (2 unknown + 1 revert = 33%).
-        known = [i for i in items if isinstance(i.get("reverted"), bool)]
+        # int 1/0 считается известным исходом так же, как JSON-bool
+        # (_bool_unknown), и не разбавляет долю «unknown»-прогонами.
+        known = [_bool_unknown(i.get("reverted")) for i in items]
+        known = [v for v in known if v is not None]
         if not known:
             return None
-        return sum(1 for i in known if i["reverted"]) / len(known)
+        return sum(1 for v in known if v) / len(known)
 
     def avg(items: list[dict[str, Any]], field: str) -> float | None:
         values = [number(i.get(field)) for i in items if i.get(field) is not None]
@@ -463,8 +476,8 @@ def render_markdown(report: dict[str, Any]) -> str:
     if by_pair:
         lines += ["", "## Пары: один issue на набор режимов (P-H2.1)", ""]
         lines.append(
-            "| пара | режим | прогон | merged | valid_pr | verify_passed | "
-            "attempts | wall, с | cost, $ | PR iter | retry_reason | patch_size | merge_sha | body |"
+            "| пара | режим | прогон | merged | attempts | wall, с | cost, $ | "
+            "PR iter | retry_reason | patch_size | merge_sha | body | valid_pr | verify_passed |"
         )
         lines.append(
             "|---|---|---|---|---|---|---|---|---|---|---|---|---|"
@@ -483,8 +496,6 @@ def render_markdown(report: dict[str, Any]) -> str:
                 lines.append(
                     f"| {pair_id if first else ''} | {mode} | {row['run']} "
                     f"| {_fmt_merged(row.get('merged'))} "
-                    f"| {_fmt_quality(row.get('valid_pr'))} "
-                    f"| {_fmt_quality(row.get('verify_passed'))} "
                     f"| {row.get('attempts')} "
                     f"| {row.get('wall_time_s')} "
                     f"| {row.get('cost_usd')} "
@@ -492,7 +503,9 @@ def render_markdown(report: dict[str, Any]) -> str:
                     f"| {row.get('retry_reason') or '—'} "
                     f"| {row.get('patch_size') if row.get('patch_size') is not None else '—'} "
                     f"| {(row.get('merge_sha') or '')[:12] or '—'} "
-                    f"| {body_cell if first else ''} |"
+                    f"| {body_cell if first else ''} "
+                    f"| {_fmt_quality(row.get('valid_pr'))} "
+                    f"| {_fmt_quality(row.get('verify_passed'))} |"
                 )
                 first = False
             # Повторные прогоны того же режима — отдельными строками (dup):
@@ -503,8 +516,6 @@ def render_markdown(report: dict[str, Any]) -> str:
                     lines.append(
                         f"| {pair_id if first else ''} | {mode} (dup) | {dup['run']} "
                         f"| {_fmt_merged(dup.get('merged'))} "
-                        f"| {_fmt_quality(dup.get('valid_pr'))} "
-                        f"| {_fmt_quality(dup.get('verify_passed'))} "
                         f"| {dup.get('attempts')} "
                         f"| {dup.get('wall_time_s')} "
                         f"| {dup.get('cost_usd')} "
@@ -512,13 +523,15 @@ def render_markdown(report: dict[str, Any]) -> str:
                         f"| {dup.get('retry_reason') or '—'} "
                         f"| {dup.get('patch_size') if dup.get('patch_size') is not None else '—'} "
                         f"| {(dup.get('merge_sha') or '')[:12] or '—'} "
-                        f"| {body_cell if first else ''} |"
+                        f"| {body_cell if first else ''} "
+                        f"| {_fmt_quality(dup.get('valid_pr'))} "
+                        f"| {_fmt_quality(dup.get('verify_passed'))} |"
                     )
                     first = False
             if first:  # пара без распознанных режимов — всё равно видна
                 lines.append(
-                    f"| {pair_id} | — | нет строк | — | unknown | unknown | — | — | — | — | — | — | — "
-                    f"| {body_cell} |"
+                    f"| {pair_id} | — | нет строк | — | — | — | — | — | — | — | — | {body_cell} "
+                    f"| unknown | unknown |"
                 )
 
     baseline = report.get("baseline_check")
