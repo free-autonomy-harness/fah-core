@@ -80,6 +80,7 @@ from scripts.failures import (  # noqa: E402
     increment_failure,
     reset_failures,
 )
+from scripts.premerge_gate import collect_premerge_inputs, premerge_gate  # noqa: E402
 from verify.run import verify  # noqa: E402
 
 FAILURE_VAR = "HARNESS_FAILURES"
@@ -88,6 +89,41 @@ PAUSE_VAR = "HARNESS_PAUSED"
 
 def log(message: str) -> None:
     print(f"[publish] {message}", flush=True)
+
+
+def merge_pr_with_gate(
+    api: GitHub,
+    repo: str,
+    number: int,
+    sha: str,
+    *,
+    gate_inputs: dict[str, Any],
+    title: str | None = None,
+    message: str | None = None,
+) -> dict[str, Any]:
+    """Merge only after the shared deterministic pre-merge gate passes."""
+    forced = truthy(str(gate_inputs.get("force_merge")))
+    if not forced and str(gate_inputs.get("head_sha") or "") != sha:
+        raise HarnessError(
+            "premerge gate blocked merge: head_sha does not match merge SHA"
+        )
+
+    ok, reasons = premerge_gate(gate_inputs)
+    if not ok:
+        detail = (
+            reasons
+            if isinstance(reasons, str)
+            else "; ".join(str(reason) for reason in reasons)
+        ) or "unknown reason"
+        raise HarnessError(f"premerge gate blocked merge: {detail}")
+
+    if forced:
+        marker = "Premerge gate: forced merge (FORCE_MERGE)."
+        message = f"{message}\n\n{marker}" if message else marker
+        log("premerge gate: forced merge (FORCE_MERGE)")
+    else:
+        log("premerge gate: passed")
+    return merge_pr(api, repo, number, sha, title=title, message=message)
 
 
 def external_verify_enabled(manifest: dict[str, Any]) -> bool:
@@ -1782,13 +1818,14 @@ def publish(args: argparse.Namespace) -> int:
             log(f"iteration {iteration} stored, waiting for next run")
             return 0
 
+        force_merge = truthy(env("FORCE_MERGE"))
         dry_run = compute_issue_dry_run(
             labels=labels,
             issue=issue,
             dry_run_var=truthy(env("HARNESS_DRY_RUN"))
             or truthy(core.get_variable(issue_repo, "HARNESS_DRY_RUN")),
             dry_run_all_var=truthy(env("HARNESS_DRY_RUN_ALL")),
-            force_merge=truthy(env("FORCE_MERGE")),
+            force_merge=force_merge,
         )
         if dry_run:
             apply_dry_run_labels(core, issue_repo, args.issue)
@@ -1843,11 +1880,19 @@ def publish(args: argparse.Namespace) -> int:
         if not ok:
             raise HarnessError(f"checks failed: {message_checks}")
 
-        merge_result = merge_pr(
+        gate_inputs = collect_premerge_inputs(
+            target_api,
+            target_repo,
+            head,
+            finished=state is None or truthy(str(state.get("finished"))),
+            force_merge=force_merge,
+        )
+        merge_result = merge_pr_with_gate(
             target_api,
             target_repo,
             int(pr["number"]),
             head,
+            gate_inputs=gate_inputs,
             title=message,
             message=f"Harness issue #{args.issue}, route {route or 'unknown'}",
         )

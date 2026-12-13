@@ -15,7 +15,40 @@ if str(ROOT) not in sys.path:
 from publish.apply import clone_target, head_sha, push_branch  # noqa: E402
 from publish.merge import merge_pr  # noqa: E402
 from publish.pr import set_status, wait_for_checks  # noqa: E402
-from scripts.common import GitHub, HarnessError, env, git  # noqa: E402
+from scripts.common import GitHub, HarnessError, env, git, truthy  # noqa: E402
+from scripts.premerge_gate import collect_premerge_inputs, premerge_gate  # noqa: E402
+
+
+def merge_pr_with_gate(
+    api: GitHub,
+    repo: str,
+    number: int,
+    sha: str,
+    *,
+    gate_inputs: dict[str, Any],
+    title: str | None = None,
+    message: str | None = None,
+) -> dict[str, Any]:
+    """Merge a revert only after the shared deterministic pre-merge gate."""
+    forced = truthy(str(gate_inputs.get("force_merge")))
+    if not forced and str(gate_inputs.get("head_sha") or "") != sha:
+        raise HarnessError(
+            "premerge gate blocked revert merge: head_sha does not match merge SHA"
+        )
+
+    ok, reasons = premerge_gate(gate_inputs)
+    if not ok:
+        detail = (
+            reasons
+            if isinstance(reasons, str)
+            else "; ".join(str(reason) for reason in reasons)
+        ) or "unknown reason"
+        raise HarnessError(f"premerge gate blocked revert merge: {detail}")
+
+    if forced:
+        marker = "Premerge gate: forced merge (FORCE_MERGE)."
+        message = f"{message}\n\n{marker}" if message else marker
+    return merge_pr(api, repo, number, sha, title=title, message=message)
 
 
 def revert_merge(
@@ -80,11 +113,19 @@ def revert_merge(
         )
         if not ok:
             raise HarnessError(f"revert PR checks failed: {message}")
-        result = merge_pr(
+        gate_inputs = collect_premerge_inputs(
+            api,
+            repo,
+            sha,
+            finished=True,
+            force_merge=truthy(env("FORCE_MERGE")),
+        )
+        result = merge_pr_with_gate(
             api,
             repo,
             int(pr["number"]),
             sha,
+            gate_inputs=gate_inputs,
             title=f"Revert harness merge {merge_sha[:12]}",
             message=reason,
         )
