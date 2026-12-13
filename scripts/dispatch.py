@@ -1283,8 +1283,12 @@ def register_target(
     (а) `target-register.yml` открывает PR с `core/targets/<alias>.yml`;
     (б) variable `HARNESS_TARGET_<ALIAS>` (JSON манифеста) — временный мост,
     пока PR не смержен: `load_target` читает его, если файла ещё нет.
-    Обе части пробуем независимо: даже если workflow не запустился, мост
-    позволяет задаче поехать, а PR догонит следующим dispatch.
+
+    Ошибка запуска workflow не подавляется variable-мостом: сначала workflow
+    должен быть принят GitHub, только затем ставится мост. Иначе dispatch
+    считал бы target зарегистрированным, хотя PR никогда не создавался.
+    Ошибка любой части поднимается вызывающему — issue остаётся в очереди и
+    следующий dispatch повторяет идемпотентную регистрацию.
     """
     manifest = new_target_manifest(alias, repo)
     try:
@@ -1301,6 +1305,7 @@ def register_target(
         )
     except (GitHubError, HarnessError) as exc:
         log(f"target-register: dispatch failed for {alias}: {exc}")
+        raise HarnessError(f"target-register dispatch failed for {alias}: {exc}") from exc
     try:
         api.set_variable(
             core_repo,
@@ -1309,6 +1314,7 @@ def register_target(
         )
     except (GitHubError, HarnessError) as exc:
         log(f"target-register: variable bridge failed for {alias}: {exc}")
+        raise HarnessError(f"target-register variable bridge failed for {alias}: {exc}") from exc
     return manifest
 
 
@@ -1487,20 +1493,24 @@ def _write_repo_create_marker(
             text += f", run {run_id}"
         text += ")"
         updates["queued"] = {"state": "pending", "detail": text}
-    upsert_progress(api, core_repo, number, **updates)
+    if not upsert_progress(api, core_repo, number, **updates):
+        raise HarnessError(
+            f"repo-create marker не записан для {target_repo} (state={state})"
+        )
 
 
 def _repo_new_runs(api: GitHub, manage_repo: str, limit: int = 30) -> list[dict[str, Any]]:
-    """Последние прогоны workflow repo-new.yml в manage-репо."""
+    """Последние прогоны workflow repo-new.yml в manage-репо.
+
+    Ошибку API не превращаем в пустой список: «список недоступен» и «активных
+    прогонов нет» — разные состояния. Иначе dispatch увидит fail-open и
+    запустит второй repo-new, который может отменить живой прогон.
+    """
     path = (
         f"/repos/{manage_repo}/actions/workflows/"
         f"{urllib.parse.quote(REPO_NEW_WORKFLOW, safe='')}/runs?per_page={int(limit)}"
     )
-    try:
-        data = api.get(path) or {}
-    except (GitHubError, HarnessError) as exc:
-        log(f"repo-new: список прогонов не прочитать ({exc})")
-        return []
+    data = api.get(path) or {}
     runs = data.get("workflow_runs") if isinstance(data, dict) else []
     return [run for run in (runs or []) if isinstance(run, dict)]
 
@@ -1535,6 +1545,8 @@ def _repo_new_run_artifact_repo(
             dest = Path(tmp) / "bootstrap-result"
             api.download_artifact_named(manage_repo, run_id, REPO_NEW_ARTIFACT, dest)
             data = json.loads((dest / "bootstrap-result.json").read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise HarnessError("bootstrap-result artifact is not a JSON object")
     except (GitHubError, HarnessError, OSError, ValueError) as exc:
         log(f"repo-new: артефакт прогона {run_id} не прочитан ({exc})")
         return None
@@ -1545,14 +1557,23 @@ def _repo_new_run_artifact_repo(
 def _find_repo_new_run(
     api: GitHub, manage_repo: str, target_repo: str, since: datetime | None
 ) -> dict[str, Any] | None:
-    """Найти прогон repo-new, запущенный нашим dispatch.
+    """Найти подтверждённый прогон repo-new, запущенный нашим dispatch.
 
     GitHub не отдаёт inputs запуска, поэтому прогон ищем по времени: наш
     dispatch — первый триггер после отметки `since`, значит берём самый
     ранний прогон, созданный не раньше `since`. Имя репозитория сверяем по
     артефакту `bootstrap-result` — чужой прогон нам не подходит.
+
+    Артефакт обязателен: его записывает только завершившийся bootstrap с
+    результатом для конкретного репозитория. Run без артефакта не считается
+    ни нашим, ни завершённым — иначе cancelled/failed/in-progress прогон
+    можно ошибочно принять за успешное создание.
     """
-    runs = _repo_new_runs(api, manage_repo)
+    try:
+        runs = _repo_new_runs(api, manage_repo)
+    except (GitHubError, HarnessError) as exc:
+        log(f"repo-new: список прогонов не прочитать ({exc})")
+        return None
     if not runs:
         return None
     floor = None
@@ -1561,15 +1582,16 @@ def _find_repo_new_run(
     candidates: list[tuple[datetime, dict[str, Any]]] = []
     for run in runs:
         created = _parse_ts(str(run.get("created_at") or ""))
-        if floor is not None and created is not None and created < floor:
-            continue
+        if floor is not None:
+            if created is None or created < floor:
+                continue
         candidates.append((created or datetime.min.replace(tzinfo=timezone.utc), run))
     if not candidates:
         return None
     candidates.sort(key=lambda item: item[0])
     for _, run in candidates[:5]:
         artifact_repo = _repo_new_run_artifact_repo(api, manage_repo, run)
-        if artifact_repo is None or artifact_repo == target_repo:
+        if artifact_repo == target_repo:
             return run
     return None
 
@@ -1583,6 +1605,9 @@ def _repo_new_active_run(
     всё равно отменяет ранее *ожидающие* прогоны, когда приходит новый
     (инцидент #169). Второй dispatch repo-new при живом прогоне — это
     отмена первого, поэтому ждём.
+
+    Если список прогонов или timeout variable недоступны, исключение
+    поднимается наружу: неизвестное состояние нельзя считать «busy=False».
     """
     limit = repo_create_run_wait_minutes(api, core_repo)
     for run in _repo_new_runs(api, manage_repo):
@@ -1606,16 +1631,21 @@ def _repo_new_attempt_state(
 
     kind:
       running — прогон ещё выполняется (ждём следующий dispatch);
-      success — прогон завершился успешно (репо проверяет вызывающий);
+      success — прогон успешно завершён и его bootstrap-result подтверждает
+                именно нужный target (репо проверяет вызывающий);
       failed  — прогон отменён или упал (нужен повтор);
-      unknown — прогон не найден (или список прогонов недоступен).
+      unknown — прогон не найден, список недоступен или нет подтверждающего
+                артефакта bootstrap-result.
     """
     run_id = marker.get("run_id")
     run = _repo_new_run(api, manage_repo, run_id) if run_id else None
+    confirmed_by_artifact = False
     if run is None:
         run = _find_repo_new_run(
             api, manage_repo, target_repo, _parse_ts(str(marker.get("at") or ""))
         )
+        # _find_repo_new_run возвращает только run с артефактом нужного repo.
+        confirmed_by_artifact = run is not None
     age = _repo_create_pending_age(marker) or 0.0
     info: dict[str, Any] = {"kind": "unknown", "run": run, "detail": "", "age": age}
     if run is None:
@@ -1636,8 +1666,20 @@ def _repo_new_attempt_state(
             )
         return info
     if conclusion == "success":
+        if not confirmed_by_artifact:
+            artifact_repo = _repo_new_run_artifact_repo(api, manage_repo, run)
+            confirmed_by_artifact = artifact_repo == target_repo
+        if not confirmed_by_artifact:
+            info["detail"] = (
+                f"прогон repo-new #{run.get('id')} успешно завершён, но "
+                "bootstrap-result не подтверждает нужный репозиторий"
+            )
+            return info
         info["kind"] = "success"
-        info["detail"] = f"прогон repo-new #{run.get('id')} завершился успешно"
+        info["detail"] = (
+            f"прогон repo-new #{run.get('id')} завершился успешно; "
+            "bootstrap-result подтверждён"
+        )
         updated = _parse_ts(str(run.get("updated_at") or ""))
         if updated is not None:
             info["age"] = max(
@@ -1709,12 +1751,15 @@ def _finish_created_repo(
     source: str,
     labels: list[str] | None = None,
     confirmed: bool = False,
-) -> str:
+) -> "str | TriageDeferred":
     """Репозиторий подтверждён — лейблы, комментарий, регистрация target.
 
     Повторный triage того же ишью не должен дублировать эффекты: комментарий
     «репозиторий создан» — один раз, target-register — только если target ещё
     не зарегистрирован (мост `HARNESS_TARGET_<ALIAS>`).
+
+    Ошибка target-register не подавляется: target-лейбл не ставится, issue
+    остаётся в очереди, а следующий dispatch повторяет регистрацию.
     """
     current = set(labels or []) | set(_issue_label_names(api, core_repo, number))
     already_commented = confirmed or (AUTO_CREATED_LABEL in current)
@@ -1740,10 +1785,24 @@ def _finish_created_repo(
         api.add_labels(core_repo, number, [AUTO_CREATED_LABEL])
     # Manifest target'а больше не требует ручного коммита: workflow
     # target-register открывает PR, variable — мост до merge (issue #88).
-    if _target_registered(api, core_repo, alias):
-        log(f"issue #{number}: target {alias} уже зарегистрирован — повторный dispatch не нужен")
-    else:
-        register_target(api, core_repo, alias, target_repo, number)
+    try:
+        if _target_registered(api, core_repo, alias):
+            log(f"issue #{number}: target {alias} уже зарегистрирован — повторный dispatch не нужен")
+        else:
+            register_target(api, core_repo, alias, target_repo, number)
+    except (GitHubError, HarnessError) as exc:
+        detail = _triage_short(redact_secret_values(str(exc)), 300)
+        log(f"issue #{number}: target-register не завершён ({detail}) — deferred")
+        upsert_progress(
+            api,
+            core_repo,
+            number,
+            queued={
+                "state": "pending",
+                "detail": f"target-register для {alias} не завершён: {detail}",
+            },
+        )
+        return TRIAGE_DEFERRED
     extra = [item for item in decision["labels"] if item in TRIAGE_ALLOWED_LABELS]
     missing = ([] if already_target else [f"target:{alias}"]) + [
         item for item in extra if item not in current
@@ -1769,10 +1828,24 @@ def _dispatch_repo_new(
     """Запустить доверенный workflow repo-new (mode=create).
 
     (True, "") — dispatch прошёл; (False, причина) — не запустили:
-    «busy: ...» — есть активный прогон repo-new (перебивать нельзя:
-    concurrency отменяет ожидающие прогоны), «error: ...» — API отказал.
+    «busy: ...» — есть активный прогон repo-new либо его нельзя безопасно
+    проверить (перебивать нельзя: concurrency отменяет ожидающие прогоны),
+    «error: ...» — API отказал или marker попытки не записан.
+
+    Marker записывается ДО dispatch. Если процесс упадёт между запуском
+    workflow и записью marker'а, следующий dispatch уже увидит попытку и не
+    создаст вторую. Ошибка записи marker'а запрещает сам dispatch: без
+    durable-состояния повторный triage небезопасен.
     """
-    active = _repo_new_active_run(api, core_repo, manage_repo)
+    try:
+        active = _repo_new_active_run(api, core_repo, manage_repo)
+    except (GitHubError, HarnessError) as exc:
+        detail = _triage_short(redact_secret_values(str(exc)), 240)
+        log(
+            f"issue #{number}: активные repo-new проверить не удалось ({detail}) — "
+            "fail-closed, второй workflow не запускаем"
+        )
+        return False, f"busy: не удалось безопасно проверить активные repo-new: {detail}"
     if active is not None:
         log(
             f"issue #{number}: repo-new уже в работе (прогон {active.get('id')}) — "
@@ -1780,6 +1853,21 @@ def _dispatch_repo_new(
         )
         return False, f"busy: активный прогон repo-new #{active.get('id')}"
     dispatched_at = utcnow()
+    try:
+        _write_repo_create_marker(
+            api,
+            core_repo,
+            number,
+            target_repo,
+            attempt,
+            "pending",
+            at=dispatched_at,
+            detail=f"repo-new попытка {attempt} для {target_repo}",
+        )
+    except (GitHubError, HarnessError) as exc:
+        detail = _triage_short(redact_secret_values(str(exc)), 240)
+        log(f"issue #{number}: marker repo-new не записан ({detail}) — workflow не запускаем")
+        return False, f"error: marker repo-new не записан: {detail}"
     try:
         api.dispatch_workflow(
             manage_repo,
@@ -1789,24 +1877,21 @@ def _dispatch_repo_new(
         )
     except (GitHubError, HarnessError) as exc:
         log(f"issue #{number}: repo-new dispatch не удался ({exc})")
+        try:
+            _write_repo_create_marker(
+                api,
+                core_repo,
+                number,
+                target_repo,
+                attempt,
+                "failed",
+                at=dispatched_at,
+                conclusion="dispatch_failed",
+                detail=f"repo-new dispatch не удался: {exc}",
+            )
+        except (GitHubError, HarnessError) as marker_exc:
+            return False, f"error: repo-new dispatch не удался: {exc}; marker не обновлён: {marker_exc}"
         return False, f"error: {exc}"
-    # GitHub отдаёт run с задержкой — отсутствие прогона не ошибка: marker
-    # уточним на следующем dispatch (поиск по времени запуска).
-    run = _find_repo_new_run(api, manage_repo, target_repo, _parse_ts(dispatched_at))
-    run_id = run.get("id") if isinstance(run, dict) else None
-    run_url = str(run.get("html_url") or "") if isinstance(run, dict) else ""
-    _write_repo_create_marker(
-        api,
-        core_repo,
-        number,
-        target_repo,
-        attempt,
-        "pending",
-        at=dispatched_at,
-        run_id=run_id,
-        run_url=run_url,
-        detail=f"repo-new запущен для {target_repo}",
-    )
     return True, ""
 
 
@@ -1885,15 +1970,17 @@ def _triage_create_repo(
 ) -> "str | TriageDeferred | None":
     """Ветка create_repo: гейты → доверенное создание → регистрация target.
 
-    Гейты (до любых мутаций): variable-выключатель HARNESS_AUTOCREATE_REPOS=1,
-    дневной кап HARNESS_AUTOCREATE_DAILY, валидное имя <slug>.
+    Гейты до нового запуска: variable-выключатель
+    HARNESS_AUTOCREATE_REPOS=1, валидное имя <slug> и дневной кап. Marker и
+    существование репозитория проверяются ДО капа: продолжение уже начатой
+    попытки и идемпотентное подтверждение не должны превращаться в новый
+    «кап исчерпан».
 
-    `manage / repo-new` асинхронен, поэтому «создано» мы утверждаем только
-    после подтверждения — репозиторий существует (GET /repos). До этого issue
-    откладывается (TRIAGE_DEFERRED) и следующий dispatch проверяет заново:
-    состояние прогона repo-new читается явно (running / success /
-    cancelled / failure), отменённый или упавший прогон — неуспешная попытка
-    (bounded-повтор, потом вопрос оператору), а не «создано» (инцидент #169).
+    `manage / repo-new` асинхронен, поэтому «создано» подтверждается только
+    успешным завершением bootstrap'а и его артефактом `bootstrap-result` для
+    нужного репозитория. GET /repos=200 сам по себе недостаточен: cancelled/
+    failed/in-progress run мог уже создать пустое репо, но ещё не завершить
+    bootstrap. До подтверждения issue откладывается (TRIAGE_DEFERRED).
     """
     switch = str(api.get_variable(core_repo, AUTO_CREATE_SWITCH) or "").strip()
     if switch != "1":
@@ -1904,18 +1991,6 @@ def _triage_create_repo(
             f"нужен новый репозиторий `{decision['repo_name']}` ({source}), но "
             f"автосоздание выключено: variable `{AUTO_CREATE_SWITCH}` должна быть "
             f"`1`, сейчас `{switch or 'не задана'}`",
-        )
-        return None
-    cap = auto_create_daily_cap(api, core_repo)
-    created = count_autocreated_today(api, core_repo)
-    if created >= cap:
-        clarify_issue(
-            api,
-            core_repo,
-            number,
-            f"нужен новый репозиторий `{decision['repo_name']}` ({source}), но "
-            f"дневной кап автосоздания исчерпан: {created}/{cap} "
-            f"(variable `{AUTO_CREATE_DAILY}`)",
         )
         return None
     repo_name = build_repo_name(decision["repo_name"])
@@ -1942,28 +2017,6 @@ def _triage_create_repo(
     except (GitHubError, HarnessError) as exc:
         log(f"issue #{number}: проверка репо {target_repo} не удалась ({exc}) — defer")
         return TRIAGE_DEFERRED
-    if repo_exists:
-        # Репозиторий существует — подтверждаем создание (или повторяем
-        # идемпотентно, без дублей комментария и target-register).
-        result = _finish_created_repo(
-            api,
-            core_repo,
-            number,
-            alias,
-            target_repo,
-            decision,
-            source,
-            labels=labels,
-            confirmed=(state == "done"),
-        )
-        if state != "done":
-            # Ставим marker после эффектов: падение между комментарием и
-            # marker'ом не приведёт к пропуску комментария при следующем
-            # dispatch (лейбл harness:autocreated уже служит признаком).
-            _write_repo_create_marker(
-                api, core_repo, number, target_repo, attempts or 1, "done"
-            )
-        return result
     if state == "unknown":
         # Progress не прочитали — второй repo-new не запускаем (живой run
         # не отменяем), следующий dispatch проверит снова.
@@ -1977,6 +2030,33 @@ def _triage_create_repo(
         info = _repo_new_attempt_state(api, manage_repo, target_repo, marker)
         kind = str(info.get("kind") or "unknown")
         age = float(info.get("age") or 0.0)
+        if kind == "success" and repo_exists:
+            # Репозиторий существует, bootstrap успешно завершён и его
+            # bootstrap-result подтверждён — только теперь можно фиксировать
+            # создание и запускать target-register.
+            result = _finish_created_repo(
+                api,
+                core_repo,
+                number,
+                alias,
+                target_repo,
+                decision,
+                source,
+                labels=labels,
+            )
+            _write_repo_create_marker(
+                api,
+                core_repo,
+                number,
+                target_repo,
+                attempts or 1,
+                "done",
+                run_id=info.get("run_id") or marker.get("run_id"),
+                run_url=info.get("run_url") or marker.get("run_url"),
+                conclusion="success",
+                detail=str(info.get("detail") or ""),
+            )
+            return result
         if kind == "running":
             if age < repo_create_run_wait_minutes(api, core_repo):
                 return _defer_repo_create(api, core_repo, number, target_repo, marker, info)
@@ -1994,6 +2074,41 @@ def _triage_create_repo(
         return _repo_create_failed_attempt(
             api, core_repo, number, alias, target_repo, manage_repo, attempts, reason
         )
+    if repo_exists and state != "failed":
+        # Репозиторий существует и не связан с незавершённой/неуспешной
+        # попыткой: подтверждаем создание (или повторяем идемпотентно, без
+        # дублей комментария и target-register).
+        result = _finish_created_repo(
+            api,
+            core_repo,
+            number,
+            alias,
+            target_repo,
+            decision,
+            source,
+            labels=labels,
+            confirmed=(state == "done"),
+        )
+        if state != "done":
+            _write_repo_create_marker(
+                api, core_repo, number, target_repo, attempts or 1, "done"
+            )
+        return result
+    # Только теперь действительно нужен новый запуск. Кап не должен блокировать
+    # продолжение pending-попытки или идемпотентное подтверждение уже
+    # существующего репозитория, поэтому он проверяется после marker/existence.
+    cap = auto_create_daily_cap(api, core_repo)
+    created = count_autocreated_today(api, core_repo)
+    if created >= cap:
+        clarify_issue(
+            api,
+            core_repo,
+            number,
+            f"нужен новый репозиторий `{decision['repo_name']}` ({source}), но "
+            f"дневной кап автосоздания исчерпан: {created}/{cap} "
+            f"(variable `{AUTO_CREATE_DAILY}`)",
+        )
+        return None
     # Новый запуск: первая попытка или ручной retry после неуспеха.
     ok, dispatch_reason = _dispatch_repo_new(
         api, core_repo, number, alias, target_repo, manage_repo, 1
@@ -2022,19 +2137,11 @@ def _triage_create_repo(
             f"{_triage_short(redact_secret_values(dispatch_reason), 300)}",
         )
         return None
-    # repo-new асинхронен: мгновенная проверка — вдруг репо уже появилось.
-    try:
-        if _repo_exists(api, target_repo):
-            result = _finish_created_repo(
-                api, core_repo, number, alias, target_repo, decision, source, labels=labels
-            )
-            _write_repo_create_marker(api, core_repo, number, target_repo, 1, "done")
-            return result
-    except (GitHubError, HarnessError) as exc:
-        log(f"issue #{number}: проверка репо {target_repo} не удалась ({exc}) — defer")
+    # repo-new асинхронен: сам факт запуска ничего не подтверждает. Успешный
+    # run + bootstrap-result будут проверены следующим dispatch'ем.
     log(
-        f"issue #{number}: repo-new запущен для {target_repo}, репо ещё нет — "
-        "deferred to a later dispatch"
+        f"issue #{number}: repo-new запущен для {target_repo}, ждём подтверждённый "
+        "bootstrap — deferred to a later dispatch"
     )
     return TRIAGE_DEFERRED
 
@@ -2095,12 +2202,13 @@ def triage_issue(
        по однозначным словам проекта, и только затем clarify.
     3. action=label: alias обязан резолвиться load_target() — тогда лейбл
        `target:<alias>` (+ разрешённые labels) и возврат alias; иначе clarify.
-    4. action=create_repo: гейты (выключатель, дневной кап, имя), доверенное
-       создание через `manage / repo-new`; репо подтверждаем по факту (репо
-       существует, GET /repos), пока его нет, TRIAGE_DEFERRED и следующий
-       dispatch проверяет заново; отменённый или упавший прогон repo-new это
-       неуспешная попытка (bounded-повтор, потом вопрос оператору), а не
-       «создано» (инцидент #169).
+    4. action=create_repo: гейты (выключатель, имя; дневной кап — только перед
+       новым запуском), доверенное создание через `manage / repo-new`; репо
+       подтверждаем только после успешного run и его bootstrap-result для
+       нужного target'а. GET /repos=200 при running/cancelled/failed run не
+       считается созданием. До подтверждения TRIAGE_DEFERRED; отменённый или
+       упавший прогон — неуспешная попытка (bounded-повтор, потом вопрос
+       оператору), а не «создано» (инцидент #169).
     5. action=clarify (и любой fail): комментарий-вопрос оператору; дальше
        main ведёт issue существующим fail_issue путём. НИКОГДА не молчим.
 

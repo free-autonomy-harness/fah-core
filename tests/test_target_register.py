@@ -195,10 +195,28 @@ class TriageRegistersTargetTest(unittest.TestCase):
         self.env.start()
         self.addCleanup(self.env.stop)
 
+    def _confirmed_marker(self) -> tuple[dict, dict]:
+        marker = {
+            "state": "pending", "repo": "o/harness-notes", "attempts": 1,
+            "at": dispatch.utcnow(), "run_id": 881,
+        }
+        confirmed = {
+            "kind": "success", "run_id": 881, "run_url": "",
+            "detail": "bootstrap-result подтверждён",
+        }
+        return marker, confirmed
+
     def test_dispatch_variable_label_no_clarify(self) -> None:
-        alias = dispatch._triage_create_repo(
+        first = dispatch._triage_create_repo(
             self.api, "o/core", 7, self.decision, "LLM"
         )
+        self.assertIs(first, dispatch.TRIAGE_DEFERRED)
+        marker, confirmed = self._confirmed_marker()
+        with mock.patch.object(dispatch, "_repo_create_marker", return_value=marker), \
+             mock.patch.object(dispatch, "_repo_new_attempt_state", return_value=confirmed):
+            alias = dispatch._triage_create_repo(
+                self.api, "o/core", 7, self.decision, "LLM"
+            )
         self.assertEqual(alias, "harness-notes")
 
         workflows = {
@@ -225,19 +243,30 @@ class TriageRegistersTargetTest(unittest.TestCase):
         bodies = [call.args[2] for call in self.api.comment.call_args_list]
         self.assertFalse(any("triage — нужен оператор" in body for body in bodies))
 
-    def test_register_failure_does_not_clarify(self) -> None:
-        # Workflow мог не запуститься — variable-мост всё равно едет.
+    def test_register_failure_is_not_masked_by_variable_bridge(self) -> None:
+        # Ошибка target-register не подавляется: bridge не ставится, target-лейбл
+        # не выдаётся, issue остаётся в очереди для идемпотентного повтора.
         self.api.dispatch_workflow.side_effect = [
             None,
             HarnessError("no permission"),
         ]
-        alias = dispatch._triage_create_repo(
+        first = dispatch._triage_create_repo(
             self.api, "o/core", 7, self.decision, "LLM"
         )
-        self.assertEqual(alias, "harness-notes")
-        self.api.set_variable.assert_called_once()
+        self.assertIs(first, dispatch.TRIAGE_DEFERRED)
+        marker, confirmed = self._confirmed_marker()
+        with mock.patch.object(dispatch, "_repo_create_marker", return_value=marker), \
+             mock.patch.object(dispatch, "_repo_new_attempt_state", return_value=confirmed):
+            result = dispatch._triage_create_repo(
+                self.api, "o/core", 7, self.decision, "LLM"
+            )
+        self.assertIs(result, dispatch.TRIAGE_DEFERRED)
+        self.api.set_variable.assert_not_called()
+        added = [label for call in self.api.add_labels.call_args_list for label in call.args[2]]
+        self.assertNotIn("target:harness-notes", added)
         bodies = [call.args[2] for call in self.api.comment.call_args_list]
         self.assertFalse(any("triage — нужен оператор" in body for body in bodies))
+        self.assertTrue(any("target-register" in body for body in bodies), bodies)
 
 
 class TargetRepoReadyTest(unittest.TestCase):

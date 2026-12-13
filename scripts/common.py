@@ -360,8 +360,14 @@ def previous_run_snapshot(progress: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def upsert_progress(api: GitHub, repo: str, issue: int, **updates: dict[str, Any]) -> None:
-    """Обновить один комментарий-статус в issue (не создавать новый каждый раз)."""
+def upsert_progress(api: GitHub, repo: str, issue: int, **updates: dict[str, Any]) -> bool:
+    """Обновить один комментарий-статус в issue (не создавать новый каждый раз).
+
+    Возвращает ``True``, если progress записан. Ошибку API по-прежнему не
+    поднимаем (большинство вызывающих не должны ронять dispatch), но вызывающий
+    может проверить результат и применить fail-closed-политику там, где
+    отсутствие marker'а опасно.
+    """
     try:
         # Installation token не имеет права GET /user (403). Логин бота фиксирован.
         bot_login = env("HARNESS_BOT_LOGIN") or "free-autonomy-harness-bot[bot]"
@@ -406,8 +412,10 @@ def upsert_progress(api: GitHub, repo: str, issue: int, **updates: dict[str, Any
             api.update_comment(repo, int(existing["id"]), body)
         else:
             api.comment(repo, issue, body)
+        return True
     except HarnessError as exc:
         print(f"[progress] cannot update issue: {exc}", file=sys.stderr)
+        return False
 
 
 SUMMARY_START = "<!-- harness-summary v1 -->"
