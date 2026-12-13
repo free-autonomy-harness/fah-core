@@ -379,6 +379,18 @@ class FlowTest(unittest.TestCase):
             stack.enter_context(
                 mock.patch.object(publish_run, "wait_for_checks", return_value=(True, "ok"))
             )
+            review = stack.enter_context(
+                mock.patch.object(
+                    publish_run,
+                    "dispatch_and_wait_meta_review",
+                    return_value={"id": "77"},
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    publish_run, "premerge_gate", return_value=(True, [])
+                )
+            )
             merge = stack.enter_context(
                 mock.patch.object(publish_run, "merge_pr", return_value={"sha": "c" * 40})
             )
@@ -409,6 +421,7 @@ class FlowTest(unittest.TestCase):
         create.assert_called_once()
         self.assertEqual(create.call_args.kwargs["head"], "harness/issue-9-continue")
         self.assertEqual(create.call_args.kwargs["base"], "main")
+        self.assertEqual(review.call_args.args[5], "a" * 40)
         merge.assert_called_once()
         success.assert_called_once()
         failure.assert_not_called()
@@ -444,6 +457,7 @@ class FlowTest(unittest.TestCase):
             {"ok": True, "checks": []},  # холостой прогон на base
             {"ok": True, "checks": [{"name": "unit-tests", "ok": True}]},  # на PR head
         ])
+        merge_events: list[str] = []
         with ExitStack() as stack:
             stack.enter_context(mock.patch.dict(os.environ, env, clear=True))
             stack.enter_context(
@@ -488,8 +502,29 @@ class FlowTest(unittest.TestCase):
             stack.enter_context(
                 mock.patch.object(publish_run, "wait_for_checks", return_value=(True, "ok"))
             )
+            review = stack.enter_context(
+                mock.patch.object(
+                    publish_run,
+                    "dispatch_and_wait_meta_review",
+                    side_effect=lambda *args, **kwargs: merge_events.append("review")
+                    or {"id": "77"},
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    publish_run,
+                    "premerge_gate",
+                    side_effect=lambda *args, **kwargs: merge_events.append("gate")
+                    or (True, []),
+                )
+            )
             merge = stack.enter_context(
-                mock.patch.object(publish_run, "merge_pr", return_value={"sha": "c" * 40})
+                mock.patch.object(
+                    publish_run,
+                    "merge_pr",
+                    side_effect=lambda *args, **kwargs: merge_events.append("merge")
+                    or {"sha": "c" * 40},
+                )
             )
             stack.enter_context(
                 mock.patch.object(publish_run, "wait_for_ref", return_value=True)
@@ -514,6 +549,8 @@ class FlowTest(unittest.TestCase):
         co.assert_called_once()
         self.assertEqual(co.call_args[0][1], "b" * 40)
         self.assertEqual(verify_mock.call_count, 2)
+        self.assertEqual(review.call_args.args[5], "b" * 40)
+        self.assertEqual(merge_events, ["review", "gate", "merge"])
         # Финал не должен уходить в новую итерацию: накопленный PR мержится.
         merge.assert_called_once()
 

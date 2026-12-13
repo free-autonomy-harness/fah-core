@@ -17,6 +17,7 @@ kernel_paths:
   - ".github/"
   - "targets/"
   - "scripts/common.py"
+  - "scripts/premerge_gate.py"
   - "scripts/dispatch.py"
   - "scripts/notify.py"
   - "scripts/resume.py"

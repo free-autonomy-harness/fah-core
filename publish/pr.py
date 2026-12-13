@@ -12,9 +12,15 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.common import GitHub, GitHubError, HarnessError, env  # noqa: E402
+from scripts.premerge_gate import (  # noqa: E402
+    EXTERNAL_CONTEXT as _GATE_EXTERNAL_CONTEXT,
+)
+from scripts.premerge_gate import HARNESS_CONTEXT as _GATE_HARNESS_CONTEXT
+from scripts.premerge_gate import META_REVIEW_CHECK_NAME, foreign_check_run
 
-CONTEXT = "harness/verify"
-EXTERNAL_CONTEXT = "external/verify"
+CONTEXT = _GATE_HARNESS_CONTEXT
+EXTERNAL_CONTEXT = _GATE_EXTERNAL_CONTEXT
+REVIEW_CHECK_NAME = META_REVIEW_CHECK_NAME
 FAIL_CONCLUSIONS = {"failure", "cancelled", "timed_out", "action_required", "stale"}
 
 
@@ -199,6 +205,12 @@ def wait_for_checks(
     external/verify на том же SHA (retry publish) игнорируется: иначе
     combined status может ещё отдавать прошлый success/failure, пока новая
     проверка не опубликовала свой статус.
+
+    Check runs ``meta-review`` не считаются native CI: независимый review —
+    отдельный merge-гейт, а старый failed verdict на том же SHA не должен
+    блокировать ожидание нового review.  Check run чужого репозитория
+    (details_url ведёт не в этот repo) тоже не считается native CI — он не
+    может закрыть требование нативных проверок.
     """
     deadline = time.monotonic() + timeout
     last = "no checks yet"
@@ -214,12 +226,19 @@ def wait_for_checks(
             if created and created < external_since:
                 external = None
         checks = api.check_runs(repo, sha)
-        native = [c for c in checks if c.get("name") != CONTEXT]
+        harness_named = (CONTEXT, REVIEW_CHECK_NAME)
+        native = [
+            c
+            for c in checks
+            if c.get("name") not in harness_named and not foreign_check_run(c, repo)
+        ]
 
         failing = [
             c.get("name")
-            for c in native
-            if c.get("status") == "completed" and c.get("conclusion") in FAIL_CONCLUSIONS
+            for c in checks
+            if c.get("name") not in harness_named
+            and c.get("status") == "completed"
+            and c.get("conclusion") in FAIL_CONCLUSIONS
         ]
         if failing:
             return False, f"native CI failed: {', '.join(str(x) for x in failing)}"

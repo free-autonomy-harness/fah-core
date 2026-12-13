@@ -72,8 +72,16 @@ from scripts.common import (  # noqa: E402
     redact_secret_values,
     redact_secrets,
     target_alias,
+    truthy,
 )
 from scripts.daily import TEST_USER_MARKER, parse_test_user_fields  # noqa: E402
+from scripts.premerge_gate import (  # noqa: E402
+    HARNESS_CONTEXT,
+    collect_premerge_inputs,
+    dispatch_and_wait_meta_review,
+    gate_block_error,
+    premerge_gate,
+)
 
 DEFAULT_ISSUE_REPO = "free-autonomy-harness/harness-core"
 DEFAULT_DIARY_ISSUE = 15
@@ -1527,15 +1535,81 @@ def _cmd_sync(args: argparse.Namespace) -> int:
         # Автономный режим (решение владельца 2026-12-08: «обновления —
         # задача харнеса»): PR хроники мержится самим прогоном, без ручного
         # review. Merge только своего PR, только что созданного/обновлённого
-        # sync'ом. Если merge невозможен (например dirty), PR остаётся
-        # открытым — следующий прогон обновит ветку и смержит.
+        # sync'ом, и только через общий premerge gate. Если merge невозможен
+        # (например dirty), PR остаётся открытым — следующий прогон обновит
+        # ветку и смержит.
         pr_number = int(result["pr_number"])
+        head_sha = str(result.get("commit_sha") or "")
+        # Named-канал harness/verify: контент PR — доверенный вывод sync
+        # (redact секретов fail-closed в sync_tree), агент к нему отношения
+        # не имеет. Без этого статуса gate не имел бы обязательного канала.
         try:
-            gh.put(
-                f"/repos/{repo}/pulls/{pr_number}/merge",
-                {"merge_method": "squash"},
+            gh.create_status(
+                repo,
+                head_sha,
+                HARNESS_CONTEXT,
+                "success",
+                "chronicle sync: trusted redacted content from core/scripts/chronicle.py",
             )
+        except HarnessError as exc:
+            print(f"cannot set {HARNESS_CONTEXT} on chronicle commit: {exc}", file=sys.stderr)
+        force_merge = truthy(os.environ.get("FORCE_MERGE", ""))
+        review_run = None
+        if not force_merge:
+            # Fresh независимый вердикт на точном SHA (dispatch/wait):
+            # без него доверенный путь хроники deadlock'ился бы у gate.
+            review_run = dispatch_and_wait_meta_review(
+                gh,
+                os.environ.get("VERIFY_REPO", "").strip(),
+                os.environ.get("VERIFY_TOKEN", "").strip(),
+                repo,
+                pr_number,
+                head_sha,
+                timeout=int(os.environ.get("META_REVIEW_WAIT_SECONDS", "1800")),
+            )
+        gate_inputs = collect_premerge_inputs(
+            gh,
+            repo,
+            head_sha,
+            finished=True,
+            force_merge=force_merge,
+            review_run_id=(review_run or {}).get("id"),
+            # В репозитории-хронике нет тестового CI: требовать native CI
+            # нельзя, merge никогда бы не прошёл.
+            require_native_ci=False,
+            changed_files=[str(path) for path in result.get("files") or []],
+        )
+        gate_ok, gate_reasons = premerge_gate(gate_inputs)
+        reasons = [str(reason) for reason in gate_reasons]
+        verdict = {
+            "ok": bool(gate_ok),
+            "forced": force_merge,
+            "reasons": reasons,
+        }
+        result["premerge_gate"] = verdict
+        if not gate_ok:
+            # Структурированный вердикт gate не теряется при блокировке:
+            # ok/forced/reasons уходят в stderr и в сообщение исключения.
+            raise gate_block_error(
+                f"merge of chronicle PR #{pr_number}",
+                gate_inputs,
+                (gate_ok, reasons),
+            )
+        try:
+            merge_message = (
+                "Premerge gate: forced merge (FORCE_MERGE)." if force_merge else None
+            )
+            merged = gh.merge_pull(
+                repo,
+                pr_number,
+                head_sha,
+                method="squash",
+                message=merge_message,
+            )
+            if not (merged or {}).get("merged"):
+                raise HarnessError(f"GitHub did not merge PR: {merged}")
             result["merged"] = True
+            result["forced"] = force_merge
         except HarnessError as exc:
             result["merged"] = False
             print(f"chronicle merge PR #{pr_number} не выполнен: {exc}", file=sys.stderr)
