@@ -42,7 +42,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.common import GitHub, GitHubError, HarnessError  # noqa: E402
+from scripts.common import GitHub, GitHubError, HarnessError, truthy  # noqa: E402
+from scripts.premerge_gate import collect_premerge_inputs, premerge_gate  # noqa: E402
 
 MANAGED_MARKER = "harness-managed: pages-deploy v1"
 WORKFLOW_PATH = ".github/workflows/deploy.yml"
@@ -468,7 +469,40 @@ def scaffold_target(
             )
 
     if merge:
-        merged = api.merge_pull(repo, pr_number, head_sha, method="squash")
+        # Единый pre-merge gate обязателен даже для доверенного scaffold:
+        # merge без evidence на том же head SHA невозможен. Единственный
+        # явный bypass — FORCE_MERGE; он попадает в отчёт merge-сообщением.
+        force_merge = truthy(os.environ.get("FORCE_MERGE", ""))
+        gate_inputs = collect_premerge_inputs(
+            api,
+            repo,
+            head_sha,
+            finished=True,
+            force_merge=force_merge,
+        )
+        gate_ok, gate_reasons = premerge_gate(gate_inputs)
+        reasons = [str(reason) for reason in gate_reasons]
+        result["premerge_gate"] = {
+            "ok": bool(gate_ok),
+            "forced": force_merge,
+            "reasons": reasons,
+        }
+        if not gate_ok:
+            detail = "; ".join(reasons) or "unknown reason"
+            raise HarnessError(
+                f"{repo}: premerge gate blocked merge of scaffold PR "
+                f"#{pr_number}: {detail}"
+            )
+        merge_message = (
+            "Premerge gate: forced merge (FORCE_MERGE)." if force_merge else None
+        )
+        merged = api.merge_pull(
+            repo,
+            pr_number,
+            head_sha,
+            method="squash",
+            message=merge_message,
+        )
         if not (merged or {}).get("merged"):
             raise HarnessError(
                 f"{repo}: cannot merge scaffold PR #{pr_number}: {merged}"

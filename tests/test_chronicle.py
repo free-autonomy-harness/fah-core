@@ -162,6 +162,16 @@ class FakeGitHub:
         self.created_pulls: list[dict[str, Any]] = []
         self.updated_pulls: list[tuple[int, dict[str, Any]]] = []
         self.requested_paths: list[str] = []
+        self.statuses: list[dict[str, Any]] = [
+            {"context": "harness/verify", "state": "success"},
+            {"context": "external/verify", "state": "success"},
+        ]
+        self.checks: list[dict[str, Any]] = [
+            {"name": "test", "status": "completed", "conclusion": "success"},
+            {"name": "meta-review", "status": "completed", "conclusion": "success"},
+        ]
+        self.merged: list[tuple[str, int, str]] = []
+        self.merge_messages: list[str] = []
 
     # ------------------------------------------------------------------ read
     def get(self, path: str, **kwargs: Any) -> Any:
@@ -194,6 +204,17 @@ class FakeGitHub:
 
     def branch_sha(self, repo: str, branch: str) -> str:
         return "base-sha"
+
+    def combined_status(self, repo: str, sha: str) -> dict[str, Any]:
+        return {"statuses": list(self.statuses)}
+
+    def check_runs(self, repo: str, sha: str) -> list[dict[str, Any]]:
+        return list(self.checks)
+
+    def merge_pull(self, repo: str, number: int, sha: str, **kwargs: Any) -> dict[str, Any]:
+        self.merged.append((repo, int(number), sha))
+        self.merge_messages.append(str(kwargs.get("message") or ""))
+        return {"merged": True, "sha": sha}
 
     def list_pulls(self, repo: str, **kwargs: Any) -> list[dict[str, Any]]:
         return list(self.pulls)
@@ -689,16 +710,7 @@ class SyncTest(unittest.TestCase):
 
     def test_sync_merge_squashes_own_pr(self) -> None:
         """Автономный режим (2026-12-08): sync --merge мержит свой PR."""
-        class MergeGitHub(FakeGitHub):
-            def __init__(self, **kwargs: Any) -> None:
-                super().__init__(**kwargs)
-                self.puts: list[tuple[str, Any]] = []
-
-            def put(self, path: str, data: Any = None, **kwargs: Any) -> Any:
-                self.puts.append((path, data))
-                return {"merged": True}
-
-        gh = MergeGitHub()
+        gh = FakeGitHub()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self._tree(root)
@@ -707,12 +719,12 @@ class SyncTest(unittest.TestCase):
                     "sync", "--out", str(root), "--repo", "o/chronicle", "--merge",
                 ])
         self.assertEqual(rc, 0)
-        self.assertEqual(gh.puts, [("/repos/o/chronicle/pulls/7/merge", {"merge_method": "squash"})])
+        self.assertEqual(gh.merged, [("o/chronicle", 7, "new-commit-sha")])
 
     def test_sync_merge_failure_leaves_pr_open(self) -> None:
         """Merge не прошёл (dirty) — прогон не падает, PR остаётся открытым."""
         class DirtyGitHub(FakeGitHub):
-            def put(self, path: str, data: Any = None, **kwargs: Any) -> Any:
+            def merge_pull(self, repo: str, number: int, sha: str, **kwargs: Any) -> Any:
                 raise GitHubError(405, "Pull Request is not mergeable")
 
         gh = DirtyGitHub()
@@ -725,6 +737,71 @@ class SyncTest(unittest.TestCase):
                 ])
         self.assertEqual(rc, 0)
         self.assertEqual(len(gh.created_pulls), 1)
+        self.assertEqual(gh.merged, [])
+
+    def test_sync_merge_without_gate_evidence_is_impossible(self) -> None:
+        gh = FakeGitHub()
+        gh.statuses = []
+        gh.checks = []
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._tree(root)
+            with mock.patch.object(chronicle, "GitHub", return_value=gh), \
+                    mock.patch.dict(os.environ, {}, clear=True):
+                rc = chronicle.main([
+                    "sync", "--out", str(root), "--repo", "o/chronicle", "--merge",
+                ])
+        self.assertEqual(rc, 1)
+        self.assertEqual(gh.merged, [])
+
+    def test_blocked_gate_prevents_sync_merge(self) -> None:
+        gh = FakeGitHub()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._tree(root)
+            with mock.patch.object(chronicle, "GitHub", return_value=gh), \
+                    mock.patch.object(
+                        chronicle,
+                        "premerge_gate",
+                        return_value=(False, ["forced block"]),
+                    ) as gate:
+                rc = chronicle.main([
+                    "sync", "--out", str(root), "--repo", "o/chronicle", "--merge",
+                ])
+        self.assertEqual(rc, 1)
+        gate.assert_called_once()
+        self.assertEqual(gh.merged, [])
+
+    def test_lowercase_force_merge_is_not_a_bypass(self) -> None:
+        gh = FakeGitHub()
+        gh.statuses = []
+        gh.checks = []
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._tree(root)
+            with mock.patch.object(chronicle, "GitHub", return_value=gh), \
+                    mock.patch.dict(os.environ, {"force_merge": "true"}, clear=True):
+                rc = chronicle.main([
+                    "sync", "--out", str(root), "--repo", "o/chronicle", "--merge",
+                ])
+        self.assertEqual(rc, 1)
+        self.assertEqual(gh.merged, [])
+
+    def test_force_merge_is_the_only_bypass(self) -> None:
+        gh = FakeGitHub()
+        gh.statuses = []
+        gh.checks = []
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._tree(root)
+            with mock.patch.object(chronicle, "GitHub", return_value=gh), \
+                    mock.patch.dict(os.environ, {"FORCE_MERGE": "true"}, clear=True):
+                rc = chronicle.main([
+                    "sync", "--out", str(root), "--repo", "o/chronicle", "--merge",
+                ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(gh.merged, [("o/chronicle", 7, "new-commit-sha")])
+        self.assertIn("FORCE_MERGE", gh.merge_messages[0])
 
     def test_sync_does_not_publish_unmanaged_files(self) -> None:
         """В репозиторий-хронику идут только месячные md и index.html."""

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import unittest
 from datetime import datetime, timezone
 from unittest import mock
@@ -43,9 +44,14 @@ class FakeAPI:
         self.status_times: dict[tuple[str, str], str] = {}
         self.pulls: list[dict] = []
         self.merged: list[tuple[int, str]] = []
+        self.merge_messages: list[str] = []
         self.deleted: list[str] = []
         self.branches = {"main": "base-sha"}
         self.commit_counter = 0
+        self.checks: list[dict] = [
+            {"name": "test", "status": "completed", "conclusion": "success"},
+            {"name": "meta-review", "status": "completed", "conclusion": "success"},
+        ]
 
     # ------------------------------------------------------------------ read
     def get(self, path: str) -> object:
@@ -110,6 +116,9 @@ class FakeAPI:
             )
         return {"statuses": items}
 
+    def check_runs(self, repo: str, sha: str) -> list[dict]:
+        return list(self.checks)
+
     def list_pulls(self, repo: str, *, state: str = "open", head: str | None = None, base: str | None = None) -> list[dict]:
         return list(self.pulls)
 
@@ -120,6 +129,7 @@ class FakeAPI:
 
     def merge_pull(self, repo: str, number: int, sha: str, **kwargs) -> dict:
         self.merged.append((number, sha))
+        self.merge_messages.append(str(kwargs.get("message") or ""))
         return {"merged": True, "sha": sha}
 
     def delete_branch(self, repo: str, branch: str) -> None:
@@ -310,6 +320,46 @@ class ScaffoldTargetTest(unittest.TestCase):
         self.assertTrue(any(path.endswith("/dispatches") for path, _ in verify.posts))
         self.assertEqual(api.merged[0][0], 1)
         self.assertIn(result["branch"], api.deleted)
+        self.assertTrue(result["premerge_gate"]["ok"])
+        self.assertFalse(result["premerge_gate"]["forced"])
+
+    def test_missing_gate_evidence_blocks_merge(self) -> None:
+        api = FakeAPI(files())
+        api.checks = []
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(HarnessError, "premerge gate blocked merge"):
+                scaffold_target(api, "sandbox", manifest())
+        self.assertEqual(api.merged, [])
+        self.assertEqual(api.deleted, [])
+
+    def test_blocked_gate_prevents_merge(self) -> None:
+        api = FakeAPI(files())
+        with mock.patch(
+            "deploy.scaffold.premerge_gate",
+            return_value=(False, ["forced block"]),
+        ) as gate:
+            with self.assertRaisesRegex(HarnessError, "premerge gate blocked merge"):
+                scaffold_target(api, "sandbox", manifest())
+        gate.assert_called_once()
+        self.assertEqual(api.merged, [])
+
+    def test_lowercase_force_merge_is_not_a_bypass(self) -> None:
+        api = FakeAPI(files())
+        api.checks = []
+        with mock.patch.dict(os.environ, {"force_merge": "true"}, clear=True):
+            with self.assertRaisesRegex(HarnessError, "premerge gate blocked merge"):
+                scaffold_target(api, "sandbox", manifest())
+        self.assertEqual(api.merged, [])
+
+    def test_force_merge_is_the_only_bypass(self) -> None:
+        api = FakeAPI(files())
+        api.checks = []
+        with mock.patch.dict(os.environ, {"FORCE_MERGE": "true"}, clear=True):
+            result = scaffold_target(api, "sandbox", manifest())
+        self.assertTrue(result["merged"])
+        self.assertTrue(result["premerge_gate"]["forced"])
+        self.assertEqual(len(api.merged), 1)
+        self.assertIn("FORCE_MERGE", api.merge_messages[0])
 
     def test_dry_run_writes_nothing(self) -> None:
         api = FakeAPI(files())

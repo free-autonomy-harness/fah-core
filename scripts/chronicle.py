@@ -72,8 +72,10 @@ from scripts.common import (  # noqa: E402
     redact_secret_values,
     redact_secrets,
     target_alias,
+    truthy,
 )
 from scripts.daily import TEST_USER_MARKER, parse_test_user_fields  # noqa: E402
+from scripts.premerge_gate import collect_premerge_inputs, premerge_gate  # noqa: E402
 
 DEFAULT_ISSUE_REPO = "free-autonomy-harness/harness-core"
 DEFAULT_DIARY_ISSUE = 15
@@ -1530,11 +1532,42 @@ def _cmd_sync(args: argparse.Namespace) -> int:
         # sync'ом. Если merge невозможен (например dirty), PR остаётся
         # открытым — следующий прогон обновит ветку и смержит.
         pr_number = int(result["pr_number"])
-        try:
-            gh.put(
-                f"/repos/{repo}/pulls/{pr_number}/merge",
-                {"merge_method": "squash"},
+        head_sha = str(result.get("commit_sha") or "")
+        # Общий fail-closed gate: evidence должно относиться к точному head
+        # SHA. Единственный bypass — явный FORCE_MERGE.
+        force_merge = truthy(os.environ.get("FORCE_MERGE", ""))
+        gate_inputs = collect_premerge_inputs(
+            gh,
+            repo,
+            head_sha,
+            finished=True,
+            force_merge=force_merge,
+        )
+        gate_ok, gate_reasons = premerge_gate(gate_inputs)
+        reasons = [str(reason) for reason in gate_reasons]
+        result["premerge_gate"] = {
+            "ok": bool(gate_ok),
+            "forced": force_merge,
+            "reasons": reasons,
+        }
+        if not gate_ok:
+            detail = "; ".join(reasons) or "unknown reason"
+            raise HarnessError(
+                f"premerge gate blocked merge of chronicle PR #{pr_number}: {detail}"
             )
+        try:
+            merge_message = (
+                "Premerge gate: forced merge (FORCE_MERGE)." if force_merge else None
+            )
+            merged = gh.merge_pull(
+                repo,
+                pr_number,
+                head_sha,
+                method="squash",
+                message=merge_message,
+            )
+            if not (merged or {}).get("merged"):
+                raise HarnessError(f"GitHub did not merge PR: {merged}")
             result["merged"] = True
         except HarnessError as exc:
             result["merged"] = False
