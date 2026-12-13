@@ -183,17 +183,48 @@ jobs:
             echo "Мост до merge: variable $variable."
             echo "Будущие кодовые PR по target проверяются native CI и external verify; \`allow-tests\` даёт только разрешение тестов."
           } > "$body"
-          if gh pr view "$branch" --repo "$GITHUB_REPOSITORY" --json number >/dev/null 2>&1; then
-            echo "PR for $branch already open — refreshing body and automation"
-            gh pr edit "$branch" --repo "$GITHUB_REPOSITORY" --body-file "$body"
-          else
-            gh pr create \
+          # `gh pr view <branch>` не находит закрытый PR и приводит к попытке
+          # создать второй PR. Ищем PR по ветке во всех состояниях одним
+          # запросом: закрытый без merge можно reopen, открытый — обновить,
+          # смерженный или отсутствующий — no-op/create.
+          pr_info="$(
+            gh pr list \
               --repo "$GITHUB_REPOSITORY" \
-              --base main \
+              --state all \
               --head "$branch" \
-              --title "targets: register $ALIAS" \
-              --body-file "$body"
-          fi
+              --limit 1 \
+              --json state,number \
+              --jq '.[0] // empty | "\(.state) \(.number)"'
+          )"
+          pr_state="${pr_info%% *}"
+          pr_number="${pr_info#* }"
+          case "$pr_state" in
+            OPEN)
+              echo "PR for $branch is open — refreshing body and automation"
+              gh pr edit "$pr_number" --repo "$GITHUB_REPOSITORY" --body-file "$body"
+              ;;
+            CLOSED)
+              echo "PR for $branch is closed without merge — reopening it"
+              gh pr reopen "$pr_number" --repo "$GITHUB_REPOSITORY"
+              gh pr edit "$pr_number" --repo "$GITHUB_REPOSITORY" --body-file "$body"
+              ;;
+            MERGED)
+              echo "PR for $branch is already merged — no refresh needed"
+              exit 0
+              ;;
+            '')
+              gh pr create \
+                --repo "$GITHUB_REPOSITORY" \
+                --base main \
+                --head "$branch" \
+                --title "targets: register $ALIAS" \
+                --body-file "$body"
+              ;;
+            *)
+              echo "unexpected registration PR state for $branch: $pr_state" >&2
+              exit 1
+              ;;
+          esac
           url="$(gh pr view "$branch" --repo "$GITHUB_REPOSITORY" --json url --jq .url)"
           number="$(gh pr view "$branch" --repo "$GITHUB_REPOSITORY" --json number --jq .number)"
           echo "number=$number" >> "$GITHUB_OUTPUT"
