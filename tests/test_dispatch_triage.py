@@ -838,7 +838,8 @@ class RepoCreateDispatchHardeningTest(unittest.TestCase):
         with mock.patch.object(dispatch, "_repo_new_runs", return_value=[run]), \
              mock.patch.object(dispatch, "_repo_new_run_artifact") as artifact:
             found = dispatch._find_repo_new_run(
-                self.api, "o/fah-manage-settings", "o/harness-notes", None
+                self.api, "o/fah-manage-settings", "o/harness-notes",
+                dispatch._parse_ts(run["created_at"]),
             )
         self.assertEqual(found, run)
         artifact.assert_not_called()
@@ -958,6 +959,46 @@ class RepoCreateDispatchHardeningTest(unittest.TestCase):
                 self.api, "o/fah-manage-settings", "o/harness-notes", marker
             )
         self.assertEqual(info["kind"], "success")
+
+    def test_find_run_without_timestamp_is_unknown_not_foreign_run(self) -> None:
+        run = {"id": 901, "created_at": dispatch.utcnow(), "status": "completed"}
+        with mock.patch.object(dispatch, "_repo_new_runs", return_value=[run]):
+            self.assertIsNone(
+                dispatch._find_repo_new_run(
+                    self.api, "o/fah-manage-settings", "o/harness-notes", None
+                )
+            )
+
+    def test_done_marker_failure_does_not_drop_successful_repo(self) -> None:
+        now = datetime.now(timezone.utc)
+        self.api.issue_comments.return_value = [
+            progress_comment(repo_create_payload("o/harness-notes", now))
+        ]
+        self.api.get_repo.side_effect = None
+        self.api.get_repo.return_value = {"default_branch": "main"}
+        with mock.patch.object(
+            dispatch, "_repo_new_attempt_state",
+            return_value={"kind": "success", "run_id": 900, "detail": "ok"},
+        ), mock.patch.object(
+            dispatch, "_finish_created_repo", return_value="harness-notes"
+        ), mock.patch.object(
+            dispatch, "_write_repo_create_marker",
+            side_effect=HarnessError("comments down"),
+        ):
+            result = self._create()
+        self.assertEqual(result, "harness-notes")
+
+    def test_failed_marker_failure_does_not_hide_clarify(self) -> None:
+        with mock.patch.object(
+            dispatch, "_write_repo_create_marker",
+            side_effect=HarnessError("comments down"),
+        ), mock.patch.object(dispatch, "clarify_issue") as clarify:
+            result = dispatch._repo_create_failed_attempt(
+                self.api, "o/core", 7, "harness-notes", "o/harness-notes",
+                "o/fah-manage-settings", 3, "cancelled",
+            )
+        self.assertIsNone(result)
+        clarify.assert_called_once()
 
     def test_daily_cap_does_not_block_pending_triage(self) -> None:
         self.api.get_variable.side_effect = lambda repo, name: {

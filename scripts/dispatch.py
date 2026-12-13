@@ -1582,10 +1582,12 @@ def _find_repo_new_run(
     проверяет ``_repo_new_attempt_state``.
     """
     del target_repo  # соответствие target проверяется только для success-artifact
+    if since is None:
+        # Нечитаемая метка времени не должна приводить к выбору древнего
+        # чужого run: такое состояние откладываем как unknown, а не ретраим.
+        return None
     runs = _repo_new_runs(api, manage_repo)
-    floor = None
-    if since is not None:
-        floor = since - timedelta(seconds=REPO_NEW_RUN_LOOKUP_TOLERANCE_SECONDS)
+    floor = since - timedelta(seconds=REPO_NEW_RUN_LOOKUP_TOLERANCE_SECONDS)
     candidates: list[tuple[datetime, dict[str, Any]]] = []
     for run in runs:
         created = _parse_ts(str(run.get("created_at") or ""))
@@ -1952,9 +1954,12 @@ def _repo_create_failed_attempt(
         if dispatch_reason.startswith("busy"):
             # Живой прогон repo-new: не перебиваем, следующий dispatch продолжит.
             return TRIAGE_DEFERRED
-        _write_repo_create_marker(
-            api, core_repo, number, target_repo, attempt, "failed", detail=reason
-        )
+        try:
+            _write_repo_create_marker(
+                api, core_repo, number, target_repo, attempt, "failed", detail=reason
+            )
+        except (GitHubError, HarnessError) as exc:
+            log(f"issue #{number}: не удалось записать failed-marker ({exc})")
         clarify_issue(
             api,
             core_repo,
@@ -1964,16 +1969,19 @@ def _repo_create_failed_attempt(
             f"{_triage_short(redact_secret_values(dispatch_reason), 300)}",
         )
         return None
-    _write_repo_create_marker(
-        api,
-        core_repo,
-        number,
-        target_repo,
-        max(1, attempts),
-        "failed",
-        conclusion="failed",
-        detail=reason,
-    )
+    try:
+        _write_repo_create_marker(
+            api,
+            core_repo,
+            number,
+            target_repo,
+            max(1, attempts),
+            "failed",
+            conclusion="failed",
+            detail=reason,
+        )
+    except (GitHubError, HarnessError) as exc:
+        log(f"issue #{number}: не удалось записать failed-marker ({exc})")
     clarify_issue(
         api,
         core_repo,
@@ -2068,18 +2076,23 @@ def _triage_create_repo(
                 source,
                 labels=labels,
             )
-            _write_repo_create_marker(
-                api,
-                core_repo,
-                number,
-                target_repo,
-                attempts or 1,
-                "done",
-                run_id=info.get("run_id") or marker.get("run_id"),
-                run_url=info.get("run_url") or marker.get("run_url"),
-                conclusion="success",
-                detail=str(info.get("detail") or ""),
-            )
+            try:
+                _write_repo_create_marker(
+                    api,
+                    core_repo,
+                    number,
+                    target_repo,
+                    attempts or 1,
+                    "done",
+                    run_id=info.get("run_id") or marker.get("run_id"),
+                    run_url=info.get("run_url") or marker.get("run_url"),
+                    conclusion="success",
+                    detail=str(info.get("detail") or ""),
+                )
+            except (GitHubError, HarnessError) as exc:
+                # К этому моменту durable-исход уже зафиксирован лейблами и
+                # target-register. Done-marker best-effort, не роняем очередь.
+                log(f"issue #{number}: не удалось записать done-marker ({exc})")
             return result
         if kind == "unavailable":
             # Временный сбой API не является неуспешной попыткой: повторный
@@ -2118,9 +2131,14 @@ def _triage_create_repo(
             confirmed=(state == "done"),
         )
         if state != "done":
-            _write_repo_create_marker(
-                api, core_repo, number, target_repo, attempts or 1, "done"
-            )
+            try:
+                _write_repo_create_marker(
+                    api, core_repo, number, target_repo, attempts or 1, "done"
+                )
+            except (GitHubError, HarnessError) as exc:
+                # Повторный dispatch идемпотентно восстановит marker; не
+                # блокируем остальную очередь из-за временного сбоя comments.
+                log(f"issue #{number}: не удалось записать done-marker ({exc})")
         return result
     # Только теперь действительно нужен новый запуск. Кап не должен блокировать
     # продолжение pending-попытки или идемпотентное подтверждение уже
