@@ -1581,11 +1581,14 @@ def publish(args: argparse.Namespace) -> int:
             existing = find_open_pr(target_api, target_repo, head=branch, base=branch_name)
             if existing:
                 log(f"reusing open PR #{existing['number']} for {branch}")
-                push_branch(target_dir, branch, target_token, force=True)
+                # Resume: удалённая continue-ветка могла уйти вперёд после
+                # прошлой попытки. push_branch совмещает истории и возвращает
+                # фактический HEAD (может стать удалённым коммитом).
+                head = push_branch(target_dir, branch, target_token, force=True)
                 pr = existing
                 refresh_pr_body(target_api, target_repo, pr, body)
             else:
-                push_branch(target_dir, branch, target_token)
+                head = push_branch(target_dir, branch, target_token)
                 pr = create_pr(
                     target_api,
                     target_repo,

@@ -89,15 +89,112 @@ def head_sha(repo_dir: Path) -> str:
     return git(repo_dir, "rev-parse", "HEAD").stdout.strip()
 
 
-def push_branch(repo_dir: Path, branch: str, token: str, *, force: bool = False) -> None:
-    args = ["push", "origin", f"HEAD:refs/heads/{branch}"]
-    if force:
-        # Повтор publish пересоздаёт коммит (новый timestamp), поэтому ветку
-        # harness-*` нужно обновить, иначе push будет отклонён как non-fast-forward.
-        args.append("--force")
-    proc = git(repo_dir, *args, token=token, check=False, timeout=300)
+# Ветки, которые нельзя переписывать автоматически ни при каких условиях.
+PROTECTED_BRANCHES = frozenset({"main", "master", "trunk", "develop", "release"})
+
+
+def force_allowed(branch: str) -> bool:
+    """Переписывать историю можно только у рабочих веток харнеса.
+
+    `harness/issue-<n>-continue` пересоздаётся при каждом publish, поэтому
+    resume обязан уметь её обновить. Основные ветки (main/master/…) — нет:
+    случайный force туда потерял бы чужие merge.
+    """
+    name = branch.strip()
+    if not name or name in PROTECTED_BRANCHES:
+        return False
+    return name.startswith("harness/")
+
+
+def remote_branch_sha(repo_dir: Path, branch: str, token: str) -> str:
+    """SHA удалённой ветки через fetch; пустая строка — ветки нет."""
+    proc = git(
+        repo_dir,
+        "fetch", "--no-tags", "origin", f"refs/heads/{branch}",
+        token=token, check=False, timeout=300,
+    )
     if proc.returncode != 0:
-        raise HarnessError(f"git push failed: {proc.stderr[-4000:]}")
+        return ""
+    return git(repo_dir, "rev-parse", "FETCH_HEAD").stdout.strip()
+
+
+def _is_ancestor(repo_dir: Path, ancestor: str, descendant: str) -> bool:
+    proc = git(
+        repo_dir, "merge-base", "--is-ancestor", ancestor, descendant, check=False
+    )
+    return proc.returncode == 0
+
+
+def reconcile_with_remote(repo_dir: Path, branch: str, token: str) -> str:
+    """Совместить локальный HEAD с удалённой веткой без потери чужой работы.
+
+    Живой сценарий (#175): повторный publish `harness/issue-<n>-continue`
+    стартует с base SHA, который был снят до прошлой попытки, а удалённая
+    continue-ветка уже содержит коммит этой попытки. Обычный push падает
+    `non-fast-forward`; прежний `--force` заменял удалённую ветку целиком.
+
+    Правила (ничего не выбрасываем):
+    1. удалённой ветки нет — делать нечего;
+    2. удалённая уже в локальной истории — push пройдёт сам;
+    3. локальный коммит уже в удалённой ветке — переходим на неё;
+    4. деревья совпадают (тот же патч, другой timestamp) — берём удалённую;
+    5. истории разошлись — rebase локального коммита на удалённую. Конфликт
+       не разрешаем вслепую: abort и явная ошибка, чтобы не потерять работу.
+
+    Возвращает фактический HEAD после совмещения.
+    """
+    remote = remote_branch_sha(repo_dir, branch, token)
+    if not remote:
+        return head_sha(repo_dir)
+    local = head_sha(repo_dir)
+    if remote == local or _is_ancestor(repo_dir, remote, local):
+        return local
+    if _is_ancestor(repo_dir, local, remote):
+        # Наш коммит уже в удалённой ветке: она новее, продолжаем с неё.
+        git(repo_dir, "reset", "--hard", remote, timeout=120)
+        return remote
+    if git(repo_dir, "diff", "--quiet", remote, local, check=False).returncode == 0:
+        # Повторный publish того же патча: содержимое идентично, история —
+        # нет. Оставляем удалённый коммит (его, возможно, уже проверили).
+        git(repo_dir, "reset", "--hard", remote, timeout=120)
+        return remote
+    proc = git(repo_dir, "rebase", remote, check=False, timeout=300)
+    if proc.returncode != 0:
+        git(repo_dir, "rebase", "--abort", check=False, timeout=120)
+        raise HarnessError(
+            f"cannot resume {branch}: rebase onto remote failed "
+            f"(conflict, ничего не потеряно, локальный clone удаляется):\n"
+            f"{proc.stderr[-4000:]}"
+        )
+    return head_sha(repo_dir)
+
+
+def push_branch(repo_dir: Path, branch: str, token: str, *, force: bool = False) -> str:
+    """Опубликовать HEAD в ветку, безопасно продолжая существующую continue-ветку.
+
+    `force=True` больше не означает `git push --force`: основной путь —
+    fetch + reconcile (см. ``reconcile_with_remote``), затем обычный push.
+    Force-переписывание защищённых веток запрещено. Возвращает фактический
+    HEAD (после resume он может стать удалённым коммитом).
+    """
+    if force and not force_allowed(branch):
+        raise HarnessError(
+            f"refusing to force-push {branch!r}: безопасное переписывание "
+            "разрешено только для веток harness/* (не для main/master)"
+        )
+    ref = f"HEAD:refs/heads/{branch}"
+    last_error = ""
+    for _attempt in range(2):
+        proc = git(repo_dir, "push", "origin", ref, token=token, check=False, timeout=300)
+        if proc.returncode == 0:
+            return head_sha(repo_dir)
+        last_error = proc.stderr[-4000:]
+        if not force_allowed(branch):
+            break
+        # Ветка ушла вперёд (повтор publish/прошлая попытка): совмещаем
+        # истории и повторяем обычный push — без потери удалённых коммитов.
+        reconcile_with_remote(repo_dir, branch, token)
+    raise HarnessError(f"git push failed: {last_error}")
 
 
 def changed_files(repo_dir: Path, base_sha: str) -> list[str]:
