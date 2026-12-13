@@ -64,6 +64,16 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.common import DEFAULT_API, GitHub, GitHubError, HarnessError, issue_labels, load_target  # noqa: E402
+from scripts.slot_lease import (  # noqa: E402
+    SlotBusyError,
+    acquire_slot_lease,
+    lease_is_live,
+    lease_is_owned,
+    lease_ttl_seconds,
+    new_holder,
+    read_slot_lease,
+    release_slot_lease,
+)
 from scripts.usage import aggregate  # noqa: E402
 
 DRY_RUN_VAR = "HARNESS_DRY_RUN"
@@ -356,18 +366,24 @@ def slot_wait_warning(wait_seconds: int) -> str | None:
 
 
 def busy_active_issues(api: GitHub, issue_repo: str) -> list[int]:
-    """Номера harness:active issue в очереди (слот занят независимо от state).
+    """Номера занятых issue: harness:active и живой slot lease.
 
-    Closed issue может остаться с ``harness:active`` после cleanup. Пока лейбл
-    не снят, он обязан занимать слот: иначе следующий batch/dispatch запустится
-    поверх ещё живого A/B-прогона.
+    Lease учитывается до появления ``harness:active``: иначе ожидание слота
+    в workflow пропустило бы агент, который уже выиграл гонку и вот-вот
+    поставит метку.
     """
     issues = api.list_issues(issue_repo, labels="harness:active", state="all", limit=50)
-    return sorted(
+    busy = {
         int(issue["number"])
         for issue in issues
         if isinstance(issue, dict) and issue.get("number") is not None
-    )
+    }
+    lease = read_slot_lease(api, issue_repo)
+    if lease is not None and lease_is_live(
+        lease, max_ttl_seconds=lease_ttl_seconds(api, issue_repo)
+    ):
+        busy.add(lease.issue)
+    return sorted(busy)
 
 
 def wait_for_free_slot(
@@ -864,18 +880,54 @@ class Batch:
         # Слот: retrieved-агент должен быть виден обычной очереди dispatch
         # (1 ключ = 1 слот). Без harness:active dispatch запускал бы
         # консольные/файн-задачи параллельно с A/B-агентом (инцидент #47/#68).
-        self.api.add_labels(self.cfg["issue_repo"], issue, ["harness:active"])
-        run = self.dispatch_and_wait(
-            self.cfg["work_repo"],
-            AGENT_WORKFLOW,
-            agent_inputs,
-            timeout=self.cfg["run_timeout"],
-            label=f"{pair['pair']}/{mode} agent",
-        )
+        # Lease закрывает окно между проверкой свободного слота и add_labels:
+        # живой чужой lease — slot_busy, а не второй active.
+        holder = new_holder(f"ab-batch:{pair['pair']}:{mode}", issue)
+        try:
+            lease = acquire_slot_lease(self.api, self.cfg["issue_repo"], issue, holder)
+        except SlotBusyError:
+            raise
+        except (GitHubError, HarnessError) as exc:
+            # Without a confirmed lease the slot is unknown — fail closed as
+            # slot_busy rather than starting a second active run.
+            raise SlotBusyError(f"slot lease недоступен: {exc}", issue=issue) from exc
+        if not lease_is_owned(self.api, self.cfg["issue_repo"], lease):
+            try:
+                release_slot_lease(
+                    self.api, self.cfg["issue_repo"], issue, holder=holder
+                )
+            except Exception as exc:  # noqa: BLE001 — чужой lease не трогаем
+                log(f"WARN: не удалось освободить проигранный slot lease: {exc}")
+            raise SlotBusyError(
+                f"slot lease перехвачен другим holder для issue #{issue}",
+                issue=issue,
+            )
+        try:
+            self.api.add_labels(self.cfg["issue_repo"], issue, ["harness:active"])
+            run = self.dispatch_and_wait(
+                self.cfg["work_repo"],
+                AGENT_WORKFLOW,
+                agent_inputs,
+                timeout=self.cfg["run_timeout"],
+                label=f"{pair['pair']}/{mode} agent",
+            )
+        finally:
+            # Agent-фаза закончилась (success/fail) или не стартовала — слот
+            # для обычной очереди свободен; lease снимаем в любом случае.
+            try:
+                self.api.remove_label(
+                    self.cfg["issue_repo"], issue, "harness:active"
+                )
+            except Exception as exc:  # noqa: BLE001 — не маскируем исход агента
+                log(f"WARN: не удалось снять harness:active #{issue}: {exc}")
+            try:
+                release_slot_lease(
+                    self.api, self.cfg["issue_repo"], issue, holder=holder
+                )
+            except Exception as exc:  # noqa: BLE001 — TTL освободит lease позже
+                log(f"WARN: не удалось освободить slot lease #{issue}: {exc}")
         run_id = int(run["id"])
         conclusion = str(run.get("conclusion") or "")
-        # Agent-фаза закончилась (success/fail) — слот для обычной очереди свободен.
-        self.api.remove_label(self.cfg["issue_repo"], issue, "harness:active")
         created = str(run.get("created_at") or "")
         updated = str(run.get("updated_at") or "")
         metrics = self.collect_metrics(run_id)
@@ -1188,6 +1240,13 @@ class Batch:
                         self.status = "completed"
                     else:
                         self.status = "partial"
+        except SlotBusyError as exc:
+            self.status = "slot_busy"
+            self.report["busy_issues"] = (
+                [exc.issue] if exc.issue is not None else []
+            )
+            self.report["error"] = f"{exc}; батч не запущен, переменные восстановлены"
+            log(self.report["error"])
         except GitHubError as exc:
             self.status = "failed"
             if is_auth_error(exc):

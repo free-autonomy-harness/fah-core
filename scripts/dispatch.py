@@ -51,6 +51,13 @@ from scripts.common import (  # noqa: E402
 # Переиспользуем чистые функции repo_new (валидация имени) — импорт надёжнее
 # subprocess: та же версия кода, что и в тестах, без парсинга вывода.
 from scripts.repo_new import RepoError, validate_repo_name  # noqa: E402
+from scripts.slot_lease import (  # noqa: E402
+    SlotBusyError,
+    acquire_slot_lease,
+    lease_is_owned,
+    new_holder,
+    release_slot_lease,
+)
 from scripts import subissues  # noqa: E402
 
 
@@ -424,10 +431,19 @@ def rescue_comment_commands(
     return applied
 
 
+def _release_slot_lease(api: GitHub, repo: str, number: int, context: str) -> None:
+    """Освободить lease слота; ошибка не должна маскировать основной переход."""
+    try:
+        release_slot_lease(api, repo, number)
+    except (GitHubError, HarnessError) as exc:
+        log(f"{context}: slot lease #{number} не освобождён ({exc}) — освободит TTL")
+
+
 def fail_issue(api: GitHub, repo: str, number: int, reason: str, *, stage: str = "dispatch") -> None:
     """Перейти в failed без одновременно живого queue-label."""
     for label in ("harness:active", "harness:task", "harness:continue"):
         api.remove_label(repo, number, label)
+    _release_slot_lease(api, repo, number, "fail_issue")
     api.add_labels(repo, number, ["harness:failed"])
     upsert_progress(
         api,
@@ -591,6 +607,7 @@ def watchdog(api: GitHub, repo: str, active: list[dict]) -> bool:
             continue
         for label in ("harness:active", "harness:task", "harness:continue"):
             api.remove_label(repo, number, label)
+        _release_slot_lease(api, repo, number, "watchdog")
         api.add_labels(repo, number, ["harness:failed"])
         upsert_progress(
             api,
@@ -2265,6 +2282,9 @@ def main() -> int:
 
     work_ref = api.default_branch(work_repo)
     dispatched = 0
+    # Holder identifies this dispatch process. The lease issue changes when
+    # one run fills several key slots; a foreign holder is still blocked.
+    dispatch_holder = new_holder("dispatch")
     for issue in issues:
         number = int(issue["number"])
         labels = issue_labels(issue)
@@ -2412,7 +2432,44 @@ def main() -> int:
                     )
                     continue
                 raise
-        api.add_labels(core_repo, number, ["harness:active"])
+        # Single-flight gate: dispatch and the A/B batch may both have seen the
+        # same free slot. Acquire the shared lease immediately before the
+        # non-atomic active-label mutation, and verify ownership once more just
+        # before add_labels. A live foreign lease means another run owns the
+        # slot: defer this issue instead of racing it (incidents #70/#91).
+        try:
+            lease = acquire_slot_lease(api, core_repo, number, dispatch_holder)
+            owns_lease = lease_is_owned(api, core_repo, lease)
+        except SlotBusyError as exc:
+            detail = f"slot busy: {exc}"
+            log(f"issue #{number}: {detail}, deferred to a later dispatch")
+            upsert_progress(
+                api,
+                core_repo,
+                number,
+                queued={"state": "pending", "detail": detail},
+            )
+            continue
+        except (GitHubError, HarnessError) as exc:
+            detail = f"slot lease недоступен: {str(exc)[:200]}"
+            log(f"issue #{number}: {detail}, fail-closed defer")
+            upsert_progress(
+                api,
+                core_repo,
+                number,
+                queued={"state": "pending", "detail": detail},
+            )
+            continue
+        if not owns_lease:
+            log(f"issue #{number}: slot lease перехвачен другим holder, deferred")
+            _release_slot_lease(api, core_repo, number, "dispatch")
+            continue
+        try:
+            api.add_labels(core_repo, number, ["harness:active"])
+        except Exception:
+            # The slot was not actually taken; do not leave our lease behind.
+            _release_slot_lease(api, core_repo, number, "dispatch")
+            raise
         api.remove_label(core_repo, number, "harness:task")
         if iterative:
             api.remove_label(core_repo, number, "harness:continue")

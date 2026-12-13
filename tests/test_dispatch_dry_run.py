@@ -50,7 +50,18 @@ class DispatchDryRunTest(unittest.TestCase):
 
     def _api(self, issues_by_label: dict[str, list[dict]]) -> mock.Mock:
         api = mock.Mock()
-        api.get_variable.return_value = "false"
+        variables: dict[tuple[str, str], str] = {}
+
+        def get_variable(repo: str, name: str) -> str | None:
+            if (repo, name) in variables:
+                return variables[(repo, name)]
+            return "false" if name == "HARNESS_PAUSED" else None
+
+        def set_variable(repo: str, name: str, value: str) -> None:
+            variables[(repo, name)] = value
+
+        api.get_variable.side_effect = get_variable
+        api.set_variable.side_effect = set_variable
         api.list_issues.side_effect = lambda repo, labels, **kwargs: list(
             issues_by_label.get(labels, [])
         )
