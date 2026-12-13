@@ -947,6 +947,32 @@ TRIAGE_FALLBACK_REASON = (
 # только целая строка. Другой текст маркером не считается.
 LLM_MARKER_RE = re.compile(r"^\s*`?llm:\s*freellmapi`?\s*$", re.IGNORECASE | re.MULTILINE)
 
+# Явный template автосоздания репо (#228): ТОЛЬКО целая строка `template: vite`
+# в теле issue (регистр/пробелы/обратные кавычки — ок). Всё прочее — пусто,
+# `template: leaf`, `template: app` и любые другие значения — fail-closed
+# ДО любых мутаций: через обычный target triage создаётся только vite.
+REPO_TEMPLATE_MARKER_RE = re.compile(
+    r"^\s*`?template:\s*vite`?\s*$", re.IGNORECASE | re.MULTILINE
+)
+REPO_TEMPLATE_ANY_RE = re.compile(
+    r"^\s*`?template:\s*([^\s`]+)`?\s*$", re.IGNORECASE | re.MULTILINE
+)
+
+
+def extract_repo_template(text: str) -> str:
+    """Явный template автосоздания из текста issue.
+
+    "vite" — только если есть целая строка `template: vite`; иначе ""
+    (missing/unknown/non-web шаблоны — fail-closed, см. #228).
+    """
+    return "vite" if REPO_TEMPLATE_MARKER_RE.search(str(text or "")) else ""
+
+
+def declared_repo_template(text: str) -> str:
+    """Значение любой целой строки `template: X` (для понятного clarify)."""
+    match = REPO_TEMPLATE_ANY_RE.search(str(text or ""))
+    return match.group(1) if match else ""
+
 
 def issue_llm(issue: dict[str, Any]) -> str | None:
     """LLM-роут из тела issue: 'freellmapi' при маркере `llm: freellmapi`, иначе None."""
@@ -1707,6 +1733,7 @@ def _finish_created_repo(
     target_repo: str,
     decision: dict[str, Any],
     source: str,
+    template: str,
     labels: list[str] | None = None,
     confirmed: bool = False,
 ) -> str:
@@ -1731,7 +1758,7 @@ def _finish_created_repo(
             "## Harness: репозиторий создан\n\n"
             f"[{alias}](https://github.com/{target_repo}) создан по этому ишью "
             f"через доверенный workflow `manage / repo-new` "
-            f"(mode=create, alias `{alias}`, template `vite`), лейбл `{AUTO_CREATED_LABEL}`. "
+            f"(mode=create, alias `{alias}`, template `{template}`), лейбл `{AUTO_CREATED_LABEL}`. "
             f"Target `{alias}` регистрируется автоматически: PR с "
             f"`core/targets/{alias}.yml` и variable `{target_variable_name(alias)}`.",
         )
@@ -1765,6 +1792,7 @@ def _dispatch_repo_new(
     target_repo: str,
     manage_repo: str,
     attempt: int,
+    template: str,
 ) -> tuple[bool, str]:
     """Запустить доверенный workflow repo-new (mode=create).
 
@@ -1785,7 +1813,7 @@ def _dispatch_repo_new(
             manage_repo,
             REPO_NEW_WORKFLOW,
             api.default_branch(manage_repo),
-            {"mode": "create", "name": alias, "alias": alias, "template": "vite"},
+            {"mode": "create", "name": alias, "alias": alias, "template": template},
         )
     except (GitHubError, HarnessError) as exc:
         log(f"issue #{number}: repo-new dispatch не удался ({exc})")
@@ -1819,6 +1847,7 @@ def _repo_create_failed_attempt(
     manage_repo: str,
     attempts: int,
     reason: str,
+    template: str,
 ) -> "str | TriageDeferred | None":
     """Неуспешная попытка repo-new: bounded-повтор или вопрос оператору.
 
@@ -1836,7 +1865,7 @@ def _repo_create_failed_attempt(
             f"повтор {attempt}/{max_attempts}"
         )
         ok, dispatch_reason = _dispatch_repo_new(
-            api, core_repo, number, alias, target_repo, manage_repo, attempt
+            api, core_repo, number, alias, target_repo, manage_repo, attempt, template
         )
         if ok:
             return TRIAGE_DEFERRED
@@ -1882,11 +1911,15 @@ def _triage_create_repo(
     decision: dict[str, Any],
     source: str,
     labels: list[str] | None = None,
+    issue_body: str = "",
 ) -> "str | TriageDeferred | None":
     """Ветка create_repo: гейты → доверенное создание → регистрация target.
 
-    Гейты (до любых мутаций): variable-выключатель HARNESS_AUTOCREATE_REPOS=1,
-    дневной кап HARNESS_AUTOCREATE_DAILY, валидное имя <slug>.
+    Гейты (до любых мутаций): явный template — только целая строка
+    `template: vite` в теле issue (#228: missing/unknown/non-web шаблоны и
+    leaf через обычный target triage не создаются), variable-выключатель
+    HARNESS_AUTOCREATE_REPOS=1, дневной кап HARNESS_AUTOCREATE_DAILY,
+    валидное имя <slug>.
 
     `manage / repo-new` асинхронен, поэтому «создано» мы утверждаем только
     после подтверждения — репозиторий существует (GET /repos). До этого issue
@@ -1895,6 +1928,31 @@ def _triage_create_repo(
     cancelled / failure), отменённый или упавший прогон — неуспешная попытка
     (bounded-повтор, потом вопрос оператору), а не «создано» (инцидент #169).
     """
+    template = extract_repo_template(issue_body)
+    if not template:
+        # #228: fail-closed до repo-new dispatch, лейблов, variables и
+        # target-register. leaf/прочие шаблоны через target triage не создаются.
+        declared = declared_repo_template(issue_body)
+        if declared:
+            clarify_issue(
+                api,
+                core_repo,
+                number,
+                f"автосоздание репозитория `{decision['repo_name']}` ({source}): "
+                f"шаблон `{declared}` не поддерживается triage. Укажите целой "
+                "строкой `template: vite` в теле issue; не-vite репозитории "
+                "(leaf и прочие) создаются вне обычного target triage",
+            )
+        else:
+            clarify_issue(
+                api,
+                core_repo,
+                number,
+                f"автосоздание репозитория `{decision['repo_name']}` ({source}) "
+                "требует явного шаблона: добавьте в тело issue целую строку "
+                "`template: vite`",
+            )
+        return None
     switch = str(api.get_variable(core_repo, AUTO_CREATE_SWITCH) or "").strip()
     if switch != "1":
         clarify_issue(
@@ -1955,6 +2013,7 @@ def _triage_create_repo(
             source,
             labels=labels,
             confirmed=(state == "done"),
+            template=template,
         )
         if state != "done":
             # Ставим marker после эффектов: падение между комментарием и
@@ -1992,11 +2051,12 @@ def _triage_create_repo(
                 return _defer_repo_create(api, core_repo, number, target_repo, marker, info)
             reason = str(info.get("detail") or "прогон repo-new не найден")
         return _repo_create_failed_attempt(
-            api, core_repo, number, alias, target_repo, manage_repo, attempts, reason
+            api, core_repo, number, alias, target_repo, manage_repo, attempts, reason,
+            template,
         )
     # Новый запуск: первая попытка или ручной retry после неуспеха.
     ok, dispatch_reason = _dispatch_repo_new(
-        api, core_repo, number, alias, target_repo, manage_repo, 1
+        api, core_repo, number, alias, target_repo, manage_repo, 1, template
     )
     if not ok:
         if dispatch_reason.startswith("busy"):
@@ -2026,7 +2086,8 @@ def _triage_create_repo(
     try:
         if _repo_exists(api, target_repo):
             result = _finish_created_repo(
-                api, core_repo, number, alias, target_repo, decision, source, labels=labels
+                api, core_repo, number, alias, target_repo, decision, source,
+                labels=labels, template=template,
             )
             _write_repo_create_marker(api, core_repo, number, target_repo, 1, "done")
             return result
@@ -2163,7 +2224,9 @@ def triage_issue(
         log(f"issue #{number}: triage({source}) -> target:{alias} labels={extra}")
         return alias
     if action == "create_repo":
-        return _triage_create_repo(api, core_repo, number, decision, source, labels=labels)
+        return _triage_create_repo(
+            api, core_repo, number, decision, source, labels=labels, issue_body=text
+        )
     # action == "clarify" (и любой неожиданный исход): вопрос оператору.
     # Сырой ответ модели не цитируем — только структурированный итог.
     clarify_issue(api, core_repo, number, "модель triage запросила уточнение (action=clarify)")
