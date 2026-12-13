@@ -187,6 +187,13 @@ class DirtyPrFlowTest(unittest.TestCase):
                     publish_run, "wait_for_checks", return_value=(True, "ok")
                 )
             )
+            review = stack.enter_context(
+                mock.patch.object(
+                    publish_run,
+                    "dispatch_and_wait_meta_review",
+                    return_value={"id": "88"},
+                )
+            )
             stack.enter_context(
                 mock.patch.object(
                     publish_run, "premerge_gate", return_value=(True, [])
@@ -223,8 +230,9 @@ class DirtyPrFlowTest(unittest.TestCase):
             "/repos/free-autonomy-harness/harness-sandbox/pulls/7/update-branch",
             {"expected_head_sha": "a" * 40},
         )
-        # checks и merge ушли на НОВЫЙ head, а не на старый
+        # checks, review и merge ушли на НОВЫЙ head, а не на старый
         self.assertEqual(wait.call_args.args[2], "b" * 40)
+        self.assertEqual(review.call_args.args[5], "b" * 40)
         self.assertEqual(merge.call_args.args[2], 7)
         self.assertEqual(merge.call_args.args[3], "b" * 40)
 

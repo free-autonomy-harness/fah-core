@@ -80,7 +80,11 @@ from scripts.failures import (  # noqa: E402
     increment_failure,
     reset_failures,
 )
-from scripts.premerge_gate import collect_premerge_inputs, premerge_gate  # noqa: E402
+from scripts.premerge_gate import (  # noqa: E402
+    collect_premerge_inputs,
+    dispatch_and_wait_meta_review,
+    premerge_gate,
+)
 from verify.run import verify  # noqa: E402
 
 FAILURE_VAR = "HARNESS_FAILURES"
@@ -1868,6 +1872,20 @@ def publish(args: argparse.Namespace) -> int:
             )
             return 0
 
+        # Direct merge needs a fresh independent verdict on the exact SHA that
+        # will be merged.  The old verdict on the same SHA is not reused.
+        # FORCE_MERGE is the explicit premerge-gate bypass.
+        review_run = None
+        if not force_merge:
+            review_run = dispatch_and_wait_meta_review(
+                target_api,
+                env("VERIFY_REPO"),
+                env("VERIFY_TOKEN"),
+                target_repo,
+                int(pr["number"]),
+                head,
+                timeout=int(env("META_REVIEW_WAIT_SECONDS", "1800")),
+            )
         ok, message_checks = wait_for_checks(
             target_api,
             target_repo,
@@ -1886,6 +1904,7 @@ def publish(args: argparse.Namespace) -> int:
             head,
             finished=state is None or truthy(str(state.get("finished"))),
             force_merge=force_merge,
+            review_run_id=(review_run or {}).get("id"),
         )
         merge_result = merge_pr_with_gate(
             target_api,

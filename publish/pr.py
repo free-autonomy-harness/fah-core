@@ -15,6 +15,7 @@ from scripts.common import GitHub, GitHubError, HarnessError, env  # noqa: E402
 
 CONTEXT = "harness/verify"
 EXTERNAL_CONTEXT = "external/verify"
+REVIEW_CHECK_NAME = "meta-review"
 FAIL_CONCLUSIONS = {"failure", "cancelled", "timed_out", "action_required", "stale"}
 
 
@@ -199,6 +200,10 @@ def wait_for_checks(
     external/verify на том же SHA (retry publish) игнорируется: иначе
     combined status может ещё отдавать прошлый success/failure, пока новая
     проверка не опубликовала свой статус.
+
+    Check runs ``meta-review`` не считаются native CI: независимый review —
+    отдельный merge-гейт, а старый failed verdict на том же SHA не должен
+    блокировать ожидание нового review.
     """
     deadline = time.monotonic() + timeout
     last = "no checks yet"
@@ -214,7 +219,11 @@ def wait_for_checks(
             if created and created < external_since:
                 external = None
         checks = api.check_runs(repo, sha)
-        native = [c for c in checks if c.get("name") != CONTEXT]
+        native = [
+            c
+            for c in checks
+            if c.get("name") not in (CONTEXT, REVIEW_CHECK_NAME)
+        ]
 
         failing = [
             c.get("name")

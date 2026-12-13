@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
 """Deterministic, fail-closed gate for every automatic merge.
 
-The gate is intentionally pure: callers collect evidence for the exact head SHA
-and pass it to :func:`premerge_gate`.  Missing or ambiguous evidence blocks the
-merge.  ``FORCE_MERGE`` is the only explicit bypass and is reported as forced.
+The gate itself is intentionally pure: callers collect evidence for the exact
+head SHA and pass it to :func:`premerge_gate`.  Missing or ambiguous evidence
+blocks the merge.  ``FORCE_MERGE`` is the only explicit bypass and is reported
+as forced.
+
+Direct merges additionally use :func:`dispatch_and_wait_meta_review`.  That
+helper requests a fresh independent review on the exact head SHA and waits for
+its terminal verdict before the caller collects gate evidence.
 """
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Mapping, Sequence
 from typing import Any
+from urllib.parse import urlsplit
+
+from scripts.common import GitHub, HarnessError
 
 _TRUE_VALUES = {"1", "true", "yes", "on", "success", "passed", "ok"}
 _TEST_NAME_RE = re.compile(
@@ -152,6 +161,151 @@ def premerge_gate(inputs: Mapping[str, Any]) -> tuple[bool, list[str]]:
     return not reasons, reasons
 
 
+META_REVIEW_CHECK_NAME = "meta-review"
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+def _review_run_id(run: Mapping[str, Any]) -> str:
+    return str(run.get("id") or "")
+
+
+def _review_run_sort_key(run: Mapping[str, Any]) -> int:
+    try:
+        return int(_review_run_id(run) or 0)
+    except ValueError:
+        return 0
+
+
+def _review_source_matches(run: Mapping[str, Any], verify_repo: str) -> bool:
+    """A fresh verdict must point at the independent verifier workflow."""
+    details_url = str(run.get("details_url") or "")
+    path = urlsplit(details_url).path.rstrip("/")
+    prefix = f"/{verify_repo}/actions/runs/"
+    return path.casefold().startswith(prefix.casefold())
+
+
+def dispatch_and_wait_meta_review(
+    target_api: Any,
+    verify_repo: str,
+    verify_token: str,
+    repo: str,
+    pr_number: int,
+    head_sha: str,
+    *,
+    timeout: int = 1800,
+    poll: int = 15,
+) -> dict[str, Any]:
+    """Request and wait for a fresh independent review on one exact head SHA.
+
+    The pre-dispatch check-run IDs are excluded from the wait.  Consequently an
+    old successful review on the same commit cannot satisfy a newly requested
+    review.  The accepted run must be completed with ``success``, name
+    ``meta-review``, carry the exact ``head_sha``, and point to a workflow run
+    in the verifier repository.
+
+    Every transport/configuration problem is fail-closed: the function raises
+    :class:`HarnessError` and the caller must not merge.
+    """
+    verify_repo = str(verify_repo or "").strip().rstrip("/")
+    verify_token = str(verify_token or "").strip()
+    repo = str(repo or "").strip()
+    head_sha = str(head_sha or "").strip()
+    if not _REPO_RE.fullmatch(verify_repo):
+        raise HarnessError(
+            f"meta-review is not configured: invalid verifier repository {verify_repo!r}"
+        )
+    if not verify_token:
+        raise HarnessError("meta-review is not configured: VERIFY_TOKEN is missing")
+    if not _REPO_RE.fullmatch(repo):
+        raise HarnessError(f"meta-review target repository is invalid: {repo!r}")
+    if not head_sha:
+        raise HarnessError("meta-review requires an exact non-empty head SHA")
+
+    try:
+        before = target_api.check_runs(repo, head_sha) or []
+    except Exception as exc:  # noqa: BLE001 — inability to prove freshness blocks merge
+        raise HarnessError(
+            f"cannot inspect existing meta-review runs before dispatch: {exc}"
+        ) from exc
+
+    previous_ids: set[str] = set()
+    for run in before:
+        if not isinstance(run, Mapping):
+            continue
+        if str(run.get("name") or "") != META_REVIEW_CHECK_NAME:
+            continue
+        run_id = _review_run_id(run)
+        if not run_id:
+            raise HarnessError(
+                "cannot identify an existing meta-review run; fresh-review proof is ambiguous"
+            )
+        previous_ids.add(run_id)
+
+    verify_api = GitHub(verify_token)
+    try:
+        verify_api.post(
+            f"/repos/{verify_repo}/dispatches",
+            {
+                "event_type": META_REVIEW_CHECK_NAME,
+                "client_payload": {
+                    "repo": repo,
+                    "pr": int(pr_number),
+                    "head_sha": head_sha,
+                },
+            },
+        )
+    except Exception as exc:  # noqa: BLE001 — reviewer failure blocks merge
+        raise HarnessError(
+            f"cannot dispatch meta-review for {repo}#{pr_number} @ {head_sha[:12]}: {exc}"
+        ) from exc
+
+    deadline = time.monotonic() + max(0, int(timeout))
+    last_reason = "fresh meta-review run was not observed"
+    while True:
+        try:
+            runs = target_api.check_runs(repo, head_sha) or []
+        except Exception as exc:  # noqa: BLE001 — transient read failures fail closed
+            last_reason = f"cannot read meta-review runs: {exc}"
+            runs = []
+
+        fresh: list[Mapping[str, Any]] = []
+        for run in runs:
+            if not isinstance(run, Mapping):
+                continue
+            if str(run.get("name") or "") != META_REVIEW_CHECK_NAME:
+                continue
+            run_id = _review_run_id(run)
+            if not run_id or run_id in previous_ids:
+                continue
+            if str(run.get("head_sha") or "") != head_sha:
+                continue
+            if not _review_source_matches(run, verify_repo):
+                raise HarnessError(
+                    "fresh meta-review run is not from the configured verifier repository"
+                )
+            fresh.append(run)
+
+        if fresh:
+            latest = max(fresh, key=_review_run_sort_key)
+            run_id = _review_run_id(latest)
+            status = str(latest.get("status") or "").strip().lower()
+            conclusion = str(latest.get("conclusion") or "").strip().lower()
+            if status == "completed":
+                if conclusion == "success":
+                    return dict(latest)
+                raise HarnessError(
+                    f"meta-review failed for {repo}#{pr_number} @ {head_sha[:12]} "
+                    f"(run {run_id}, conclusion={conclusion or 'none'})"
+                )
+            last_reason = f"meta-review run {run_id} is not completed (status={status})"
+
+        if time.monotonic() >= deadline:
+            raise HarnessError(
+                f"timeout waiting for fresh meta-review on {head_sha[:12]}: {last_reason}"
+            )
+        time.sleep(max(0.2, int(poll)))
+
+
 def collect_premerge_inputs(
     api: Any,
     repo: str,
@@ -159,12 +313,14 @@ def collect_premerge_inputs(
     *,
     finished: bool,
     force_merge: bool,
+    review_run_id: int | str | None = None,
 ) -> dict[str, Any]:
     """Collect current-SHA check evidence for :func:`premerge_gate`.
 
     API failures are represented as missing evidence, so the gate remains
     fail-closed.  An explicit forced merge may still pass because it does not
-    depend on this evidence.
+    depend on this evidence.  When ``review_run_id`` is supplied, only that
+    exact ``meta-review`` run may satisfy the independent-review signal.
     """
     statuses: list[Any] = []
     check_runs: list[Any] = []
@@ -207,6 +363,18 @@ def collect_premerge_inputs(
         if not isinstance(run, Mapping):
             continue
         name = str(run.get("name") or "check")
+        run_id = str(run.get("id") or "")
+        run_head = str(run.get("head_sha") or "")
+        if run_head and run_head != head_sha:
+            continue
+        if (
+            review_run_id is not None
+            and name == META_REVIEW_CHECK_NAME
+            and run_id != str(review_run_id)
+        ):
+            # Only the fresh verdict requested by the caller may satisfy the
+            # review gate.  An older run on the same SHA is stale evidence.
+            continue
         run_status = str(run.get("status") or "").strip().lower()
         conclusion = str(run.get("conclusion") or "").strip().lower()
         checks.append(
