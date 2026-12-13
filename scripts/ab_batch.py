@@ -801,12 +801,31 @@ class Batch:
         return metrics
 
     # ---- один прогон agent + publish -----------------------------------
-    def find_pr(self, target_repo: str, branch: str) -> int | None:
+    def find_pr(self, target_repo: str, branch: str, issue: int | None = None) -> int | None:
+        """Найти PR ноги A/B.
+
+        Publish многошаговой задачи переносит накопленный патч в ветку
+        ``harness/issue-N-continue``. Поэтому ветка ``issue-N-<run_id>`` — не
+        единственная допустимая: если continue-ветка уже существует, PR
+        создаётся/обновляется именно с неё. Сначала ищем открытый PR, затем
+        закрытый; среди кандидатов приоритет у точной run-id ветки.
+        """
+        candidates = [branch]
+        if issue is not None:
+            candidates.extend([
+                f"harness/issue-{issue}-continue",
+                f"harness/issue-{issue}",
+            ])
+        candidates = list(dict.fromkeys(candidates))
         for state in ("open", "all"):
-            for pr in self.api.list_pulls(target_repo, state=state, base=self._default_branch(target_repo)):
-                head = str((pr.get("head") or {}).get("ref") or "")
-                if head == branch or head.endswith(f":{branch}"):
-                    return int(pr["number"])
+            pulls = self.api.list_pulls(
+                target_repo, state=state, base=self._default_branch(target_repo)
+            )
+            for candidate in candidates:
+                for pr in pulls:
+                    head = str((pr.get("head") or {}).get("ref") or "")
+                    if head == candidate or head.endswith(f":{candidate}"):
+                        return int(pr["number"])
         return None
 
     def pair_target(self, pair: dict[str, Any]) -> tuple[str, str]:
@@ -900,7 +919,11 @@ class Batch:
             result["error"] = f"publish run conclusion={publish_conclusion}"
             entry[mode] = result
             return result
-        pr = self.find_pr(target_repo, f"harness/issue-{issue}-{run_id}")
+        pr = self.find_pr(
+            target_repo,
+            f"harness/issue-{issue}-{run_id}",
+            issue=issue,
+        )
         result["pr"] = pr
         result["status"] = "success"
         result["error"] = None

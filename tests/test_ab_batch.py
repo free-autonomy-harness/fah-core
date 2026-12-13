@@ -290,6 +290,35 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(defaults["target"], "fain")
 
 
+class FindPrTest(unittest.TestCase):
+    """PR многошаговой A/B-ноги живёт на continue-ветке, не только run-id."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.fake = FakeGitHub()
+        self.batch = ab_batch.Batch(self.fake, make_config(self.tmp.name, PAIRS[:1]))
+
+    def test_continue_branch_is_found(self):
+        self.fake.prs["harness/issue-70-continue"] = 712
+        found = self.batch.find_pr(
+            TARGET_REPO,
+            "harness/issue-70-49030622811",
+            issue=70,
+        )
+        self.assertEqual(found, 712)
+
+    def test_exact_run_id_branch_has_priority(self):
+        self.fake.prs["harness/issue-70-continue"] = 712
+        self.fake.prs["harness/issue-70-49030622811"] = 711
+        found = self.batch.find_pr(
+            TARGET_REPO,
+            "harness/issue-70-49030622811",
+            issue=70,
+        )
+        self.assertEqual(found, 711)
+
+
 class BatchTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
