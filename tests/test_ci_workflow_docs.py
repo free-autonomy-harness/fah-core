@@ -2,10 +2,9 @@
 
 Подготовка consumer-switch на check_docs из fah-docs: CI чекаутит
 fah-docs по закреплённому ref и прогоняет его скрипт в shadow-режиме
-(continue-on-error), а авторитетным гейтом остаётся локальный
-scripts/check_docs.py, который пока не удалён. Cutover (путь
-guides/CAPABILITIES.md + сортировка CVxx в реестре core) — отдельное
-изменение; здесь фиксируем только текущую staged-конфигурацию.
+(continue-on-error); локальный scripts/check_docs.py удалён вместе
+с docs/ (переехали в fah-docs) — здесь фиксируем текущую конфигурацию
+после удаления локальной копии.
 """
 from __future__ import annotations
 
@@ -46,23 +45,20 @@ class CiDocsWorkflowTest(unittest.TestCase):
         self.assertIn("fah-docs-checkout/scripts/check_docs.py", step["run"])
         self.assertIn("--root .", step["run"])
 
-    def test_local_docs_check_stays_authoritative(self) -> None:
-        step = self._step("Docs check")
-        self.assertEqual(step["run"], "python scripts/check_docs.py")
-        self.assertNotIn("continue-on-error", step)
-        # Локальный скрипт пока не удалён: он и есть авторитетный гейт.
-        self.assertTrue((ROOT / "scripts" / "check_docs.py").is_file())
+    def test_local_docs_check_removed(self) -> None:
+        self.assertNotIn("Docs check", self.names)
+        # Локальный скрипт удалён вместе с docs/: остался только shadow
+        # из fah-docs выше.
+        self.assertFalse((ROOT / "scripts" / "check_docs.py").exists())
 
     def test_step_order(self) -> None:
         checkout_at = self.names.index("Checkout fah-docs (docs check, shadow)")
         shadow_at = self.names.index("Docs check (fah-docs, shadow)")
-        local_at = self.names.index("Docs check")
         config_at = self.names.index("Config check")
         unit_at = self.names.index("Unit tests")
         self.assertLess(unit_at, checkout_at)
         self.assertLess(checkout_at, shadow_at)
-        self.assertLess(shadow_at, local_at)
-        self.assertLess(local_at, config_at)
+        self.assertLess(shadow_at, config_at)
 
     def test_no_input_interpolation_in_run_blocks(self) -> None:
         problems = []
