@@ -180,6 +180,30 @@ class CommonTest(unittest.TestCase):
                 gh.remove_label("o/r", 7, "harness:failed")
         get_issue.assert_not_called()
 
+    def test_list_statuses_uses_statuses_endpoint_with_creator(self) -> None:
+        # Creator-гейт producer'а: только /commits/{sha}/statuses несёт
+        # creator.login; combined /commits/{sha}/status его не содержит.
+        gh = GitHub(token="t0k")
+        payload = [
+            {"id": 1, "context": "external/verify", "state": "success",
+             "creator": {"login": "free-autonomy-harness-bot[bot]"}},
+            "junk",
+        ]
+        with mock.patch.object(gh, "get", return_value=payload) as get:
+            result = gh.list_statuses("o/r", "a" * 40)
+        get.assert_called_once_with(
+            "/repos/o/r/commits/" + "a" * 40 + "/statuses?per_page=100"
+        )
+        self.assertEqual(result, [payload[0]])
+
+    def test_list_statuses_404_is_empty(self) -> None:
+        gh = GitHub(token="t0k")
+        with mock.patch.object(
+            gh, "get",
+            side_effect=GitHubError(404, "not found", "https://api.github.com/x"),
+        ):
+            self.assertEqual(gh.list_statuses("o/r", "a" * 40), [])
+
     def test_cross_host_redirect_drops_authorization(self) -> None:
         """Артефакт-zip отдаётся редиректом на S3: Bearer-токен там ломает подпись.
 
