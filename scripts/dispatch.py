@@ -806,6 +806,50 @@ def promote_subissues(api: GitHub, repo: str) -> list[int]:
     return promoted
 
 
+def intake_targeted_issues(api: GitHub, core_repo: str) -> list[int]:
+    """Intake: ишью с target, но без harness:*, попадает в очередь (#191).
+
+    Расследование #191: owner-ишью с `target:*`, но без единого `harness:*`
+    лейбла никогда не попадало в очередь — dispatch ждёт `harness:task`, а
+    workflow его не выдавал: `opened`/`labeled` будили прогон только по
+    `harness:*`, и у ишью не было `harness:task`, с которого всё начинается.
+
+    Правила (спека Savant):
+      * открытые ишью core-репо, ровно один `target:*` и НИ одного
+        `harness:*` — кандидат; PR — никогда;
+      * автор из ALLOWED_TASK_AUTHORS (OWNER/MEMBER/COLLABORATOR/CONTRIBUTOR)
+        → `harness:task`; без association, но доверенный бот (trusted_bot)
+        → `harness:backlog`;
+      * недоверенный автор / нет target / несколько target — skip;
+      * идемпотентно: после выдачи лейбла у ишью появляется `harness:*`,
+        и повторный прогон его уже не трогает.
+    """
+    intake: list[int] = []
+    for issue in api.list_issues(core_repo, state="open", limit=500):
+        if issue.get("pull_request"):
+            continue
+        labels = issue_labels(issue)
+        if any(label.startswith("harness:") for label in labels):
+            continue
+        targets = [label for label in labels if label.startswith("target:")]
+        number = int(issue["number"])
+        if len(targets) > 1:
+            # Не угадываем, какой проект имелся в виду: пусть owner уберёт лишний.
+            log(f"intake: issue #{number} skipped: multiple target labels {targets}")
+            continue
+        if not targets:
+            continue
+        association = str(issue.get("author_association") or "").upper()
+        login = str((issue.get("user") or {}).get("login") or "")
+        if not author_allowed(association, login):
+            continue
+        label = "harness:task" if association in ALLOWED_TASK_AUTHORS else "harness:backlog"
+        api.add_labels(core_repo, number, [label])
+        log(f"intake: issue #{number} -> {label} ({targets[0]})")
+        intake.append(number)
+    return intake
+
+
 # -------------------------------------------------- родитель проекта (umbrella)
 # Дизайн docs/plan/SUBISSUES_DESIGN.md: один родительский issue на target —
 # учредительное issue (`founding_issue` в targets/<alias>.yml: console #48,
@@ -2290,6 +2334,10 @@ def main() -> int:
 
     paused = truthy(api.get_variable(core_repo, "HARNESS_PAUSED"))
     promote_subissues(api, core_repo)
+    # Owner/member-ишью с target, но без harness:* (#191): выдать им
+    # harness:task/backlog ДО выборки очереди, чтобы задача стартовала
+    # в этом же прогоне, а не ждала cron.
+    intake_targeted_issues(api, core_repo)
     issues = api.list_issues(core_repo, labels="harness:task")
     continuing = api.list_issues(core_repo, labels="harness:continue")
     merged = {int(i["number"]): i for i in issues + continuing}

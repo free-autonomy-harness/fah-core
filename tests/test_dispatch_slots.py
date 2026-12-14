@@ -86,7 +86,7 @@ class DispatchSlotsTest(unittest.TestCase):
         api.set_variable.side_effect = set_variable
         api.variable_store = variables
 
-        def list_issues(repo, labels, state="open"):
+        def list_issues(repo, labels=None, state="open", **kwargs):
             issues = list(issues_by_label.get(labels, []))
             wanted = {
                 "open": {"open"},
@@ -338,7 +338,7 @@ class DispatchSlotsTest(unittest.TestCase):
         # (до и после снятия застрявшего).
         calls = {"n": 0}
 
-        def list_issues(repo, labels, state="open"):
+        def list_issues(repo, labels=None, state="open", **kwargs):
             if labels == "harness:active":
                 calls["n"] += 1
                 return [make_issue(1, ["harness:active", "target:sandbox"])] if calls["n"] == 1 else []

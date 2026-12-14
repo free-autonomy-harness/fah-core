@@ -106,7 +106,7 @@ class ActiveIssueProgressTest(unittest.TestCase):
         issue = make_issue(180, ["harness:task", "harness:active", "target:console"])
         api = mock.Mock()
         api.get_variable.return_value = "false"
-        api.list_issues.side_effect = lambda repo, labels, **kwargs: {
+        api.list_issues.side_effect = lambda repo, labels=None, **kwargs: {
             "harness:task": [issue],
             "harness:continue": [],
             "harness:active": [issue],

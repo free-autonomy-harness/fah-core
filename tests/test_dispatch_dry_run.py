@@ -62,7 +62,7 @@ class DispatchDryRunTest(unittest.TestCase):
 
         api.get_variable.side_effect = get_variable
         api.set_variable.side_effect = set_variable
-        api.list_issues.side_effect = lambda repo, labels, **kwargs: list(
+        api.list_issues.side_effect = lambda repo, labels=None, **kwargs: list(
             issues_by_label.get(labels, [])
         )
         api.issue_comments.return_value = []
