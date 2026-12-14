@@ -208,14 +208,16 @@ class TriageRegistersTargetTest(unittest.TestCase):
 
     def test_dispatch_variable_label_no_clarify(self) -> None:
         first = dispatch._triage_create_repo(
-            self.api, "o/core", 7, self.decision, "LLM"
+            self.api, "o/core", 7, self.decision, "LLM",
+            issue_body="template: vite\nЗадача.",
         )
         self.assertIs(first, dispatch.TRIAGE_DEFERRED)
         marker, confirmed = self._confirmed_marker()
         with mock.patch.object(dispatch, "_repo_create_marker", return_value=marker), \
              mock.patch.object(dispatch, "_repo_new_attempt_state", return_value=confirmed):
             alias = dispatch._triage_create_repo(
-                self.api, "o/core", 7, self.decision, "LLM"
+                self.api, "o/core", 7, self.decision, "LLM",
+                issue_body="template: vite\nЗадача.",
             )
         self.assertEqual(alias, "harness-notes")
 
@@ -251,14 +253,16 @@ class TriageRegistersTargetTest(unittest.TestCase):
             HarnessError("no permission"),
         ]
         first = dispatch._triage_create_repo(
-            self.api, "o/core", 7, self.decision, "LLM"
+            self.api, "o/core", 7, self.decision, "LLM",
+            issue_body="template: vite\nЗадача.",
         )
         self.assertIs(first, dispatch.TRIAGE_DEFERRED)
         marker, confirmed = self._confirmed_marker()
         with mock.patch.object(dispatch, "_repo_create_marker", return_value=marker), \
              mock.patch.object(dispatch, "_repo_new_attempt_state", return_value=confirmed):
             result = dispatch._triage_create_repo(
-                self.api, "o/core", 7, self.decision, "LLM"
+                self.api, "o/core", 7, self.decision, "LLM",
+                issue_body="template: vite\nЗадача.",
             )
         self.assertIs(result, dispatch.TRIAGE_DEFERRED)
         self.api.set_variable.assert_not_called()

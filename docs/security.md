@@ -55,7 +55,7 @@
   - symlinks, submodules, binary, файлы > 1 МБ; исключение — `assets/*.png/jpg/jpeg/webp/gif`
     с лейблом `allow-assets` и лимитом 1 МБ;
   - max 300 файлов / 2 МБ патча / 20k строк;
-  - gitleaks по дереву (v8.30.1 в publish workflow);
+  - gitleaks только по добавленным строкам staged diff (`--pipe`, v8.30.1 в publish/verify-pr workflows);
 - gitleaks в `work/agent` (ранний скан workspace до artifact);
   - kernel paths core -> `requires_approval`: publish dispatch'ит независимый AI-review
     (`meta-review` в harness-verify) и `manage / kernel-merge` (`manage-settings`) —

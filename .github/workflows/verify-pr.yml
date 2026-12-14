@@ -1,0 +1,284 @@
+name: core / verify-pr
+# Trusted producer статуса harness/verify для УЖЕ существующего PR по exact
+# SHA (pin). Только workflow_dispatch и только с ветки main: в каждом job
+# выполняется свежий checkout main (ref: main), код манифеста/guard/script
+# всегда доверенные, а не из проверяемого PR.
+#
+# Модель доверия v3 — три отдельных job:
+#   prepare (trusted main checkout, код PR НИКОГДА не исполняется):
+#     валидация PR/head/base по pin, guard по staged diff доверенным
+#     кодом main (clone читается как данные: git diff + gitleaks),
+#     external/verify=pending ДО dispatch verify-ref. Outputs:
+#     guard_pass, head_sha, base_sha, pending_status_id,
+#     prepare_started_at (+ plan_json для downstream trusted job).
+#   check (БЕЗ каких-либо write-токенов; только advisory evidence):
+#     verify_in_copy exact head, результат — строгая JSON-схема в
+#     artifact. Код PR исполняется только здесь; его результат НЕ
+#     является основанием для success сам по себе.
+#   report (ОТДЕЛЬНЫЙ job, свежий checkout main, токены только в
+#     trusted job; always() при не-cancelled prepare): скачивает
+#     artifact, строго валидирует схему, перепроверяет base_sha,
+#     требует guard_pass==true И advisory pass И свежий
+#     external/verify=success от бота. Только тогда постит
+#     harness/verify=success; иначе — failure и exit 1.
+# Merge/labels/comments/force producer не делает никогда: статус —
+# только вход для независимого reviewer + trusted merger по тому же SHA.
+#
+# Security: inputs идут только через env: (в run-скриптах нет интерполяции
+# ${{ inputs.* }}).
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: номер существующего PR в harness-core
+        required: true
+        type: string
+      head_sha:
+        description: pin — exact head SHA PR (40 lowercase hex)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: core-verify-pr-${{ inputs.pr }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      guard_pass: ${{ steps.prepare.outputs.guard_pass }}
+      head_sha: ${{ steps.prepare.outputs.head_sha }}
+      base_sha: ${{ steps.prepare.outputs.base_sha }}
+      pending_status_id: ${{ steps.prepare.outputs.pending_status_id }}
+      prepare_started_at: ${{ steps.prepare.outputs.prepare_started_at }}
+      plan_json: ${{ steps.prepare.outputs.plan_json }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Resolve target
+        id: target
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          from scripts.common import load_target
+          manifest = load_target("core")
+          print("repo=" + manifest["repo"])
+          print("name=" + manifest["repo"].split("/", 1)[1])
+          PY
+
+      - name: Resolve verify repo
+        id: verify
+        env:
+          VERIFY_REPO: ${{ vars.HARNESS_VERIFY_REPO }}
+        run: |
+          if [ -n "$VERIFY_REPO" ]; then echo "name=${VERIFY_REPO#*/}" >> "$GITHUB_OUTPUT"; fi
+
+      # Та же pinned версия gitleaks, что в publish.yml (v8.30.1).
+      # Устанавливается до prepare и без каких-либо токенов в env.
+      - name: Install gitleaks
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -sSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz \
+            | tar -xz -C "$HOME/.local/bin" gitleaks
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      # Status-токен: только statuses:write (+ read PR/contents) и только
+      # на harness-core. Код PR в этом job не исполняется.
+      - name: Status token (statuses write, harness-core only)
+        id: status-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.target.outputs.name }}
+          permission-contents: read
+          permission-pull-requests: read
+          permission-statuses: write
+
+      # Отдельный токен на репозиторий внешнего verify: только dispatch
+      # repository_dispatch (verify-ref требует Contents: write) и только
+      # на fah-verify. В check/report job не передаётся.
+      - name: Verify token (dispatch external check, fah-verify only)
+        id: verify-token
+        if: ${{ vars.HARNESS_VERIFY_REPO != '' }}
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.verify.outputs.name }}
+          permission-contents: write
+
+      - name: Prepare (validate PR, guard, external pending + dispatch)
+        id: prepare
+        env:
+          PR_NUMBER: ${{ inputs.pr }}
+          HEAD_SHA_PIN: ${{ inputs.head_sha }}
+          TARGET_TOKEN: ${{ steps.status-token.outputs.token }}
+          VERIFY_TOKEN: ${{ steps.verify-token.outputs.token }}
+          VERIFY_REPO: ${{ vars.HARNESS_VERIFY_REPO }}
+          GH_TOKEN: ${{ github.token }}
+          PLAN_PATH: ${{ runner.temp }}/verify-pr-plan.json
+          VERIFY_PR_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python scripts/verify_pr.py prepare \
+            --pr "$PR_NUMBER" \
+            --head-sha "$HEAD_SHA_PIN" \
+            --plan "$PLAN_PATH"
+
+  check:
+    needs: [prepare]
+    if: ${{ github.ref == 'refs/heads/main' && needs.prepare.outputs.guard_pass == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # Plan приходит только через outputs завершённого prepare (trusted):
+      # код PR в этом job его перезаписать не может.
+      - name: Write plan from prepare outputs
+        env:
+          PLAN_JSON: ${{ needs.prepare.outputs.plan_json }}
+          PLAN_PATH: ${{ runner.temp }}/verify-pr-plan.json
+        run: |
+          set -euo pipefail
+          printf '%s' "$PLAN_JSON" > "$PLAN_PATH"
+
+      # Advisory: исполняется код PR (verify из манифеста main на head-дереве
+      # в копии). Env — только read-only GH_TOKEN из top permissions; ни
+      # одного App-токена, ни одного write scope. Падение шага не роняет
+      # job (continue-on-error): вердикт выносит report по artifact,
+      # внешним статусом и guard_pass из prepare.
+      - name: Check PR (advisory verify, no write tokens)
+        id: check
+        continue-on-error: true
+        timeout-minutes: 45
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN_PATH: ${{ runner.temp }}/verify-pr-plan.json
+          RESULT_PATH: ${{ runner.temp }}/verify-pr-result.json
+        run: |
+          set -euo pipefail
+          python scripts/verify_pr.py check \
+            --plan "$PLAN_PATH" \
+            --result "$RESULT_PATH"
+
+      - name: Upload advisory result artifact
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-pr-result
+          path: ${{ runner.temp }}/verify-pr-result.json
+          if-no-files-found: warn
+          retention-days: 1
+
+  report:
+    needs: [prepare, check]
+    if: ${{ github.ref == 'refs/heads/main' && always() && needs.prepare.result != 'cancelled' && needs.prepare.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Resolve target
+        id: target
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          from scripts.common import load_target
+          manifest = load_target("core")
+          print("repo=" + manifest["repo"])
+          print("name=" + manifest["repo"].split("/", 1)[1])
+          PY
+
+      # Plan — только из outputs prepare; при упавшем prepare файл пуст,
+      # и report-шаг ниже постит generic failure по inputs.
+      - name: Write plan from prepare outputs
+        env:
+          PLAN_JSON: ${{ needs.prepare.outputs.plan_json }}
+          PLAN_PATH: ${{ runner.temp }}/verify-pr-plan.json
+        run: |
+          set -euo pipefail
+          printf '%s' "$PLAN_JSON" > "$PLAN_PATH"
+
+      # Artifact может отсутствовать (check упал до result / guard fail
+      # пропустил check): download не должен ронять job до report-шага,
+      # иначе failure не будет опубликован. continue-on-error + result=None
+      # в скрипте дают честный failure.
+      - name: Download advisory result artifact
+        id: download-result
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: verify-pr-result
+          path: ${{ runner.temp }}/result-artifact
+
+      # Status-токен: только statuses:write (+ read PR/contents) и только
+      # на harness-core. Dispatch здесь нет (его делал prepare после
+      # pending), verify-токен в report не нужен и не минтится.
+      - name: Status token (statuses write, harness-core only)
+        id: status-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.target.outputs.name }}
+          permission-contents: read
+          permission-pull-requests: read
+          permission-statuses: write
+
+      - name: Report (final harness/verify status by all gates)
+        id: report
+        env:
+          TARGET_TOKEN: ${{ steps.status-token.outputs.token }}
+          VERIFY_REPO: ${{ vars.HARNESS_VERIFY_REPO }}
+          PLAN_PATH: ${{ runner.temp }}/verify-pr-plan.json
+          RESULT_PATH: ${{ runner.temp }}/result-artifact/verify-pr-result.json
+          GUARD_PASS: ${{ needs.prepare.outputs.guard_pass }}
+          PENDING_STATUS_ID: ${{ needs.prepare.outputs.pending_status_id }}
+          PREPARE_STARTED_AT: ${{ needs.prepare.outputs.prepare_started_at }}
+          PR_NUMBER: ${{ inputs.pr }}
+          HEAD_SHA_PIN: ${{ inputs.head_sha }}
+          VERIFY_PR_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python scripts/verify_pr.py report \
+            --plan "$PLAN_PATH" \
+            --result "$RESULT_PATH"
