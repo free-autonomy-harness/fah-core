@@ -1771,6 +1771,10 @@ def _dispatch_repo_new(
     (True, "") — dispatch прошёл; (False, причина) — не запустили:
     «busy: ...» — есть активный прогон repo-new (перебивать нельзя:
     concurrency отменяет ожидающие прогоны), «error: ...» — API отказал.
+
+    `issue`/`issue_repo` — queue-issue задачи: manage fail-closed проверяет
+    её лейблы перед созданием (mode=create); без них default ``"0"`` в
+    workflow — гард ``harness:give-up`` не активируется.
     """
     active = _repo_new_active_run(api, core_repo, manage_repo)
     if active is not None:
@@ -1785,7 +1789,14 @@ def _dispatch_repo_new(
             manage_repo,
             REPO_NEW_WORKFLOW,
             api.default_branch(manage_repo),
-            {"mode": "create", "name": alias, "alias": alias, "template": "vite"},
+            {
+                "mode": "create",
+                "name": alias,
+                "alias": alias,
+                "template": "vite",
+                "issue": str(number),
+                "issue_repo": core_repo,
+            },
         )
     except (GitHubError, HarnessError) as exc:
         log(f"issue #{number}: repo-new dispatch не удался ({exc})")

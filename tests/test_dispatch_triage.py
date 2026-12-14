@@ -439,6 +439,26 @@ class TriageCreateRepoPendingTest(unittest.TestCase):
     def _added_labels(self) -> list[str]:
         return [label for call in self.api.add_labels.call_args_list for label in call.args[2]]
 
+    def _repo_new_inputs_list(self) -> list[dict]:
+        return [
+            call.args[3]
+            for call in self.api.dispatch_workflow.call_args_list
+            if call.args[1] == "repo-new.yml"
+        ]
+
+    def _assert_repo_new_carries_issue(self) -> None:
+        # Проброс в manage: issue/issue_repo активируют give-up гард
+        # (manage / repo-new, mode=create; в workflow default "0" = без проверки).
+        expected = {
+            "mode": "create",
+            "name": "harness-notes",
+            "alias": "harness-notes",
+            "template": "vite",
+            "issue": "7",
+            "issue_repo": "o/core",
+        }
+        self.assertEqual(self._repo_new_inputs_list(), [expected])
+
     def test_repo_404_first_dispatch_defers_and_marks_pending(self) -> None:
         self._enable()
         self.api.default_branch.return_value = "main"
@@ -448,6 +468,7 @@ class TriageCreateRepoPendingTest(unittest.TestCase):
         # repo-new dispatchнулся ровно один раз, register_target — нет.
         workflows = [call.args[1] for call in self.api.dispatch_workflow.call_args_list]
         self.assertEqual(workflows, ["repo-new.yml"])
+        self._assert_repo_new_carries_issue()
         # Ложного успеха нет: ни autocreated, ни «репозиторий создан», ни регистрации.
         self.assertNotIn(dispatch.AUTO_CREATED_LABEL, self._added_labels())
         self.assertNotIn("target:harness-notes", self._added_labels())
@@ -510,6 +531,8 @@ class TriageCreateRepoPendingTest(unittest.TestCase):
         self.assertIs(result, dispatch.TRIAGE_DEFERRED)
         workflows = [call.args[1] for call in self.api.dispatch_workflow.call_args_list]
         self.assertEqual(workflows, ["repo-new.yml"])
+        # Повтор (bounded-retry) — тот же проброс issue/issue_repo, не default "0".
+        self._assert_repo_new_carries_issue()
         bodies = self._comment_bodies()
         self.assertFalse(any("репозиторий создан" in b for b in bodies))
         self.assertNotIn(dispatch.AUTO_CREATED_LABEL, self._added_labels())
@@ -607,6 +630,22 @@ class TriageCreateRepoRunStateTest(unittest.TestCase):
         self.assertIs(result, dispatch.TRIAGE_DEFERRED)
         # Ровно один повторный repo-new: отменённый прогон — не «создано».
         self.assertEqual(self._workflows(), ["repo-new.yml"])
+        # Повторное создание тоже несёт issue/issue_repo для give-up гарда.
+        repo_new = [
+            call for call in self.api.dispatch_workflow.call_args_list
+            if call.args[1] == "repo-new.yml"
+        ]
+        self.assertEqual(
+            repo_new[0].args[3],
+            {
+                "mode": "create",
+                "name": "harness-notes",
+                "alias": "harness-notes",
+                "template": "vite",
+                "issue": "7",
+                "issue_repo": "o/core",
+            },
+        )
         self.assertFalse(any("репозиторий создан" in b for b in self._comment_bodies()))
         self.assertNotIn(dispatch.AUTO_CREATED_LABEL, self._added_labels())
         # Счётчик попыток вырос — лимит повторов виден следующему dispatch.
