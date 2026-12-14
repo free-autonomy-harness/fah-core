@@ -227,8 +227,8 @@ repo variable `HARNESS_WORK_REPO`; вход — `lesson_id`, `component` и ли
 |---|---|---:|---|
 | system prompt + subagent protocol | `work/scripts/prompt.md` | да | `core / harness-edit`, PR-only |
 | rules/playbook | `work/memory/playbook.md` | да | `core / harness-edit`, PR-only |
-| memory snapshot | `work/memory/published.json` | нет | только `core / lessons` publish |
-| experience index | `work/memory/EXPERIENCE.md` | нет | только `core / lessons` publish |
+| memory snapshot | `work/memory/published.json` | нет | только `fah-shell / memory-publish` publish |
+| experience index | `work/memory/EXPERIENCE.md` | нет | только `fah-shell / memory-publish` publish |
 | model chain | `work/scripts/model_chain.json` | нет | только оператор |
 | guard/publish/targets/workflows | `core/guard/**`, `core/publish/**`, `core/targets/**`, `core/.github/**` | нет | вне досягаемости редактора |
 

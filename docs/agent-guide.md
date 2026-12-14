@@ -35,7 +35,7 @@
 - `core/scripts/daily.py` — `core / daily`: дневной цикл, дайджест, тест-юзер,
   backlog → task (кап 1/день/проект).
 - `core/scripts/resume.py` — `core / resume`: снять паузу, вернуть failed/blocked в очередь.
-- `core/.github/workflows/` — dispatch.yml, publish.yml, daily.yml, health.yml, lessons.yml,
+- `core/.github/workflows/` — dispatch.yml, publish.yml, daily.yml, health.yml,
   target-register.yml, ab-batch.yml, harness2-lab.yml.
 
 ## Verify mode (site|app|python|bot) #87
