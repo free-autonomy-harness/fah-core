@@ -376,6 +376,13 @@ def features_fingerprint(features: dict[str, list[str]] | None) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
+#: Fingerprint дефолтного набора (baseline=[] / retrieved=[memory_lessons]):
+#: legacy-запись без features/fingerprint считалась идущей именно на нём.
+DEFAULT_FEATURES_FINGERPRINT = features_fingerprint(
+    {mode: default_arm_features(mode) for mode in MODES}
+)
+
+
 def arm_features_warnings(features: dict[str, list[str]]) -> list[str]:
     """Предупреждения по набору фич пары (memory_shadow — только диагностика)."""
     warnings: list[str] = []
@@ -1529,15 +1536,17 @@ class Batch:
             seed = normalize_seed(info["seed"])
         if seed is not None:
             pair["seed"] = seed
-        # features из отчёта важнее шаблона: перезапуск не должен терять профиль
-        # (а если шаблон поменяли, fingerprint поймает расхождение).
-        stored = info.get("features")
-        if isinstance(stored, dict) and stored:
-            pair["arm_features"] = {
-                mode: list(stored.get(mode) or []) for mode in MODES if mode in stored
-            }
-        elif spec.get("arm_features") is not None:
+        # Шаблон манифеста важнее сохранённого отчёта: если arm_features в
+        # манифесте поменяли, fingerprint в run() поймает расхождение с
+        # прошлыми прогонами. Иначе старый набор молча переиспользовался бы.
+        if spec.get("arm_features") is not None:
             pair["arm_features"] = spec["arm_features"]
+        else:
+            stored = info.get("features")
+            if isinstance(stored, dict) and stored:
+                pair["arm_features"] = {
+                    mode: list(stored.get(mode) or []) for mode in MODES if mode in stored
+                }
         return pair
 
     def resolve_new_pairs(self) -> None:
@@ -1598,6 +1607,16 @@ class Batch:
             self._flush()
 
     # ---- главный цикл ---------------------------------------------------
+    def _entry_has_runs(self, entry: dict[str, Any]) -> bool:
+        """Были ли у пары реальные прогоны (для legacy-записей без features)."""
+        if entry.get("status") == "done":
+            return True
+        for mode in MODES:
+            record = entry.get(mode)
+            if isinstance(record, dict) and (record.get("run_id") or record.get("status")):
+                return True
+        return False
+
     def _features_mismatch(
         self,
         entry: dict[str, Any],
@@ -1611,11 +1630,16 @@ class Batch:
                 return None
             return f"fingerprint {str(stored_fp)[:12]}… != {fingerprint[:12]}…"
         stored = entry.get("features")
-        if isinstance(stored, dict):
+        if isinstance(stored, dict) and stored:
             normalized = {mode: list(stored.get(mode) or []) for mode in MODES}
             if normalized != pair_feats:
                 return f"features {normalized} != {pair_feats}"
-        # Старые отчёты без features: поведение как раньше (пропуск done).
+            return None
+        # Legacy-запись без features/fingerprint: прошлые прогоны шли на
+        # дефолтном наборе. Другой набор нельзя выдать за них; свежая запись
+        # без прогонов просто получит features дальше.
+        if fingerprint != DEFAULT_FEATURES_FINGERPRINT and self._entry_has_runs(entry):
+            return "legacy-запись без features: прошлые прогоны на дефолтном наборе"
         return None
 
     def run(self) -> dict[str, Any]:
