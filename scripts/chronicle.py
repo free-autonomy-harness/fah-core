@@ -313,13 +313,28 @@ def load_target_manifests() -> list[dict[str, Any]]:
     каждого alias нужны: репозиторий, живая ссылка и родительское ишью.
     Битый манифест пропускается (хроника не должна падать из-за одного
     target'а) — но пустой список означает «секций нет».
+
+    Отсутствие PyYAML — не «битый манифест», а сломанное окружение:
+    молчаливый ``[]`` прятал бы все секции репозиториев. Поэтому это
+    громкий ``HarnessError`` (P4.6 S1), а fail-soft остаётся только
+    для пофайловых ошибок манифестов.
     """
+    try:
+        import yaml  # noqa: F401
+    except ImportError as exc:
+        raise HarnessError(
+            "PyYAML is required (pip install -r requirements.txt)"
+        ) from exc
     manifests: list[dict[str, Any]] = []
     for path in sorted(TARGETS_DIR.glob("*.yml")):
         alias = path.stem
         try:
             data = load_target(alias)
-        except HarnessError:
+        except HarnessError as exc:
+            # load_target тоже маппит ImportError yaml в HarnessError —
+            # такой случай нельзя глотать как битый отдельный манифест.
+            if "PyYAML" in str(exc):
+                raise
             continue
         deployment = data.get("deployment")
         live_url = ""
@@ -632,29 +647,51 @@ def collect_day_facts(
         "issue_repo": issue_repo,
         "diary_issue": int(diary_issue or 0),
         "repos": sorted(repos, key=lambda group: group["alias"]),
-        "audit": audit_facts(gh, day=day, issue_repo=issue_repo),
+        "audit": audit_facts(
+            gh, day=day, issue_repo=issue_repo, diary_issue=int(diary_issue or 0)
+        ),
     }
 
 
-def audit_facts(gh: Any, *, day: str, issue_repo: str) -> dict[str, Any]:
+def audit_facts(
+    gh: Any, *, day: str, issue_repo: str, diary_issue: int = DEFAULT_DIARY_ISSUE
+) -> dict[str, Any]:
     """A6-аудит — автоматически в хронике, без ручных запусков (P4.6).
 
     Лёгкая версия audit_autonomy: cap-нарушения и kernel-push за 7 дней.
-    Любая ошибка — пустой факт, хроника не падает.
+    Любая ошибка — пустой факт со статусом ``error`` (и ``passed: false``):
+    хроника не падает, но ошибка аудита не маскируется под PASS.
     """
     try:
         from scripts import audit_autonomy  # локальный импорт: тяжёлый модуль
         report = audit_autonomy.audit(
-            gh, days=7, now=datetime.now(timezone.utc), diary_issue=0,
+            gh, days=7, now=datetime.now(timezone.utc), diary_issue=diary_issue,
             issue_repo=issue_repo,
         )
         return {
+            "status": "ok",
             "cap_violations": report.get("cap_violations") or [],
             "kernel_pushes": report.get("kernel_pushes") or [],
             "passed": bool(report.get("passed")),
         }
     except Exception as exc:  # noqa: BLE001 — аудит не должен ронять хронику
-        return {"error": str(exc)[:200], "cap_violations": [], "kernel_pushes": [], "passed": True}
+        return {
+            "status": "error",
+            "error": str(exc)[:200],
+            "cap_violations": [],
+            "kernel_pushes": [],
+            "passed": False,
+        }
+
+
+def _audit_badge(audit: dict[str, Any]) -> str:
+    """Бейдж аудита: PASS / FAIL / ОШИБКА (ошибка аудита ≠ провал проверки)."""
+    status = str(audit.get("status") or "")
+    if status == "error" or audit.get("error"):
+        return "ОШИБКА"
+    if audit.get("passed"):
+        return "PASS"
+    return "FAIL"
 
 
 # --------------------------------------------------------------------- рендер md
@@ -788,8 +825,7 @@ def render_day_markdown(facts: dict[str, Any]) -> str:
     audit = facts.get("audit") or {}
     if audit:
         lines.extend(["## Аудит автономии", ""])
-        status = "PASS" if audit.get("passed") else "FAIL"
-        lines.append(f"- Итог за 7 дней: **{status}**")
+        lines.append(f"- Итог за 7 дней: **{_audit_badge(audit)}**")
         caps = audit.get("cap_violations") or []
         lines.append(f"- cap-нарушений: {len(caps)}")
         for item in caps:
@@ -911,7 +947,9 @@ def day_repos(entry: dict[str, Any]) -> list[dict[str, Any]]:
     """Секции репозиториев одного дня.
 
     v2-файлы уже сгруппированы по репозиториям. Старые (v1) дни приводим
-    к тому же виду: их факты относятся к harness-core, а фоновые разделы
+    к тому же виду: задачи и провалы относятся к harness-core, вердикты
+    раскладываются по проекту из поля «Проект» (пусто → core), пустые
+    группы отбрасываются, порядок групп — по alias. Фоновые разделы
     (прогоны Actions, «дневной дайджест») не переносятся — владельцу они
     не нужны, и в новых днях их нет.
     """
@@ -926,15 +964,36 @@ def day_repos(entry: dict[str, Any]) -> list[dict[str, Any]]:
     verdicts = list(facts.get("verdicts") or [])
     if not tasks and not failures and not verdicts:
         return []
-    return [{
-        "alias": TARGET_CORE_ALIAS,
-        "repo": str(facts.get("issue_repo") or ""),
-        "live_url": "",
-        "founding_issue": 0,
-        "tasks": tasks,
-        "failures": failures,
-        "verdicts": verdicts,
-    }]
+    # v1: задачи и провалы относятся к harness-core (v1 не знал про проекты),
+    # а вердикты тест-юзера раскладываем по проекту из поля «Проект»
+    # (пусто → core). Пустые группы отбрасываем, порядок — по alias.
+    groups: dict[str, dict[str, Any]] = {}
+
+    def _group(alias: str) -> dict[str, Any]:
+        return groups.setdefault(alias, {
+            "alias": alias,
+            "repo": str(facts.get("issue_repo") or "") if alias == TARGET_CORE_ALIAS else "",
+            "live_url": "",
+            "founding_issue": 0,
+            "tasks": [],
+            "failures": [],
+            "verdicts": [],
+        })
+
+    if tasks or failures:
+        core = _group(TARGET_CORE_ALIAS)
+        core["tasks"] = tasks
+        core["failures"] = failures
+    for verdict in verdicts:
+        if not isinstance(verdict, dict):
+            continue
+        alias = str(verdict.get("project") or "").strip() or TARGET_CORE_ALIAS
+        _group(alias)["verdicts"].append(verdict)
+    groups = {
+        alias: group for alias, group in groups.items()
+        if group["tasks"] or group["failures"] or group["verdicts"]
+    }
+    return [groups[alias] for alias in sorted(groups)]
 
 
 def render_site(days: list[dict[str, Any]]) -> str:
@@ -946,6 +1005,10 @@ def render_site(days: list[dict[str, Any]]) -> str:
     комментарии дневника) на сайте нет.
     """
     # Репозитории → дни: индексируем факты по alias'у.
+    # Аудит один на день: показываем его только в первой (по порядку
+    # репозиториев) карточке этого дня, иначе он дублировался бы в каждой
+    # секции репозитория.
+    audit_shown: set[str] = set()
     repo_days: dict[str, list[dict[str, Any]]] = {}
     repo_meta: dict[str, dict[str, Any]] = {}
     for entry in days:
@@ -996,7 +1059,11 @@ def render_site(days: list[dict[str, Any]]) -> str:
         if extra:
             body.append(f'<p class="meta">{" · ".join(extra)}</p>')
         for item in repo_days[alias]:
-            body.extend(_render_day_card(alias, item))
+            date = str(item.get("date") or "")
+            show_audit = date not in audit_shown
+            if (item.get("facts") or {}).get("audit"):
+                audit_shown.add(date)
+            body.extend(_render_day_card(alias, item, show_audit=show_audit))
             group = item["group"]
             total_tasks += len(group.get("tasks") or [])
             total_verdicts += len(group.get("verdicts") or [])
@@ -1076,8 +1143,14 @@ code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 
 """
 
 
-def _render_day_card(alias: str, item: dict[str, Any]) -> list[str]:
-    """Карточка дня внутри секции репозитория."""
+def _render_day_card(
+    alias: str, item: dict[str, Any], show_audit: bool = True
+) -> list[str]:
+    """Карточка дня внутри секции репозитория.
+
+    ``show_audit=False`` — аудит на этой дате уже показан в другой секции
+    (аудит один на день, не по разу на репозиторий).
+    """
     day = str(item.get("date") or "")
     group = item.get("group") or {}
     anchor = f"d-{alias}-{day}"
@@ -1106,13 +1179,12 @@ def _render_day_card(alias: str, item: dict[str, Any]) -> list[str]:
 
     # A6-аудит — автоматически в карточке (без ручных запусков).
     audit = (item.get("facts") or {}).get("audit") or {}
-    if audit:
-        audit_status = "PASS" if audit.get("passed") else "FAIL"
+    if audit and show_audit:
         caps = audit.get("cap_violations") or []
         pushes = audit.get("kernel_pushes") or []
         parts.append(
             '<div class="counts">'
-            f'<span>аудит: {audit_status}</span>'
+            f'<span>аудит: {_audit_badge(audit)}</span>'
             f"<span>cap: {len(caps)}</span>"
             f"<span>push вне PR: {len(pushes)}</span>"
             "</div>"

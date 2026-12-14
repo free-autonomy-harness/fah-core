@@ -40,6 +40,14 @@ class ChronicleWorkflowTest(unittest.TestCase):
                     problems.append(f"{step.get('name')}: {match.group(0)}")
         self.assertEqual(problems, [], "inputs только через env: " + "; ".join(problems))
 
+    def test_workflow_installs_requirements_before_collect(self) -> None:
+        """S1: зависимости ставятся до collect-шага (иначе нет PyYAML)."""
+        install = self._step("Install dependencies")
+        self.assertIn("python -m pip install -r requirements.txt", install["run"])
+        install_at = self.names.index("Install dependencies")
+        day_at = self.names.index("Collect day (harness-core → YYYY-MM/YYYY-MM-DD.md)")
+        self.assertLess(install_at, day_at)
+
     def test_day_step_uses_env_inputs(self) -> None:
         step = self._step("Collect day (harness-core → YYYY-MM/YYYY-MM-DD.md)")
         self.assertIn("python scripts/chronicle.py day", step["run"])
