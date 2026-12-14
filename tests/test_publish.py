@@ -97,16 +97,27 @@ class PublishTest(unittest.TestCase):
         self.assertEqual(text, "t\nb")
 
     def test_external_verify_enabled_needs_all_inputs(self) -> None:
+        from publish.run import external_verify_config
+
         manifest = {"require_external_verify": True}
         with mock.patch.dict(os.environ, {}, clear=True):
-            self.assertFalse(external_verify_enabled(manifest))
+            # Fail-closed: required external без конфига — ошибка, не skip.
+            with self.assertRaises(HarnessError):
+                external_verify_enabled(manifest)
+            with self.assertRaises(HarnessError):
+                external_verify_config(manifest)
         with mock.patch.dict(
             os.environ,
             {"VERIFY_REPO": "o/verify", "VERIFY_TOKEN": "t"},
             clear=True,
         ):
             self.assertTrue(external_verify_enabled(manifest))
+            self.assertEqual(external_verify_config(manifest), (True, "ожидаем external/verify"))
             self.assertFalse(external_verify_enabled({"require_external_verify": False}))
+            self.assertEqual(
+                external_verify_config({"require_external_verify": False}),
+                (False, "выключена манифестом"),
+            )
 
     def test_health_heartbeat_refreshes_running_agent(self) -> None:
         api = mock.Mock()
@@ -270,6 +281,95 @@ class PublishTest(unittest.TestCase):
         )
         self.assertTrue(ok, message)
 
+    def test_wait_for_checks_stale_external_equal_timestamp_is_ignored(self) -> None:
+        """created_at == external_since — это старый статус (<=), не новый."""
+        api = mock.Mock()
+        api.combined_status.return_value = {
+            "statuses": [
+                {"context": "harness/verify", "state": "success"},
+                {
+                    "context": "external/verify",
+                    "state": "success",
+                    "created_at": "2026-12-05T12:00:58Z",
+                },
+            ]
+        }
+        api.check_runs.return_value = []
+        with mock.patch("publish.pr.time.sleep"):
+            ok, message = wait_for_checks(
+                api,
+                "org/repo",
+                "abc",
+                require_native_ci=False,
+                require_external=True,
+                external_since="2026-12-05T12:00:58Z",
+                timeout=0.01,
+            )
+        self.assertFalse(ok)
+        self.assertIn("external/verify", message)
+
+    def test_wait_for_checks_ignores_external_failure_when_not_expected(self) -> None:
+        api = mock.Mock()
+        api.combined_status.return_value = {
+            "statuses": [
+                {"context": "harness/verify", "state": "success"},
+                {"context": "external/verify", "state": "failure"},
+            ]
+        }
+        api.check_runs.return_value = []
+        ok, message = wait_for_checks(api, "org/repo", "abc", require_native_ci=False)
+        self.assertTrue(ok, message)
+
+    def test_wait_for_checks_ignores_old_native_failure_after_retry(self) -> None:
+        """Retry того же SHA: старый failed run не валит новый успешный."""
+        api = mock.Mock()
+        api.combined_status.return_value = {
+            "statuses": [{"context": "harness/verify", "state": "success"}]
+        }
+        api.check_runs.return_value = [
+            {
+                "id": 1,
+                "name": "unit",
+                "status": "completed",
+                "conclusion": "failure",
+                "started_at": "2026-12-05T11:00:00Z",
+            },
+            {
+                "id": 2,
+                "name": "unit",
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-12-05T12:00:00Z",
+            },
+        ]
+        ok, message = wait_for_checks(api, "org/repo", "abc", require_native_ci=True)
+        self.assertTrue(ok, message)
+
+    def test_wait_for_checks_latest_native_run_wins_even_if_failed(self) -> None:
+        api = mock.Mock()
+        api.combined_status.return_value = {
+            "statuses": [{"context": "harness/verify", "state": "success"}]
+        }
+        api.check_runs.return_value = [
+            {
+                "id": 1,
+                "name": "unit",
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-12-05T11:00:00Z",
+            },
+            {
+                "id": 2,
+                "name": "unit",
+                "status": "completed",
+                "conclusion": "failure",
+                "started_at": "2026-12-05T12:00:00Z",
+            },
+        ]
+        ok, message = wait_for_checks(api, "org/repo", "abc", require_native_ci=True)
+        self.assertFalse(ok)
+        self.assertIn("unit", message)
+
     def test_find_open_pr_reuses_same_head_and_base(self) -> None:
         api = mock.Mock()
         api.list_pulls.return_value = [
@@ -387,6 +487,26 @@ class PublishTest(unittest.TestCase):
         post_state(core, "org/harness-core", 3, state, 2, pr_url="new")
         core.update_comment.assert_called_once()
         self.assertEqual(core.comment.call_count, 1)
+
+    def test_post_state_preserves_failures_counter(self) -> None:
+        """post_state не должен затирать failures: иначе increment_failure
+        всегда читает 1 и harness:blocked не наступает."""
+        bot = "free-autonomy-harness-bot[bot]"
+        core = mock.Mock()
+        core.issue_comments.return_value = [
+            {
+                "id": 55,
+                "user": {"login": bot},
+                "body": state_comment({"iteration": 1, "finished": False, "failures": 2}),
+            }
+        ]
+        with mock.patch.dict(os.environ, {"HARNESS_BOT_LOGIN": bot}, clear=False):
+            post_state(
+                core, "org/harness-core", 3,
+                {"iteration": 2, "finished": False}, 2,
+            )
+        updated = core.update_comment.call_args.args[2]
+        self.assertEqual(parse_state_comment(updated)["failures"], 2)
 
     def test_has_staged_changes(self) -> None:
         self.assertFalse(has_staged_changes(self.repo))

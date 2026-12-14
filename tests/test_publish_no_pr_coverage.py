@@ -54,10 +54,12 @@ class NoPrCloseTest(unittest.TestCase):
             "TARGET_REPO": "free-autonomy-harness/harness-sandbox",
             "TARGET_TOKEN": "target-token",
             "CORE_TOKEN": "core-token",
+            "VERIFY_REPO": "o/fah-verify",
+            "VERIFY_TOKEN": "verify-token",
         }
         with (
             mock.patch.dict(os.environ, env, clear=True),
-            mock.patch.object(publish_run, "GitHub", side_effect=[core, target]),
+            mock.patch.object(publish_run, "GitHub", side_effect=[core, target, mock.Mock()]),
             mock.patch.object(
                 publish_run, "load_meta",
                 return_value={"base_sha": "a" * 40, "route": "test", **meta},

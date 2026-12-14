@@ -82,8 +82,12 @@ class DispatchSlotsTest(unittest.TestCase):
         def set_variable(repo: str, name: str, value: str) -> None:
             variables[(repo, name)] = value
 
+        def delete_variable(repo: str, name: str) -> None:
+            variables.pop((repo, name), None)
+
         api.get_variable.side_effect = get_variable
         api.set_variable.side_effect = set_variable
+        api.delete_variable.side_effect = delete_variable
         api.variable_store = variables
 
         def list_issues(repo, labels, state="open"):
@@ -220,9 +224,9 @@ class DispatchSlotsTest(unittest.TestCase):
 
         self.assertEqual(code, 0)
         api.dispatch_workflow.assert_called_once()
-        own = json.loads(api.variable_store[("o/r", slot_lease.SLOT_LEASE_VAR)])
-        self.assertEqual(own["issue"], 91)
-        self.assertEqual(own["ttl_seconds"], 120)
+        # Lease снят после резервирования harness:active: слот держит лейбл,
+        # а не запись с TTL (иначе очередь стоит до истечения TTL).
+        self.assertNotIn(("o/r", slot_lease.SLOT_LEASE_VAR), api.variable_store)
 
     def test_three_slots_fill_all_free_slots_oldest_first(self) -> None:
         api = self._api(

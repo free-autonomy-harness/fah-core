@@ -507,15 +507,27 @@ def upsert_state(
     state: dict[str, Any],
     *,
     bot_login: str | None = None,
+    preserve: Iterable[str] = (),
 ) -> str:
     """Опубликовать состояние в одном комментарии (PATCH), вернуть 'updated'/'created'.
 
     Используется и dispatch (заготовка состояния до прогона), и publish
     (реальный план из патча), и manual `core / state`. Все пишут в одно место.
+
+    ``preserve`` — служебные поля (failures), которые новый state не должен
+    затирать: они живут в том же комментарии, но пишутся другим участником
+    конвейера (scripts.failures).
     """
     bot = bot_login if bot_login is not None else (env("HARNESS_BOT_LOGIN") or DEFAULT_BOT_LOGIN)
     comments = api.issue_comments(repo, issue)
     existing = latest_marked_comment(comments, STATE_MARKER, bot)
+    if existing is not None and preserve:
+        previous = parse_state_comment(str(existing.get("body") or "")) or {}
+        merged = dict(state)
+        for key in preserve:
+            if key not in merged and key in previous:
+                merged[key] = previous[key]
+        state = merged
     body = state_comment(state)
     if existing is not None:
         # Сохраняем «хвост» комментария (cost-отчёт notify и т.п.): общий
@@ -778,12 +790,13 @@ class GitHub:
         # Принимаем список меток как удобство вызывающего: раньше list уходил
         # в query строкой repr(['a']) — GitHub не находил такой метки и молча
         # отдавал пустой список (живой баг daily workflow, 2026-12-08).
+        label_list: list[str] = []
         if isinstance(labels, (list, tuple)):
-            labels = ",".join(
-                str(item).strip() for item in labels if str(item).strip()
-            )
+            label_list = [str(item).strip() for item in labels if str(item).strip()]
+            labels = ",".join(label_list)
         elif labels is not None:
             labels = str(labels).strip()
+            label_list = [part.strip() for part in labels.split(",") if part.strip()]
         query = {"state": state, "sort": sort, "direction": direction, "per_page": "100"}
         if labels:
             query["labels"] = labels
@@ -811,7 +824,7 @@ class GitHub:
             }.get(state, ["OPEN"])
             extra = self._graphql_issues(
                 repo,
-                labels=[labels] if labels else [],
+                labels=label_list,
                 states=states,
                 limit=limit,
             )
@@ -1242,7 +1255,11 @@ class GitHub:
 
 # --------------------------------------------------------------------- helpers
 def env(name: str, default: str | None = None, *, required: bool = False) -> str:
-    value = os.environ.get(name, default)
+    # Пустая переменная в Actions (`VAR: ""`) означает «не задана»: иначе
+    # default никогда не применялся бы, а required молча пропускал пустоту.
+    value = os.environ.get(name)
+    if value is None or value == "":
+        value = default
     if required and not value:
         raise HarnessError(f"required environment variable {name} is not set")
     return value or ""

@@ -3,8 +3,12 @@ from __future__ import annotations
 import unittest
 from unittest import mock
 
-from publish.deploy import run_deployment_gate, wait_for_deployment
-from scripts.common import HarnessError
+from publish.deploy import (
+    deployment_preflight,
+    run_deployment_gate,
+    wait_for_deployment,
+)
+from scripts.common import GitHubError, HarnessError
 
 
 class FakeTarget:
@@ -45,6 +49,57 @@ class DeployTest(unittest.TestCase):
         with self.assertRaisesRegex(HarnessError, "failure"):
             wait_for_deployment(api, "o/r", "new", poll=0)
 
+    def test_wait_uses_latest_run_per_workflow(self) -> None:
+        # Первая попытка упала, потом rerun успешен: старый failure не валит.
+        api = FakeTarget([
+            {"id": 1, "name": "Deploy to GitHub Pages", "head_sha": "new",
+             "status": "completed", "conclusion": "failure",
+             "created_at": "2026-12-14T10:00:00Z"},
+            {"id": 2, "name": "Deploy to GitHub Pages", "head_sha": "new",
+             "status": "completed", "conclusion": "success",
+             "created_at": "2026-12-14T10:05:00Z"},
+        ])
+        run = wait_for_deployment(api, "o/r", "new", poll=0)
+        self.assertEqual(run["id"], 2)
+
+    def test_preflight_requires_workflow_name_when_deploy_yml_present(self) -> None:
+        api = FakeTarget()
+        manifest = {
+            "alias": "sandbox",
+            "deployment": {"url": "https://o.github.io/harness-sandbox/"},
+        }
+        with self.assertRaisesRegex(HarnessError, "workflow_name"):
+            deployment_preflight(
+                api, "o/harness-sandbox", "abc", manifest,
+                verify_repo="o/fah-verify", verify_token="token",
+            )
+
+    def test_preflight_skips_without_deploy_yml(self) -> None:
+        class NoWorkflow:
+            def get(self, path):
+                raise GitHubError(404, "Not Found", path)
+
+        deployment_preflight(
+            NoWorkflow(), "o/harness-sandbox", "abc",
+            {"alias": "sandbox", "deployment": {"url": "https://o.github.io/x/"}},
+            verify_repo="", verify_token="",
+        )
+
+    def test_preflight_requires_verify_config_when_deploy_yml_present(self) -> None:
+        api = FakeTarget()
+        manifest = {
+            "alias": "sandbox",
+            "deployment": {
+                "url": "https://o.github.io/harness-sandbox/",
+                "workflow_name": "Deploy to GitHub Pages",
+            },
+        }
+        with self.assertRaisesRegex(HarnessError, "VERIFY_REPO"):
+            deployment_preflight(
+                api, "o/harness-sandbox", "abc", manifest,
+                verify_repo="", verify_token="",
+            )
+
     def test_gate_dispatches_live_verify_and_waits_status(self) -> None:
         target = FakeTarget(
             [{"id": 2, "name": "Deploy to GitHub Pages", "head_sha": "new", "status": "completed", "conclusion": "success", "html_url": "https://run/2"}],
@@ -58,7 +113,7 @@ class DeployTest(unittest.TestCase):
                 merge_sha="new",
                 manifest={
                     "alias": "sandbox",
-                    "deployment": {"url": "https://o.github.io/harness-sandbox/"},
+                    "deployment": {"url": "https://o.github.io/harness-sandbox/", "workflow_name": "Deploy to GitHub Pages"},
                 },
                 verify_repo="o/fah-verify",
                 verify_token="token",
@@ -122,7 +177,7 @@ class DeployTest(unittest.TestCase):
                 target_api=target,
                 target_repo="o/harness-sandbox",
                 merge_sha="new",
-                manifest={"alias": "sandbox", "deployment": {"url": "https://o.github.io/harness-sandbox/"}},
+                manifest={"alias": "sandbox", "deployment": {"url": "https://o.github.io/harness-sandbox/", "workflow_name": "Deploy to GitHub Pages"}},
                 verify_repo="o/fah-verify",
                 verify_token="token",
                 core=object(), issue_repo="o/harness-core", issue=10,

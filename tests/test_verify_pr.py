@@ -806,12 +806,58 @@ class VerifyPrV3Test(unittest.TestCase):
                 self.assertEqual(self._harness_statuses()[-1][2], "failure")
                 self.assertNotIn("success", [s[2] for s in self._harness_statuses()])
 
-    def test_report_fresh_external_by_time_even_with_low_id_passes(self) -> None:
-        # Критерий OR из спецификации: id мал, но created_at >= started.
+    def test_report_time_fresh_ignored_when_pending_id_known(self) -> None:
+        # pending_status_id известен → id авторитетен: свежий created_at при
+        # малом id не делает статус новым.
         plan, result, record = self._full_ok()
         self.api.seed_external(status_id=1, created_at="2026-01-01T00:05:00Z")
-        summary = self._report(plan, result, record=record)
-        self.assertEqual(summary["harness_status"], "success")
+        with self.assertRaisesRegex(HarnessError, "stale"):
+            self._report(plan, result, record=record)
+
+    def test_fresh_external_time_used_when_pending_id_unknown(self) -> None:
+        from unittest import mock
+
+        api = mock.Mock()
+        api.list_statuses.return_value = [
+            {
+                "id": 1,
+                "context": "external/verify",
+                "state": "success",
+                "created_at": "2026-01-01T00:05:00Z",
+                "creator": {"login": BOT},
+            }
+        ]
+        ok, reason = vp._fresh_external_ok(
+            api,
+            REPO,
+            HEAD,
+            pending_status_id=None,
+            prepare_started_at=STARTED_AT,
+        )
+        self.assertTrue(ok, reason)
+
+    def test_fresh_external_time_ignored_when_pending_id_known(self) -> None:
+        from unittest import mock
+
+        api = mock.Mock()
+        api.list_statuses.return_value = [
+            {
+                "id": 1,
+                "context": "external/verify",
+                "state": "success",
+                "created_at": "2026-01-01T00:05:00Z",
+                "creator": {"login": BOT},
+            }
+        ]
+        ok, reason = vp._fresh_external_ok(
+            api,
+            REPO,
+            HEAD,
+            pending_status_id=101,
+            prepare_started_at=STARTED_AT,
+        )
+        self.assertFalse(ok)
+        self.assertIn("stale", reason)
 
     def test_report_fresh_external_wrong_creator_fails(self) -> None:
         plan, result, record = self._full_ok()

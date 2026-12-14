@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -131,6 +132,14 @@ def ensure_up_to_date_branch(
     number = int(pr["number"])
     current = api.get_pull(repo, number) or {}
     state = str(current.get("mergeable_state") or "").lower()
+    # GitHub считает mergeable асинхронно: первый ответ часто null/unknown.
+    # Опрашиваем до известного состояния (или таймаута), иначе dirty
+    # пропускался и PR шёл в merge/checks с конфликтом.
+    deadline = time.monotonic() + timeout
+    while state in ("", "unknown", "null") and time.monotonic() < deadline:
+        time.sleep(poll)
+        current = api.get_pull(repo, number) or {}
+        state = str(current.get("mergeable_state") or "").lower()
     if state != "dirty":
         return head, pr
     head_sha = str((current.get("head") or {}).get("sha") or head)
@@ -182,6 +191,58 @@ def set_status(
     return api.create_status(repo, sha, context, state, description, target_url)
 
 
+def _parse_timestamp(raw: Any) -> datetime | None:
+    """ISO-время GitHub → aware datetime (None, если не разобрать)."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        value = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _latest_status(statuses: list[dict[str, Any]], context: str) -> dict[str, Any] | None:
+    """Самый свежий статус контекста: combined отдаёт историю, не только последний."""
+    matches = [item for item in statuses if item.get("context") == context]
+    if not matches:
+        return None
+    return max(
+        matches,
+        key=lambda item: (
+            str(item.get("created_at") or ""),
+            int(item.get("id") or 0),
+        ),
+    )
+
+
+def _latest_check_runs(checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """По одному (самому новому) check run на имя.
+
+    Retry того же SHA оставляет старые завершённые runs рядом с новыми:
+    старый failure не должен валить повторную проверку.
+    """
+    newest: dict[str, dict[str, Any]] = {}
+    for check in checks:
+        name = str(check.get("name") or "")
+        if not name:
+            continue
+        key = (
+            str(check.get("started_at") or check.get("completed_at") or ""),
+            int(check.get("id") or 0),
+        )
+        current = newest.get(name)
+        if current is None or key > (
+            str(current.get("started_at") or current.get("completed_at") or ""),
+            int(current.get("id") or 0),
+        ):
+            newest[name] = check
+    return list(newest.values())
+
+
 def wait_for_checks(
     api: GitHub,
     repo: str,
@@ -204,16 +265,20 @@ def wait_for_checks(
     last = "no checks yet"
     while time.monotonic() < deadline:
         statuses = api.combined_status(repo, sha)
-        our = next((s for s in statuses.get("statuses", []) if s.get("context") == CONTEXT), None)
-        external = next(
-            (s for s in statuses.get("statuses", []) if s.get("context") == EXTERNAL_CONTEXT),
-            None,
-        )
+        status_list = statuses.get("statuses", [])
+        our = _latest_status(status_list, CONTEXT)
+        external = _latest_status(status_list, EXTERNAL_CONTEXT)
         if external_since and external:
-            created = str(external.get("created_at") or "")
-            if created and created < external_since:
-                external = None
-        checks = api.check_runs(repo, sha)
+            created = _parse_timestamp(external.get("created_at") or external.get("updated_at"))
+            since = _parse_timestamp(external_since)
+            if created is not None and since is not None:
+                if created <= since:
+                    external = None
+            else:
+                created_raw = str(external.get("created_at") or "")
+                if created_raw and created_raw < external_since:
+                    external = None
+        checks = _latest_check_runs(api.check_runs(repo, sha))
         native = [c for c in checks if c.get("name") != CONTEXT]
 
         failing = [
@@ -225,7 +290,9 @@ def wait_for_checks(
             return False, f"native CI failed: {', '.join(str(x) for x in failing)}"
         if our and our.get("state") in ("failure", "error"):
             return False, f"{CONTEXT} failed: {our.get('description') or our.get('state')}"
-        if external and external.get("state") in ("failure", "error"):
+        # external/verify учитываем только когда он ожидается: иначе старый
+        # чужой failure на SHA блокирует merge, хотя проверка выключена.
+        if require_external and external and external.get("state") in ("failure", "error"):
             return False, f"{EXTERNAL_CONTEXT} failed: {external.get('description') or external.get('state')}"
         if our is None:
             last = f"{CONTEXT} status is missing"

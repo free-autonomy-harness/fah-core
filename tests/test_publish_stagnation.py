@@ -57,6 +57,8 @@ class StagnationTest(unittest.TestCase):
             "TARGET_REPO": TARGET_REPO,
             "TARGET_TOKEN": "target-token",
             "CORE_TOKEN": "core-token",
+            "VERIFY_REPO": "o/fah-verify",
+            "VERIFY_TOKEN": "verify-token",
         }
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             args.artifact_dir = tmp
@@ -64,7 +66,7 @@ class StagnationTest(unittest.TestCase):
             patch.write_text("diff --git a/x b/x\n", encoding="utf-8")
             stack.enter_context(mock.patch.dict(os.environ, env, clear=True))
             stack.enter_context(
-                mock.patch.object(publish_run, "GitHub", side_effect=[core, target])
+                mock.patch.object(publish_run, "GitHub", side_effect=[core, target, mock.Mock()])
             )
             stack.enter_context(
                 mock.patch.object(

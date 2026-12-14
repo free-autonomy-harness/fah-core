@@ -301,6 +301,11 @@ Dry-run PR сами по себе не доказывают качество mer
 `HARNESS_DRY_RUN_ALL=true` → все dry-run; `HARNESS_DRY_RUN=true` → только
 A/B-issues (`<!-- ab-pair:` в body), обычные задачи live (merge).
 Осознанный merge конкретного PR — `core / publish` с `force_merge=true`.
+`force_merge` обходит ЛЮБОЙ dry-run, включая лейбл `harness:dry-run`:
+publish предупреждает об этом комментарием в issue, но лейбл не снимает.
+Повтор publish по лейблу `harness:publish` force_merge НЕ передаёт, если на
+issue есть `harness:dry-run` (PR остаётся без merge). Dry-run publish снимает
+`harness:active`/`harness:failed`, а `harness:dry-run` оставляет.
 `core / resume` PR не мержет: он глобально снимает dry-run и возвращает задачи в
 очередь (см. предупреждение в разделе 2).
 

@@ -695,6 +695,7 @@ def resume_publish(api: GitHub, core_repo: str, work_repo: str) -> int:
     resumed = 0
     for issue in api.list_issues(core_repo, labels="harness:publish"):
         number = int(issue["number"])
+        labels = set(issue_labels(issue))
         # Повтор publish с force_merge — тоже запись в main: тот же gate.
         association = str(issue.get("author_association") or "").upper()
         if not author_allowed(association, (issue.get("user") or {}).get("login", "")):
@@ -751,7 +752,15 @@ def resume_publish(api: GitHub, core_repo: str, work_repo: str) -> int:
                 "issue": number,
                 "run_id": run_id,
                 "work_repo": work_repo,
-                "force_merge": "true",
+                # force_merge обходит любой dry-run. Для issue с явным
+                # harness:dry-run оператор просил PR без merge — не обходим
+                # его молча; осознанный merge делается publish'ем с
+                # force_merge=true вручную.
+                **(
+                    {"force_merge": "true"}
+                    if "harness:dry-run" not in labels
+                    else {}
+                ),
             },
         )
         api.remove_label(core_repo, number, "harness:publish")
@@ -762,10 +771,15 @@ def resume_publish(api: GitHub, core_repo: str, work_repo: str) -> int:
             verify={"state": "running", "detail": f"publish повторён для run `{run_id}`"},
             done={"state": "running", "detail": "ожидаем core / publish"},
         )
+        dry_note = (
+            " Лейбл `harness:dry-run` на issue: `force_merge` не передан, merge не будет."
+            if "harness:dry-run" in labels
+            else ""
+        )
         api.comment(
             core_repo,
             number,
-            f"Publish перезапущен по лейблу (PR #{pr.get('number')}, ветка `{branch}`, run `{run_id}`).",
+            f"Publish перезапущен по лейблу (PR #{pr.get('number')}, ветка `{branch}`, run `{run_id}`).{dry_note}",
         )
         log(f"resumed publish #{number} target={target} run={run_id} branch={branch}")
         resumed += 1
@@ -1125,7 +1139,10 @@ def call_triage_model(
         timeout,
     )
     choices = data.get("choices") or []
-    message = choices[0].get("message") if isinstance(choices[0], dict) else None
+    if not choices:
+        raise HarnessError("NVIDIA API returned no choices")
+    first = choices[0] if isinstance(choices[0], dict) else {}
+    message = first.get("message")
     content = str((message or {}).get("content") or "").strip()
     if not content:
         raise HarnessError("NVIDIA API returned an empty answer")
@@ -1280,13 +1297,21 @@ def count_autocreated_today(api: GitHub, core_repo: str) -> int:
     stateless (раннер Actions эфемерен), а лейбл ставится атомарно с
     решением о создании — потерь счёта нет. Кап считается по дате ишью,
     а не по моменту создания репо (репо создаёт асинхронный workflow).
+
+    Граница суток — явный UTC-midnight, а не строковый префикс даты, и
+    limit большой: сегодняшние ишью лежат в хвосте сортировки created asc,
+    при дефолтных 100 первая страница их просто не содержала бы.
     """
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    return sum(
-        1
-        for item in api.list_issues(core_repo, labels=AUTO_CREATED_LABEL, state="all")
-        if str(item.get("created_at") or "").startswith(today)
-    )
+    now = datetime.now(timezone.utc)
+    start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    count = 0
+    for item in api.list_issues(
+        core_repo, labels=AUTO_CREATED_LABEL, state="all", limit=1000
+    ):
+        created = _parse_ts(str(item.get("created_at") or ""))
+        if created is not None and created >= start:
+            count += 1
+    return count
 
 
 def new_target_manifest(alias: str, repo: str, branch: str = "main") -> dict[str, Any]:
@@ -1609,7 +1634,13 @@ def _find_repo_new_run(
     candidates.sort(key=lambda item: item[0])
     for _, run in candidates[:5]:
         artifact_repo = _repo_new_run_artifact_repo(api, manage_repo, run)
-        if artifact_repo is None or artifact_repo == target_repo:
+        if artifact_repo == target_repo:
+            return run
+        # Артефакт ещё не опубликован у незавершённого прогона: это может быть
+        # наш run. У completed run артефакта нет/он чужой → не наш: иначе
+        # первый чужой завершённый repo-new выдавался бы за наш.
+        status, _ = _repo_new_run_state(run)
+        if artifact_repo is None and status != "completed":
             return run
     return None
 
@@ -1978,18 +2009,6 @@ def _triage_create_repo(
             f"`1`, сейчас `{switch or 'не задана'}`",
         )
         return None
-    cap = auto_create_daily_cap(api, core_repo)
-    created = count_autocreated_today(api, core_repo)
-    if created >= cap:
-        clarify_issue(
-            api,
-            core_repo,
-            number,
-            f"нужен новый репозиторий `{decision['repo_name']}` ({source}), но "
-            f"дневной кап автосоздания исчерпан: {created}/{cap} "
-            f"(variable `{AUTO_CREATE_DAILY}`)",
-        )
-        return None
     repo_name = build_repo_name(decision["repo_name"])
     if not repo_name:
         clarify_issue(
@@ -2045,6 +2064,21 @@ def _triage_create_repo(
             "deferred to a later dispatch"
         )
         return TRIAGE_DEFERRED
+    # Дневной кап проверяем ТОЛЬКО для нового создания: если репо уже есть
+    # (выше), подтверждение и регистрация target не должны блокироваться
+    # исчерпанным капом.
+    cap = auto_create_daily_cap(api, core_repo)
+    created = count_autocreated_today(api, core_repo)
+    if created >= cap:
+        clarify_issue(
+            api,
+            core_repo,
+            number,
+            f"нужен новый репозиторий `{decision['repo_name']}` ({source}), но "
+            f"дневной кап автосоздания исчерпан: {created}/{cap} "
+            f"(variable `{AUTO_CREATE_DAILY}`)",
+        )
+        return None
     if state == "pending":
         # Попытка в полёте: читаем состояние прогона repo-new явно.
         info = _repo_new_attempt_state(api, manage_repo, target_repo, marker)
@@ -2565,6 +2599,10 @@ def main() -> int:
         api.remove_label(core_repo, number, "harness:task")
         if iterative:
             api.remove_label(core_repo, number, "harness:continue")
+        # harness:active уже зарезервировал слот для остальных dispatch'ей;
+        # держать lease до TTL нельзя — он заблокирует очередь на часы,
+        # хотя слот занят лейблом и будет освобождён вместе с ним.
+        _release_slot_lease(api, core_repo, number, "dispatch")
 
         os.environ["WORK_RUN_REPO"] = work_repo
         # Архив прошлого прогона уходит в тот же комментарий, чтобы в issue

@@ -84,19 +84,40 @@ def rename_paths(path: str) -> list[str]:
 
 
 def numstat(repo: Path) -> tuple[dict[str, tuple[int | None, int | None]], int]:
-    """Вернуть map path -> (added, deleted) и суммарное число строк."""
-    proc = git(repo, "diff", "--cached", "--numstat")
+    """Вернуть map path -> (added, deleted) и суммарное число строк.
+
+    `-z` отключает C-квотирование путей: без него не-ASCII имя приходит как
+    `"\\321\\204..."`, не совпадает с путём из `--name-status -z` и файл
+    ошибочно считается бинарным (added/deleted = None). Формат -z: обычная
+    запись `a\\td\\tpath\\0`, rename/copy `a\\td\\t\\0old\\0new\\0`.
+    """
+    proc = git(repo, "diff", "--cached", "--numstat", "-z")
     stats: dict[str, tuple[int | None, int | None]] = {}
     total = 0
-    for line in proc.stdout.splitlines():
-        parts = line.split("\t")
-        if len(parts) < 3:
+    parts = proc.stdout.split("\0")
+    i = 0
+    while i < len(parts):
+        chunk = parts[i]
+        i += 1
+        if not chunk:
             continue
-        added, deleted, path = parts[0], parts[1], "\t".join(parts[2:])
+        fields = chunk.split("\t")
+        if len(fields) < 2:
+            continue
+        added, deleted = fields[0], fields[1]
         a = int(added) if added.isdigit() else None
         d = int(deleted) if deleted.isdigit() else None
-        for candidate in rename_paths(path):
-            stats[candidate] = (a, d)
+        path = "\t".join(fields[2:])
+        paths: list[str] = []
+        if path:
+            paths = rename_paths(path)
+        elif i + 1 < len(parts):
+            # rename/copy: путь в записи пуст, дальше old\0new\0.
+            paths = [parts[i], parts[i + 1]]
+            i += 2
+        for candidate in paths:
+            if candidate:
+                stats[candidate] = (a, d)
         if a is not None:
             total += a
         if d is not None:
@@ -139,9 +160,12 @@ def _added_lines_from_diff(diff_text: str) -> list[tuple[str | None, str]]:
             in_hunk = True
             continue
         # Заголовки diff — `+++ b/file` / `+++/dev/null`; добавленная строка
-        # исходника, начинающаяся с `++`, даёт diff-строку `+++...` без пробела.
+        # исходника, начинающаяся с `++`, даёт diff-строку `+++...` без
+        # пробела. Внутри hunk `+++ ` — это уже содержимое (строка `++ ...`),
+        # отбрасывать её нельзя: иначе добавленный текст теряется из
+        # content-scan/gitleaks.
         if line.startswith("+") and not (
-            line.startswith("+++ ") or line == "+++/dev/null"
+            not in_hunk and (line.startswith("+++ ") or line == "+++/dev/null")
         ):
             result.append((current_path, line[1:]))
     return result
@@ -374,6 +398,7 @@ def main(argv: list[str] | None = None) -> int:
         rules=rules,
         patch_bytes=patch.stat().st_size if patch.exists() else 0,
         kernel_paths=list(target_manifest.get("kernel_paths", [])),
+        allow_paths=list(target_manifest.get("allow_guard_paths", [])),
         use_gitleaks=not args.no_gitleaks,
         patch_path=patch,
     )

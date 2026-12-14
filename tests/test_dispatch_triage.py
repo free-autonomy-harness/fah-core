@@ -351,12 +351,27 @@ class TriageCreateRepoGatesTest(unittest.TestCase):
             dispatch.AUTO_CREATE_SWITCH: "1",
             dispatch.AUTO_CREATE_DAILY: "1",
         }.get(name)
+        self.api.get_repo.side_effect = GitHubError(404, "Not Found", "u")
         self.api.list_issues.return_value = [
             {"number": 9, "created_at": dispatch.utcnow()[:10] + "T00:00:00Z"},
         ]
         self.assertIsNone(self._create())
         self.api.dispatch_workflow.assert_not_called()
         self.assertIn("кап", self.api.comment.call_args[0][2])
+
+    def test_existing_repo_ignores_exhausted_daily_cap(self) -> None:
+        # Кап гейтит только НОВОЕ создание: уже созданный репо надо
+        # подтвердить/зарегистрировать, даже если дневной кап исчерпан.
+        self.api.get_variable.side_effect = lambda repo, name: {
+            dispatch.AUTO_CREATE_SWITCH: "1",
+            dispatch.AUTO_CREATE_DAILY: "0",
+        }.get(name)
+        self.api.list_issues.return_value = []
+        with mock.patch.object(dispatch, "_finish_created_repo", return_value="notes") as finish:
+            alias = self._create()
+        self.assertEqual(alias, "notes")
+        finish.assert_called_once()
+        self.api.dispatch_workflow.assert_not_called()
 
     def test_invalid_name_clarifies(self) -> None:
         self.api.get_variable.side_effect = lambda repo, name: {
@@ -1009,8 +1024,53 @@ class CountAutocreatedTodayTest(unittest.TestCase):
         ]
         self.assertEqual(dispatch.count_autocreated_today(api, "o/core"), 1)
         api.list_issues.assert_called_once_with(
-            "o/core", labels=dispatch.AUTO_CREATED_LABEL, state="all"
+            "o/core", labels=dispatch.AUTO_CREATED_LABEL, state="all", limit=1000
         )
+
+
+class CallTriageModelTest(unittest.TestCase):
+    def test_empty_choices_raises_harness_error(self) -> None:
+        with mock.patch.object(dispatch, "_nim_post", return_value={"choices": []}):
+            with self.assertRaises(HarnessError):
+                dispatch.call_triage_model("текст", model="m", api_key="k")
+
+
+class FindRepoNewRunTest(unittest.TestCase):
+    def test_completed_run_without_artifact_is_not_ours(self) -> None:
+        # Чужой завершённый run без артефакта не должен выдаваться за наш:
+        # artifact=None допустим только для ещё выполняющегося прогона.
+        runs = [
+            {"id": 1, "status": "completed", "conclusion": "success",
+             "created_at": "2026-12-14T10:00:00Z"},
+            {"id": 2, "status": "in_progress",
+             "created_at": "2026-12-14T10:01:00Z"},
+        ]
+        with (
+            mock.patch.object(dispatch, "_repo_new_runs", return_value=runs),
+            mock.patch.object(
+                dispatch, "_repo_new_run_artifact_repo", return_value=None
+            ),
+        ):
+            found = dispatch._find_repo_new_run(
+                mock.MagicMock(), "o/manage", "o/target", None
+            )
+        self.assertEqual(found["id"], 2)
+
+    def test_matching_artifact_wins_for_completed_run(self) -> None:
+        runs = [
+            {"id": 1, "status": "completed", "conclusion": "success",
+             "created_at": "2026-12-14T10:00:00Z"},
+        ]
+        with (
+            mock.patch.object(dispatch, "_repo_new_runs", return_value=runs),
+            mock.patch.object(
+                dispatch, "_repo_new_run_artifact_repo", return_value="o/target"
+            ),
+        ):
+            found = dispatch._find_repo_new_run(
+                mock.MagicMock(), "o/manage", "o/target", None
+            )
+        self.assertEqual(found["id"], 1)
 
 
 if __name__ == "__main__":

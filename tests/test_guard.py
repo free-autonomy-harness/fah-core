@@ -308,6 +308,48 @@ class GuardTest(unittest.TestCase):
         report = self.run_guard()
         self.assertTrue(report["ok"], report["violations"])
 
+    def test_non_ascii_text_file_is_not_binary(self) -> None:
+        # numstat без -z квотирует не-ASCII путь ("\\321\\204..."), он не
+        # совпадает с путём из name-status -z и файл считается бинарным.
+        (self.repo / "файл.txt").write_text("привет\n", encoding="utf-8")
+        report = self.run_guard()
+        self.assertTrue(report["ok"], report["violations"])
+
+    def test_hunk_line_starting_with_two_pluses_is_scanned(self) -> None:
+        # Содержимое «++ import...» даёт diff-строку «+++ import...»: внутри
+        # hunk это не заголовок файла и не должно отбрасываться.
+        (self.repo / "app.js").write_text(
+            "++ import.meta.env.VITE_NVIDIA_API_KEY;\n", encoding="utf-8"
+        )
+        report = self.run_guard()
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("client-side secret" in v for v in report["violations"]))
+
+    def test_cli_passes_allow_guard_paths(self) -> None:
+        from guard import check as guard_mod
+
+        patch = Path(self.tmp.name) / "cli.diff"
+        patch.write_text("diff\n", encoding="utf-8")
+        with (
+            mock.patch.object(
+                guard_mod, "check", return_value={"ok": True}
+            ) as check_mock,
+            mock.patch(
+                "scripts.common.load_target",
+                return_value={"allow_guard_paths": ["x/y.txt"], "kernel_paths": []},
+            ),
+        ):
+            code = guard_mod.main(
+                [
+                    "--repo", str(self.repo),
+                    "--patch", str(patch),
+                    "--target", "sandbox",
+                    "--no-gitleaks",
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(check_mock.call_args.kwargs["allow_paths"], ["x/y.txt"])
+
     def test_gitleaks_ignores_preexisting_secret_in_unchanged_file(self) -> None:
         # Регрессия producer smoke #238: фейк-секрет в неизменённом файле
         # базы не должен валить guard, если PR его не добавлял.

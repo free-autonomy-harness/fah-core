@@ -58,6 +58,34 @@ class EnsureUpToDateBranchTest(unittest.TestCase):
         self.assertEqual(head, "a" * 40)
         self.assertEqual(api.put_calls, [])
 
+    def test_unknown_mergeable_state_polls_until_known(self) -> None:
+        # GitHub считает mergeable асинхронно: unknown не повод возвращаться.
+        api = FakeApi([
+            pull(7, "a" * 40, "unknown"),
+            pull(7, "a" * 40, "clean"),
+        ])
+        with mock.patch("publish.pr.time.sleep"):
+            head, _ = ensure_up_to_date_branch(
+                api, "o/target", pull(7, "a" * 40, "unknown"),
+                head="a" * 40, poll=0,
+            )
+        self.assertEqual(head, "a" * 40)
+        self.assertEqual(api.put_calls, [])
+
+    def test_unknown_then_dirty_still_updates_branch(self) -> None:
+        api = FakeApi([
+            pull(7, "a" * 40, "unknown"),
+            pull(7, "a" * 40, "dirty"),
+            pull(7, "b" * 40, "clean"),
+        ])
+        with mock.patch("publish.pr.time.sleep"):
+            head, _ = ensure_up_to_date_branch(
+                api, "o/target", pull(7, "a" * 40, "unknown"),
+                head="a" * 40, poll=0,
+            )
+        self.assertEqual(head, "b" * 40)
+        self.assertEqual(len(api.put_calls), 1)
+
     def test_dirty_pr_update_branch_called_and_new_head_returned(self) -> None:
         api = FakeApi([
             pull(7, "a" * 40, "dirty"),   # первый get_pull: грязно
@@ -136,13 +164,15 @@ class DirtyPrFlowTest(unittest.TestCase):
             "TARGET_REPO": "free-autonomy-harness/harness-sandbox",
             "TARGET_TOKEN": "target-token",
             "CORE_TOKEN": "core-token",
+            "VERIFY_REPO": "o/fah-verify",
+            "VERIFY_TOKEN": "verify-token",
         }
         from contextlib import ExitStack
 
         with ExitStack() as stack:
             stack.enter_context(mock.patch.dict(os.environ, env, clear=True))
             stack.enter_context(
-                mock.patch.object(publish_run, "GitHub", side_effect=[core, target])
+                mock.patch.object(publish_run, "GitHub", side_effect=[core, target, mock.Mock()])
             )
             stack.enter_context(
                 mock.patch.object(
@@ -169,11 +199,24 @@ class DirtyPrFlowTest(unittest.TestCase):
             stack.enter_context(
                 mock.patch.object(publish_run, "has_staged_changes", return_value=False)
             )
-            stack.enter_context(
+            verify = stack.enter_context(
                 mock.patch.object(
                     publish_run,
                     "verify_in_copy",
                     return_value={"ok": True, "checks": [{"name": "t", "ok": True}]},
+                )
+            )
+            guard = stack.enter_context(
+                mock.patch.object(
+                    publish_run,
+                    "guard_check",
+                    return_value={
+                        "ok": True,
+                        "violations": [],
+                        "requires_approval": False,
+                        "approval_paths": [],
+                        "files": [],
+                    },
                 )
             )
             stack.enter_context(
@@ -222,6 +265,9 @@ class DirtyPrFlowTest(unittest.TestCase):
         self.assertEqual(wait.call_args.args[2], "b" * 40)
         self.assertEqual(merge.call_args.args[2], 7)
         self.assertEqual(merge.call_args.args[3], "b" * 40)
+        # verify: обычный в клоне, финальный на PR head, и ещё раз после
+        # update-branch на новом head.
+        self.assertEqual(verify.call_count, 3)
 
 
 if __name__ == "__main__":

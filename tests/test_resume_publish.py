@@ -52,9 +52,9 @@ def make_pr(number: int, branch: str, created: str) -> dict:
     }
 
 
-def run_resume(pulls, comments):
+def run_resume(pulls, comments, issue=None):
     api = mock.Mock()
-    api.list_issues.return_value = [make_issue()]
+    api.list_issues.return_value = [issue or make_issue()]
     api.list_pulls.return_value = pulls
     api.issue_comments.return_value = comments
     api.default_branch.return_value = "main"
@@ -138,6 +138,19 @@ class ResumePublishBranchTest(unittest.TestCase):
         self.assertEqual(resumed, 1)
         comment = api.comment.call_args.args[2]
         self.assertIn("#8", comment)
+
+    def test_publish_resume_forces_merge_by_default(self) -> None:
+        pulls = [make_pr(7, "harness/issue-66-continue", "2026-12-10T10:00:00Z")]
+        api, _ = run_resume(pulls, [state_comment("777")])
+        self.assertEqual(api.dispatch_workflow.call_args.args[3]["force_merge"], "true")
+
+    def test_publish_resume_does_not_override_dry_run_label(self) -> None:
+        issue = make_issue()
+        issue["labels"].append({"name": "harness:dry-run"})
+        pulls = [make_pr(7, "harness/issue-66-continue", "2026-12-10T10:00:00Z")]
+        api, _ = run_resume(pulls, [state_comment("777")], issue=issue)
+        self.assertNotIn("force_merge", api.dispatch_workflow.call_args.args[3])
+        self.assertIn("dry-run", api.comment.call_args.args[2])
 
 
 if __name__ == "__main__":

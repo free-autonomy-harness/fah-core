@@ -851,7 +851,15 @@ def _fresh_external_ok(
     )
     created = _parse_ts(latest.get("created_at") or latest.get("updated_at"))
     started = _parse_ts(prepare_started_at)
-    time_fresh = created is not None and started is not None and created >= started
+    # Время — только запасной критерий, когда id pending неизвестен. Если id
+    # известен, он авторитетен: success с меньшим id стар, даже если его
+    # created_at выглядит свежее (часы/ручная правка статуса).
+    time_fresh = (
+        pending_status_id is None
+        and created is not None
+        and started is not None
+        and created >= started
+    )
     if not (id_fresh or time_fresh):
         return False, "external/verify success is stale (predates prepare pending)"
     return True, "fresh"

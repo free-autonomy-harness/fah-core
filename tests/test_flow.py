@@ -175,10 +175,12 @@ class FlowTest(unittest.TestCase):
                 "TARGET_REPO": "free-autonomy-harness/harness-sandbox",
                 "TARGET_TOKEN": "target-token",
                 "CORE_TOKEN": "core-token",
+                "VERIFY_REPO": "o/fah-verify",
+                "VERIFY_TOKEN": "verify-token",
             }
             with (
                 mock.patch.dict(os.environ, env, clear=True),
-                mock.patch.object(publish_run, "GitHub", side_effect=[core, target]),
+                mock.patch.object(publish_run, "GitHub", side_effect=[core, target, mock.Mock()]),
             ):
                 self.assertEqual(publish_run.publish(args), 1)
         core.add_labels.assert_any_call("o/core", 9, ["harness:failed"])
@@ -205,10 +207,12 @@ class FlowTest(unittest.TestCase):
             "TARGET_REPO": "free-autonomy-harness/harness-sandbox",
             "TARGET_TOKEN": "target-token",
             "CORE_TOKEN": "core-token",
+            "VERIFY_REPO": "o/fah-verify",
+            "VERIFY_TOKEN": "verify-token",
         }
         with (
             mock.patch.dict(os.environ, env, clear=True),
-            mock.patch.object(publish_run, "GitHub", side_effect=[core, target]),
+            mock.patch.object(publish_run, "GitHub", side_effect=[core, target, mock.Mock()]),
             mock.patch.object(
                 publish_run,
                 "load_meta",
@@ -269,10 +273,12 @@ class FlowTest(unittest.TestCase):
             "TARGET_REPO": "free-autonomy-harness/harness-sandbox",
             "TARGET_TOKEN": "target-token",
             "CORE_TOKEN": "core-token",
+            "VERIFY_REPO": "o/fah-verify",
+            "VERIFY_TOKEN": "verify-token",
         }
         with (
             mock.patch.dict(os.environ, env, clear=True),
-            mock.patch.object(publish_run, "GitHub", side_effect=[core, target]),
+            mock.patch.object(publish_run, "GitHub", side_effect=[core, target, mock.Mock()]),
             mock.patch.object(
                 publish_run,
                 "load_meta",
@@ -439,6 +445,8 @@ class FlowTest(unittest.TestCase):
             "TARGET_REPO": "free-autonomy-harness/harness-sandbox",
             "TARGET_TOKEN": "target-token",
             "CORE_TOKEN": "core-token",
+            "VERIFY_REPO": "o/fah-verify",
+            "VERIFY_TOKEN": "verify-token",
         }
         verify_results = iter([
             {"ok": True, "checks": []},  # холостой прогон на base
@@ -447,7 +455,7 @@ class FlowTest(unittest.TestCase):
         with ExitStack() as stack:
             stack.enter_context(mock.patch.dict(os.environ, env, clear=True))
             stack.enter_context(
-                mock.patch.object(publish_run, "GitHub", side_effect=[core, target])
+                mock.patch.object(publish_run, "GitHub", side_effect=[core, target, mock.Mock()])
             )
             stack.enter_context(
                 mock.patch.object(
@@ -534,6 +542,8 @@ class FlowTest(unittest.TestCase):
             "TARGET_REPO": "free-autonomy-harness/harness-sandbox",
             "TARGET_TOKEN": "target-token",
             "CORE_TOKEN": "core-token",
+            "VERIFY_REPO": "o/fah-verify",
+            "VERIFY_TOKEN": "verify-token",
         }
         verify_results = iter([
             {"ok": True, "checks": []},
@@ -542,7 +552,7 @@ class FlowTest(unittest.TestCase):
         ])
         with (
             mock.patch.dict(os.environ, env, clear=True),
-            mock.patch.object(publish_run, "GitHub", side_effect=[core, target]),
+            mock.patch.object(publish_run, "GitHub", side_effect=[core, target, mock.Mock()]),
             mock.patch.object(
                 publish_run,
                 "load_meta",
@@ -633,12 +643,14 @@ class ParentClosureTest(unittest.TestCase):
             "TARGET_REPO": "free-autonomy-harness/harness-sandbox",
             "TARGET_TOKEN": "target-token",
             "CORE_TOKEN": "core-token",
+            "VERIFY_REPO": "o/fah-verify",
+            "VERIFY_TOKEN": "verify-token",
         }
         target = mock.Mock()
         target.get.return_value = {"status": "ahead"}
         with (
             mock.patch.dict(os.environ, env, clear=True),
-            mock.patch.object(publish_run, "GitHub", side_effect=[core, target]),
+            mock.patch.object(publish_run, "GitHub", side_effect=[core, target, mock.Mock()]),
             mock.patch.object(
                 publish_run,
                 "load_meta",

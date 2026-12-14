@@ -322,17 +322,35 @@ class CommonTest(unittest.TestCase):
 
         api = GitHub(token="test")
         captured: dict[str, str] = {}
+        graphql_variables: dict = {}
 
         def fake_get(path, **kwargs):  # noqa: ANN001, ANN202
             captured["path"] = path
             return []
 
+        def fake_graphql(query, variables=None):  # noqa: ANN001, ANN202
+            graphql_variables.update(variables or {})
+            return {"repository": {"issues": {"nodes": []}}}
+
         with mock.patch.object(api, "get", side_effect=fake_get), mock.patch.object(
-            api, "graphql", return_value={"repository": {"issues": {"nodes": []}}}
+            api, "graphql", side_effect=fake_graphql
         ):
-            api.list_issues("o/r", labels=["harness:backlog"])
-        self.assertIn("labels=harness%3Abacklog", captured["path"])
+            api.list_issues("o/r", labels=["harness:backlog", "target:sandbox"])
+        self.assertIn("labels=harness%3Abacklog%2Ctarget%3Asandbox", captured["path"])
         self.assertNotIn("%5B", captured["path"])  # repr(list) попал бы как %5B...%5D
+        # GraphQL labels-фильтр принимает список отдельных имён, а не одну
+        # строку "a,b": иначе свежие issue с несколькими лейблами не находились.
+        self.assertEqual(graphql_variables["labels"], ["harness:backlog", "target:sandbox"])
+
+    def test_env_empty_value_falls_back_to_default(self) -> None:
+        from scripts.common import HarnessError, env
+
+        with mock.patch.dict(os.environ, {"HARNESS_TEST_VALUE": ""}, clear=False):
+            self.assertEqual(env("HARNESS_TEST_VALUE", "fallback"), "fallback")
+            with self.assertRaises(HarnessError):
+                env("HARNESS_TEST_VALUE", required=True)
+        with mock.patch.dict(os.environ, {"HARNESS_TEST_VALUE": "set"}, clear=False):
+            self.assertEqual(env("HARNESS_TEST_VALUE", "fallback"), "set")
 
     def test_state_loader_validates_plan_and_iteration(self) -> None:
         state = load_state('{"iteration":"2","plan":[" a ","","b"]}')
