@@ -1104,6 +1104,47 @@ class GitHub:
     def get_pull(self, repo: str, number: int) -> dict[str, Any]:
         return self.get(f"/repos/{repo}/pulls/{number}")
 
+    def pull_files(
+        self,
+        repo: str,
+        number: int,
+        *,
+        max_pages: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Return every page of a PR's changed-file list.
+
+        The merge gate treats this list as security evidence (immune paths),
+        so pagination exhaustion and malformed responses must fail closed
+        instead of silently returning the first page (or an empty list).
+        """
+        if int(number) <= 0:
+            raise HarnessError(f"invalid PR number for changed files: {number}")
+        if int(max_pages) <= 0:
+            raise HarnessError("invalid max_pages for changed files")
+        out: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            data = self.get(
+                f"/repos/{repo}/pulls/{int(number)}/files?per_page=100&page={page}"
+            )
+            if not isinstance(data, list):
+                raise HarnessError(
+                    f"GitHub returned a non-list PR files payload for {repo}#{number}"
+                )
+            if any(not isinstance(item, dict) for item in data):
+                raise HarnessError(
+                    f"GitHub returned a malformed PR files payload for {repo}#{number}"
+                )
+            out.extend(data)
+            if len(data) < 100:
+                break
+            page += 1
+            if page > int(max_pages):
+                raise HarnessError(
+                    f"PR files pagination exceeded {max_pages} pages for {repo}#{number}"
+                )
+        return out
+
     def list_pulls(
         self,
         repo: str,
@@ -1171,6 +1212,13 @@ class GitHub:
         return self.post(f"/repos/{repo}/statuses/{sha}", payload)
 
     def combined_status(self, repo: str, ref: str) -> dict[str, Any]:
+        """Combined status payload for ``ref`` (signature/shape unchanged).
+
+        NOTE: the combined payload carries the commit SHA only at the top
+        level and its per-status entries have no ``sha`` and no ``creator``.
+        Trusted evidence paths must therefore use :meth:`commit_statuses`,
+        whose endpoint is bound to the exact SHA and returns creators.
+        """
         try:
             return self.get(f"/repos/{repo}/commits/{ref}/status")
         except GitHubError as exc:
@@ -1199,6 +1247,21 @@ class GitHub:
             if isinstance(items, list):
                 return [item for item in items if isinstance(item, dict)]
         return []
+
+    def commit_statuses(self, repo: str, ref: str) -> list[dict[str, Any]]:
+        """Creator-bearing commit statuses for one exact ``ref``/SHA.
+
+        ``GET /repos/{repo}/commits/{ref}/statuses`` lists every status for
+        that SHA — unlike the combined endpoint each entry carries
+        ``creator.login`` (and no per-status ``sha``: binding to the SHA is
+        guaranteed by the endpoint itself).  Callers that prove provenance
+        (premerge gate, channel/native-CI evidence) must use this
+        list instead of the combined payload.
+
+        Alias of :meth:`list_statuses` (the name introduced on main); kept
+        because the premerge-gate call sites spell it this way.
+        """
+        return self.list_statuses(repo, ref)
 
     def check_runs(self, repo: str, ref: str) -> list[dict[str, Any]]:
         try:

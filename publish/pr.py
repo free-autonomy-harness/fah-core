@@ -12,9 +12,29 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.common import GitHub, GitHubError, HarnessError, env  # noqa: E402
+from scripts.premerge_gate import (  # noqa: E402
+    DEFAULT_NATIVE_CI_APP_IDS,
+    DEFAULT_NATIVE_STATUS_CREATORS,
+    DEFAULT_STATUS_CREATOR,
+    EXTERNAL_CONTEXT as _GATE_EXTERNAL_CONTEXT,
+    HARNESS_APP_ENV,
+    HARNESS_CONTEXT as _GATE_HARNESS_CONTEXT,
+    META_REVIEW_CHECK_NAME,
+    NATIVE_CI_APP_IDS_ENV,
+    NATIVE_STATUS_CREATORS_ENV,
+    STATUS_CREATOR_ENV,
+    _app_id_set,
+    _creator_set,
+    _latest_statuses,
+    _trusted_check_run,
+    _trusted_status,
+    fetch_commit_statuses,
+    is_native_test_name,
+)
 
-CONTEXT = "harness/verify"
-EXTERNAL_CONTEXT = "external/verify"
+CONTEXT = _GATE_HARNESS_CONTEXT
+EXTERNAL_CONTEXT = _GATE_EXTERNAL_CONTEXT
+REVIEW_CHECK_NAME = META_REVIEW_CHECK_NAME
 FAIL_CONCLUSIONS = {"failure", "cancelled", "timed_out", "action_required", "stale"}
 
 
@@ -182,6 +202,24 @@ def set_status(
     return api.create_status(repo, sha, context, state, description, target_url)
 
 
+def _evidence_failed(evidence: dict[str, Any]) -> bool:
+    if "state" in evidence:
+        return str(evidence.get("state") or "").strip().lower() in ("failure", "error")
+    return (
+        str(evidence.get("status") or "").strip().lower() == "completed"
+        and str(evidence.get("conclusion") or "").strip().lower() in FAIL_CONCLUSIONS
+    )
+
+
+def _evidence_success(evidence: dict[str, Any]) -> bool:
+    if "state" in evidence:
+        return str(evidence.get("state") or "").strip().lower() == "success"
+    return (
+        str(evidence.get("status") or "").strip().lower() == "completed"
+        and str(evidence.get("conclusion") or "").strip().lower() == "success"
+    )
+
+
 def wait_for_checks(
     api: GitHub,
     repo: str,
@@ -193,53 +231,119 @@ def wait_for_checks(
     require_external: bool = False,
     external_since: str | None = None,
 ) -> tuple[bool, str]:
-    """Дождаться harness/verify, external/verify и нативного CI. Вернуть (ok, reason).
+    """Дождаться provenance-bound harness/verify, external/verify и native CI.
 
     ``external_since`` — ISO-время выставленного pending-статуса. Старый
     external/verify на том же SHA (retry publish) игнорируется: иначе
     combined status может ещё отдавать прошлый success/failure, пока новая
     проверка не опубликовала свой статус.
+
+    Статусы принимаются только для exact SHA и доверенного creator.  Check
+    runs принимаются только с exact SHA, numeric ``app.id`` и строгим
+    same-repo Actions URL.  Native evidence дополнительно должен иметь
+    test/tests/coverage-подобное имя и provenance нативного CI.
     """
     deadline = time.monotonic() + timeout
     last = "no checks yet"
+    # Named-channel check runs must come from the explicitly configured
+    # harness App; the reviewer identity is not an implicit substitute.
+    harness_apps = _app_id_set(env(HARNESS_APP_ENV, ""))
+    native_apps = _app_id_set(
+        env(NATIVE_CI_APP_IDS_ENV, ""), DEFAULT_NATIVE_CI_APP_IDS
+    )
+    channel_creators = _creator_set(
+        env(STATUS_CREATOR_ENV, "") or env("HARNESS_BOT_LOGIN", ""),
+        DEFAULT_STATUS_CREATOR,
+    )
+    native_creators = _creator_set(
+        env(NATIVE_STATUS_CREATORS_ENV, ""),
+        DEFAULT_NATIVE_STATUS_CREATORS,
+    )
+
     while time.monotonic() < deadline:
-        statuses = api.combined_status(repo, sha)
-        our = next((s for s in statuses.get("statuses", []) if s.get("context") == CONTEXT), None)
-        external = next(
-            (s for s in statuses.get("statuses", []) if s.get("context") == EXTERNAL_CONTEXT),
-            None,
-        )
-        if external_since and external:
+        # Creator-bearing statuses from the SHA-bound list endpoint; the
+        # combined payload has no creator and could never be trusted.
+        statuses = _latest_statuses(fetch_commit_statuses(api, repo, sha))
+        checks = api.check_runs(repo, sha) or []
+
+        def channel_evidence(name: str) -> dict[str, Any] | None:
+            status = statuses.get(name)
+            if (
+                isinstance(status, dict)
+                and _trusted_status(status, repo, sha, channel_creators)
+            ):
+                return status
+            for check in checks:
+                if (
+                    isinstance(check, dict)
+                    and str(check.get("name") or "") == name
+                    and _trusted_check_run(check, repo, sha, harness_apps)
+                ):
+                    return check
+            return None
+
+        our = channel_evidence(CONTEXT)
+        external = channel_evidence(EXTERNAL_CONTEXT)
+        if external_since and isinstance(external, dict) and "created_at" in external:
             created = str(external.get("created_at") or "")
             if created and created < external_since:
                 external = None
-        checks = api.check_runs(repo, sha)
-        native = [c for c in checks if c.get("name") != CONTEXT]
 
-        failing = [
-            c.get("name")
-            for c in native
-            if c.get("status") == "completed" and c.get("conclusion") in FAIL_CONCLUSIONS
-        ]
+        native: list[dict[str, Any]] = []
+        for name, status in statuses.items():
+            if (
+                is_native_test_name(name)
+                and _trusted_status(status, repo, sha, native_creators)
+            ):
+                native.append(status)
+        for check in checks:
+            name = str(check.get("name") or "") if isinstance(check, dict) else ""
+            if (
+                name != REVIEW_CHECK_NAME
+                and is_native_test_name(name)
+                and _trusted_check_run(check, repo, sha, native_apps)
+            ):
+                native.append(check)
+
+        failing: list[str] = []
+        pending: list[str] = []
+        for item in native:
+            name = str(item.get("name") or item.get("context") or "native CI")
+            if "state" in item:
+                state = str(item.get("state") or "").strip().lower()
+                if state in ("failure", "error"):
+                    failing.append(name)
+                elif state != "success":
+                    pending.append(name)
+                continue
+            status = str(item.get("status") or "").strip().lower()
+            conclusion = str(item.get("conclusion") or "").strip().lower()
+            if status == "completed" and conclusion in FAIL_CONCLUSIONS:
+                failing.append(name)
+            elif status != "completed" or conclusion != "success":
+                pending.append(name)
+
         if failing:
-            return False, f"native CI failed: {', '.join(str(x) for x in failing)}"
-        if our and our.get("state") in ("failure", "error"):
-            return False, f"{CONTEXT} failed: {our.get('description') or our.get('state')}"
-        if external and external.get("state") in ("failure", "error"):
-            return False, f"{EXTERNAL_CONTEXT} failed: {external.get('description') or external.get('state')}"
+            return False, f"native CI failed: {', '.join(sorted(set(failing)))}"
+        if our and _evidence_failed(our):
+            return False, f"{CONTEXT} failed: {our.get('description') or our.get('conclusion') or our.get('state')}"
+        if external and _evidence_failed(external):
+            return False, (
+                f"{EXTERNAL_CONTEXT} failed: "
+                f"{external.get('description') or external.get('conclusion') or external.get('state')}"
+            )
         if our is None:
-            last = f"{CONTEXT} status is missing"
-        elif our.get("state") != "success":
-            last = f"{CONTEXT} state is {our.get('state')}"
-        elif require_external and (external is None or external.get("state") != "success"):
+            last = f"{CONTEXT} status is missing or has untrusted provenance"
+        elif not _evidence_success(our):
+            last = f"{CONTEXT} state is {our.get('state') or our.get('conclusion') or our.get('status')}"
+        elif require_external and (external is None or not _evidence_success(external)):
             last = f"{EXTERNAL_CONTEXT} state is {external.get('state') if external else 'missing'}"
         elif require_native_ci:
             if not native:
-                last = "native CI checks are missing"
-            elif any(c.get("status") != "completed" for c in native):
-                last = "native CI is still running"
+                last = "native CI checks are missing or have untrusted provenance"
+            elif pending:
+                last = "native CI is still running: " + ", ".join(sorted(set(pending)))
             else:
-                # skipped/neutral не считаем падением; failure уже отловлен выше.
                 return True, "all checks passed"
         else:
             return True, "harness/verify passed"
