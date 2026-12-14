@@ -392,6 +392,19 @@ class GuardTest(unittest.TestCase):
             report["violations"],
         )
 
+    def test_control_chars_in_content_do_not_desync_hunk(self) -> None:
+        # splitlines() резал diff-строку по \r/\f/\x85 из контролируемого
+        # автором содержимого: hunk закрывался раньше и следующая added line
+        # с секретом не сканировалась.
+        payload = "aaa\rbbb\fccc\x85+++ b/evil\nVITE_API_KEY = 'y';\n"
+        (self.repo / "app.js").write_text(payload, encoding="utf-8")
+        report = self.run_guard()
+        self.assertFalse(report["ok"])
+        self.assertTrue(
+            any("client-side secret" in v for v in report["violations"]),
+            report["violations"],
+        )
+
     def _commit_file(self, name: str, content: str) -> None:
         (self.repo / name).write_text(content, encoding="utf-8")
         git(self.repo, "add", "-A")
@@ -410,6 +423,32 @@ class GuardTest(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertTrue(
             any("binary" in v for v in report["violations"]), report["violations"]
+        )
+
+    def test_gitattributes_binary_marker_does_not_hide_secret_from_gitleaks(self) -> None:
+        # `*.txt binary` прятал текст от обычного diff: gitleaks не видел
+        # added lines, а blob-детект бинарности (NUL) файл пропускал.
+        self._commit_file(".gitattributes", "*.txt binary\n")
+        bindir, stdin_path, _args = self._install_fake_gitleaks()
+        (self.repo / "data.txt").write_text(
+            f"token = {FAKE_SECRET}\n", encoding="utf-8"
+        )
+        with self._run_with_fake_gitleaks(bindir):
+            report = self.run_guard(use_gitleaks=True)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("gitleaks" in v for v in report["violations"]))
+        self.assertIn(FAKE_SECRET, stdin_path.read_text(encoding="utf-8"))
+
+    def test_gitattributes_binary_marker_does_not_hide_content_pattern(self) -> None:
+        self._commit_file(".gitattributes", "*.js binary\n")
+        (self.repo / "app.js").write_text(
+            "const key = import.meta.env.VITE_NVIDIA_API_KEY;\n", encoding="utf-8"
+        )
+        report = self.run_guard()
+        self.assertFalse(report["ok"])
+        self.assertTrue(
+            any("client-side secret" in v for v in report["violations"]),
+            report["violations"],
         )
 
     def test_non_ascii_path_numstat_not_binary(self) -> None:

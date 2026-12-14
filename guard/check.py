@@ -164,8 +164,10 @@ def numstat(repo: Path) -> tuple[dict[str, tuple[int | None, int | None]], int, 
 
     `-z` обязателен: без него git квотит не-ASCII пути и текстовый файл
     промахивался мимо ключа stats, выглядя бинарным (added/deleted None).
+    `--text` обязателен: .gitattributes из проверяемого дерева не должен
+    прятать строки от лимита max_lines (бинарность решает содержимое blob).
     """
-    proc = _git_bytes(repo, "diff", "--cached", "--numstat", "-z")
+    proc = _git_bytes(repo, "diff", "--cached", "--numstat", "-z", "--text")
     if proc.returncode != 0:
         return {}, 0, False
     stats: dict[str, tuple[int | None, int | None]] = {}
@@ -285,7 +287,11 @@ def _added_lines_from_diff(diff_text: str) -> list[tuple[str | None, str]]:
     current_path: str | None = None
     in_hunk = False
     old_left = new_left = 0
-    for line in diff_text.splitlines():
+    # Только настоящий разделитель строк диффа: splitlines() режет ещё и по
+    # \r, \f, \v, \x1c-\x1e, \x85, \u2028/\u2029 из контролируемого автором PR
+    # содержимого — hunk-счётчики десинхронизировались, hunk закрывался раньше
+    # и последующие added lines не сканировались.
+    for line in diff_text.split("\n"):
         if line.startswith("diff --git "):
             in_hunk = False
             current_path = None
@@ -333,19 +339,38 @@ def added_lines(patch_path: Path | None) -> list[str]:
     return [line for _, line in added_lines_with_paths(patch_path)]
 
 
-def _staged_added_lines(repo: Path) -> list[str] | None:
-    """Добавленные строки staged diff; None, если diff получить не удалось.
+def _staged_added_lines_with_paths(
+    repo: Path,
+) -> list[tuple[str | None, str]] | None:
+    """Added lines staged diff с путями; None, если diff получить не удалось.
 
-    Без `--binary`: у бинарных файлов текстовых added lines нет, а
-    base85-literal бинарного патча — не содержимое файла.
+    `--text` принудительно показывает содержимое файлов, которые
+    `.gitattributes` из проверяемого дерева объявил бинарными: иначе текст с
+    секретом прятался от скана (M6×gitleaks). Строки реально бинарных blob'ов
+    (NUL в индексе) отбрасываются: их и так блокирует deny_binary.
+
+    Без `--binary`: base85-literal бинарного патча — не содержимое файла.
     """
-    proc = _git_bytes(repo, "diff", "--cached")
+    proc = _git_bytes(repo, "diff", "--cached", "--text")
     if proc.returncode != 0:
         return None
-    return [
-        line
-        for _, line in _added_lines_from_diff(proc.stdout.decode("utf-8", "replace"))
-    ]
+    pairs = _added_lines_from_diff(proc.stdout.decode("utf-8", "replace"))
+    binary_cache: dict[str, bool] = {}
+    result: list[tuple[str | None, str]] = []
+    for path, line in pairs:
+        if path is not None:
+            if path not in binary_cache:
+                binary_cache[path] = is_binary_in_index(repo, path)
+            if binary_cache[path]:
+                continue
+        result.append((path, line))
+    return result
+
+
+def _staged_added_lines(repo: Path) -> list[str] | None:
+    """Добавленные строки staged diff; None, если diff получить не удалось."""
+    pairs = _staged_added_lines_with_paths(repo)
+    return None if pairs is None else [line for _, line in pairs]
 
 
 def gitleaks(repo: Path, patch_path: Path | None = None) -> list[str]:
@@ -581,22 +606,28 @@ def check(
     patterns = [str(p) for p in rules.get("deny_content_patterns", []) if str(p).strip()]
     content_scan_exclude_paths = list(rules.get("content_scan_exclude_paths", []) or [])
     if patterns:
-        if patch_path is None or not patch_path.exists():
-            # Пустой скан вместо проверки недопустим: патч недоступен.
-            violations.append("cannot read patch for content scan (fail-closed)")
-        else:
-            try:
-                compiled = [(p, re.compile(p)) for p in patterns]
-            except re.error as exc:
-                violations.append(f"invalid deny_content_patterns: {exc}")
+        # Источник — staged diff с --text (не patch: .gitattributes дерева мог
+        # спрятать текст от patch-файла). Патч остаётся fallback'ом.
+        source = _staged_added_lines_with_paths(repo)
+        if source is None:
+            if patch_path is None or not patch_path.exists():
+                # Пустой скан вместо проверки недопустим: источник недоступен.
+                violations.append("cannot read patch for content scan (fail-closed)")
+                source = []
             else:
-                for path, line in added_lines_with_paths(patch_path):
-                    if path is not None and matches_any(path, content_scan_exclude_paths):
-                        continue
-                    for source, regex in compiled:
-                        if regex.search(line):
-                            violations.append(f"client-side secret pattern: {source}")
-                            break
+                source = added_lines_with_paths(patch_path)
+        try:
+            compiled = [(p, re.compile(p)) for p in patterns]
+        except re.error as exc:
+            violations.append(f"invalid deny_content_patterns: {exc}")
+        else:
+            for path, line in source:
+                if path is not None and matches_any(path, content_scan_exclude_paths):
+                    continue
+                for source_pattern, regex in compiled:
+                    if regex.search(line):
+                        violations.append(f"client-side secret pattern: {source_pattern}")
+                        break
 
     if use_gitleaks and rules.get("secrets", {}).get("gitleaks", True):
         violations.extend(gitleaks(repo, patch_path))
