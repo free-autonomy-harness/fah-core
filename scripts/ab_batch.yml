@@ -17,6 +17,28 @@
 # переоткрывает), недостающие создаёт с labels harness:backlog,
 # harness:dry-run, target:<alias>. harness:task НЕ ставится — обычная очередь
 # эти issue не подхватит. Повторный запуск дублей не создаёт.
+#
+# arm_features (опционально) задаёт набор фич каждого arm'а пары:
+#   arm_profiles:            # именованные наборы
+#     bare: []               # голый harness: memory_mode=baseline
+#     full: [memory_full, en_prompt]
+#   pairs:
+#     - { pair: pair41, baseline: 130, retrieved: 131,
+#         arm_features: { baseline: bare, retrieved: full } }
+# Значения: список фич или имя профиля. Без arm_features дефолт сохраняет
+# текущее поведение: baseline=[], retrieved=[memory_lessons]. Реестр фич
+# закрытый (scripts/ab_batch.py: ARM_FEATURES): memory_shadow,
+# meta_evo_playbook, memory_lessons, memory_full, en_prompt,
+# complexity_grading. memory-фичи взаимоисключающие; неизвестная фича =
+# ошибка. memory_shadow не меняет prompt (только диагностика, warning).
+# arm_features работают и в new_pairs.
+
+# Профили для arm_features у пар: bare = голый harness, lessons = только
+# уроки памяти, full = обе memory-секции + English prompt с русским ответом.
+arm_profiles:
+  bare: []
+  lessons: [memory_lessons]
+  full: [memory_full, en_prompt]
 
 target: fain
 model_route: glm-5.3-flash-nvidia
