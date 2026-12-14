@@ -1239,6 +1239,34 @@ class GitHub:
             if exc.status != 404:
                 raise
 
+    def list_variables(self, repo: str) -> list[str]:
+        """Имена repo variables (Actions API, все страницы)."""
+        names: list[str] = []
+        page = 1
+        while True:
+            data = self.get(
+                f"/repos/{repo}/actions/variables?per_page=100&page={page}"
+            )
+            if data is None:
+                return names
+            if not isinstance(data, dict):
+                raise HarnessError(
+                    f"unexpected variables response for {repo}: {data!r}"
+                )
+            items = data.get("variables") or []
+            if not isinstance(items, list):
+                raise HarnessError(
+                    f"unexpected variables list for {repo}: {items!r}"
+                )
+            names.extend(
+                str(item["name"])
+                for item in items
+                if isinstance(item, dict) and item.get("name")
+            )
+            if len(items) < 100:
+                return names
+            page += 1
+
 
 # --------------------------------------------------------------------- helpers
 def env(name: str, default: str | None = None, *, required: bool = False) -> str:
