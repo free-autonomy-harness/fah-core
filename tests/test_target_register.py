@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts import common, dispatch  # noqa: E402
+from scripts import common, dispatch, target_register  # noqa: E402
 from scripts.common import GitHubError, HarnessError, load_target  # noqa: E402
 
 WORKFLOW = ROOT / ".github" / "workflows" / "target-register.yml"
@@ -89,6 +89,197 @@ class TargetRegisterWorkflowTest(unittest.TestCase):
 
     def test_new_target_manifest_does_not_require_native_ci_before_scaffold(self) -> None:
         self.assertIn('"require_native_ci": False', self.text)
+
+    def test_register_job_is_dispatch_only(self) -> None:
+        self.assertEqual(
+            self.data["jobs"]["register"]["if"],
+            "github.event_name == 'workflow_dispatch'",
+        )
+
+    def test_closed_registration_pr_triggers_cleanup(self) -> None:
+        on = self.data.get("on")
+        if on is None:  # PyYAML 1.1 парсит `on` как True
+            on = self.data.get(True)
+        self.assertEqual(on["pull_request"]["types"], ["closed"])
+        cleanup = self.data["jobs"]["cleanup"]
+        self.assertIn("github.event.pull_request.merged == true", str(cleanup["if"]))
+        self.assertIn(
+            "startsWith(github.event.pull_request.head.ref, 'harness/target-register/')",
+            str(cleanup["if"]),
+        )
+        self.assertIn(
+            "scripts/target_register.py cleanup", self.text
+        )
+
+    def test_push_to_main_triggers_reconcile(self) -> None:
+        on = self.data.get("on")
+        if on is None:
+            on = self.data.get(True)
+        self.assertEqual(on["push"]["branches"], ["main"])
+        reconcile = self.data["jobs"]["reconcile"]
+        self.assertEqual(reconcile["if"], "github.event_name == 'push'")
+        self.assertIn("scripts/target_register.py reconcile", self.text)
+
+    def test_bridge_is_not_republished_when_manifest_already_in_main(self) -> None:
+        self.assertIn('git cat-file -e "origin/main:targets/$ALIAS.yml"', self.text)
+        self.assertIn("bridge $name not needed", self.text)
+
+
+class TargetRegisterCleanupTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+
+    def _manifest(self, alias: str) -> None:
+        (self.root / f"{alias}.yml").write_text(
+            f"repo: o/{alias}\nbranch: main\n", encoding="utf-8"
+        )
+
+    def test_bridge_variables_filters_by_prefix(self) -> None:
+        self.assertEqual(
+            target_register.bridge_variables(
+                ["HARNESS_TARGET_B", "OTHER", "HARNESS_TARGET_A", "HARNESS_TARGET_A"]
+            ),
+            ["HARNESS_TARGET_A", "HARNESS_TARGET_B"],
+        )
+
+    def test_stale_bridge_variables_only_migrated_aliases(self) -> None:
+        names = ["HARNESS_TARGET_NOTES", "HARNESS_TARGET_LEGACY", "OTHER"]
+        self.assertEqual(
+            target_register.stale_bridge_variables(names, ["notes"]),
+            ["HARNESS_TARGET_NOTES"],
+        )
+
+    def test_bridge_alias_parses_json(self) -> None:
+        self.assertEqual(
+            target_register.bridge_alias(json.dumps({"alias": "notes"})), "notes"
+        )
+        self.assertIsNone(target_register.bridge_alias(None))
+        self.assertIsNone(target_register.bridge_alias(""))
+        self.assertIsNone(target_register.bridge_alias("{not json"))
+        self.assertIsNone(target_register.bridge_alias(json.dumps(["notes"])))
+        self.assertIsNone(target_register.bridge_alias(json.dumps({"repo": "o/x"})))
+
+    def test_reconcile_deletes_only_migrated_bridges(self) -> None:
+        self._manifest("notes")
+        api = mock.MagicMock()
+        api.list_variables.return_value = [
+            "HARNESS_TARGET_NOTES",
+            "HARNESS_TARGET_LEGACY",
+            "UNRELATED",
+        ]
+        api.get_variable.side_effect = lambda repo, name: {
+            "HARNESS_TARGET_NOTES": json.dumps({"alias": "notes", "repo": "o/notes"}),
+            "HARNESS_TARGET_LEGACY": json.dumps({"alias": "legacy", "repo": "o/legacy"}),
+        }[name]
+
+        report = target_register.reconcile(api, "o/core", self.root)
+
+        api.delete_variable.assert_called_once_with("o/core", "HARNESS_TARGET_NOTES")
+        self.assertEqual(report.deleted, ["HARNESS_TARGET_NOTES"])
+        self.assertEqual(report.remaining, ["HARNESS_TARGET_LEGACY"])
+        self.assertEqual(report.aliases, ["notes"])
+        self.assertEqual(report.error, "")
+
+    def test_reconcile_keeps_colliding_bridge_of_unmigrated_alias(self) -> None:
+        # my-project.yml есть, но переменная MY_PROJECT принадлежит my_project.
+        self._manifest("my-project")
+        api = mock.MagicMock()
+        api.list_variables.return_value = ["HARNESS_TARGET_MY_PROJECT"]
+        api.get_variable.return_value = json.dumps({"alias": "my_project"})
+
+        report = target_register.reconcile(api, "o/core", self.root)
+
+        api.delete_variable.assert_not_called()
+        self.assertEqual(report.remaining, ["HARNESS_TARGET_MY_PROJECT"])
+
+    def test_reconcile_keeps_unreadable_bridge_value(self) -> None:
+        self._manifest("notes")
+        api = mock.MagicMock()
+        api.list_variables.return_value = ["HARNESS_TARGET_NOTES"]
+        api.get_variable.return_value = "{not json"
+
+        report = target_register.reconcile(api, "o/core", self.root)
+
+        api.delete_variable.assert_not_called()
+        self.assertEqual(report.remaining, ["HARNESS_TARGET_NOTES"])
+
+    def test_reconcile_list_error_is_logged_not_raised(self) -> None:
+        api = mock.MagicMock()
+        api.list_variables.side_effect = GitHubError(500, "boom", "u")
+
+        report = target_register.reconcile(api, "o/core", self.root)
+
+        self.assertIn("boom", report.error)
+        api.delete_variable.assert_not_called()
+
+    def test_reconcile_delete_error_keeps_variable(self) -> None:
+        self._manifest("notes")
+        api = mock.MagicMock()
+        api.list_variables.return_value = ["HARNESS_TARGET_NOTES"]
+        api.get_variable.return_value = json.dumps({"alias": "notes"})
+        api.delete_variable.side_effect = GitHubError(403, "denied", "u")
+
+        report = target_register.reconcile(api, "o/core", self.root)
+
+        self.assertEqual(report.deleted, [])
+        self.assertEqual(report.remaining, ["HARNESS_TARGET_NOTES"])
+
+    def test_cleanup_deletes_bridge_after_manifest_merged(self) -> None:
+        self._manifest("notes")
+        api = mock.MagicMock()
+        self.assertTrue(
+            target_register.cleanup_bridge(api, "o/core", "notes", targets_dir=self.root)
+        )
+        api.delete_variable.assert_called_once_with("o/core", "HARNESS_TARGET_NOTES")
+
+    def test_cleanup_skips_when_manifest_still_missing(self) -> None:
+        api = mock.MagicMock()
+        self.assertFalse(
+            target_register.cleanup_bridge(api, "o/core", "notes", targets_dir=self.root)
+        )
+        api.delete_variable.assert_not_called()
+
+    def test_cleanup_force_deletes_without_manifest(self) -> None:
+        api = mock.MagicMock()
+        self.assertTrue(
+            target_register.cleanup_bridge(
+                api, "o/core", "notes", targets_dir=self.root, force=True
+            )
+        )
+        api.delete_variable.assert_called_once_with("o/core", "HARNESS_TARGET_NOTES")
+
+    def test_cleanup_api_error_is_logged_not_raised(self) -> None:
+        self._manifest("notes")
+        api = mock.MagicMock()
+        api.delete_variable.side_effect = GitHubError(403, "denied", "u")
+        self.assertFalse(
+            target_register.cleanup_bridge(api, "o/core", "notes", targets_dir=self.root)
+        )
+
+    def test_main_cleanup_returns_zero_on_api_error(self) -> None:
+        api = mock.MagicMock()
+        api.delete_variable.side_effect = GitHubError(403, "denied", "u")
+        with mock.patch.object(target_register, "GitHub", return_value=api), \
+             mock.patch.object(target_register, "TARGETS_DIR", self.root):
+            rc = target_register.main(
+                ["cleanup", "--repo", "o/core", "--alias", "notes"]
+            )
+        self.assertEqual(rc, 0)
+
+    def test_main_reconcile_json_returns_zero_on_api_error(self) -> None:
+        api = mock.MagicMock()
+        api.list_variables.side_effect = GitHubError(500, "boom", "u")
+        with mock.patch.object(target_register, "GitHub", return_value=api), \
+             mock.patch.object(target_register, "TARGETS_DIR", self.root), \
+             mock.patch("sys.stdout") as stdout:
+            rc = target_register.main(["reconcile", "--repo", "o/core", "--json"])
+        self.assertEqual(rc, 0)
+        printed = "".join(call.args[0] for call in stdout.write.call_args_list)
+        self.assertIn('"error"', printed)
+        self.assertIn("boom", printed)
+
 
 
 class LoadTargetBridgeTest(unittest.TestCase):
