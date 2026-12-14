@@ -300,6 +300,42 @@ def news_watchdog(
     return message
 
 
+def repair_closed_queue(api: GitHub, repo: str, *, limit: int = 20) -> list[int]:
+    """Починить stale queued на недавно закрытых прогонах (ретро-инцидент #180).
+
+    У закрытой issue больше нет agent heartbeat, поэтому обычный repair из
+    upsert_progress сам не наступит. Скан ограничен последними done-issue,
+    чтобы health не ходил по всей истории репозитория.
+    """
+    bot = env("HARNESS_BOT_LOGIN") or "free-autonomy-harness-bot[bot]"
+    issues = api.list_issues(
+        repo,
+        labels="harness:done",
+        state="all",
+        sort="updated",
+        direction="desc",
+        limit=limit,
+    )
+    repaired: list[int] = []
+    for issue in issues:
+        if str(issue.get("state") or "") != "closed":
+            continue
+        number = int(issue["number"])
+        progress = load_progress(api.issue_comments(repo, number), bot)
+        queued = progress.get("queued") or {}
+        done = progress.get("done") or {}
+        stale = (
+            str(queued.get("state") or "") == "running"
+            and str(queued.get("detail") or "") == "ожидает свободный dispatch"
+        )
+        finished = str(done.get("state") or "") in {"done", "failed", "skipped", "give-up"}
+        if not stale or not finished:
+            continue
+        upsert_progress(api, repo, number, done=done)
+        repaired.append(number)
+    return repaired
+
+
 def main() -> int:
     repo = env("GITHUB_REPOSITORY", required=True)
     api = GitHub()
@@ -337,6 +373,15 @@ def main() -> int:
         lines.append(f"- {name}: {len(issues)} " + ", ".join(f"#{i['number']}" for i in issues))
 
     heartbeat(api, repo, labels["active"])
+    try:
+        repaired_queue = repair_closed_queue(api, repo)
+        if repaired_queue:
+            lines.append(
+                "- progress queue repaired: "
+                + ", ".join(f"#{number}" for number in repaired_queue)
+            )
+    except Exception as exc:  # noqa: BLE001 — ретро-repair не роняет health
+        print(f"[health] closed queue repair fail-soft: {exc}", file=sys.stderr)
 
     bot = env("HARNESS_BOT_LOGIN") or "free-autonomy-harness-bot[bot]"
     # State и план должны быть видны и для активной задачи: в issue #10 их не

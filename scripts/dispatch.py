@@ -785,6 +785,20 @@ def promote_subissues(api: GitHub, repo: str) -> list[int]:
         body = str(issue.get("body") or "")
         if "Родитель: " not in body:
             continue
+        labels = set(issue_labels(issue))
+        # Промоут не должен возвращать в очередь живой или терминальный
+        # прогон (инцидент #180): backlog остаётся историческим лейблом от
+        # тест-юзера, а task уже может стоять на активной issue.
+        if labels & {
+            "harness:task",
+            "harness:continue",
+            "harness:active",
+            "harness:done",
+            "harness:failed",
+            "harness:blocked",
+            "harness:dry-run",
+        }:
+            continue
         number = int(issue["number"])
         api.post(f"/repos/{repo}/issues/{number}/labels", {"labels": ["harness:task"]})
         log(f"promote subissue #{number}: backlog -> task (test-user)")
@@ -2224,6 +2238,17 @@ def main() -> int:
         if "harness:project" in labels:
             # Umbrella-родитель проекта вне очереди: он не задача, а точка
             # обзора проекта (daily/хроника). Никаких queued-статусов.
+            continue
+        if "harness:active" in labels:
+            # Dispatch уже выполнен: активный агент не может одновременно
+            # «ожидать свободный dispatch» (инцидент #180). Эта ветка идёт
+            # перед dry-run/failed, чтобы не откатывать ранний этап.
+            upsert_progress(
+                api,
+                core_repo,
+                number,
+                queued={"state": "done", "detail": "dispatch выполнен, issue в работе"},
+            )
             continue
         if DRY_RUN_LABEL in labels:
             # dry-run — это не «готов к retry» и не «ожидает dispatch»:
