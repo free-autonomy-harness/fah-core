@@ -12,10 +12,13 @@ mode: python
 # compile/artefacts/secrets к штатным unit-tests.
 kernel_paths:
   - "guard/"
-  - "verify/"
+  # verify/ здесь НЕ kernel: это immune-путь (guard/rules.yml) — единый
+  # источник классификации, casefold (M7).
   - "publish/"
   - ".github/"
   - "targets/"
+  - "tests/"
+  - ".gitattributes"
   - "scripts/common.py"
   - "scripts/dispatch.py"
   - "scripts/notify.py"

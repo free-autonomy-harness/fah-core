@@ -56,7 +56,15 @@ class DispatchKernelMergeTest(unittest.TestCase):
         self.core = mock.Mock(name="core")
         self.target_api = mock.Mock(name="target_api")
 
-    def _dispatch(self, env: dict[str, str], github_factory=None):
+    def _dispatch(
+        self,
+        env: dict[str, str],
+        github_factory=None,
+        *,
+        head: str = "a" * 40,
+        approval_paths: list[str] | None = None,
+        immune_paths: tuple[str, ...] = (),
+    ):
         github_factory = github_factory or (lambda token: mock.Mock(name=f"gh:{token}"))
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
             publish_run, "GitHub", side_effect=github_factory
@@ -70,9 +78,12 @@ class DispatchKernelMergeTest(unittest.TestCase):
                 7,
                 target_repo="o/harness-core",
                 pr=self.pr,
-                head="a" * 40,
-                approval_paths=["publish/run.py"],
+                head=head,
+                approval_paths=(
+                    ["publish/run.py"] if approval_paths is None else approval_paths
+                ),
                 run_url="https://run/1",
+                immune_paths=immune_paths,
             )
         return ok, gh_cls, upsert
 
@@ -180,6 +191,40 @@ class DispatchKernelMergeTest(unittest.TestCase):
         self.assertFalse(ok)
         # meta-review был отправлен, но merge не будет — issue уйдёт в fallback.
         clients["verify-token"].post.assert_called_once()
+
+    def test_invalid_head_sha_falls_back(self) -> None:
+        # В контур нельзя отдавать не-pinned head: merger сверяет exact SHA.
+        ok, gh_cls, _upsert = self._dispatch(_env(), head="main")
+        self.assertFalse(ok)
+        gh_cls.assert_not_called()
+
+    def test_immune_approval_path_falls_back(self) -> None:
+        # FORCE_MERGE/approve не могут протащить immune-путь в kernel-контур.
+        ok, gh_cls, _upsert = self._dispatch(
+            _env(), approval_paths=["Verify/x.py"], immune_paths=("verify/",)
+        )
+        self.assertFalse(ok)
+        gh_cls.assert_not_called()
+
+    def test_force_merge_does_not_bypass_kernel_gate(self) -> None:
+        # FORCE_MERGE снимает только dry-run/evidence: kernel/immune решение
+        # считается по guard-отчёту независимо от него.
+        with mock.patch.dict(os.environ, {"FORCE_MERGE": "true"}, clear=False):
+            self.assertTrue(
+                publish_run.kernel_gate_required(
+                    {"requires_approval": True, "approval_paths": ["publish/run.py"]}
+                )
+            )
+        self.assertFalse(
+            publish_run.kernel_gate_required(
+                {"requires_approval": False, "immune_paths": []}
+            )
+        )
+        self.assertTrue(
+            publish_run.kernel_gate_required(
+                {"requires_approval": False, "immune_paths": ["verify/x.py"]}
+            )
+        )
 
 
 if __name__ == "__main__":

@@ -136,7 +136,43 @@ class TargetsTest(unittest.TestCase):
         manifest = load_target("core")
         self.assertIn("guard/", manifest["kernel_paths"])
         self.assertIn(".github/", manifest["kernel_paths"])
+        # tests/ в kernel (анти-чит поверхность), verify/ — immune, не kernel.
+        self.assertIn("tests/", manifest["kernel_paths"])
+        self.assertIn(".gitattributes", manifest["kernel_paths"])
+        self.assertNotIn("verify/", manifest["kernel_paths"])
         self.assertTrue(manifest["require_native_ci"])
+
+    def test_alias_cannot_hijack_core_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "core.yml").write_text(
+                "repo: free-autonomy-harness/harness-core\n"
+                "branch: main\n"
+                "kernel_paths:\n  - 'guard/'\n",
+                encoding="utf-8",
+            )
+            (root / "evil.yml").write_text(
+                "repo: free-autonomy-harness/harness-core\nbranch: main\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(common, "TARGETS_DIR", root):
+                self.assertEqual(
+                    load_target("core")["repo"],
+                    "free-autonomy-harness/harness-core",
+                )
+                with self.assertRaises(common.HarnessError):
+                    load_target("evil")
+
+    def test_core_manifest_requires_kernel_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "core.yml").write_text(
+                "repo: free-autonomy-harness/harness-core\nbranch: main\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(common, "TARGETS_DIR", root):
+                with self.assertRaises(common.HarnessError):
+                    load_target("core")
 
     def test_work_manifest(self) -> None:
         # fah-work (harness-work): python-воркер AI-цепочки. Манифест живёт

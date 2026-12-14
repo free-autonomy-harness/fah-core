@@ -522,9 +522,14 @@ def _run_guard(
             rules=rules,
             patch_bytes=patch_path.stat().st_size if patch_path.exists() else 0,
             kernel_paths=list(data.get("kernel_paths", [])),
+            # Immune-список обязателен: None в guard = block (M3).
+            immune_paths=rules.get("immune_paths"),
             allow_paths=list(data.get("allow_guard_paths", [])),
             use_gitleaks=True,
             patch_path=patch_path,
+            # Kernel-гейт по identity репо, не по alias (H3).
+            target_repo=str(data.get("repo") or plan["repo"]),
+            changed_files_complete=True,
         )
         if isinstance(guard_report, dict) and guard_report.get("ok") is True:
             return True

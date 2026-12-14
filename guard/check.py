@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -21,10 +23,9 @@ if str(ROOT) not in sys.path:
 
 from scripts.common import (  # noqa: E402
     HarnessError,
-    git,
-    is_kernel_path,
+    core_target_repo,
     matches_any,
-    read_json,
+    matches_any_casefold,
     split_csv,
     write_json,
 )
@@ -41,67 +42,211 @@ def load_rules(path: Path) -> dict[str, Any]:
     return data
 
 
+# --------------------------------------------------------------- staged diff
+
+
+def _fsdecode(raw: bytes) -> str:
+    """Байты git (-z) → путь без потери не-ASCII."""
+    return os.fsdecode(raw)
+
+
+def _git_bytes(repo: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        check=False,
+    )
+
+
+@dataclass(frozen=True)
+class StagedEntry:
+    """Одна запись staged diff: путь и режим, который он получает в индексе."""
+
+    path: str
+    status: str
+    # Режим НОВОЙ стороны записи в индексе; "000000" для удаления. None —
+    # старая сторона rename/copy: этого пути в индексе больше нет.
+    mode: str | None
+
+
+def staged_entries(repo: Path) -> tuple[list[StagedEntry], bool]:
+    """Записи staged diff из `git diff --cached --raw -z -M`.
+
+    Возвращает (entries, complete). complete=True только если вывод git
+    разобран целиком: ненулевой код, обрезанная/битая запись означают
+    incomplete (fail-closed), а не «файлов нет». Пути берутся из git как
+    есть (-z), поэтому имя файла не работает pathspec-глобом.
+    """
+    proc = _git_bytes(repo, "diff", "--cached", "--raw", "-z", "-M")
+    if proc.returncode != 0:
+        return [], False
+    chunks = proc.stdout.split(b"\0")
+    entries: list[StagedEntry] = []
+    complete = True
+    i = 0
+    while i < len(chunks):
+        meta = chunks[i]
+        i += 1
+        if not meta:
+            continue
+        if not meta.startswith(b":"):
+            complete = False
+            break
+        fields = meta[1:].split(b" ")
+        if len(fields) != 5:
+            complete = False
+            break
+        _old_mode, new_mode, _old_sha, _new_sha, status_raw = fields
+        status = status_raw.decode("ascii", "replace")
+        if i >= len(chunks):
+            complete = False
+            break
+        path = _fsdecode(chunks[i])
+        i += 1
+        if not path:
+            complete = False
+            break
+        if status.startswith(("R", "C")):
+            if i >= len(chunks):
+                complete = False
+                break
+            other = _fsdecode(chunks[i])
+            i += 1
+            if not other:
+                complete = False
+                break
+            # Первый путь — сторона-источник (её в индексе уже нет, либо она
+            # не менялась при copy): режим не проверяем. Второй путь —
+            # результат изменения.
+            entries.append(StagedEntry(path=path, status=status, mode=None))
+            entries.append(
+                StagedEntry(path=other, status=status, mode=new_mode.decode("ascii"))
+            )
+        else:
+            entries.append(
+                StagedEntry(path=path, status=status, mode=new_mode.decode("ascii"))
+            )
+    return entries, complete
+
+
 def changed_paths(repo: Path) -> list[str]:
     """Все затронутые пути, включая оба конца rename (иначе deny обходится)."""
-    proc = git(repo, "diff", "--cached", "--name-status", "-z")
-    parts = [p for p in proc.stdout.split("\0")]
+    entries, _ = staged_entries(repo)
     paths: list[str] = []
-    i = 0
-    while i < len(parts):
-        status = parts[i]
-        i += 1
-        if not status:
-            continue
-        if status.startswith(("R", "C")):
-            if i + 1 < len(parts):
-                paths.extend([parts[i], parts[i + 1]])
-                i += 2
-        elif i < len(parts):
-            paths.append(parts[i])
-            i += 1
-    return [p for p in paths if p]
+    for entry in entries:
+        if entry.path not in paths:
+            paths.append(entry.path)
+    return paths
 
 
 def file_mode(repo: Path, path: str) -> str | None:
-    proc = git(repo, "ls-files", "-s", "--", path, check=False)
-    line = proc.stdout.strip()
-    if not line:
+    """Режим единственной записи индекса для точного пути.
+
+    Pathspec `:(literal)` обязателен: без него `x[1]` работает как glob и
+    может вернуть режим чужого `x1` (симлинк выглядел бы обычным файлом).
+    Ноль или больше одной записи → None: режим неоднозначен.
+    """
+    proc = _git_bytes(repo, "ls-files", "-s", "-z", "--", f":(literal){path}")
+    if proc.returncode != 0:
         return None
-    return line.split()[0]
+    records = [item for item in proc.stdout.split(b"\0") if item]
+    if len(records) != 1:
+        return None
+    meta, sep, name = records[0].partition(b"\t")
+    fields = meta.split()
+    if not sep or not fields or _fsdecode(name) != path:
+        return None
+    return fields[0].decode("ascii")
 
 
-def rename_paths(path: str) -> list[str]:
-    """Развернуть git-нотацию rename (`old => new`, `d/{a => b}/f`) в пути."""
-    if " => " not in path:
-        return [path]
-    if "{" in path and "}" in path:
-        prefix, rest = path.split("{", 1)
-        inside, suffix = rest.split("}", 1)
-        old, new = inside.split(" => ", 1)
-        return [prefix + old + suffix, prefix + new + suffix]
-    old, new = path.split(" => ", 1)
-    return [old, new]
+def numstat(repo: Path) -> tuple[dict[str, tuple[int | None, int | None]], int, bool]:
+    """Map path -> (added, deleted), сумма строк и complete.
 
-
-def numstat(repo: Path) -> tuple[dict[str, tuple[int | None, int | None]], int]:
-    """Вернуть map path -> (added, deleted) и суммарное число строк."""
-    proc = git(repo, "diff", "--cached", "--numstat")
+    `-z` обязателен: без него git квотит не-ASCII пути и текстовый файл
+    промахивался мимо ключа stats, выглядя бинарным (added/deleted None).
+    """
+    proc = _git_bytes(repo, "diff", "--cached", "--numstat", "-z")
+    if proc.returncode != 0:
+        return {}, 0, False
     stats: dict[str, tuple[int | None, int | None]] = {}
     total = 0
-    for line in proc.stdout.splitlines():
-        parts = line.split("\t")
-        if len(parts) < 3:
+    complete = True
+    chunks = proc.stdout.split(b"\0")
+    i = 0
+    while i < len(chunks):
+        chunk = chunks[i]
+        i += 1
+        if not chunk:
             continue
-        added, deleted, path = parts[0], parts[1], "\t".join(parts[2:])
+        parts = chunk.split(b"\t", 2)
+        if len(parts) != 3:
+            complete = False
+            break
+        added, deleted, raw_path = parts
+        if raw_path:
+            paths = [_fsdecode(raw_path)]
+        else:
+            # Rename/copy в -z: пустой path, дальше два NUL-токена old, new.
+            if i + 1 >= len(chunks):
+                complete = False
+                break
+            paths = [_fsdecode(chunks[i]), _fsdecode(chunks[i + 1])]
+            i += 2
         a = int(added) if added.isdigit() else None
         d = int(deleted) if deleted.isdigit() else None
-        for candidate in rename_paths(path):
-            stats[candidate] = (a, d)
+        for path in paths:
+            stats[path] = (a, d)
         if a is not None:
             total += a
         if d is not None:
             total += d
-    return stats, total
+    return stats, total, complete
+
+
+def index_entry(repo: Path, path: str) -> tuple[str, str] | None:
+    """(mode, blob-sha) ровно одной записи индекса для точного пути."""
+    proc = _git_bytes(repo, "ls-files", "-s", "-z", "--", f":(literal){path}")
+    if proc.returncode != 0:
+        return None
+    records = [item for item in proc.stdout.split(b"\0") if item]
+    if len(records) != 1:
+        return None
+    meta, sep, name = records[0].partition(b"\t")
+    fields = meta.split()
+    if not sep or len(fields) != 3 or _fsdecode(name) != path:
+        return None
+    return fields[0].decode("ascii"), fields[1].decode("ascii")
+
+
+def is_binary_in_index(repo: Path, path: str) -> bool:
+    """Бинарность по содержимому blob из индекса (NUL), а не по атрибутам.
+
+    `.gitattributes` из проверяемого дерева не должен решать, что считается
+    бинарным: иначе агенту достаточно объявить `*.py binary`, чтобы обойти
+    проверку. Удалённый из индекса путь нового содержимого не несёт.
+    """
+    proc = _git_bytes(repo, "ls-files", "-s", "-z", "--", f":(literal){path}")
+    if proc.returncode != 0:
+        return True  # не смогли определить → fail closed
+    records = [item for item in proc.stdout.split(b"\0") if item]
+    if not records:
+        return False  # удалён: нового контента в патче нет
+    if len(records) != 1:
+        return True
+    meta, sep, name = records[0].partition(b"\t")
+    fields = meta.split()
+    if not sep or len(fields) != 3 or _fsdecode(name) != path:
+        return True
+    mode = fields[0].decode("ascii")
+    if mode in {"120000", "160000"}:
+        return False  # симлинк/сабмодуль проверяются отдельно
+    blob = _git_bytes(repo, "cat-file", "blob", fields[1].decode("ascii"))
+    if blob.returncode != 0:
+        return True
+    return b"\0" in blob.stdout[:8000]
+
+
+# ------------------------------------------------------------------- патч
 
 
 def _diff_target_path(header: str) -> str | None:
@@ -120,30 +265,57 @@ def _diff_target_path(header: str) -> str | None:
     return None
 
 
+_HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _hunk_counts(match: re.Match[str]) -> tuple[int, int]:
+    old = int(match.group(2)) if match.group(2) is not None else 1
+    new = int(match.group(4)) if match.group(4) is not None else 1
+    return old, new
+
+
 def _added_lines_from_diff(diff_text: str) -> list[tuple[str | None, str]]:
-    """Добавленные строки unified diff вместе с путём файла-источника."""
+    """Добавленные строки unified diff вместе с путём файла-источника.
+
+    Границы hunk считаются по @@-счётчикам, а не по префиксам строк:
+    добавленная строка исходника, начинающаяся с `++ `, даёт diff-строку
+    `+++ ` и раньше принималась за заголовок `+++ b/file` и отбрасывалась.
+    """
     result: list[tuple[str | None, str]] = []
     current_path: str | None = None
     in_hunk = False
+    old_left = new_left = 0
     for line in diff_text.splitlines():
         if line.startswith("diff --git "):
-            current_path = None
             in_hunk = False
+            current_path = None
             continue
-        # `+++ b/file` — заголовок только до первого hunk. Внутри hunk такая
-        # строка уже является добавленным содержимым исходника.
-        if not in_hunk and line.startswith("+++ "):
-            current_path = _diff_target_path(line[4:])
-            continue
-        if line.startswith("@@"):
+        header = _HUNK_HEADER.match(line)
+        if header:
+            old_left, new_left = _hunk_counts(header)
             in_hunk = True
             continue
-        # Заголовки diff — `+++ b/file` / `+++/dev/null`; добавленная строка
-        # исходника, начинающаяся с `++`, даёт diff-строку `+++...` без пробела.
-        if line.startswith("+") and not (
-            line.startswith("+++ ") or line == "+++/dev/null"
-        ):
-            result.append((current_path, line[1:]))
+        if in_hunk:
+            if line.startswith("\\"):  # \ No newline at end of file
+                continue
+            if line.startswith("+"):
+                result.append((current_path, line[1:]))
+                new_left -= 1
+            elif line.startswith("-"):
+                old_left -= 1
+            elif line.startswith(" ") or line == "":
+                old_left -= 1
+                new_left -= 1
+            else:
+                # Неожиданная строка внутри hunk: остаёмся в нём (fail closed).
+                continue
+            if old_left <= 0 and new_left <= 0:
+                in_hunk = False
+            continue
+        if line.startswith("+++ "):
+            current_path = _diff_target_path(line[4:])
+        elif line == "+++/dev/null":
+            current_path = None
     return result
 
 
@@ -167,15 +339,13 @@ def _staged_added_lines(repo: Path) -> list[str] | None:
     Без `--binary`: у бинарных файлов текстовых added lines нет, а
     base85-literal бинарного патча — не содержимое файла.
     """
-    proc = subprocess.run(
-        ["git", "-C", str(repo), "diff", "--cached"],
-        text=True,
-        errors="replace",
-        capture_output=True,
-    )
+    proc = _git_bytes(repo, "diff", "--cached")
     if proc.returncode != 0:
         return None
-    return [line for _, line in _added_lines_from_diff(proc.stdout or "")]
+    return [
+        line
+        for _, line in _added_lines_from_diff(proc.stdout.decode("utf-8", "replace"))
+    ]
 
 
 def gitleaks(repo: Path, patch_path: Path | None = None) -> list[str]:
@@ -190,17 +360,31 @@ def gitleaks(repo: Path, patch_path: Path | None = None) -> list[str]:
     он валит за секрет в context-строке тронутого файла, который PR не
     добавлял, — тот же класс ложных отказов.
 
+    Отсутствие бинаря gitleaks и недоступность патча/диффа для скана —
+    это violation (fail-closed), а не тихий пропуск: пропуск делается
+    только явным `--no-gitleaks`.
+
     Бинарные файлы в text-скан не попадают (см. выше), но молча не
     проходят: добавленный/изменённый бинарь в check() отклоняется по
     deny_binary (fail-closed), кроме явных allow-assets ассетов под
     лейблом allow-assets; удалённый бинарь нового содержимого не вносит.
     """
     if not shutil.which("gitleaks"):
-        return []
+        return [
+            "gitleaks is not installed: secret scan unavailable (fail-closed; "
+            "skip explicitly with --no-gitleaks)"
+        ]
     lines = _staged_added_lines(repo)
     if lines is None:
-        # Staged diff недоступен — fallback на переданный патч, а не пропуск.
-        lines = added_lines(patch_path)
+        if patch_path is None or not patch_path.exists():
+            return [
+                "gitleaks: cannot read staged diff or patch file for scanning "
+                "(fail-closed)"
+            ]
+        try:
+            lines = added_lines(patch_path)
+        except OSError as exc:
+            return [f"gitleaks: cannot read patch file: {exc} (fail-closed)"]
     if not lines:
         return []
     proc = subprocess.run(
@@ -218,6 +402,46 @@ def gitleaks(repo: Path, patch_path: Path | None = None) -> list[str]:
     return [f"gitleaks: {output[-4000:]}"] if output else ["gitleaks: secret detected"]
 
 
+# ------------------------------------------------------------ kernel/immune
+
+
+def effective_kernel_paths(
+    kernel_paths: Iterable[str], rules: dict[str, Any]
+) -> list[str]:
+    """Manifest kernel-пути + базовая линия rules.yml (объединение).
+
+    Манифест может расширять защищённый список, но не сужать его: baseline
+    живёт в guard/rules.yml, который сам является kernel-путём.
+    """
+    merged: list[str] = []
+    for item in list(kernel_paths) + list(rules.get("kernel_paths", []) or []):
+        text = str(item).strip()
+        if text and text not in merged:
+            merged.append(text)
+    return merged
+
+
+def classify_path(
+    path: str, kernel_paths: Iterable[str], immune_paths: Iterable[str]
+) -> str:
+    """'immune' | 'kernel' | 'normal'. Immune сильнее kernel; оба casefold.
+
+    Единый источник классификации: путь не может быть одновременно
+    approval- и immune-путём с разным исходом (M7).
+    """
+    if matches_any_casefold(path, immune_paths):
+        return "immune"
+    if matches_any_casefold(path, kernel_paths):
+        return "kernel"
+    return "normal"
+
+
+def _is_core_repo(target_repo: str) -> bool:
+    """Kernel-гейт по identity репозитория, а не по alias target'а."""
+    core = core_target_repo()
+    return bool(core) and str(target_repo or "").strip().casefold() == core.casefold()
+
+
 def check(
     repo: Path,
     *,
@@ -226,14 +450,53 @@ def check(
     rules: dict[str, Any],
     patch_bytes: int,
     kernel_paths: list[str],
+    immune_paths: Iterable[str] | None,
     allow_paths: Iterable[str] = (),
     use_gitleaks: bool = True,
     patch_path: Path | None = None,
+    target_repo: str = "",
+    changed_files_complete: bool | None = None,
 ) -> dict[str, Any]:
     violations: list[str] = []
     approval_paths: list[str] = []
-    paths = changed_paths(repo)
-    stats, total_lines = numstat(repo)
+    immune_hits: list[str] = []
+
+    entries, entries_complete = staged_entries(repo)
+    paths: list[str] = []
+    path_modes: dict[str, set[str]] = {}
+    for entry in entries:
+        if entry.path not in paths:
+            paths.append(entry.path)
+        if entry.mode is not None:
+            path_modes.setdefault(entry.path, set()).add(entry.mode)
+
+    # Доверяем только явному True: список файлов из внешнего источника
+    # по умолчанию unknown, а unknown = block (M5).
+    if changed_files_complete is not True:
+        violations.append(
+            "changed files list is incomplete or unverified (fail-closed)"
+        )
+    if not entries_complete:
+        violations.append("staged diff could not be parsed completely (fail-closed)")
+
+    stats, total_lines, numstat_complete = numstat(repo)
+    if not numstat_complete:
+        violations.append(
+            "staged numstat could not be parsed completely (fail-closed)"
+        )
+
+    is_core = _is_core_repo(target_repo)
+    kernel_list = effective_kernel_paths(kernel_paths, rules)
+    if immune_paths is None:
+        # Список неизвестен: при известных changed files это block, а не
+        # «иммунных путей нет» (M3).
+        if paths:
+            violations.append("immune paths are unknown (fail-closed)")
+        immune_list: list[str] = []
+    else:
+        immune_list = [str(item) for item in immune_paths]
+    if is_core and not kernel_list:
+        violations.append("core kernel_paths are missing (fail-closed)")
 
     deny_paths = list(rules.get("deny_paths", []))
     # Шаблоны env-файлов (.env.example и т.п.) — документация, а не секреты.
@@ -260,20 +523,28 @@ def check(
         exempt = matches_any(path, allow_deny_paths) or matches_any(
             path, list(allow_paths)
         )
+        workflow_path = matches_any(path, [".github/workflows/**"])
         # .github/workflows в target запрещены; в core это kernel-путь.
-        if target != "core" and not exempt and matches_any(path, deny_paths):
-            violations.append(f"denied path: {path}")
-        elif target == "core" and matches_any(path, [".github/workflows/**"]):
+        if not exempt and matches_any(path, deny_paths):
+            if is_core and workflow_path:
+                approval_paths.append(path)
+            else:
+                violations.append(f"denied path: {path}")
+        elif is_core and workflow_path:
             approval_paths.append(path)
-        elif not exempt and matches_any(path, [p for p in deny_paths if p != ".github/workflows/**"]):
-            violations.append(f"denied path: {path}")
 
-        if matches_any(path, protected_tests) and "allow-tests" not in labels and target != "core":
+        if matches_any(path, protected_tests) and "allow-tests" not in labels and not is_core:
             violations.append(f"test file requires label allow-tests: {path}")
         if matches_any(path, dependency_files) and "allow-deps" not in labels:
             violations.append(f"dependency file requires label allow-deps: {path}")
 
-        mode = file_mode(repo, path)
+        modes = path_modes.get(path) or set()
+        if len(modes) > 1:
+            # Один путь с разными режимами в diff: источник режима неоднозначен.
+            violations.append(
+                f"ambiguous file mode for {path}: {sorted(modes)} (fail-closed)"
+            )
+        mode = next(iter(modes)) if len(modes) == 1 else None
         if mode == "120000" and rules.get("deny_symlinks", True):
             violations.append(f"symlink denied: {path}")
         if mode == "160000" and rules.get("deny_submodules", True):
@@ -284,17 +555,10 @@ def check(
             matches_any(path, rules.get("asset_paths", []))
             and "allow-assets" in labels
         )
-        added, deleted = stats.get(path, (None, None))
-        # Удалённый бинарный файл не несёт контента в патч: удалять .pyc и
-        # прочие артефакты можно. Блокируем только бинарь, который остаётся
-        # в дереве (добавлен/изменён); иначе cleanup бинарных артефактов был
-        # бы невозможен (живой факт 2026-12-11, integrations#62).
-        if (
-            rules.get("deny_binary", True)
-            and (added is None or deleted is None)
-            and not asset
-            and full.is_file()
-        ):
+        # Бинарность — по blob из индекса (NUL), а не по .gitattributes
+        # проверяемого дерева (M6). Удалённый из индекса путь не блокируется:
+        # cleanup бинарных артефактов остаётся возможным.
+        if rules.get("deny_binary", True) and not asset and is_binary_in_index(repo, path):
             violations.append(f"binary file denied: {path}")
 
         if full.is_file() and not full.is_symlink():
@@ -307,24 +571,32 @@ def check(
             if rules.get("deny_large_files", True) and size > max_file:
                 violations.append(f"file too large: {path} ({size} > {max_file} bytes)")
 
-        if target == "core" and is_kernel_path(path, kernel_paths):
+        kind = classify_path(path, kernel_list, immune_list)
+        if kind == "immune":
+            immune_hits.append(path)
+            violations.append(f"immune path changed: {path}")
+        elif kind == "kernel" and is_core:
             approval_paths.append(path)
 
     patterns = [str(p) for p in rules.get("deny_content_patterns", []) if str(p).strip()]
     content_scan_exclude_paths = list(rules.get("content_scan_exclude_paths", []) or [])
-    if patterns and patch_path:
-        try:
-            compiled = [(p, re.compile(p)) for p in patterns]
-        except re.error as exc:
-            violations.append(f"invalid deny_content_patterns: {exc}")
+    if patterns:
+        if patch_path is None or not patch_path.exists():
+            # Пустой скан вместо проверки недопустим: патч недоступен.
+            violations.append("cannot read patch for content scan (fail-closed)")
         else:
-            for path, line in added_lines_with_paths(patch_path):
-                if path is not None and matches_any(path, content_scan_exclude_paths):
-                    continue
-                for source, regex in compiled:
-                    if regex.search(line):
-                        violations.append(f"client-side secret pattern: {source}")
-                        break
+            try:
+                compiled = [(p, re.compile(p)) for p in patterns]
+            except re.error as exc:
+                violations.append(f"invalid deny_content_patterns: {exc}")
+            else:
+                for path, line in added_lines_with_paths(patch_path):
+                    if path is not None and matches_any(path, content_scan_exclude_paths):
+                        continue
+                    for source, regex in compiled:
+                        if regex.search(line):
+                            violations.append(f"client-side secret pattern: {source}")
+                            break
 
     if use_gitleaks and rules.get("secrets", {}).get("gitleaks", True):
         violations.extend(gitleaks(repo, patch_path))
@@ -332,9 +604,11 @@ def check(
     return {
         "ok": not violations,
         "target": target,
+        "target_repo": target_repo,
         "violations": violations,
         "requires_approval": bool(approval_paths),
         "approval_paths": sorted(set(approval_paths)),
+        "immune_paths": sorted(set(immune_hits)),
         "files": paths,
         "stats": {
             "files": len(paths),
@@ -359,13 +633,19 @@ def main(argv: list[str] | None = None) -> int:
     patch = Path(args.patch).resolve()
     rules = load_rules(Path(args.rules))
 
-    target_manifest: dict[str, Any] = {}
-    try:
-        from scripts.common import load_target
+    from scripts.common import load_target
 
+    try:
         target_manifest = load_target(args.target)
-    except HarnessError:
-        target_manifest = {}
+    except HarnessError as exc:
+        # Раньше ошибка молча превращалась в пустой манифест: kernel_paths=[]
+        # отключал approval. Теперь это явный отказ.
+        print(f"error: cannot load target {args.target!r}: {exc}", file=sys.stderr)
+        return 2
+    kernel_paths = list(target_manifest.get("kernel_paths", []))
+    if args.target == "core" and not kernel_paths:
+        print("error: core target has no kernel_paths (fail-closed)", file=sys.stderr)
+        return 2
 
     report = check(
         repo,
@@ -373,9 +653,12 @@ def main(argv: list[str] | None = None) -> int:
         labels=set(split_csv(args.labels)),
         rules=rules,
         patch_bytes=patch.stat().st_size if patch.exists() else 0,
-        kernel_paths=list(target_manifest.get("kernel_paths", [])),
+        kernel_paths=kernel_paths,
+        immune_paths=rules.get("immune_paths"),
         use_gitleaks=not args.no_gitleaks,
         patch_path=patch,
+        target_repo=str(target_manifest.get("repo") or ""),
+        changed_files_complete=True,
     )
     if args.report:
         write_json(args.report, report)

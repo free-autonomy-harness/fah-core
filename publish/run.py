@@ -15,7 +15,7 @@ import sys
 import tempfile
 import traceback
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -58,6 +58,7 @@ from scripts.common import (  # noqa: E402
     env,
     issue_labels,
     load_target,
+    matches_any_casefold,
     normalize_state,
     parse_state_comment,
     redact_secret_values,
@@ -630,6 +631,20 @@ def kernel_auto_merge_enabled() -> bool:
     return raw in {"1", "true", "yes", "on"}
 
 
+_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def kernel_gate_required(guard_report: dict[str, Any]) -> bool:
+    """Нужен kernel-контур: approval-пути или immune-пересечение.
+
+    FORCE_MERGE сюда не входит: он снимает только dry-run/evidence, но не
+    kernel/immune/head-SHA гейт (M4).
+    """
+    return bool(
+        guard_report.get("requires_approval") or guard_report.get("immune_paths")
+    )
+
+
 def dispatch_kernel_merge(
     core: GitHub,
     target_api: GitHub,
@@ -641,6 +656,7 @@ def dispatch_kernel_merge(
     head: str,
     approval_paths: list[str],
     run_url: str | None,
+    immune_paths: Iterable[str] = (),
 ) -> bool:
     """Dispatch независимого AI-review и доверенного merge вместо ручного approve.
 
@@ -652,10 +668,34 @@ def dispatch_kernel_merge(
          (review success от App ревьюера, harness/verify + external/verify +
          native `test`, immune-пути, kill switches).
 
-    Возвращает True, если оба dispatch'а отправлены. Иначе False — вызывающий
-    код обязан откатиться к record_approval (needs-approval), чтобы контур
-    не завис молча.
+    FORCE_MERGE (снятие dry-run/evidence) сюда не доходит: exact head SHA и
+    immune-пути проверяются всегда (M4). Возвращает True, если оба dispatch'а
+    отправлены. Иначе False — вызывающий код обязан откатиться к
+    record_approval (needs-approval), чтобы контур не завис молча.
     """
+    head_sha = str(head or "").strip().lower()
+    if not _SHA_RE.fullmatch(head_sha):
+        # В контур нельзя отдавать не-pinned head: merger сверяет exact SHA.
+        log(
+            f"kernel auto-merge отключён: head {head!r} не 40-hex SHA "
+            "(fail-closed) — fallback на needs-approval"
+        )
+        return False
+    immune_hits = [
+        path for path in approval_paths if matches_any_casefold(path, immune_paths)
+    ]
+    if immune_hits:
+        log(
+            "kernel auto-merge отключён: approval-пути пересекаются с immune "
+            f"({', '.join(sorted(immune_hits))}) — fallback на needs-approval"
+        )
+        return False
+    if not approval_paths:
+        log(
+            "kernel auto-merge отключён: requires_approval без approval_paths "
+            "(fail-closed) — fallback на needs-approval"
+        )
+        return False
     verify_repo = env("VERIFY_REPO").strip()
     verify_token = env("VERIFY_TOKEN").strip()
     manage_repo = env("HARNESS_MANAGE_REPO").strip() or (
@@ -681,7 +721,6 @@ def dispatch_kernel_merge(
 
     pr_number = int(pr["number"])
     pr_url = str(pr.get("html_url") or "")
-    head_sha = str(head)
     try:
         GitHub(verify_token).post(
             f"/repos/{verify_repo}/dispatches",
@@ -1325,9 +1364,14 @@ def publish(args: argparse.Namespace) -> int:
                 rules=rules,
                 patch_bytes=patch.stat().st_size,
                 kernel_paths=list(manifest.get("kernel_paths", [])),
+                # Immune-список обязателен: None в guard = block (M3).
+                immune_paths=rules.get("immune_paths"),
                 allow_paths=list(manifest.get("allow_guard_paths", [])),
                 use_gitleaks=True,
                 patch_path=patch,
+                # Kernel-гейт по identity репо, не по alias (H3).
+                target_repo=target_repo,
+                changed_files_complete=True,
             )
         write_json(workdir / "guard.json", guard_report)
         if not guard_report["ok"]:
@@ -1806,7 +1850,7 @@ def publish(args: argparse.Namespace) -> int:
             )
             return 0
 
-        if guard_report.get("requires_approval"):
+        if kernel_gate_required(guard_report):
             if kernel_auto_merge_enabled() and dispatch_kernel_merge(
                 core,
                 target_api,
@@ -1814,9 +1858,10 @@ def publish(args: argparse.Namespace) -> int:
                 args.issue,
                 target_repo=target_repo,
                 pr=pr,
-                head=head,
+                head=str(head or ""),
                 approval_paths=list(guard_report.get("approval_paths", [])),
                 run_url=publish_url,
+                immune_paths=rules.get("immune_paths") or [],
             ):
                 return 0
             # Fallback: kernel auto-merge отключён или dispatch не удался —

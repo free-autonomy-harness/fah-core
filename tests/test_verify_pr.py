@@ -1163,8 +1163,12 @@ class StagePrDiffIntegrationTest(unittest.TestCase):
             rules=rules,
             patch_bytes=patch.stat().st_size,
             kernel_paths=["publish/"],
+            immune_paths=rules.get("immune_paths"),
             use_gitleaks=False,
             patch_path=patch,
+            # Identity core-репо: kernel-гейт больше не смотрит на alias.
+            target_repo="free-autonomy-harness/harness-core",
+            changed_files_complete=True,
         )
         self.assertTrue(report["ok"], report["violations"])
         self.assertEqual(sorted(report["files"]), ["README.md", "publish/x.py"])

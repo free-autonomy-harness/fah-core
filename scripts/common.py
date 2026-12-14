@@ -1322,6 +1322,30 @@ def target_variable_name(alias: str) -> str:
     return f"HARNESS_TARGET_{normalized}"
 
 
+CORE_TARGET_ALIAS = "core"
+# Identity core-репо по умолчанию. Источник истины — targets/core.yml; константа
+# нужна только когда манифеста нет рядом (bridge-режим), чтобы alias-hijack
+# (`alias != core` с repo core) нельзя было обойти отсутствием файла.
+CORE_REPO_FALLBACK = "free-autonomy-harness/harness-core"
+
+
+def core_target_repo() -> str:
+    """Repo identity core-таргета из targets/core.yml (fallback-константа)."""
+    path = TARGETS_DIR / f"{CORE_TARGET_ALIAS}.yml"
+    if path.exists():
+        try:
+            import yaml
+
+            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            if isinstance(data, dict):
+                repo = str(data.get("repo") or "").strip()
+                if "/" in repo:
+                    return repo
+        except Exception:  # noqa: BLE001 — identity: при сбое берём fallback
+            pass
+    return CORE_REPO_FALLBACK
+
+
 def load_target(
     alias: str, *, bridge: Callable[[str], str | None] | None = None
 ) -> dict[str, Any]:
@@ -1366,8 +1390,33 @@ def load_target(
             raise HarnessError(f"target {alias}: missing {field}")
     if "/" not in str(data["repo"]):
         raise HarnessError(f"target {alias}: repo must be owner/name")
+    repo_value = str(data["repo"]).strip()
+    core_repo = core_target_repo()
+    if alias != CORE_TARGET_ALIAS and repo_value.casefold() == core_repo.casefold():
+        # Alias-hijack: чужое имя с repo core обходило kernel-гейт (он раньше
+        # смотрел на alias). На core-репозиторий может указывать только core.
+        raise HarnessError(
+            f"target {alias}: repo {repo_value!r} is the core repository; "
+            f"only alias {CORE_TARGET_ALIAS!r} may point at it"
+        )
+    if alias == CORE_TARGET_ALIAS and repo_value.casefold() != core_repo.casefold():
+        raise HarnessError(
+            f"target {alias}: repo {repo_value!r} does not match core identity "
+            f"{core_repo!r} (fail-closed)"
+        )
     data.setdefault("verify", [])
-    data.setdefault("kernel_paths", [])
+    if alias == CORE_TARGET_ALIAS:
+        # Kernel-список core обязателен: пустой/потерянный список молча отключал
+        # approval для самых чувствительных путей (fail-closed).
+        raw_kernel = data.get("kernel_paths")
+        if not isinstance(raw_kernel, list) or not [
+            str(item).strip() for item in raw_kernel if str(item).strip()
+        ]:
+            raise HarnessError(
+                f"target {alias}: kernel_paths is required and must not be empty"
+            )
+    else:
+        data.setdefault("kernel_paths", [])
     data.setdefault("require_native_ci", alias != "sandbox")
     data.setdefault("require_external_verify", False)
     data.setdefault("profiles", [])
@@ -1524,8 +1573,33 @@ def matches_any(path: str, patterns: Iterable[str]) -> bool:
     return False
 
 
+def matches_any_casefold(path: str, patterns: Iterable[str]) -> bool:
+    """matches_any с casefold для security-списков (kernel/immune).
+
+    Регистр пути не должен решать, попадёт ли изменение в защищённый список:
+    на case-insensitive ФС `Guard/check.py` открывает тот же файл, что
+    `guard/check.py`. Обычные deny-глобы остаются регистрозависимыми.
+    """
+    normalized = str(path).replace("\\", "/")
+    if normalized.startswith("./"):
+        normalized = normalized[2:]
+    normalized = normalized.casefold()
+    for pattern in patterns or []:
+        text = str(pattern).strip().casefold()
+        if not text:
+            continue
+        if text.endswith("/"):
+            if normalized == text[:-1] or normalized.startswith(text):
+                return True
+        elif fnmatch.fnmatchcase(normalized, text):
+            return True
+        elif "/" not in text and fnmatch.fnmatchcase(Path(normalized).name, text):
+            return True
+    return False
+
+
 def is_kernel_path(path: str, kernel_paths: Iterable[str]) -> bool:
-    return matches_any(path, kernel_paths)
+    return matches_any_casefold(path, kernel_paths)
 
 
 def render_prompt(template: str, values: dict[str, Any]) -> str:

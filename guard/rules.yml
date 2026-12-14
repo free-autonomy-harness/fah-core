@@ -25,6 +25,30 @@ allow_deny_paths:
   - ".env.sample"
   - ".env.template"
 
+# Базовая линия kernel-путей core. Манифест targets/core.yml может расширять
+# список, но не сужать: guard объединяет rules + manifest. Живёт здесь, потому
+# что сам rules.yml — kernel-путь.
+kernel_paths:
+  - "guard/"
+  - "publish/"
+  - ".github/"
+  - "targets/"
+  - "scripts/common.py"
+  - "scripts/dispatch.py"
+  - "scripts/verify_pr.py"
+  # Тесты в core — анти-чит поверхность (M2): их правка требует kernel-review,
+  # а не зависит от сменного лейбла allow-tests.
+  - "tests/"
+  # Атрибуты diff из проверяемого дерева нельзя делать источником истины (M6).
+  - ".gitattributes"
+
+# Immune-пути: изменения запрещены даже при kernel-approve (defense in depth,
+# согласовано с trusted merger'ом). Список обязателен: None (ключ удалён) =
+# block при известных changed files (M3). Матчинг casefold (M7).
+immune_paths:
+  - "manage-settings/"
+  - "verify/"
+
 # Легальные бинарные ассеты только с лейблом allow-assets и лимитом 1 МБ.
 asset_paths:
   - "assets/*.png"
