@@ -860,8 +860,12 @@ class GitHub:
         state: str = "open",
         sort: str = "created",
         direction: str = "asc",
-        limit: int = 100,
+        limit: int | str = 100,
     ) -> list[dict[str, Any]]:
+        # limit="all" — обойти все страницы (гигиена ишью должна видеть весь
+        # open-набор, а не первые 100). Число по-прежнему ограничивает выдачу.
+        unlimited = isinstance(limit, str) and limit.strip().lower() == "all"
+        max_items = None if unlimited else max(0, int(limit))
         # Принимаем список меток как удобство вызывающего: раньше list уходил
         # в query строкой repr(['a']) — GitHub не находил такой метки и молча
         # отдавал пустой список (живой баг daily workflow, 2026-12-08).
@@ -876,7 +880,7 @@ class GitHub:
             query["labels"] = labels
         out: list[dict[str, Any]] = []
         page = 1
-        while len(out) < limit:
+        while max_items is None or len(out) < max_items:
             query["page"] = str(page)
             path = f"/repos/{repo}/issues?{urllib.parse.urlencode(query)}"
             raw = self.get(path) or []
@@ -900,7 +904,7 @@ class GitHub:
                 repo,
                 labels=[labels] if labels else [],
                 states=states,
-                limit=limit,
+                limit=100 if unlimited else max_items or 0,
             )
         except (HarnessError, GitHubError, KeyError, ValueError):
             extra = []
@@ -912,7 +916,7 @@ class GitHub:
                 key=lambda item: (str(item.get("created_at") or ""), int(item["number"])),
                 reverse=reverse,
             )
-        return merged[:limit]
+        return merged if unlimited else merged[:max_items]
 
     def get_issue(self, repo: str, number: int) -> dict[str, Any]:
         return self.get(f"/repos/{repo}/issues/{number}")
