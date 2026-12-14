@@ -87,7 +87,7 @@ jobs:
       # (как в dispatch.yml) — иначе variable-мост не выставить.
       - name: GitHub App token
         id: app
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
@@ -95,7 +95,7 @@ jobs:
           # PR в core + repository_dispatch независимому reviewer и trusted merger.
           repositories: ${{ github.event.repository.name }},fah-verify,fah-manage-settings
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           token: ${{ steps.app.outputs.token }}
 
@@ -149,6 +149,10 @@ jobs:
           echo "variable $name set (bridge until manifest PR merges)"
 
       - name: Open or refresh pull request
+        id: pr
+        # Только при реальном изменении манифеста: без diff нечего ревьюить,
+        # а refresh body на каждом прогоне создавал шум.
+        if: steps.manifest.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           ALIAS: ${{ inputs.alias }}
@@ -183,6 +187,8 @@ jobs:
               --body-file "$body"
           fi
           url="$(gh pr view "$branch" --repo "$GITHUB_REPOSITORY" --json url --jq .url)"
+          number="$(gh pr view "$branch" --repo "$GITHUB_REPOSITORY" --json number --jq .number)"
+          echo "number=$number" >> "$GITHUB_OUTPUT"
           echo "manifest PR: $url"
           if [ -n "$ISSUE" ]; then
             gh issue comment "$ISSUE" --repo "$GITHUB_REPOSITORY" \
@@ -206,7 +212,8 @@ jobs:
       # строгий сценарий native test + независимый meta-review + ровно один
       # targets/<alias>.yml. Обычные kernel PR по-прежнему требуют оба verify-status.
       - name: Request independent review and trusted merge
-        if: inputs.issue != ''
+        # Есть свежий PR (шаг выше) и issue, где регистрация запрошена.
+        if: inputs.issue != '' && steps.pr.outputs.number != ''
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           ALIAS: ${{ inputs.alias }}
@@ -267,14 +274,14 @@ jobs:
     steps:
       - name: GitHub App token
         id: app
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.event.pull_request.base.ref }}
           token: ${{ steps.app.outputs.token }}
@@ -303,14 +310,14 @@ jobs:
     steps:
       - name: GitHub App token
         id: app
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           token: ${{ steps.app.outputs.token }}
 

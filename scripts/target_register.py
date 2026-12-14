@@ -57,6 +57,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.common import (  # noqa: E402
+    ALIAS_RE,
     PROJECT_LABEL,
     TARGETS_DIR,
     GitHub,
@@ -76,7 +77,8 @@ TEST_USER_CARD_MARKER = "<!-- test-user-card v1 -->"
 UMBRELLA_TITLE = "[{alias}] Umbrella проекта {repo}"
 CHRONICLE_URL = "https://free-autonomy-harness.github.io/fah-chronicle/"
 CONSOLE_URL = "https://free-autonomy-harness.github.io/harness-console/"
-ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+# ALIAS_RE один на весь харнес: он живёт в scripts/repo_new.py и приходит
+# сюда через scripts/common.py (load_target проверяет им же).
 REPO_RE = re.compile(r"^[^/\s]+/[^/\s]+$")
 
 # Маркеры содержимого репозитория для автодетекта режима/профиля.
@@ -147,13 +149,31 @@ def cleanup_bridge(
     """Удалить мост alias'а; True только при успешном удалении.
 
     Без ``targets/<alias>.yml`` переменная не трогается (``force`` снимает
-    проверку): иначе cleanup мог бы осиротить ещё не мигрированный target.
-    Ошибка API логируется и возвращает False, не пробрасываясь.
+    только эту проверку): иначе cleanup мог бы осиротить ещё не
+    мигрированный target. Значение переменной читается и распаковывается как
+    JSON: удаляем, только если оно называет ровно запрошенный alias (иначе
+    при коллизии нормализации ``my-project``/``my_project`` можно снести
+    чужой мост). Ошибка чтения переменной пробрасывается (это не удаление),
+    ошибка DELETE логируется и возвращает False (fail-soft только delete).
     """
     name = target_variable_name(alias)
     manifest = Path(targets_dir or TARGETS_DIR) / f"{alias}.yml"
     if not force and not manifest.exists():
         log(f"skip {name}: {manifest} отсутствует, мост ещё нужен")
+        return False
+    try:
+        raw = api.get_variable(repo, name)
+    except (GitHubError, HarnessError) as exc:
+        if int(getattr(exc, "status", 0) or 0) == 404:
+            log(f"skip {name}: переменной нет в {repo}")
+            return False
+        raise
+    named = bridge_alias(raw)
+    if named != alias:
+        log(
+            f"keep {name}: значение называет alias {named!r}, "
+            f"а чистим {alias!r} — чужой мост не трогаем"
+        )
         return False
     try:
         api.delete_variable(repo, name)
@@ -208,8 +228,12 @@ def reconcile(
         try:
             raw = api.get_variable(repo, name)
         except (GitHubError, HarnessError) as exc:
+            # Fail-soft только DELETE: ошибка чтения моста попадает в
+            # report.error и делает exit code ненулевым (main).
             log(f"warning: {name}: значение не прочитано ({exc}) — оставляю")
             report.remaining.append(name)
+            if not report.error:
+                report.error = f"{name}: {exc}"
             continue
         alias = bridge_alias(raw)
         if alias is None or alias not in migrated:
@@ -280,14 +304,17 @@ def new_target_manifest(
     *,
     mode: str = "app",
     profile: str = "",
+    require_native_ci: bool = False,
 ) -> dict[str, Any]:
     """Минимальный манифест нового target'а.
 
     ``allow-tests`` разрешаем сразу: новый проект приходит без тестов, и
     guard иначе остановил бы первый же патч. ``require_external_verify`` —
     как в target-register workflow: мост до merge не должен быть слабее
-    файла. ``require_native_ci: false`` — до первого bootstrap PR native CI
-    ещё не существует (guard не даёт агенту создать workflow).
+    файла. ``require_native_ci`` по умолчанию false: до первого bootstrap PR
+    native CI ещё не существует (guard не даёт агенту создать workflow).
+    Как только CI в target-репо появился, ensure_target поднимает флаг в
+    уже сохранённом манифесте (не «залипаем» на false).
     """
     manifest: dict[str, Any] = {
         "alias": alias,
@@ -302,7 +329,7 @@ def new_target_manifest(
             "verify": [],
             "auto_labels": ["allow-tests"],
             "require_external_verify": True,
-            "require_native_ci": False,
+            "require_native_ci": bool(require_native_ci),
         }
     )
     return manifest
@@ -327,6 +354,53 @@ def render_target_manifest(manifest: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _repo_has_ci(gh: Any, repo: str, entries: Iterable[str]) -> bool:
+    """Есть ли в target-репо workflow'ы (``.github/workflows``)."""
+    if ".github" not in {str(name) for name in entries}:
+        return False
+    try:
+        payload = gh.get(f"/repos/{repo}/contents/.github/workflows")
+    except Exception as exc:  # noqa: BLE001
+        if int(getattr(exc, "status", 0) or 0) == 404:
+            return False
+        raise
+    return bool(payload)
+
+
+def _read_manifest(path: Path, alias: str) -> dict[str, Any]:
+    """Прочитать уже сохранённый манифест (YAML) без подмены дефолтами."""
+    import yaml  # лениво: не всем потребителям target_register нужен YAML
+
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except OSError as exc:
+        raise HarnessError(f"target {alias}: не удалось прочитать {path}: {exc}") from exc
+    except yaml.YAMLError as exc:
+        raise HarnessError(f"target {alias}: invalid YAML in {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise HarnessError(f"target {alias}: {path} must be a mapping")
+    data.setdefault("alias", alias)
+    return data
+
+
+def _verify_manifest(
+    manifest: dict[str, Any], alias: str, repo: str, branch: str
+) -> None:
+    """Fail-closed: манифест alias'а обязан указывать на тот же repo/branch."""
+    declared_repo = str(manifest.get("repo") or "").strip()
+    if declared_repo != repo:
+        raise HarnessError(
+            f"target {alias}: манифест указывает repo {declared_repo!r}, "
+            f"а запрошен {repo!r} — регистрация требует проверки оператором"
+        )
+    declared_branch = str(manifest.get("branch") or "").strip()
+    if branch and declared_branch != branch:
+        raise HarnessError(
+            f"target {alias}: манифест указывает branch {declared_branch!r}, "
+            f"а запрошена {branch!r} — регистрация требует проверки оператором"
+        )
+
+
 def ensure_target(
     repo: str,
     alias: str,
@@ -338,23 +412,58 @@ def ensure_target(
     """Создать ``targets/<alias>.yml``, если его ещё нет.
 
     Возвращает ``(status, manifest)``: ``created`` после записи файла,
-    ``exists`` для уже зарегистрированного target'а (файл не трогается).
-    Режим/профиль определяются по содержимому репозитория; ошибка API
-    детекта не мешает регистрации — пишется дефолтный ``app``-манифест.
+    ``updated`` если у уже зарегистрированного target'а появился CI и
+    require_native_ci поднят с false на true, ``exists`` иначе (реальный
+    манифест из файла, не синтетический дефолт).
+
+    Режим/профиль определяются по содержимому репозитория. Ошибка детекта не
+    маскируется дефолтным ``app``: 404 get_repo и прочие ошибки API → ошибка
+    (регистрация требует проверки оператором), иначе молчаливый app-манифест
+    скрыл бы сломанный target. Существующий манифест сверяется с запрошенными
+    repo/branch (fail-closed при расхождении).
     """
     _validate(alias, repo)
     directory = Path(targets_dir) if targets_dir is not None else TARGETS_DIR
     path = directory / f"{alias}.yml"
     if path.exists():
-        return "exists", new_target_manifest(alias, repo, branch)
+        manifest = _read_manifest(path, alias)
+        _verify_manifest(manifest, alias, repo, branch)
+        if gh is not None and not bool(manifest.get("require_native_ci")):
+            if _repo_has_ci(gh, repo, repo_contents(gh, repo)):
+                manifest["require_native_ci"] = True
+                path.write_text(render_target_manifest(manifest), encoding="utf-8")
+                log(f"target {alias}: CI появился — require_native_ci -> true")
+                return "updated", manifest
+        return "exists", manifest
 
-    mode, profile = "app", ""
+    mode, profile, has_ci = "app", "", False
     if gh is not None:
         try:
-            mode, profile = detect_mode_profile(repo_contents(gh, repo))
-        except Exception as exc:  # noqa: BLE001 — детект не должен блокировать регистрацию
-            log(f"detect mode for {repo} failed ({exc}); default mode app")
-    manifest = new_target_manifest(alias, repo, branch, mode=mode, profile=profile)
+            gh.get_repo(repo)
+        except GitHubError as exc:
+            if exc.status == 404:
+                raise HarnessError(f"target repo {repo} not found (404)") from exc
+            raise HarnessError(
+                f"target {alias}: не удалось проверить {repo} ({exc}) — "
+                "регистрация требует проверки оператором"
+            ) from exc
+        try:
+            entries = repo_contents(gh, repo)
+            mode, profile = detect_mode_profile(entries)
+            has_ci = _repo_has_ci(gh, repo, entries)
+        except (GitHubError, HarnessError) as exc:
+            raise HarnessError(
+                f"target {alias}: не удалось определить режим по {repo} "
+                f"({exc}) — регистрация требует проверки оператором"
+            ) from exc
+    manifest = new_target_manifest(
+        alias,
+        repo,
+        branch,
+        mode=mode,
+        profile=profile,
+        require_native_ci=has_ci,
+    )
     directory.mkdir(parents=True, exist_ok=True)
     path.write_text(render_target_manifest(manifest), encoding="utf-8")
     log(f"target {alias}: created {path} (mode {mode or 'app'}, profile {profile or '-'})")
@@ -434,20 +543,29 @@ def _target_tasks(
 
 
 def _test_user_summary(gh: Any, core_repo: str, number: int) -> str:
-    """Последний вердикт test-user из карточки проекта (если уже есть)."""
+    """Последний вердикт test-user из карточки проекта (если уже есть).
+
+    Карточка редактируется на месте, но в истории ленты могут остаться её
+    старые версии: комментарии читаем от новых к старым и возвращаем вердикт
+    из самой свежей карточки (внутри карточки — последнюю строку вердикта),
+    а не первый попавшийся из старых.
+    """
     try:
         comments = list(gh.issue_comments(core_repo, number) or [])
     except Exception as exc:  # noqa: BLE001
         log(f"umbrella #{number}: comments read failed ({exc})")
         return ""
-    for comment in comments:
+    for comment in reversed(comments):
         body = str((comment or {}).get("body") or "")
         if TEST_USER_CARD_MARKER not in body:
             continue
+        verdict = ""
         for line in body.splitlines():
             text = line.strip().lstrip("-").strip()
             if text.startswith("Последний вердикт:"):
-                return text
+                verdict = text
+        if verdict:
+            return verdict
     return ""
 
 
@@ -583,13 +701,18 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.command == "cleanup":
-        cleanup_bridge(
-            GitHub(),
-            args.repo,
-            args.alias,
-            targets_dir=args.targets_dir,
-            force=args.force,
-        )
+        try:
+            cleanup_bridge(
+                GitHub(),
+                args.repo,
+                args.alias,
+                targets_dir=args.targets_dir,
+                force=args.force,
+            )
+        except (GitHubError, HarnessError) as exc:
+            # Fail-soft только у самого DELETE; ошибка чтения моста — exit 1.
+            log(f"cleanup failed: {exc}")
+            return 1
         return 0
     if args.command == "reconcile":
         report = reconcile(GitHub(), args.repo, args.targets_dir)
@@ -602,7 +725,9 @@ def main(argv: list[str] | None = None) -> int:
                 f"deleted={','.join(report.deleted) or '-'} "
                 f"remaining={','.join(report.remaining) or '-'}"
             )
-        return 0
+        # Ошибки list/read (report.error) роняют job; ошибки отдельных DELETE
+        # остаются fail-soft и видны в remaining.
+        return 1 if report.error else 0
     if args.command == "ensure-target":
         status, manifest = ensure_target(
             args.repo, args.alias, gh=GitHub(), branch=args.branch

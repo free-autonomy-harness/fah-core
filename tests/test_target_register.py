@@ -75,13 +75,29 @@ class TargetRegisterWorkflowTest(unittest.TestCase):
 
     def test_existing_pr_is_refreshed_and_automation_is_requested(self) -> None:
         self.assertIn("gh pr edit", self.text)
-        self.assertNotIn("if: steps.manifest.outputs.changed == 'true'", self.text)
         self.assertNotIn("Closes https://github.com/$GITHUB_REPOSITORY/issues/$ISSUE", self.text)
         self.assertIn("registration-only", self.text)
         self.assertIn("НЕ закрывает issue", self.text)
         self.assertIn('os.environ["VERIFY_REPO"], "meta-review"', self.text)
         self.assertIn('os.environ["MANAGE_REPO"], "kernel-merge"', self.text)
         self.assertIn("fah-verify,fah-manage-settings", self.text)
+
+    def test_pr_step_runs_only_when_manifest_changed(self) -> None:
+        # BR-3: без diff нет PR-шага (и запроса ревью).
+        self.assertIn("if: steps.manifest.outputs.changed == 'true'", self.text)
+        pr_block = self.text.split("Open or refresh pull request", 1)[1]
+        pr_block = pr_block.split("- name:", 1)[0]
+        self.assertIn("if: steps.manifest.outputs.changed == 'true'", pr_block)
+        self.assertIn("steps.pr.outputs.number != ''", self.text)
+
+    def test_actions_are_pinned_to_sha(self) -> None:
+        # BR-5: сторонние actions подключаются по полному SHA, не по тегу.
+        import re
+
+        uses = re.findall(r"uses:\s*([^\s#]+)", self.text)
+        self.assertTrue(uses)
+        for value in uses:
+            self.assertRegex(value, r"^[^@]+@[0-9a-f]{40}$", value)
 
     def test_new_target_manifest_requires_external_verify(self) -> None:
         # Манифест строит общий модуль scripts/target_register.py (workflow
@@ -214,6 +230,20 @@ class TargetRegisterCleanupTest(unittest.TestCase):
 
         api.delete_variable.assert_not_called()
         self.assertEqual(report.remaining, ["HARNESS_TARGET_NOTES"])
+        self.assertEqual(report.error, "")
+
+    def test_reconcile_read_error_sets_report_error(self) -> None:
+        # TR-6: fail-soft только DELETE; ошибка чтения моста — error (exit 1).
+        self._manifest("notes")
+        api = mock.MagicMock()
+        api.list_variables.return_value = ["HARNESS_TARGET_NOTES"]
+        api.get_variable.side_effect = GitHubError(500, "boom", "u")
+
+        report = target_register.reconcile(api, "o/core", self.root)
+
+        api.delete_variable.assert_not_called()
+        self.assertIn("boom", report.error)
+        self.assertEqual(report.remaining, ["HARNESS_TARGET_NOTES"])
 
     def test_reconcile_list_error_is_logged_not_raised(self) -> None:
         api = mock.MagicMock()
@@ -239,10 +269,52 @@ class TargetRegisterCleanupTest(unittest.TestCase):
     def test_cleanup_deletes_bridge_after_manifest_merged(self) -> None:
         self._manifest("notes")
         api = mock.MagicMock()
+        api.get_variable.return_value = json.dumps({"alias": "notes"})
         self.assertTrue(
             target_register.cleanup_bridge(api, "o/core", "notes", targets_dir=self.root)
         )
+        api.get_variable.assert_called_once_with("o/core", "HARNESS_TARGET_NOTES")
         api.delete_variable.assert_called_once_with("o/core", "HARNESS_TARGET_NOTES")
+
+    def test_cleanup_keeps_bridge_of_other_alias(self) -> None:
+        # Коллизия нормализации: my-project.yml есть, но мост называет my_project.
+        self._manifest("my-project")
+        api = mock.MagicMock()
+        api.get_variable.return_value = json.dumps({"alias": "my_project"})
+        self.assertFalse(
+            target_register.cleanup_bridge(
+                api, "o/core", "my-project", targets_dir=self.root
+            )
+        )
+        api.delete_variable.assert_not_called()
+
+    def test_cleanup_keeps_unreadable_bridge(self) -> None:
+        self._manifest("notes")
+        api = mock.MagicMock()
+        api.get_variable.return_value = "{not json"
+        self.assertFalse(
+            target_register.cleanup_bridge(api, "o/core", "notes", targets_dir=self.root)
+        )
+        api.delete_variable.assert_not_called()
+
+    def test_cleanup_missing_variable_is_noop(self) -> None:
+        self._manifest("notes")
+        api = mock.MagicMock()
+        api.get_variable.side_effect = GitHubError(404, "Not Found", "u")
+        self.assertFalse(
+            target_register.cleanup_bridge(api, "o/core", "notes", targets_dir=self.root)
+        )
+        api.delete_variable.assert_not_called()
+
+    def test_cleanup_read_error_propagates(self) -> None:
+        # TR-6: fail-soft только у DELETE; ошибка чтения моста пробрасывается.
+        self._manifest("notes")
+        api = mock.MagicMock()
+        api.get_variable.side_effect = GitHubError(500, "boom", "u")
+        with self.assertRaises(GitHubError):
+            target_register.cleanup_bridge(
+                api, "o/core", "notes", targets_dir=self.root
+            )
 
     def test_cleanup_skips_when_manifest_still_missing(self) -> None:
         api = mock.MagicMock()
@@ -253,6 +325,7 @@ class TargetRegisterCleanupTest(unittest.TestCase):
 
     def test_cleanup_force_deletes_without_manifest(self) -> None:
         api = mock.MagicMock()
+        api.get_variable.return_value = json.dumps({"alias": "notes"})
         self.assertTrue(
             target_register.cleanup_bridge(
                 api, "o/core", "notes", targets_dir=self.root, force=True
@@ -263,13 +336,17 @@ class TargetRegisterCleanupTest(unittest.TestCase):
     def test_cleanup_api_error_is_logged_not_raised(self) -> None:
         self._manifest("notes")
         api = mock.MagicMock()
+        api.get_variable.return_value = json.dumps({"alias": "notes"})
         api.delete_variable.side_effect = GitHubError(403, "denied", "u")
         self.assertFalse(
             target_register.cleanup_bridge(api, "o/core", "notes", targets_dir=self.root)
         )
 
-    def test_main_cleanup_returns_zero_on_api_error(self) -> None:
+    def test_main_cleanup_returns_zero_on_delete_error(self) -> None:
+        # Fail-soft остаётся только у самого DELETE.
+        self._manifest("notes")
         api = mock.MagicMock()
+        api.get_variable.return_value = json.dumps({"alias": "notes"})
         api.delete_variable.side_effect = GitHubError(403, "denied", "u")
         with mock.patch.object(target_register, "GitHub", return_value=api), \
              mock.patch.object(target_register, "TARGETS_DIR", self.root):
@@ -278,17 +355,30 @@ class TargetRegisterCleanupTest(unittest.TestCase):
             )
         self.assertEqual(rc, 0)
 
-    def test_main_reconcile_json_returns_zero_on_api_error(self) -> None:
+    def test_main_reconcile_json_returns_one_on_api_error(self) -> None:
+        # TR-6: report.error (list/read) → non-zero exit; fail-soft только DELETE.
         api = mock.MagicMock()
         api.list_variables.side_effect = GitHubError(500, "boom", "u")
         with mock.patch.object(target_register, "GitHub", return_value=api), \
              mock.patch.object(target_register, "TARGETS_DIR", self.root), \
              mock.patch("sys.stdout") as stdout:
             rc = target_register.main(["reconcile", "--repo", "o/core", "--json"])
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, 1)
         printed = "".join(call.args[0] for call in stdout.write.call_args_list)
         self.assertIn('"error"', printed)
         self.assertIn("boom", printed)
+
+    def test_main_cleanup_returns_one_on_read_error(self) -> None:
+        self._manifest("notes")
+        api = mock.MagicMock()
+        api.get_variable.side_effect = GitHubError(500, "boom", "u")
+        with mock.patch.object(target_register, "GitHub", return_value=api), \
+             mock.patch.object(target_register, "TARGETS_DIR", self.root):
+            rc = target_register.main(
+                ["cleanup", "--repo", "o/core", "--alias", "notes"]
+            )
+        self.assertEqual(rc, 1)
+        api.delete_variable.assert_not_called()
 
 
 
@@ -356,6 +446,64 @@ class LoadTargetBridgeTest(unittest.TestCase):
         self.assertIn("not found", str(ctx.exception))
         self.assertIn("notes", str(ctx.exception))
 
+    def test_file_alias_mismatch_raises(self) -> None:
+        # BR-1: манифест не должен отвечать за другой target.
+        (self.root / "notes.yml").write_text(
+            "alias: other\nrepo: o/from-file\nbranch: main\n", encoding="utf-8"
+        )
+        with self.assertRaises(HarnessError) as ctx:
+            self._load("notes")
+        self.assertIn("declares alias", str(ctx.exception))
+
+    def test_bridge_alias_mismatch_raises(self) -> None:
+        manifest = dict(BRIDGE_MANIFEST, alias="other")
+        with self.assertRaises(HarnessError) as ctx:
+            self._load("notes", lambda name: json.dumps(manifest))
+        self.assertIn("declares alias", str(ctx.exception))
+
+
+class AliasRegexTest(unittest.TestCase):
+    def test_single_alias_regex(self) -> None:
+        # TR-7: один и тот же ALIAS_RE в repo_new/common/target_register.
+        from scripts import repo_new
+
+        self.assertIs(common.ALIAS_RE, repo_new.ALIAS_RE)
+        self.assertIs(target_register.ALIAS_RE, repo_new.ALIAS_RE)
+        for bad in ("Bad", "-x", "_x", "", "a b"):
+            self.assertIsNone(common.ALIAS_RE.fullmatch(bad), bad)
+        for good in ("notes", "a1", "my-project", "a_b"):
+            self.assertIsNotNone(common.ALIAS_RE.fullmatch(good), good)
+
+
+class TestUserSummaryTest(unittest.TestCase):
+    def test_newest_card_verdict_wins(self) -> None:
+        # TR-4: карточка редактируется на месте; старые версии в ленте
+        # остаются, поэтому вердикт читается из самой свежей.
+        api = mock.MagicMock()
+        api.issue_comments.return_value = [
+            {
+                "body": (
+                    f"{target_register.TEST_USER_CARD_MARKER}\n"
+                    "- Последний вердикт: **continue** (старое)\n"
+                )
+            },
+            {
+                "body": (
+                    f"{target_register.TEST_USER_CARD_MARKER}\n"
+                    "- Последний вердикт: **done** (новое)\n"
+                )
+            },
+        ]
+        self.assertEqual(
+            target_register._test_user_summary(api, "o/core", 5),
+            "Последний вердикт: **done** (новое)",
+        )
+
+    def test_no_card_returns_empty(self) -> None:
+        api = mock.MagicMock()
+        api.issue_comments.return_value = [{"body": "обычный комментарий"}]
+        self.assertEqual(target_register._test_user_summary(api, "o/core", 5), "")
+
 
 class NewTargetManifestTest(unittest.TestCase):
     def test_minimal_vite_template(self) -> None:
@@ -390,6 +538,16 @@ class TriageRegistersTargetTest(unittest.TestCase):
             GitHubError(404, "Not Found", "u"),
             {"default_branch": "main"},
         ]
+
+        def get(path, *args, **kwargs):
+            # BR-2: ни манифеста в main, ни открытого PR регистрации.
+            if "/contents/targets/" in str(path):
+                raise GitHubError(404, "Not Found", "u")
+            if "/pulls?" in str(path):
+                return []
+            return {}
+
+        self.api.get.side_effect = get
         self.env = mock.patch.dict(
             os.environ, {"HARNESS_MANAGE_REPO": "o/fah-manage-settings"}
         )
@@ -441,6 +599,32 @@ class TriageRegistersTargetTest(unittest.TestCase):
         self.api.set_variable.assert_called_once()
         bodies = [call.args[2] for call in self.api.comment.call_args_list]
         self.assertFalse(any("triage — нужен оператор" in body for body in bodies))
+
+    def test_bridge_is_not_proof_of_registration(self) -> None:
+        # BR-2: мост есть, но ни манифеста, ни PR — регистрацию повторяем.
+        self.api.get_variable.side_effect = lambda repo, name: {
+            dispatch.AUTO_CREATE_SWITCH: "1",
+            dispatch.AUTO_CREATE_DAILY: "2",
+            "HARNESS_TARGET_HARNESS_NOTES": json.dumps({"alias": "harness-notes"}),
+        }.get(name)
+        dispatch._triage_create_repo(self.api, "o/core", 7, self.decision, "LLM")
+        workflows = [call.args[1] for call in self.api.dispatch_workflow.call_args_list]
+        self.assertIn(dispatch.TARGET_REGISTER_WORKFLOW, workflows)
+
+    def test_open_registration_pr_skips_register(self) -> None:
+        # BR-2: открытый PR регистрации — durable-признак, повтор не нужен.
+        def get(path, *args, **kwargs):
+            if "/contents/targets/" in str(path):
+                raise GitHubError(404, "Not Found", "u")
+            if "/pulls?" in str(path):
+                return [{"number": 77}]
+            return {}
+
+        self.api.get.side_effect = get
+        dispatch._triage_create_repo(self.api, "o/core", 7, self.decision, "LLM")
+        workflows = [call.args[1] for call in self.api.dispatch_workflow.call_args_list]
+        self.assertNotIn(dispatch.TARGET_REGISTER_WORKFLOW, workflows)
+        self.api.set_variable.assert_not_called()
 
 
 class TargetRepoReadyTest(unittest.TestCase):

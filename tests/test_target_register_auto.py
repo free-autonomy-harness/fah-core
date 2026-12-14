@@ -54,8 +54,8 @@ class EnsureTargetTest(unittest.TestCase):
         self.dir = Path(self.tmp.name)
         self.addCleanup(self.tmp.cleanup)
 
-    def _ensure(self, *, names=(), error: Exception | None = None):
-        gh = mock.MagicMock()
+    def _ensure(self, *, names=(), error: Exception | None = None, gh=None):
+        gh = gh or mock.MagicMock()
         if error is not None:
             gh.get.side_effect = error
         else:
@@ -86,24 +86,95 @@ class EnsureTargetTest(unittest.TestCase):
         self.assertEqual(manifest["mode"], "site")
         self.assertEqual(manifest["profile"], "static-site")
 
-    def test_repeat_call_is_noop_without_api(self) -> None:
+    def test_repeat_call_returns_real_manifest(self) -> None:
+        # TR-5: exists отдаёт реальный манифест из файла, а не синтетический дефолт.
         self._ensure(names=("package.json",))
-        gh = mock.MagicMock()
-        gh.get.side_effect = AssertionError("манифест уже есть: API не нужен")
-        status, _ = target_register.ensure_target(
-            TARGET_REPO, "notes", gh=gh, targets_dir=self.dir
-        )
+        status, manifest = self._ensure(names=("package.json",))
         self.assertEqual(status, "exists")
+        self.assertEqual(manifest["profile"], "node-app")
+        self.assertEqual(manifest["repo"], TARGET_REPO)
         self.assertIn(
             'profile: "node-app"',
             (self.dir / "notes.yml").read_text(encoding="utf-8"),
         )
 
-    def test_detection_api_error_still_registers_default(self) -> None:
-        status, manifest = self._ensure(error=GitHubError(500, "boom"))
-        self.assertEqual(status, "created")
-        self.assertEqual(manifest["mode"], "app")
-        self.assertTrue((self.dir / "notes.yml").exists())
+    def test_repeat_call_with_native_ci_true_needs_no_api(self) -> None:
+        (self.dir / "notes.yml").write_text(
+            f'repo: "{TARGET_REPO}"\nbranch: "main"\nrequire_native_ci: true\n',
+            encoding="utf-8",
+        )
+        gh = mock.MagicMock()
+        gh.get.side_effect = AssertionError("require_native_ci уже true: API не нужен")
+        status, manifest = target_register.ensure_target(
+            TARGET_REPO, "notes", gh=gh, targets_dir=self.dir
+        )
+        self.assertEqual(status, "exists")
+        self.assertTrue(manifest["require_native_ci"])
+
+    def test_ci_appears_updates_require_native_ci(self) -> None:
+        # TR-2: не «залипаем» на require_native_ci: false, когда CI появился.
+        self._ensure(names=("package.json",))
+        gh = mock.MagicMock()
+        gh.get.side_effect = [
+            contents(".github", "package.json"),
+            contents("ci.yml"),
+        ]
+        status, manifest = target_register.ensure_target(
+            TARGET_REPO, "notes", gh=gh, targets_dir=self.dir
+        )
+        self.assertEqual(status, "updated")
+        self.assertTrue(manifest["require_native_ci"])
+        self.assertIn(
+            "require_native_ci: true",
+            (self.dir / "notes.yml").read_text(encoding="utf-8"),
+        )
+
+    def test_ci_detected_on_first_registration(self) -> None:
+        gh = mock.MagicMock()
+        gh.get.side_effect = [
+            contents(".github", "package.json"),
+            contents("ci.yml"),
+        ]
+        _, manifest = target_register.ensure_target(
+            TARGET_REPO, "notes", gh=gh, targets_dir=self.dir
+        )
+        self.assertTrue(manifest["require_native_ci"])
+
+    def test_detection_api_error_fails_registration(self) -> None:
+        # TR-1: ошибка API не маскируется молчаливым app-манифестом.
+        with self.assertRaises(HarnessError) as ctx:
+            self._ensure(error=GitHubError(500, "boom"))
+        self.assertIn("требует проверки оператором", str(ctx.exception))
+        self.assertFalse((self.dir / "notes.yml").exists())
+
+    def test_repo_404_fails_registration(self) -> None:
+        # TR-1: 404 get_repo ≠ пустой репозиторий.
+        gh = mock.MagicMock()
+        gh.get_repo.side_effect = GitHubError(404, "Not Found", "u")
+        with self.assertRaisesRegex(HarnessError, "not found"):
+            target_register.ensure_target(
+                TARGET_REPO, "notes", gh=gh, targets_dir=self.dir
+            )
+        self.assertFalse((self.dir / "notes.yml").exists())
+
+    def test_manifest_repo_mismatch_fails(self) -> None:
+        # TR-5: манифест alias'а обязан указывать на запрошенный repo.
+        (self.dir / "notes.yml").write_text(
+            'repo: "o/other"\nbranch: "main"\n', encoding="utf-8"
+        )
+        with self.assertRaisesRegex(HarnessError, "repo"):
+            target_register.ensure_target(
+                TARGET_REPO, "notes", gh=mock.MagicMock(), targets_dir=self.dir
+            )
+
+    def test_manifest_branch_mismatch_fails(self) -> None:
+        (self.dir / "notes.yml").write_text(
+            f'repo: "{TARGET_REPO}"\nbranch: "trunk"\n', encoding="utf-8"
+        )
+        with self.assertRaisesRegex(HarnessError, "branch"):
+            target_register.ensure_target(
+                TARGET_REPO, "notes", gh=mock.MagicMock(), targets_dir=self.dir
+            )
 
     def test_invalid_alias_rejected(self) -> None:
         with self.assertRaises(HarnessError):
@@ -147,7 +218,8 @@ class EnsureUmbrellaTest(unittest.TestCase):
         self.assertEqual(
             kwargs["labels"], [PROJECT_LABEL, "target:notes", "allow-deps"]
         )
-        self.api.ensure_label.assert_any_call(CORE_REPO, "target:notes", "EDEDED")
+        # target:* получает единый цвет из common.label_color, не EDEDED.
+        self.api.ensure_label.assert_any_call(CORE_REPO, "target:notes", "BFD4F2")
 
     def test_repeat_call_does_not_duplicate(self) -> None:
         body = target_register.umbrella_body(
