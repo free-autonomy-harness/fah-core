@@ -6,6 +6,17 @@
 Факт публикации (merge/revert/итерации) — опциональный `outcomes.json` рядом
 с отчётом, заполняется оператором по факту PR.
 
+`valid_pr` не читается готовым флагом из meta/outcomes, а вычисляется
+(`derive_valid_pr`, tri-state): PR существует (dry_run_prs.json / pr_url /
+pr_number в meta/outcomes) И непустой patch (patch.diff: есть +/- или
+binary; без файла patch — явный patch_size) И status=success И review PASS
+(последнее ревью в meta.attempts[].review.result, иначе orchestrator.json
+или явный review_passed). Любое известное False даёт False; если хотя бы
+одно условие неизвестно (None) и нет False — результат None («unknown»),
+никогда не молчаливый False. `dry_run_prs.json` ищется также автоматически
+рядом с артефактами (см. --dry-run-prs). `patch_size` при отсутствии явного
+значения считается по patch.diff (additions+deletions).
+
 P-H2.1 (парная группировка): опциональный `--pairs FILE` (JSON `run -> pair_id`)
 или конвенция имён подкаталогов `pair<N>-<что-то>` → pair=`pair<N>`. Внутри пары
 режимы сравниваются напрямую (один и тот же issue). Тело issue берётся из
@@ -174,6 +185,301 @@ def _cost_unknown(run_dir: Path, meta: dict[str, Any], oc: dict[str, Any]) -> bo
         ):
             return True
     return False
+
+
+_REVIEW_VERDICT_RE = re.compile(r"^\s*(PASS|FAIL)\b", re.IGNORECASE)
+
+_UNKNOWN_MARKERS = {"unknown", "unavailable", "none", "null", "-"}
+
+
+def _review_verdict(value: Any) -> bool | None:
+    """PASS/FAIL по первому токену текста ревью; иначе None.
+
+    Живой формат: `attempts[].review.result` начинается со строки `PASS`
+    или `FAIL`. Смотрим только начало: PASS, упомянутый позже в тексте
+    FAIL-ревью, вердикт не меняет (и наоборот).
+    """
+    result: Any = value
+    if isinstance(value, dict):
+        result = value.get("result")
+        if result is None:
+            result = value.get("verdict")
+    if not isinstance(result, str):
+        return None
+    match = _REVIEW_VERDICT_RE.match(result)
+    if not match:
+        return None
+    return match.group(1).upper() == "PASS"
+
+
+def _review_passed(
+    meta: dict[str, Any], oc: dict[str, Any], run_dir: Path | None
+) -> bool | None:
+    """Review PASS прогона: последнее ревью, а не любое.
+
+    Приоритет: (1) последнее (по порядку) ревью в meta.attempts — именно
+    оно проверяло финальный patch (в extended-пакете первое FAIL сменяется
+    финальным PASS); (2) последнее type=review в run_dir/orchestrator.json
+    (живой формат pair1–3); (3) явный review_passed / review в meta, затем
+    outcomes. Если источник ревью есть, но вердикт из него не читается —
+    None (unknown), более ранние попытки не воскрешаются. Нет ревью ни в
+    одном источнике — None; `status=completed` субагента без текста PASS
+    за вердикт не считается.
+    """
+    attempts = meta.get("attempts") if isinstance(meta, dict) else None
+    if isinstance(attempts, list):
+        for attempt in reversed(attempts):
+            if isinstance(attempt, dict) and attempt.get("review") is not None:
+                return _review_verdict(attempt.get("review"))
+    if run_dir is not None:
+        orch_path = Path(run_dir) / "orchestrator.json"
+        if orch_path.is_file():
+            try:
+                raw = json.loads(orch_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                raw = None
+            if isinstance(raw, list):
+                for entry in reversed(raw):
+                    if isinstance(entry, dict) and entry.get("type") == "review":
+                        return _review_verdict(entry)
+    flagged = _first_valid(
+        (meta.get("review_passed"), oc.get("review_passed")), _bool_unknown
+    )
+    if flagged is not None:
+        return flagged
+    for source in (meta, oc):
+        if source.get("review") is not None:
+            verdict = _review_verdict(source.get("review"))
+            if verdict is not None:
+                return verdict
+    return None
+
+
+def _patch_diffstat(text: str) -> dict[str, int]:
+    """Diffstat по тексту unified diff: additions/deletions/files/binary."""
+    additions = deletions = files = binary_files = 0
+    for line in text.splitlines():
+        if line.startswith("diff --git "):
+            files += 1
+        elif line.startswith("Binary files"):
+            binary_files += 1
+        elif line.startswith("+") and not line.startswith("+++"):
+            additions += 1
+        elif line.startswith("-") and not line.startswith("---"):
+            deletions += 1
+    return {
+        "additions": additions,
+        "deletions": deletions,
+        "files": files,
+        "binary_files": binary_files,
+        "patch_size": additions + deletions,
+    }
+
+
+def _load_patch_diffstat(run_dir: Path | None) -> dict[str, int] | None:
+    """Diffstat из run_dir/patch.diff (fallback: run_dir/patch); None если файла нет."""
+    if run_dir is None:
+        return None
+    for name in ("patch.diff", "patch"):
+        path = Path(run_dir) / name
+        if path.is_file():
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return None
+            return _patch_diffstat(text)
+    return None
+
+
+def _pr_value_positive(value: Any) -> bool:
+    """Значение однозначно указывает на существующий PR."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return value > 0
+    if isinstance(value, str):
+        v = value.strip()
+        if not v or v.lower() in _UNKNOWN_MARKERS:
+            return False
+        if v.isdigit():
+            return int(v) > 0
+        return True
+    if isinstance(value, dict):
+        return any(
+            _pr_value_positive(value.get(key))
+            for key in ("number", "pr_number", "html_url", "url", "pr_url",
+                        "pull_request_url")
+        )
+    return False
+
+
+def _pr_exists(
+    meta: dict[str, Any],
+    oc: dict[str, Any],
+    dry_run_prs: dict[str, Any] | None,
+    run_name: str | None,
+) -> bool | None:
+    """PR существует: True/False по доказательствам, иначе None (unknown).
+
+    Положительные источники: dry_run_prs.json (issue из meta -> URL, живой
+    формат `{"18": "https://.../pull/18"}`; ключом может быть и имя прогона),
+    pr_url/pull_request_url/html_url, pr_number/pr/pull_request (число, URL
+    или dict с number/html_url) в meta, затем outcomes. Явный ноль/пустота
+    по этим ключам или pr_exists=false — известное отсутствие (False);
+    отсутствие данных везде — None, а не False.
+    """
+    positive = False
+    negative = False
+    flagged = _first_valid(
+        (meta.get("pr_exists"), oc.get("pr_exists"),
+         meta.get("has_pr"), oc.get("has_pr")),
+        _bool_unknown,
+    )
+    if flagged is True:
+        positive = True
+    elif flagged is False:
+        negative = True
+    for source in (meta, oc):
+        for key in ("pr_url", "pull_request_url", "html_url"):
+            if _pr_value_positive(source.get(key)):
+                positive = True
+        for key in ("pr_number", "pr", "pull_request"):
+            value = source.get(key)
+            if _pr_value_positive(value):
+                positive = True
+            elif isinstance(value, int) and not isinstance(value, bool) and value == 0:
+                negative = True
+    if dry_run_prs:
+        keys: list[str] = []
+        issue = _int_unknown(meta.get("issue"))
+        if issue is None:
+            issue = _int_unknown(oc.get("issue"))
+        if issue is not None:
+            keys.append(str(issue))
+        if run_name:
+            keys.append(str(run_name))
+        for key in keys:
+            if key not in dry_run_prs:
+                continue
+            value = dry_run_prs[key]
+            if _pr_value_positive(value):
+                positive = True
+            elif value is None or value is False or value == 0 or value == "" or value == {}:
+                negative = True
+    if positive:
+        return True
+    if negative:
+        return False
+    return None
+
+
+def _status_success(meta: dict[str, Any], oc: dict[str, Any]) -> bool | None:
+    """meta.status первым; success — True, любая другая непустая строка — False."""
+    status = _first_valid(
+        (meta.get("status"), oc.get("status")), _str_unknown
+    )
+    if status is None:
+        return None
+    return status.lower() == "success"
+
+
+def _patch_nonempty(
+    meta: dict[str, Any], oc: dict[str, Any], stats: dict[str, int] | None
+) -> bool | None:
+    """Непустой patch: по patch.diff, если файл есть; иначе по явному patch_size."""
+    if stats is not None:
+        return stats["additions"] + stats["deletions"] > 0 or stats["binary_files"] > 0
+    size = _first_valid(
+        (meta.get("patch_size"), oc.get("patch_size")), _int_unknown
+    )
+    if size is None or size < 0:
+        return None
+    return size > 0
+
+
+def derive_valid_pr(
+    run_dir: Path | None,
+    meta: dict[str, Any],
+    oc: dict[str, Any] | None = None,
+    dry_run_prs: dict[str, Any] | None = None,
+) -> bool | None:
+    """Вычислить valid_pr из артефактов прогона (готовый флаг не читается).
+
+    valid_pr = PR существует И непустой patch И status=success И review PASS.
+    Явное значение `valid_pr` в meta/outcomes игнорируется: оно может
+    противоречить артефактам. Tri-state AND: любое условие с известным
+    False даёт False; все True — True; условия только True/None (нет
+    данных хотя бы об одном) — None («unknown»), fail-closed: отсутствие
+    данных не превращается ни в True, ни в False.
+    """
+    meta = meta if isinstance(meta, dict) else {}
+    oc = oc if isinstance(oc, dict) else {}
+    stats = _load_patch_diffstat(run_dir)
+    run_name = Path(run_dir).name if run_dir is not None else None
+    conditions = (
+        _status_success(meta, oc),
+        _patch_nonempty(meta, oc, stats),
+        _pr_exists(meta, oc, dry_run_prs, run_name),
+        _review_passed(meta, oc, run_dir),
+    )
+    if any(condition is False for condition in conditions):
+        return False
+    if all(condition is True for condition in conditions):
+        return True
+    return None
+
+
+def load_dry_run_prs(path: Path | None, strict: bool = False) -> dict[str, Any]:
+    """JSON `issue|run -> pr_url` из --dry-run-prs; пустой словарь, если файла нет.
+
+    strict=True (CLI): явно переданный, но нечитаемый/некорректный файл —
+    ошибка ввода (ValueError), а не молчаливый пустой словарь.
+    """
+    if not path:
+        return {}
+    if not Path(path).exists():
+        if strict:
+            raise ValueError(f"--dry-run-prs: файл не найден: {path}")
+        return {}
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        if strict:
+            raise ValueError(f"--dry-run-prs: не читается JSON ({path}): {exc}") from exc
+        return {}
+    if not isinstance(raw, dict):
+        if strict:
+            raise ValueError(
+                f"--dry-run-prs: ожидается JSON-объект issue/run->pr_url, получено "
+                f"{type(raw).__name__}: {path}"
+            )
+        return {}
+    return {str(k): v for k, v in raw.items()}
+
+
+def _discover_dry_run_prs(
+    artifact_dir: Path, outcomes_path: Path | None
+) -> dict[str, Any]:
+    """Авто-поиск dry_run_prs.json в живом раскладе пакета.
+
+    Кандидаты по порядку: внутри artifact_dir, рядом с ним (родитель —
+    живой путь `.harness-state/ab_live/dry_run_prs.json` при
+    `--artifacts .../ab_live/artifacts`), рядом с outcomes.json. Первый
+    существующий файл побеждает; битый файл не роняет отчёт (условие PR
+    просто останется unknown).
+    """
+    candidates = [artifact_dir / "dry_run_prs.json",
+                  artifact_dir.parent / "dry_run_prs.json"]
+    if outcomes_path:
+        candidates.append(Path(outcomes_path).parent / "dry_run_prs.json")
+    seen: set[Path] = set()
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        if candidate.is_file():
+            return load_dry_run_prs(candidate)
+    return {}
 
 
 def strip_run_summary(body: str) -> str:
@@ -356,7 +662,11 @@ def baseline_prompt_check(
     return violations
 
 
-def summarize_run(run_dir: Path, outcomes: dict[str, Any]) -> dict[str, Any] | None:
+def summarize_run(
+    run_dir: Path,
+    outcomes: dict[str, Any],
+    dry_run_prs: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     meta = load_json(run_dir / "meta.json")
     if not meta:
         return None
@@ -372,6 +682,13 @@ def summarize_run(run_dir: Path, outcomes: dict[str, Any]) -> dict[str, Any] | N
         oc = {}
     # Цена с cost_status=unknown / cost_source=none — unknown (None), не 0.0.
     cost_unknown = _cost_unknown(run_dir, meta, oc)
+    # patch_size: meta/outcomes первым (как прежде), иначе diffstat patch.diff.
+    patch_stats = _load_patch_diffstat(run_dir)
+    patch_size = _first_valid(
+        (meta.get("patch_size"), oc.get("patch_size")), _int_unknown
+    )
+    if patch_size is None and patch_stats is not None:
+        patch_size = patch_stats["patch_size"]
     row = {
         "run": run_dir.name,
         "pair": None,
@@ -396,24 +713,22 @@ def summarize_run(run_dir: Path, outcomes: dict[str, Any]) -> dict[str, Any] | N
         "pr_iterations": oc.get("iterations"),
         "memory_error": memory.get("error"),
         # Детерминированные quality-поля: берутся только из артефактов прогона
-        # (meta.json / outcomes.json). Единый приоритет источников для всех
-        # полей: meta.json первым, outcomes.json — только fallback, если в
+        # (meta.json / outcomes.json). Единый приоритет источников для полей-
+        # флагов: meta.json первым, outcomes.json — только fallback, если в
         # meta нет валидного значения (пустое/мусорное значение в meta не
         # маскирует валидное из outcomes — см. _first_valid). Отсутствующие
         # данные — None ("unknown"), никогда не подменяются ложным
         # True/False/0/«» (но валидные 0/False из любого источника — данные).
-        "valid_pr": _first_valid(
-            (meta.get("valid_pr"), oc.get("valid_pr")), _bool_unknown
-        ),
+        # Исключение — valid_pr: не читается готовым флагом, а вычисляется
+        # derive_valid_pr из статуса, patch.diff, PR и review PASS.
+        "valid_pr": derive_valid_pr(run_dir, meta, oc, dry_run_prs),
         "verify_passed": _first_valid(
             (meta.get("verify_passed"), oc.get("verify_passed")), _bool_unknown
         ),
         "retry_reason": _first_valid(
             (meta.get("retry_reason"), oc.get("retry_reason")), _str_unknown
         ),
-        "patch_size": _first_valid(
-            (meta.get("patch_size"), oc.get("patch_size")), _int_unknown
-        ),
+        "patch_size": patch_size,
         "merge_sha": _first_valid(
             (meta.get("merge_sha"), oc.get("merge_sha")), _str_unknown
         ),
@@ -426,6 +741,7 @@ def build_report(
     outcomes_path: Path | None,
     pairs_path: Path | None = None,
     strict: bool = False,
+    dry_run_prs_path: Path | None = None,
 ) -> dict[str, Any]:
     outcomes: dict[str, Any] = {}
     if outcomes_path:
@@ -449,9 +765,13 @@ def build_report(
                     f"iterations}}, получено {type(raw).__name__}: {outcomes_path}"
                 )
     pairs = load_pairs(pairs_path, strict=strict)
+    if dry_run_prs_path:
+        dry_run_prs: dict[str, Any] = load_dry_run_prs(dry_run_prs_path, strict=strict)
+    else:
+        dry_run_prs = _discover_dry_run_prs(artifact_dir, outcomes_path)
     rows: list[dict[str, Any]] = []
     for run_dir in sorted(p for p in artifact_dir.iterdir() if p.is_dir()):
-        row = summarize_run(run_dir, outcomes)
+        row = summarize_run(run_dir, outcomes, dry_run_prs)
         if row:
             rows.append(row)
     by_mode: dict[str, list[dict[str, Any]]] = {mode: [] for mode in MODES}
@@ -476,6 +796,14 @@ def build_report(
             return None
         return sum(1 for v in known if v) / len(known)
 
+    def valid_pr_rate(items: list[dict[str, Any]]) -> float | None:
+        # Знаменатель — только прогоны с известным valid_pr (True/False):
+        # unknown-прогоны не разбавляют долю, как в merge/revert rate.
+        known = [i.get("valid_pr") for i in items if isinstance(i.get("valid_pr"), bool)]
+        if not known:
+            return None
+        return sum(1 for v in known if v) / len(known)
+
     def avg(items: list[dict[str, Any]], field: str) -> float | None:
         values = [number(i.get(field)) for i in items if i.get(field) is not None]
         return round(sum(values) / len(values), 2) if values else None
@@ -495,6 +823,7 @@ def build_report(
             "runs": len(items),
             "merged_rate": merge_rate(items),
             "revert_rate": revert_rate(items),
+            "valid_pr_rate": valid_pr_rate(items),
             "avg_attempts": avg(items, "attempts"),
             "avg_wall_time_s": avg(items, "wall_time_s"),
             "total_cost_usd": total_cost(items),
@@ -528,11 +857,12 @@ def _fmt_cost_usd(value: Any) -> str:
 
 def render_markdown(report: dict[str, Any]) -> str:
     lines = ["# A/B: память агента (baseline vs shadow vs playbook vs retrieved)", ""]
-    lines.append("| режим | прогонов | merge rate | revert rate | avg attempts | avg wall, с | cost, $ | уроков в промпте |")
-    lines.append("|---|---|---|---|---|---|---|---|")
+    lines.append("| режим | прогонов | merge rate | revert rate | avg attempts | avg wall, с | cost, $ | уроков в промпте | valid_pr rate |")
+    lines.append("|---|---|---|---|---|---|---|---|---|")
     for mode, agg in report["by_mode"].items():
         merged = agg["merged_rate"]
         reverted = agg["revert_rate"]
+        valid = agg.get("valid_pr_rate")
         lessons = agg["avg_lessons_selected"]
         lines.append(
             f"| {mode} | {agg['runs']} "
@@ -541,7 +871,8 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"| {agg['avg_attempts'] if agg['avg_attempts'] is not None else '—'} "
             f"| {agg['avg_wall_time_s'] if agg['avg_wall_time_s'] is not None else '—'} "
             f"| {_fmt_cost_usd(agg.get('total_cost_usd'))} "
-            f"| {'—' if lessons is None else lessons} |"
+            f"| {'—' if lessons is None else lessons} "
+            f"| {'—' if valid is None else f'{valid:.0%}'} |"
         )
     lines += [
         "",
@@ -634,6 +965,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pairs", type=Path, default=None,
                          help="JSON: run -> pair_id (пары A/B); fallback — имя "
                               "подкаталога pair<N>-...")
+    parser.add_argument("--dry-run-prs", type=Path, default=None,
+                         help="JSON: issue|run -> PR URL (для вычисления "
+                              "valid_pr); без флага ищется dry_run_prs.json "
+                              "рядом с артефактами/outcomes")
     parser.add_argument("--report", type=Path, default=None,
                         help="куда записать JSON-отчёт")
     parser.add_argument("--markdown", type=Path, default=None,
@@ -644,7 +979,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {args.artifacts} is not a directory", file=sys.stderr)
         return 1
     try:
-        report = build_report(args.artifacts, args.outcomes, args.pairs, strict=True)
+        report = build_report(
+            args.artifacts, args.outcomes, args.pairs, strict=True,
+            dry_run_prs_path=args.dry_run_prs,
+        )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
