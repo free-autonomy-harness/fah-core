@@ -197,7 +197,8 @@ class TriageRegistersTargetTest(unittest.TestCase):
 
     def test_dispatch_variable_label_no_clarify(self) -> None:
         alias = dispatch._triage_create_repo(
-            self.api, "o/core", 7, self.decision, "LLM"
+            self.api, "o/core", 7, self.decision, "LLM",
+            issue_body="template: vite\nЗадача.",
         )
         self.assertEqual(alias, "harness-notes")
 
@@ -232,7 +233,8 @@ class TriageRegistersTargetTest(unittest.TestCase):
             HarnessError("no permission"),
         ]
         alias = dispatch._triage_create_repo(
-            self.api, "o/core", 7, self.decision, "LLM"
+            self.api, "o/core", 7, self.decision, "LLM",
+            issue_body="template: vite\nЗадача.",
         )
         self.assertEqual(alias, "harness-notes")
         self.api.set_variable.assert_called_once()

@@ -240,6 +240,41 @@ class TriageIssueBranchTest(unittest.TestCase):
         self.assertIn("детерминированная", creator.call_args[0][4])
 
 
+    def test_create_branch_missing_template_clarifies_no_mutation(self) -> None:
+        # #228: детерминированная фраза создания без целой строки `template: vite`
+        # → clarify, никаких мутаций и dispatch'ей.
+        with mock.patch.object(dispatch, "_llm_triage", side_effect=AssertionError("не зовём")):
+            alias = dispatch.triage_issue(
+                self.api, "o/core", 9, issue(9, body="Создай репо `notes` и ленту."), [],
+            )
+        self.assertIsNone(alias)
+        self.api.dispatch_workflow.assert_not_called()
+        self.api.add_labels.assert_not_called()
+        self.assertTrue(
+            any("`template: vite`" in c.args[2] for c in self.api.comment.call_args_list)
+        )
+
+    def test_create_branch_with_template_marker_dispatches(self) -> None:
+        self.api.list_issues.return_value = []
+        self.api.issue_comments.return_value = []
+        with mock.patch.object(dispatch, "_llm_triage", side_effect=AssertionError("не зовём")), \
+             mock.patch.object(dispatch, "_repo_new_active_run", return_value=None), \
+             mock.patch.object(dispatch, "_repo_exists", return_value=False):
+            self.api.get_variable.side_effect = lambda repo, name: {
+                dispatch.AUTO_CREATE_SWITCH: "1",
+                dispatch.AUTO_CREATE_DAILY: "5",
+            }.get(name)
+            self.api.default_branch.return_value = "main"
+            alias = dispatch.triage_issue(
+                self.api, "o/core", 9,
+                issue(9, body="Создай репо `notes` и ленту.\ntemplate: vite"), [],
+            )
+        self.assertIs(alias, dispatch.TRIAGE_DEFERRED)
+        payload = self.api.dispatch_workflow.call_args.args[3]
+        self.assertEqual(payload["template"], "vite")
+        self.assertEqual(payload["name"], "notes")
+
+
 class DeterministicTargetTest(unittest.TestCase):
     def test_obvious_projects(self) -> None:
         self.assertEqual(dispatch.deterministic_target("Починить ленту новостей"), "fain")
@@ -299,7 +334,8 @@ class TriageCreateRepoGatesTest(unittest.TestCase):
 
     def _create(self) -> str | None:
         return dispatch._triage_create_repo(
-            self.api, "o/core", 7, self.decision, "LLM"
+            self.api, "o/core", 7, self.decision, "LLM",
+            issue_body="template: vite\nЗадача.",
         )
 
     def test_switch_off_clarifies(self) -> None:
@@ -403,6 +439,104 @@ class TriageCreateRepoGatesTest(unittest.TestCase):
         self.api.add_labels.assert_any_call("o/core", 7, ["target:harness-notes", "allow-deps"])
 
 
+class RepoTemplateGateTest(unittest.TestCase):
+    """#228: template автосоздания — только целой строкой `template: vite`.
+
+    Missing/unknown/non-web шаблоны и leaf — fail-closed ДО repo-new dispatch
+    и любых мутаций (лейблы, variables, target-register).
+    """
+
+    def setUp(self) -> None:
+        self.api = mock.MagicMock()
+        self.api.list_issues.return_value = []
+        self.decision = {
+            "action": "create_repo", "target": "",
+            "repo_name": "harness-notes", "labels": [],
+        }
+
+    def _create(self, body: str):
+        return dispatch._triage_create_repo(
+            self.api, "o/core", 7, self.decision, "LLM", issue_body=body
+        )
+
+    def _comments(self) -> list[str]:
+        return [c.args[2] for c in self.api.comment.call_args_list]
+
+    def test_missing_template_clarifies_without_mutations(self) -> None:
+        result = self._create("Создай репо harness-notes и ленту.")
+        self.assertIsNone(result)
+        self.api.dispatch_workflow.assert_not_called()
+        self.api.add_labels.assert_not_called()
+        # Гейт template — раньше switch-гейта: никаких чтений variable.
+        self.api.get_variable.assert_not_called()
+        self.assertTrue(any("`template: vite`" in b for b in self._comments()))
+
+    def test_unknown_template_clarifies_without_mutations(self) -> None:
+        result = self._create("template: app\nСоздай репо harness-notes.")
+        self.assertIsNone(result)
+        self.api.dispatch_workflow.assert_not_called()
+        self.api.add_labels.assert_not_called()
+        self.assertTrue(
+            any("не поддерживается triage" in b and "`app`" in b
+                for b in self._comments())
+        )
+
+    def test_leaf_template_not_supported_via_triage(self) -> None:
+        result = self._create("template: leaf\nСоздай репо harness-notes.")
+        self.assertIsNone(result)
+        self.api.dispatch_workflow.assert_not_called()
+        self.assertTrue(
+            any("`leaf` не поддерживается" in b for b in self._comments())
+        )
+
+    def test_inline_mention_is_not_a_marker(self) -> None:
+        # Целая строка обязательна: упоминание внутри предложения — не маркер.
+        result = self._create("шаблон укажите как template: vite в тексте задачи")
+        self.assertIsNone(result)
+        self.api.dispatch_workflow.assert_not_called()
+        self.assertTrue(any("`template: vite`" in b for b in self._comments()))
+
+    def test_vite_marker_variants_pass_the_gate(self) -> None:
+        # Backticks/регистр/пробелы — ок (как у маркера llm: freellmapi).
+        # Дальше сработает следующий гейт (switch=0) — это доказывает,
+        # что template-гейт пройден: clarify про выключатель, не про шаблон.
+        for body in ("`template: vite`", "TEMPLATE: VITE", "  template:   vite  "):
+            with self.subTest(body=body):
+                self.api.reset_mock()
+                self.api.get_variable.side_effect = lambda repo, name: "0"
+                self.assertIsNone(self._create(body + "\nСоздай репо."))
+                self.api.dispatch_workflow.assert_not_called()
+                self.assertTrue(
+                    any("автосоздание выключено" in b for b in self._comments())
+                )
+
+    def test_extract_repo_template_units(self) -> None:
+        self.assertEqual(dispatch.extract_repo_template("template: vite"), "vite")
+        self.assertEqual(dispatch.extract_repo_template("`template: vite`"), "vite")
+        self.assertEqual(dispatch.extract_repo_template("TEMPLATE: VITE"), "vite")
+        self.assertEqual(dispatch.extract_repo_template("template: vite (web)"), "")
+        self.assertEqual(dispatch.extract_repo_template("template: leaf"), "")
+        self.assertEqual(dispatch.extract_repo_template(""), "")
+        self.assertEqual(dispatch.declared_repo_template("template: app"), "app")
+        self.assertEqual(dispatch.declared_repo_template("нет шаблона"), "")
+
+    def test_dispatch_payload_carries_explicit_template(self) -> None:
+        self.api.get_variable.side_effect = lambda repo, name: {
+            dispatch.AUTO_CREATE_SWITCH: "1",
+            dispatch.AUTO_CREATE_DAILY: "5",
+        }.get(name)
+        self.api.default_branch.return_value = "main"
+        self.api.get_repo.side_effect = GitHubError(404, "Not Found", "u")
+        result = self._create("template: vite\nСоздай репо harness-notes.")
+        self.assertIs(result, dispatch.TRIAGE_DEFERRED)
+        payload = self.api.dispatch_workflow.call_args.args[3]
+        self.assertEqual(
+            payload,
+            {"mode": "create", "name": "harness-notes",
+             "alias": "harness-notes", "template": "vite"},
+        )
+
+
 class TriageCreateRepoPendingTest(unittest.TestCase):
     """repo-new асинхронен: репо может появиться не сразу (инцидент #169)."""
 
@@ -430,7 +564,8 @@ class TriageCreateRepoPendingTest(unittest.TestCase):
 
     def _create(self):
         return dispatch._triage_create_repo(
-            self.api, "o/core", 7, self.decision, "LLM"
+            self.api, "o/core", 7, self.decision, "LLM",
+            issue_body="template: vite\nЗадача.",
         )
 
     def _comment_bodies(self) -> list[str]:
@@ -576,7 +711,8 @@ class TriageCreateRepoRunStateTest(unittest.TestCase):
 
     def _create(self):
         return dispatch._triage_create_repo(
-            self.api, "o/core", 7, self.decision, "LLM"
+            self.api, "o/core", 7, self.decision, "LLM",
+            issue_body="template: vite\nЗадача.",
         )
 
     def _workflows(self) -> list[str]:
@@ -755,9 +891,15 @@ class TriageCreateRepoIdempotencyTest(unittest.TestCase):
 
     def test_existing_repo_triage_is_idempotent(self) -> None:
         api = FakeRepoCreateApi(repo_exists=True)
-        first = dispatch._triage_create_repo(api, "o/core", 7, self.decision, "LLM")
+        first = dispatch._triage_create_repo(
+            api, "o/core", 7, self.decision, "LLM",
+            issue_body="template: vite\nЗадача.",
+        )
         labels_after_first = set(api.labels)
-        second = dispatch._triage_create_repo(api, "o/core", 7, self.decision, "LLM")
+        second = dispatch._triage_create_repo(
+            api, "o/core", 7, self.decision, "LLM",
+            issue_body="template: vite\nЗадача.",
+        )
         self.assertEqual(first, "harness-notes")
         self.assertEqual(second, "harness-notes")
         created = [body for body in api.comments if "репозиторий создан" in body]
@@ -776,10 +918,16 @@ class TriageCreateRepoIdempotencyTest(unittest.TestCase):
         # Мост target'а потерян (переменную снесли) — регистрацию надо
         # повторить, но комментарий «репозиторий создан» — не дублировать.
         api = FakeRepoCreateApi(repo_exists=True)
-        dispatch._triage_create_repo(api, "o/core", 7, self.decision, "LLM")
+        dispatch._triage_create_repo(
+            api, "o/core", 7, self.decision, "LLM",
+            issue_body="template: vite\nЗадача.",
+        )
         api.variables.pop("HARNESS_TARGET_HARNESS_NOTES", None)
         api.dispatches.clear()
-        dispatch._triage_create_repo(api, "o/core", 7, self.decision, "LLM")
+        dispatch._triage_create_repo(
+            api, "o/core", 7, self.decision, "LLM",
+            issue_body="template: vite\nЗадача.",
+        )
         registers = [
             item for item in api.dispatches if item[1] == dispatch.TARGET_REGISTER_WORKFLOW
         ]
