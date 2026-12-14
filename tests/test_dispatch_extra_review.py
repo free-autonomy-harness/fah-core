@@ -242,6 +242,160 @@ class WatchdogQueueRecheckTest(unittest.TestCase):
         api.get_issue.assert_any_call("o/r", 1)
 
 
+class AutocreatePendingCapTest(unittest.TestCase):
+    """Резерв капа не блокирует собственную pending-попытку (ревью-блокер 1)."""
+
+    def setUp(self) -> None:
+        self.api = mock.MagicMock()
+        self.api.get_variable.side_effect = lambda repo, name: {
+            dispatch.AUTO_CREATE_SWITCH: "1",
+            dispatch.AUTO_CREATE_DAILY: "1",
+        }.get(name)
+        self.api.default_branch.return_value = "main"
+        self.decision = {
+            "action": "create_repo",
+            "target": "",
+            "repo_name": "notes",
+            "labels": [],
+        }
+        self.env = mock.patch.dict(os.environ, {"HARNESS_MANAGE_REPO": "o/fah-manage-settings"})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        # Резерв самого issue #7 виден в списке по метке (кап=1).
+        reserved = {"number": 7, "created_at": "2020-01-01T00:00:00Z"}
+        self.api.list_issues.side_effect = lambda repo, labels=None, **kw: (
+            [reserved] if labels == dispatch.AUTO_CREATED_RESERVED_LABEL else []
+        )
+
+    def _marker(self, **extra) -> None:
+        at = datetime.now(timezone.utc) - timedelta(minutes=10)
+        self.api.issue_comments.return_value = [
+            progress_comment(
+                {
+                    "repo_create": {
+                        "state": "pending",
+                        "repo": "o/notes",
+                        "at": at.isoformat(timespec="seconds"),
+                        "attempts": 1,
+                        **extra,
+                    }
+                }
+            )
+        ]
+
+    def _create(self):
+        return dispatch._triage_create_repo(
+            self.api, "o/core", 7, self.decision, "LLM", issue_body="template: vite"
+        )
+
+    def _comment_bodies(self) -> list[str]:
+        return [call.args[2] for call in self.api.comment.call_args_list]
+
+    def test_pending_with_existing_repo_is_confirmed_not_cap_blocked(self) -> None:
+        self._marker(run_id=9)
+        finished = (
+            datetime.now(timezone.utc) - timedelta(minutes=10)
+        ).isoformat(timespec="seconds")
+        self.api.get_workflow_run.return_value = {
+            "id": 9,
+            "status": "completed",
+            "conclusion": "success",
+            "updated_at": finished,
+        }
+        self.api.get_repo.return_value = {"default_branch": "main"}
+        self.api.get_issue.return_value = {
+            "labels": [{"name": dispatch.AUTO_CREATED_RESERVED_LABEL}]
+        }
+        self.api.list_pulls.return_value = []
+        self.api.branch_sha.side_effect = GitHubError(404, "Not Found", "u")
+
+        result = self._create()
+
+        self.assertEqual(result, "notes")
+        self.assertFalse(any("кап" in body for body in self._comment_bodies()))
+        self.api.remove_label.assert_any_call(
+            "o/core", 7, dispatch.AUTO_CREATED_RESERVED_LABEL
+        )
+
+    def test_pending_without_repo_is_deferred_not_cap_blocked(self) -> None:
+        self._marker(run_id=9)
+        self.api.get_workflow_run.return_value = {
+            "id": 9,
+            "status": "in_progress",
+            "run_started_at": dispatch.utcnow(),
+        }
+        self.api.get_repo.side_effect = GitHubError(404, "Not Found", "u")
+
+        result = self._create()
+
+        self.assertIs(result, dispatch.TRIAGE_DEFERRED)
+        self.assertFalse(any("кап" in body for body in self._comment_bodies()))
+
+
+def window_comment(comment_id: int, created: datetime, body: str) -> dict:
+    return {
+        "id": comment_id,
+        "body": body,
+        "created_at": created.isoformat(timespec="seconds"),
+        "user": {"login": "alice", "type": "User"},
+        "author_association": "OWNER",
+        "issue_url": "https://api.github.com/repos/o/r/issues/5",
+    }
+
+
+class TruncatedBootstrapWindowTest(unittest.TestCase):
+    """Усечённый bootstrap не опускает watermark ниже rescue-окна (блокер 2)."""
+
+    def _comments(self) -> list[dict]:
+        now = datetime.now(timezone.utc)
+        return [
+            window_comment(120, now - timedelta(minutes=2), "/harness retry"),
+            window_comment(50, now - timedelta(days=30), "/harness publish"),
+        ]
+
+    def test_watermark_not_lowered_below_window(self) -> None:
+        api = mock.MagicMock()
+        api.get_variable.return_value = None
+        page = CommentPage(self._comments())
+        page.truncated = True
+        page.oldest_id = 50
+        api.repo_issue_comments.return_value = page
+        with mock.patch.object(dispatch, "apply_scanned_comment") as apply:
+            dispatch.rescue_comment_commands(api, "o/r")
+        apply.assert_not_called()
+        # Ниже самого старого комментария ВНУТРИ окна (120), а не oldest_id=50.
+        api.set_variable.assert_called_once_with(
+            "o/r", dispatch.COMMENT_WATERMARK_VAR, "119"
+        )
+
+    def test_next_run_does_not_replay_old_publish(self) -> None:
+        api = mock.MagicMock()
+        api.get_variable.return_value = "119"
+        api.repo_issue_comments.return_value = CommentPage(self._comments())
+        applied: list[int] = []
+
+        def fake_apply(api_, repo, comment):
+            applied.append(int(comment["id"]))
+            return True
+
+        with mock.patch.object(dispatch, "apply_scanned_comment", side_effect=fake_apply):
+            dispatch.rescue_comment_commands(api, "o/r")
+        # 30-дневный publish (id 50) не переигрывается.
+        self.assertEqual(applied, [120])
+
+
+class TargetAliasTakenFailClosedTest(unittest.TestCase):
+    """Ошибка чтения variable не должна открывать путь к перезаписи target'а."""
+
+    def test_variable_error_is_treated_as_taken(self) -> None:
+        api = mock.MagicMock()
+        api.get_variable.side_effect = GitHubError(500, "boom", "u")
+        with mock.patch.object(dispatch, "known_targets", return_value=[]):
+            self.assertTrue(
+                dispatch.target_alias_taken(api, "o/core", "ghost", repo="o/ghost")
+            )
+
+
 class CallTriageModelChoicesTest(unittest.TestCase):
     """(5) пустые choices → HarnessError, а не IndexError."""
 
@@ -252,6 +406,13 @@ class CallTriageModelChoicesTest(unittest.TestCase):
 
     def test_non_dict_choice_raises_harness_error(self) -> None:
         with mock.patch.object(dispatch, "_nim_post", return_value={"choices": ["oops"]}):
+            with self.assertRaises(HarnessError):
+                dispatch.call_triage_model("Задача", model="m", api_key="k")
+
+    def test_non_dict_message_raises_harness_error(self) -> None:
+        with mock.patch.object(
+            dispatch, "_nim_post", return_value={"choices": [{"message": "oops"}]}
+        ):
             with self.assertRaises(HarnessError):
                 dispatch.call_triage_model("Задача", model="m", api_key="k")
 
@@ -574,7 +735,15 @@ class BootstrapRescueTruncatedTest(unittest.TestCase):
     def test_truncated_bootstrap_defers_and_moves_watermark_below_scan(self) -> None:
         api = mock.MagicMock()
         api.get_variable.return_value = None
-        page = CommentPage([{"id": 130, "body": "/harness run"}])
+        page = CommentPage(
+            [
+                {
+                    "id": 130,
+                    "body": "/harness run",
+                    "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                }
+            ]
+        )
         page.oldest_id = 120
         page.truncated = True
         api.repo_issue_comments.return_value = page
@@ -583,7 +752,7 @@ class BootstrapRescueTruncatedTest(unittest.TestCase):
         # Неполное окно не применяем; следующий прогон дочитает вглубь.
         apply.assert_not_called()
         api.set_variable.assert_called_once_with(
-            "o/r", dispatch.COMMENT_WATERMARK_VAR, "119"
+            "o/r", dispatch.COMMENT_WATERMARK_VAR, "129"
         )
 
     def test_truncated_scan_with_watermark_applies_nothing(self) -> None:

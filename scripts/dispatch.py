@@ -386,15 +386,30 @@ def rescue_comment_commands(
     if bool(getattr(comments, "truncated", False)):
         # Неполное окно: команды НЕ применяем. Порядок id нарушен (прочитаны
         # только самые новые страницы), а повторный прогон переиграл бы уже
-        # применённые publish/retry. Bootstrap без watermark сдвигаем на
-        # oldest-1: следующий прогон дочитает окно вглубь и применит его
-        # целиком по порядку, без пропусков и без replay.
-        oldest = int(getattr(comments, "oldest_id", None) or 0)
-        if watermark <= 0 and oldest > 1:
-            try:
-                api.set_variable(core_repo, COMMENT_WATERMARK_VAR, str(oldest - 1))
-            except (GitHubError, HarnessError) as exc:
-                log(f"comment rescue: bootstrap watermark не сохранён ({str(exc)[:120]})")
+        # применённые publish/retry.
+        if watermark <= 0:
+            # Bootstrap: следующий прогон пойдёт уже без временного фильтра,
+            # поэтому watermark нельзя опускать ниже самого старого
+            # комментария ВНУТРИ rescue-окна — иначе старые команды
+            # (30-дневный publish) будут применены. Если в окне пусто,
+            # дочитывать нечего: фиксируем верхнюю границу.
+            cutoff = datetime.now(timezone.utc) - timedelta(minutes=rescue_minutes())
+            inside: list[int] = []
+            all_ids: list[int] = []
+            for item in comments:
+                comment_id = int(item.get("id") or 0)
+                if comment_id <= 0:
+                    continue
+                all_ids.append(comment_id)
+                created = _parse_ts(str(item.get("created_at") or ""))
+                if created is not None and created >= cutoff:
+                    inside.append(comment_id)
+            floor = min(inside) - 1 if inside else max(all_ids, default=0)
+            if floor > watermark:
+                try:
+                    api.set_variable(core_repo, COMMENT_WATERMARK_VAR, str(floor))
+                except (GitHubError, HarnessError) as exc:
+                    log(f"comment rescue: bootstrap watermark не сохранён ({str(exc)[:120]})")
         log(
             "comment rescue: пагинация упёрлась в safety cap — команды не "
             "применяю, разрыв дочитает следующий прогон"
@@ -489,6 +504,9 @@ def fail_issue(api: GitHub, repo: str, number: int, reason: str, *, stage: str =
     for label in ("harness:active", "harness:task", "harness:continue"):
         api.remove_label(repo, number, label)
     _release_slot_lease(api, repo, number, "fail_issue")
+    # Abandon попытки создания репо освобождает и резерв дневного капа:
+    # иначе harness:autocreated-pending висел бы на issue вечно.
+    _release_autocreate_reservation(api, repo, number)
     api.add_labels(repo, number, ["harness:failed"])
     upsert_progress(
         api,
@@ -1259,8 +1277,10 @@ def target_alias_taken(
     try:
         value = api.get_variable(core_repo, target_variable_name(alias))
     except (GitHubError, HarnessError) as exc:
-        log(f"create_repo: variable {alias} не прочитать ({exc}) — проверен файл")
-        return False
+        # Не знаем, занят ли alias: fail-closed, чтобы не создать репо поверх
+        # возможного target'а (файл уже проверен, мост мог быть не прочитан).
+        log(f"create_repo: variable {alias} не прочитать ({exc}) — считаю занятым")
+        return True
     # Значение variable — JSON манифеста; пустая/None значит «моста нет».
     if not isinstance(value, str) or not value.strip():
         return False
@@ -1345,7 +1365,9 @@ def call_triage_model(
         # падал IndexError'ом и ронял весь dispatch вместо fail-soft triage.
         raise HarnessError("NVIDIA API returned no choices")
     message = choices[0].get("message")
-    content = str((message or {}).get("content") or "").strip()
+    if not isinstance(message, dict):
+        raise HarnessError("NVIDIA API returned a malformed message")
+    content = str(message.get("content") or "").strip()
     if not content:
         raise HarnessError("NVIDIA API returned an empty answer")
     return content
@@ -1592,7 +1614,14 @@ def count_autocreated_today(api: GitHub, core_repo: str, *, exclude: int | None 
     queries = ((AUTO_CREATED_LABEL, "all"), (AUTO_CREATED_RESERVED_LABEL, "open"))
     for label, issue_state in queries:
         for item in api.list_issues(
-            core_repo, labels=label, state=issue_state, limit=1000
+            core_repo,
+            labels=label,
+            state=issue_state,
+            sort="created",
+            # Новые первыми: при длинной истории лимит пагинации должен
+            # сохранять сегодняшние issue, а не самые старые.
+            direction="desc",
+            limit=1000,
         ):
             number = int(item.get("number") or 0)
             if number <= 0 or (exclude is not None and number == exclude):
@@ -2396,18 +2425,6 @@ def _triage_create_repo(
             f"`1`, сейчас `{switch or 'не задана'}`",
         )
         return None
-    cap = auto_create_daily_cap(api, core_repo)
-    created = count_autocreated_today(api, core_repo)
-    if created >= cap:
-        clarify_issue(
-            api,
-            core_repo,
-            number,
-            f"нужен новый репозиторий `{decision['repo_name']}` ({source}), но "
-            f"дневной кап автосоздания исчерпан: {created}/{cap} "
-            f"(variable `{AUTO_CREATE_DAILY}`)",
-        )
-        return None
     repo_name = proposed
     if not repo_name:
         clarify_issue(
@@ -2509,6 +2526,8 @@ def _triage_create_repo(
                 return None
         default_branch = str(repo_info.get("default_branch") or "")
         if default_branch and default_branch != "main":
+            # Abandon: резерв капа не должен остаться на issue.
+            _release_autocreate_reservation(api, core_repo, number)
             clarify_issue(
                 api,
                 core_repo,

@@ -80,7 +80,12 @@ class FlowTest(unittest.TestCase):
         api.add_labels.assert_called_once_with("o/r", 9, ["harness:failed"])
         self.assertEqual(
             [call.args[2] for call in api.remove_label.call_args_list],
-            ["harness:active", "harness:task", "harness:continue"],
+            [
+                "harness:active",
+                "harness:task",
+                "harness:continue",
+                "harness:autocreated-pending",
+            ],
         )
 
     def test_comment_retry_adds_task_before_removing_failure(self) -> None:

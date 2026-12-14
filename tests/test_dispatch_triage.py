@@ -408,6 +408,9 @@ class TriageCreateRepoGatesTest(unittest.TestCase):
             dispatch.AUTO_CREATE_SWITCH: "1",
             dispatch.AUTO_CREATE_DAILY: "1",
         }.get(name)
+        # Репо ещё нет: именно новый запуск ограничен дневным капом.
+        self.api.get_repo.side_effect = GitHubError(404, "Not Found", "u")
+        self.api.issue_comments.return_value = []
         self.api.list_issues.return_value = [
             {"number": 9, "created_at": dispatch.utcnow()[:10] + "T00:00:00Z"},
         ]
@@ -1337,12 +1340,13 @@ class CountAutocreatedTodayTest(unittest.TestCase):
         today = dispatch.utcnow()[:10]
         api = self._api(today)
         self.assertEqual(dispatch.count_autocreated_today(api, "o/core"), 2)
-        # Пагинация: обе метки читаются с limit=1000, не дефолтной сотней.
+        # Пагинация: обе метки читаются с limit=1000, новые первыми.
         self.assertEqual(api.list_issues.call_count, 2)
         states = [call.kwargs["state"] for call in api.list_issues.call_args_list]
         self.assertEqual(states, ["all", "open"])
         for call in api.list_issues.call_args_list:
             self.assertEqual(call.kwargs["limit"], 1000)
+            self.assertEqual(call.kwargs["direction"], "desc")
 
     def test_exclude_current_issue_does_not_block_its_own_retry(self) -> None:
         today = dispatch.utcnow()[:10]
