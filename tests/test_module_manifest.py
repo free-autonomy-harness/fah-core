@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import re
 import tempfile
 import unittest
@@ -813,6 +814,52 @@ class RegistryV2Test(ModuleManifestTestCase):
                 path, module_dirs={"fah-connection": self.tmp / "nope"}
             )
         self.assertIn("не найден", str(ctx.exception))
+
+    def test_v2_module_dirs_relative_anchored_at_registry_not_cwd(self) -> None:
+        # Относительный module_dir резолвится от каталога registry, а не от cwd.
+        self.write_side_module("checkout", VALID_CONNECTOR_YAML)
+        path = self.registry_v2(
+            [{"name": "fah-connection", "repo": "o/fah-connection"}]
+        )
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        old_cwd = Path.cwd()
+        os.chdir(elsewhere)
+        self.addCleanup(os.chdir, old_cwd)
+        entry = validate_modules_registry(
+            path, module_dirs={"fah-connection": Path("checkout")}
+        )[0]
+        self.assertFalse(entry["remote"])
+        self.assertEqual(
+            entry["manifest_path"],
+            str((self.tmp / "checkout" / "module.yml").resolve()),
+        )
+
+    def test_v2_module_dirs_symlink_resolved_and_escape_rejected(self) -> None:
+        # Symlinked module_dir допустим (сравнение по реальному пути), а
+        # symlink манифеста наружу каталога модуля — traversal-ошибка.
+        self.write_side_module("real-checkout", VALID_CONNECTOR_YAML)
+        link = self.tmp / "checkout-link"
+        link.symlink_to(self.tmp / "real-checkout", target_is_directory=True)
+        path = self.registry_v2(
+            [{"name": "fah-connection", "repo": "o/fah-connection"}]
+        )
+        entry = validate_modules_registry(
+            path, module_dirs={"fah-connection": link}
+        )[0]
+        self.assertFalse(entry["remote"])
+        self.assertEqual(
+            entry["manifest_path"],
+            str((self.tmp / "real-checkout" / "module.yml").resolve()),
+        )
+        outside = self.tmp / "outside.yml"
+        outside.write_text(VALID_CONNECTOR_YAML, encoding="utf-8")
+        manifest = self.tmp / "real-checkout" / "module.yml"
+        manifest.unlink()
+        manifest.symlink_to(outside)
+        with self.assertRaises(ModuleManifestError) as ctx:
+            validate_modules_registry(path, module_dirs={"fah-connection": link})
+        self.assertIn("пределы", str(ctx.exception))
 
     def test_v2_manifest_name_must_match(self) -> None:
         self.write_side_module(

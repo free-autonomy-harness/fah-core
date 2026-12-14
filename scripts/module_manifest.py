@@ -659,7 +659,14 @@ def _resolve_local_manifest(
     where: str,
 ) -> Path | None:
     """Локальный манифест рядом с registry/в каталоге модуля или None (remote)."""
-    base = module_dir if module_dir is not None else registry_dir
+    registry_dir = registry_dir.resolve()
+    if module_dir is None:
+        base = registry_dir
+    else:
+        # Относительный module_dir якорится на каталог registry, а не на cwd;
+        # resolve() приводит и symlinked-каталог к реальному пути, чтобы
+        # containment ниже сравнивал реальные пути, а не разные их написания.
+        base = (registry_dir / module_dir).resolve()
     candidate = (base / manifest_rel).resolve()
     if candidate != base and base not in candidate.parents:
         raise ModuleManifestError(
