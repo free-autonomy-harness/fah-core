@@ -25,6 +25,18 @@ CLI::
 При ``--comment-issue`` отчёт публикуется комментарием в дневник; при
 ``--comment-if-changed`` — только если текст изменился относительно последнего
 комментария с маркером (сравнение без «плавающей» даты заголовка).
+
+P4.7 «Карточка проекта» (``--card``): в umbrella-ишью каждого проекта
+(``founding_issue`` из ``targets/<alias>.yml``) держится ОДНО сообщение с
+маркером ``<!-- harness-project-card v1 -->`` (плюс общий с test-user маркер
+``<!-- test-user-card v1 -->``, чтобы оба писателя обновляли тот же
+комментарий): ссылки на проект, консоль и хронику проекта (канонический URL
+сайта + анкор ``#r-<alias>`` — контракт хроники S4), статус надзора,
+последний вердикт тест-юзера и открытые задачи проекта с состоянием.
+Сообщение обновляется на месте (PATCH), а не плодится новыми комментариями;
+повторный прогон с теми же фактами ничего не пишет. Fail-closed: если
+текущие комментарии карточки прочитать не удалось, новое сообщение не
+публикуется (дубль хуже ошибки), а шаг завершается ошибкой.
 """
 from __future__ import annotations
 
@@ -34,6 +46,7 @@ import os
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -73,10 +86,55 @@ EXCERPT_LIMIT = 220
 # задачей не считаются — якорь `^harness/`.
 BRANCH_ISSUE_RE = re.compile(r"^harness/(?:issue|spec)-(\d+)(?:[-/].*)?$")
 
+# P4.7: карточка проекта живёт одним комментарием в umbrella-ишью. Маркер
+# отличает её от обычных комментариев; update-in-place ищет именно его.
+PROJECT_CARD_MARKER = "<!-- harness-project-card v1 -->"
+# Тот же канал пишет work/test-user (`<!-- test-user-card v1 -->` в
+# work/scripts/test_user.py). Чтобы в umbrella не появлялось ДВЕ карточки,
+# наш рендер несёт оба маркера: тест-юзер находит свой и обновляет тот же
+# комментарий, а мы узнаём карточку по любому из них.
+LEGACY_CARD_MARKER = "<!-- test-user-card v1 -->"
+CARD_MARKERS = (PROJECT_CARD_MARKER, LEGACY_CARD_MARKER)
+# Контракт ссылок на хронику (S4): канонический адрес сайта хроники и якоря
+# `#r-<alias>` (секция репозитория) / `#d-<alias>-<YYYY-MM-DD>` (карточка дня).
+# Сайт: репо `fah-chronicle`; `harness-chronicle` — устаревшее имя.
+CHRONICLE_URL = "https://free-autonomy-harness.github.io/fah-chronicle/"
+# Откуда брать ссылку на консоль: deployment.url манифеста этого target'а.
+CONSOLE_ALIAS = "console"
+# Вердикты тест-юзера (заголовок комментария): ✅ соответствует, ⚠️ пробелы,
+# 🧪 основное сделано, но найдены доработки.
+VERDICT_NEW_TASKS = "🧪"
+VERDICT_LABELS = {
+    VERDICT_OK: "результат соответствует ишью",
+    VERDICT_WARN: "остались пробелы",
+    VERDICT_NEW_TASKS: "найдены доработки",
+}
+# Сколько открытых задач показывает карточка (остаток объявлен явно).
+CARD_TASKS_RENDER_LIMIT = 20
+# Метки состояния задачи в карточке: первая найденная важнее следующей.
+CARD_STATE_LABELS = (
+    "harness:active",
+    "harness:blocked",
+    "harness:failed",
+    "harness:task",
+    "harness:continue",
+    "harness:backlog",
+    "harness:done",
+)
+
 
 
 class GitHubError(RuntimeError):
-    """Ошибка GitHub API (статус и URL), безопасная для показа в логах."""
+    """Ошибка GitHub API (статус и URL), безопасная для показа в логах.
+
+    ``status`` нужен вызывающим, которые различают «нет ресурса» (404) и
+    настоящую ошибку (например, проверка SPEC.md в проекте). 0 — статус
+    неизвестен (искусственно брошенная ошибка в тестах/старом коде).
+    """
+
+    def __init__(self, message: str, status: int = 0) -> None:
+        self.status = int(status or 0)
+        super().__init__(message)
 
 
 class GitHub:
@@ -102,7 +160,9 @@ class GitHub:
                 raw = resp.read()
                 return json.loads(raw) if raw else None
         except urllib.error.HTTPError as exc:
-            raise GitHubError(f"HTTP {exc.code} for {url}: {exc.read()[:200]!r}") from exc
+            raise GitHubError(
+                f"HTTP {exc.code} for {url}: {exc.read()[:200]!r}", exc.code
+            ) from exc
         except (urllib.error.URLError, TimeoutError) as exc:
             raise GitHubError(f"network error for {url}: {exc}") from exc
 
@@ -158,6 +218,31 @@ class GitHub:
         return self._request(
             "POST", f"/repos/{repo}/issues/{int(number)}/comments", {"body": body}
         )
+
+    def update_comment(self, repo: str, comment_id: int, body: str) -> Any:
+        """Обновить комментарий на месте: PATCH /repos/{repo}/issues/comments/{id}."""
+        return self._request(
+            "PATCH", f"/repos/{repo}/issues/comments/{int(comment_id)}", {"body": body}
+        )
+
+    def delete_comment(self, repo: str, comment_id: int) -> Any:
+        """Удалить комментарий: DELETE /repos/{repo}/issues/comments/{id}."""
+        return self._request("DELETE", f"/repos/{repo}/issues/comments/{int(comment_id)}")
+
+    def list_sub_issues(self, repo: str, number: int) -> list[dict[str, Any]]:
+        """Дочерние саб-ишью: GET /repos/{repo}/issues/{number}/sub_issues."""
+        data = self._request("GET", f"/repos/{repo}/issues/{int(number)}/sub_issues")
+        return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+
+    def file_exists(self, repo: str, path: str) -> bool:
+        """Есть ли файл в репо (404 — нет; прочие ошибки пробрасываются)."""
+        try:
+            self._request("GET", f"/repos/{repo}/contents/{path}")
+        except GitHubError as exc:
+            if exc.status == 404:
+                return False
+            raise
+        return True
 
 
 def load_projects(targets_dir: Path) -> list[dict[str, Any]]:
@@ -238,25 +323,43 @@ def collect_recent_commits(
     return out
 
 
+def _verdict_mark(body: str) -> str:
+    """Значок вердикта из заголовка комментария (✅/⚠️/🧪); '' если нет."""
+    first = body.splitlines()[0] if body.splitlines() else body
+    for mark in (VERDICT_OK, VERDICT_WARN, VERDICT_NEW_TASKS):
+        if mark in first:
+            return mark
+    return ""
+
+
 def collect_last_verdict(
-    gh: Any, issue_repo: str, founding_issue: int
+    gh: Any, issue_repo: str, founding_issue: int, *, strict: bool = False
 ) -> dict[str, Any] | None:
-    """Последний вердикт тест-юзера на founding-issue (✅/⚠️)."""
+    """Последний вердикт тест-юзера на founding-issue (✅/⚠️/🧪).
+
+    ``strict=True`` (карточка P4.7) пробрасывает ошибку чтения комментариев:
+    карточка не должна молча соврать «вердиктов нет», если API не ответил.
+    Для проектного отчёта (P2.9) поведение прежнее — fail-soft, None.
+    """
     if not founding_issue:
         return None
     try:
         comments = gh.issue_comments(issue_repo, int(founding_issue))
     except GitHubError:
+        if strict:
+            raise
         return None
     for comment in reversed(comments):
         body = str(comment.get("body") or "")
         if VERDICT_TITLE not in body:
             continue
-        ok = VERDICT_OK in body.splitlines()[0] if body.splitlines() else VERDICT_OK in body
+        first = body.splitlines()[0] if body.splitlines() else body
+        ok = VERDICT_OK in first if body.splitlines() else VERDICT_OK in body
         excerpt = " ".join(body.split())[:EXCERPT_LIMIT]
         return {
             "at": str(comment.get("created_at") or ""),
             "ok": ok,
+            "mark": _verdict_mark(body),
             "url": str(comment.get("html_url") or ""),
             "excerpt": excerpt,
         }
@@ -467,6 +570,272 @@ def post_report_if_changed(gh: Any, issue_repo: str, issue: int, text: str) -> b
     return True
 
 
+# --------------------------------------------------- P4.7 карточка проекта
+# Umbrella-ишью проекта (founding_issue) не закрывается после done: это
+# карточка. Одно сообщение с маркером PROJECT_CARD_MARKER обновляется на
+# месте; новые вердикты не плодят комментарии.
+
+
+def chronicle_project_url(alias: str, chronicle_url: str = CHRONICLE_URL) -> str:
+    """Ссылка на секцию проекта в хронике: канонический URL + ``#r-<alias>``.
+
+    Анкоры сайта хроники (контракт S4): ``#r-<alias>`` — секция репозитория,
+    ``#d-<alias>-<YYYY-MM-DD>`` — карточка дня. Alias в якоре не переписываем:
+    id на странице ровно ``r-<alias>``; quote не трогает unreserved-символы
+    (буквы/цифры/``-._~``), поэтому для slug'ов вида ``oauth-worker`` строка
+    совпадает побайтово.
+    """
+    base = str(chronicle_url or CHRONICLE_URL).rstrip("/") + "/"
+    return f"{base}#r-{urllib.parse.quote(str(alias or ''), safe='-._~')}"
+
+
+def _task_state(issue: dict[str, Any]) -> str:
+    """Самая важная harness-метка задачи для карточки (или '')."""
+    labels = {
+        str(label.get("name") or "")
+        for label in (issue.get("labels") or [])
+        if isinstance(label, dict)
+    }
+    return next((name for name in CARD_STATE_LABELS if name in labels), "")
+
+
+def _task_row(issue: dict[str, Any], *, linked: bool) -> dict[str, Any]:
+    """Одна строка списка задач карточки: номер, заголовок, URL, состояние."""
+    return {
+        "number": int(issue.get("number") or 0),
+        "title": str(issue.get("title") or ""),
+        "url": str(issue.get("html_url") or ""),
+        "state": str(issue.get("state") or ""),
+        "label": _task_state(issue),
+        "linked": bool(linked),
+    }
+
+
+def collect_project_card(
+    gh: Any,
+    issue_repo: str,
+    project: dict[str, Any],
+    *,
+    chronicle_url: str = CHRONICLE_URL,
+    console_url: str = "",
+) -> dict[str, Any]:
+    """Факты карточки одного проекта (без записи куда-либо).
+
+    Открытые задачи = саб-ишью umbrella + открытые issue с ``target:<alias>``,
+    ещё не привязанные к карточке (dedupe по номеру): карточка не должна
+    показывать «0 задач», пока реальные задачи проекта открыты. Любая ошибка
+    чтения пробрасывается: карточка fail-closed, лучше не обновить, чем
+    показать неполные факты.
+    """
+    alias = str(project.get("alias") or "")
+    repo = str(project.get("repo") or "")
+    founding = int(project.get("founding_issue") or 0)
+    if not alias:
+        raise ValueError("project alias is required for a card")
+    if not founding:
+        raise ValueError(f"target {alias!r} has no founding_issue: карточке негде жить")
+
+    children = gh.list_sub_issues(issue_repo, founding)
+    children_by_number: dict[int, dict[str, Any]] = {}
+    for child in children:
+        if isinstance(child, dict) and child.get("number") is not None:
+            children_by_number[int(child["number"])] = child
+
+    open_tasks: list[dict[str, Any]] = []
+    closed_children = 0
+    for number, child in children_by_number.items():
+        if str(child.get("state") or "").lower() == "closed":
+            closed_children += 1
+            continue
+        open_tasks.append(_task_row(child, linked=True))
+    for issue in gh.list_target_issues(issue_repo, alias):
+        number = int(issue.get("number") or 0)
+        if (
+            not number
+            or number == founding
+            or number in children_by_number
+            or str(issue.get("state") or "").lower() != "open"
+        ):
+            continue
+        open_tasks.append(_task_row(issue, linked=False))
+    open_tasks.sort(key=lambda item: item["number"])
+
+    return {
+        "alias": alias,
+        "repo": repo,
+        "url": str(project.get("url") or ""),
+        "founding_issue": founding,
+        "chronicle_url": chronicle_project_url(alias, chronicle_url),
+        "console_url": str(console_url or ""),
+        "spec_present": bool(gh.file_exists(repo, "SPEC.md")) if repo else False,
+        "verdict": collect_last_verdict(gh, issue_repo, founding, strict=True),
+        "open_tasks": open_tasks,
+        "children": len(children_by_number),
+        "closed_children": closed_children,
+    }
+
+
+def render_project_card(card: dict[str, Any]) -> str:
+    """Markdown карточки: детерминированный (без времени сборки).
+
+    Детерминизм важен для идемпотентности: если факты не менялись, тело
+    совпадает побайтово и upsert не делает PATCH.
+    """
+    alias = str(card.get("alias") or "")
+    lines = [
+        PROJECT_CARD_MARKER,
+        LEGACY_CARD_MARKER,
+        "",
+        f"## Карточка проекта: `{alias}`",
+        "",
+    ]
+
+    meta: list[str] = []
+    repo = str(card.get("repo") or "")
+    if repo:
+        meta.append(f"репозиторий: [{repo}](https://github.com/{repo})")
+    if card.get("url"):
+        meta.append(f"живой проект: {card['url']}")
+    if meta:
+        lines.append("- " + " · ".join(meta))
+    lines.append(f"- Хроника проекта: {card.get('chronicle_url') or CHRONICLE_URL}")
+    if card.get("console_url"):
+        lines.append(f"- Консоль: {card['console_url']}")
+
+    supervision = "от SPEC.md" if card.get("spec_present") else "от исходного ишью"
+    verdict = card.get("verdict") or {}
+    if verdict:
+        mark = str(verdict.get("mark") or (VERDICT_OK if verdict.get("ok") else VERDICT_WARN))
+        label = VERDICT_LABELS.get(mark, "вердикт")
+        at = _fmt_date(str(verdict.get("at") or ""))
+        url = str(verdict.get("url") or "")
+        where = f"[комментарий]({url})" if url else "комментарий"
+        lines.append(
+            f"- Надзор: {supervision} · последний вердикт тест-юзера: "
+            f"{mark} {label} ({at}, {where})"
+        )
+    else:
+        lines.append(
+            f"- Надзор: {supervision} · вердиктов тест-юзера ещё нет"
+        )
+
+    tasks = card.get("open_tasks") or []
+    lines += ["", f"### Открытые задачи ({len(tasks)})"]
+    if tasks:
+        for task in tasks[:CARD_TASKS_RENDER_LIMIT]:
+            details = []
+            if task.get("label"):
+                details.append(f"`{task['label']}`")
+            if not task.get("linked"):
+                details.append("не привязана к карточке")
+            suffix = (" · " + " · ".join(details)) if details else ""
+            lines.append(
+                f"- [#{task['number']}]({task['url']}) {task['title']}{suffix}"
+            )
+        more = len(tasks) - CARD_TASKS_RENDER_LIMIT
+        if more > 0:
+            lines.append(f"- …и ещё {more}")
+    else:
+        lines.append("- нет открытых задач")
+
+    lines += [
+        "",
+        f"Саб-ишью: {int(card.get('children') or 0)} "
+        f"(закрыто {int(card.get('closed_children') or 0)}) · "
+        f"открытых задач проекта: {len(tasks)}.",
+        "",
+        "_Обновляется автоматически (`core / daily`), одно сообщение на проект; "
+        "не редактировать вручную._",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def upsert_project_card(
+    gh: Any,
+    issue_repo: str,
+    card: dict[str, Any],
+    *,
+    markers: tuple[str, ...] = CARD_MARKERS,
+) -> str:
+    """Одно сообщение карточки: создать, обновить на месте или не трогать.
+
+    Возвращает ``created`` / ``updated`` / ``unchanged``.
+
+    Fail-closed: ошибка чтения комментариев или PATCH пробрасывается, новое
+    сообщение в этом случае НЕ создаётся (дубль хуже видимой ошибки). Старые
+    дубли карточек консолидируются: оставляем самый свежий, остальные удаляем
+    (только комментарии, начинающиеся с маркера карточки, — чужой текст, где
+    маркер процитирован, не удаляется).
+    """
+    parent = int(card.get("founding_issue") or 0)
+    if not parent:
+        raise ValueError("card has no founding_issue")
+    body = render_project_card(card)
+    comments = gh.issue_comments(issue_repo, parent)
+    # Только комментарии, НАЧИНАЮЩИЕСЯ с маркера карточки (нашего или
+    # общего с test-user): это карточка целиком. Если маркер где-то
+    # процитирован в человеческом тексте, редактировать или удалять такой
+    # комментарий нельзя.
+    cards = [
+        comment for comment in comments
+        if any(
+            str(comment.get("body") or "").lstrip().startswith(marker)
+            for marker in markers
+        )
+    ]
+    if not cards:
+        gh.comment(issue_repo, parent, body)
+        return "created"
+
+    newest = cards[-1]
+    if str(newest.get("body") or "") == body:
+        action = "unchanged"
+    else:
+        gh.update_comment(issue_repo, int(newest["id"]), body)
+        action = "updated"
+    for old in cards[:-1]:
+        if any(
+            str(old.get("body") or "").lstrip().startswith(marker)
+            for marker in markers
+        ):
+            gh.delete_comment(issue_repo, int(old["id"]))
+    return action
+
+
+def update_project_cards(
+    gh: Any, issue_repo: str, projects: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Обновить карточки всех проектов; ошибка одного не отменяет остальные.
+
+    Fail-closed на уровне проекта: при ошибке карточка этого проекта не
+    пишется (никаких частичных/угаданных данных), ошибка попадает в отчёт, а
+    итоговый код выхода — ненулевой (шаг видно красным).
+    """
+    console_url = next(
+        (str(project.get("url") or "") for project in projects
+         if str(project.get("alias") or "") == CONSOLE_ALIAS),
+        "",
+    )
+    results: list[dict[str, Any]] = []
+    for project in projects:
+        alias = str(project.get("alias") or "")
+        if not int(project.get("founding_issue") or 0):
+            # У target'а нет umbrella-ишью (служебные/leaf-проекты) — карточке
+            # негде жить. Это не ошибка: пропускаем, остальные обновляются.
+            results.append({"alias": alias, "action": "skipped_no_parent"})
+            continue
+        try:
+            card = collect_project_card(
+                gh, issue_repo, project, console_url=console_url
+            )
+            action = upsert_project_card(gh, issue_repo, card)
+        except Exception as exc:  # noqa: BLE001 — один проект не отменяет остальные
+            results.append({"alias": alias, "action": "error", "error": str(exc)})
+            continue
+        results.append({"alias": alias, "action": action})
+    return results
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--issue-repo", required=True, help="owner/fah-core")
@@ -479,6 +848,10 @@ def main(argv: list[str] | None = None) -> int:
              "комментария с маркером (для daily workflow)",
     )
     parser.add_argument("--json", action="store_true", help="печатать JSON вместо markdown")
+    parser.add_argument(
+        "--card", action="store_true",
+        help="P4.7: обновить карточки проектов в umbrella-ишью (update-in-place)",
+    )
     args = parser.parse_args(argv)
 
     if args.targets:
@@ -491,6 +864,16 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     gh = GitHub()
+    if args.card:
+        # Отдельный режим: только карточки, без отчёта в дневник. Ошибка
+        # любого проекта делает шаг красным (fail-closed), но не отменяет
+        # карточки остальных.
+        results = update_project_cards(gh, args.issue_repo, projects)
+        for row in results:
+            detail = f" ({row['error']})" if row.get("error") else ""
+            print(f"[card] {row['alias']}: {row['action']}{detail}", file=sys.stderr)
+        return 1 if any(row["action"] == "error" for row in results) else 0
+
     report = build_report(gh, args.issue_repo, projects)
     if args.json:
         text = json.dumps(report, ensure_ascii=False, indent=1)

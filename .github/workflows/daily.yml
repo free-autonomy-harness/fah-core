@@ -193,6 +193,21 @@ jobs:
             --out report.md \
             --comment-if-changed "$DIARY_ISSUE"
 
+      # P4.7: карточка проекта в umbrella-ишью каждого target'а (founding_issue).
+      # Одно сообщение на проект: update-in-place по маркеру, повтор с теми же
+      # фактами ничего не пишет. Fail-closed внутри: при сбое чтения карточки
+      # новое сообщение не публикуется, а шаг становится красным (exit 1);
+      # continue-on-error оставляет остальные шаги daily рабочими.
+      - name: Project cards -> umbrella issues (P4.7, update-in-place)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.core-token.outputs.token }}
+        run: |
+          python scripts/project_report.py \
+            --issue-repo "$GITHUB_REPOSITORY" \
+            --targets targets \
+            --card
+
       # A/B-пары памяти (маркер <!-- ab-pair: -->): обычная очередь их не берёт
       # (harness:dry-run), поэтому метки приводим к A/B-виду, а task/continue
       # снимаем — иначе пара попадает в общую очередь и ломает эксперимент.
