@@ -42,16 +42,19 @@ class FakeGH:
         children: list[dict[str, Any]] | None = None,
         target_issues: list[dict[str, Any]] | None = None,
         spec: bool = True,
+        accessible: bool = True,
         fail_on: set[str] | None = None,
     ) -> None:
         self.comments = list(comments or [])
         self.children = list(children or [])
         self.target_issues = list(target_issues or [])
         self.spec = spec
+        self.accessible = accessible
         self.fail_on = set(fail_on or ())
         self.posted: list[tuple[str, int, str]] = []
         self.updated: list[tuple[int, str]] = []
         self.deleted: list[int] = []
+        self.file_calls: list[tuple[str, str, str | None]] = []
 
     def _fail(self, name: str) -> None:
         if name in self.fail_on:
@@ -89,15 +92,26 @@ class FakeGH:
         self._fail("target_issues")
         return list(self.target_issues)
 
-    def file_exists(self, repo: str, path: str) -> bool:
+    def file_exists(self, repo: str, path: str, ref: str | None = None) -> bool:
         self._fail("file_exists")
+        self.file_calls.append((repo, path, ref))
         return self.spec
 
+    def repo_accessible(self, repo: str) -> bool:
+        self._fail("repo_accessible")
+        return self.accessible
 
-def project(alias: str = "fain", founding: int = 25, url: str = "https://fain.test") -> dict[str, Any]:
+
+def project(
+    alias: str = "fain",
+    founding: int = 25,
+    url: str = "https://fain.test",
+    branch: str = "main",
+) -> dict[str, Any]:
     return {
         "alias": alias,
         "repo": f"o/{alias}",
+        "branch": branch,
         "founding_issue": founding,
         "url": url,
     }
@@ -167,8 +181,33 @@ class CollectProjectCardTest(unittest.TestCase):
         self.assertIn("✅ результат соответствует ишью", text)
 
     def test_without_spec_supervision_is_from_issue(self) -> None:
-        card = collect_project_card(FakeGH(spec=False), "o/core", project())
+        # Репо доступно, SPEC.md нет: это настоящий факт, а не догадка.
+        card = collect_project_card(FakeGH(spec=False, accessible=True), "o/core", project())
+        self.assertFalse(card["spec_present"])
         self.assertIn("Надзор: от исходного ишью", render_project_card(card))
+
+    def test_inaccessible_spec_is_unknown_not_a_false_fact(self) -> None:
+        # core-token в daily видит только harness-core: 404 на target не
+        # доказывает отсутствие SPEC.md. Честный статус — «неизвестно».
+        card = collect_project_card(
+            FakeGH(spec=False, accessible=False), "o/core", project()
+        )
+        self.assertIsNone(card["spec_present"])
+        text = render_project_card(card)
+        self.assertIn("Надзор: неизвестно (нет доступа к target)", text)
+        self.assertNotIn("от исходного ишью", text)
+
+    def test_spec_is_checked_on_the_manifest_branch(self) -> None:
+        gh = FakeGH()
+        collect_project_card(gh, "o/core", project(branch="dev"))
+        self.assertEqual(gh.file_calls, [("o/fain", "SPEC.md", "dev")])
+
+    def test_spec_defaults_to_main_when_manifest_has_no_branch(self) -> None:
+        gh = FakeGH()
+        manifest = project()
+        manifest.pop("branch")
+        collect_project_card(gh, "o/core", manifest)
+        self.assertEqual(gh.file_calls, [("o/fain", "SPEC.md", "main")])
 
     def test_no_verdict_is_stated_honestly(self) -> None:
         text = render_project_card(collect_project_card(FakeGH(), "o/core", project()))
@@ -186,6 +225,22 @@ class CollectProjectCardTest(unittest.TestCase):
     def test_fail_closed_when_spec_unreadable(self) -> None:
         with self.assertRaises(project_report.GitHubError):
             collect_project_card(FakeGH(fail_on={"file_exists"}), "o/core", project())
+
+    def test_fail_closed_when_repo_access_check_errors(self) -> None:
+        # Не 403/404 (например, 500/сеть) — не «неизвестно», а ошибка шага:
+        # карточка не должна публиковать догадку при сбое API.
+        with self.assertRaises(project_report.GitHubError):
+            collect_project_card(
+                FakeGH(spec=False, fail_on={"repo_accessible"}), "o/core", project()
+            )
+
+    def test_forbidden_contents_with_unreadable_repo_is_unknown(self) -> None:
+        class Forbidden(FakeGH):
+            def file_exists(self, repo: str, path: str, ref: str | None = None) -> bool:
+                raise project_report.GitHubError("HTTP 403", 403)
+
+        card = collect_project_card(Forbidden(accessible=False), "o/core", project())
+        self.assertIsNone(card["spec_present"])
 
     def test_project_without_umbrella_is_an_error_for_collect(self) -> None:
         with self.assertRaises(ValueError):

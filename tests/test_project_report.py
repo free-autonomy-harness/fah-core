@@ -388,6 +388,61 @@ class PostReportIfChangedTest(unittest.TestCase):
         self.assertEqual(gh.posted, [])
 
 
+class GitHubListPaginationTest(unittest.TestCase):
+    """Списки GitHub читаются постранично: 100 элементов на страницу не предел."""
+
+    class Paged(project_report.GitHub):
+        def __init__(self, pages: dict[str, list[list[dict[str, Any]]]]) -> None:
+            self.pages = pages
+            self.calls: list[str] = []
+
+        def _request(self, method: str, path: str, data: Any = None):
+            self.calls.append(path)
+            key = path.split("?")[0]
+            if key not in self.pages:
+                return {}
+            page = int(path.rsplit("page=", 1)[1])
+            pages = self.pages[key]
+            return pages[page - 1] if page <= len(pages) else []
+
+    def test_sub_issues_reads_all_pages(self) -> None:
+        first = [{"number": n} for n in range(1, 101)]
+        second = [{"number": 101}]
+        gh = self.Paged({"/repos/o/core/issues/25/sub_issues": [first, second]})
+        items = gh.list_sub_issues("o/core", 25)
+        self.assertEqual([i["number"] for i in items], list(range(1, 102)))
+        self.assertEqual(len(gh.calls), 2)
+        self.assertIn("per_page=100&page=1", gh.calls[0])
+        self.assertIn("per_page=100&page=2", gh.calls[1])
+
+    def test_target_issues_reads_all_pages_and_skips_prs(self) -> None:
+        # Первая страница полная (99 issue + 1 PR) -> читаем вторую.
+        first = [{"number": n} for n in range(1, 100)]
+        first.append({"number": 1000, "pull_request": {"url": "x"}})
+        second = [{"number": 101, "pull_request": {"url": "y"}}, {"number": 102}]
+        gh = self.Paged({"/repos/o/core/issues": [first, second]})
+        issues = gh.list_target_issues("o/core", "fain")
+        self.assertEqual([i["number"] for i in issues], list(range(1, 100)) + [102])
+        self.assertEqual(len(gh.calls), 2)
+        self.assertIn("state=all", gh.calls[0])
+        self.assertIn("labels=target:fain", gh.calls[0])
+
+    def test_short_first_page_stops_after_one_request(self) -> None:
+        gh = self.Paged({"/repos/o/core/issues": [[{"number": 1}]]})
+        self.assertEqual(len(gh.list_target_issues("o/core", "fain")), 1)
+        self.assertEqual(len(gh.calls), 1)
+
+    def test_file_exists_passes_manifest_ref(self) -> None:
+        gh = self.Paged({})
+        self.assertTrue(gh.file_exists("o/fain", "SPEC.md", ref="dev"))
+        self.assertEqual(gh.calls, ["/repos/o/fain/contents/SPEC.md?ref=dev"])
+
+    def test_file_exists_without_ref_has_no_query(self) -> None:
+        gh = self.Paged({})
+        self.assertTrue(gh.file_exists("o/fain", "SPEC.md"))
+        self.assertEqual(gh.calls, ["/repos/o/fain/contents/SPEC.md"])
+
+
 class LoadProjectsTest(unittest.TestCase):
     def test_loads_manifests(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -406,6 +461,15 @@ class LoadProjectsTest(unittest.TestCase):
             self.assertEqual(projects[0]["alias"], "sandbox")
             self.assertEqual(projects[0]["founding_issue"], 13)
             self.assertEqual(projects[0]["url"], "https://live")
+            # Ветка SPEC.md по умолчанию main (как --spec-branch у test_user).
+            self.assertEqual(projects[0]["branch"], "main")
+
+    def test_branch_comes_from_manifest(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a.yml").write_text("repo: o/a\nbranch: dev\n", encoding="utf-8")
+            projects = load_projects(root)
+            self.assertEqual(projects[0]["branch"], "dev")
 
 
 if __name__ == "__main__":

@@ -31,8 +31,10 @@ P4.7 «Карточка проекта» (``--card``): в umbrella-ишью ка
 маркером ``<!-- harness-project-card v1 -->`` (плюс общий с test-user маркер
 ``<!-- test-user-card v1 -->``, чтобы оба писателя обновляли тот же
 комментарий): ссылки на проект, консоль и хронику проекта (канонический URL
-сайта + анкор ``#r-<alias>`` — контракт хроники S4), статус надзора,
-последний вердикт тест-юзера и открытые задачи проекта с состоянием.
+сайта + анкор ``#r-<alias>`` — контракт хроники S4), статус надзора
+(``SPEC.md`` проекта на ветке манифеста / исходное ишью / «неизвестно», если
+target-репо не виден токену), последний вердикт тест-юзера и открытые задачи
+проекта с состоянием.
 Сообщение обновляется на месте (PATCH), а не плодится новыми комментариями;
 повторный прогон с теми же фактами ничего не пишет. Fail-closed: если
 текущие комментарии карточки прочитать не удалось, новое сообщение не
@@ -71,6 +73,10 @@ ISSUES_RENDER_LIMIT = 5
 # Дневник разрастается: для поиска последнего отчёта первой страницы REST
 # недостаточно (GitHub отдаёт комментарии от старых к новым).
 MAX_COMMENT_PAGES = 20
+# Списки GitHub (саб-ишью, задачи проекта) пагинируются так же: одна
+# страница REST отдаёт максимум 100 элементов, а отчёт и карточка обязаны
+# видеть весь список, а не его первую сотню.
+MAX_LIST_PAGES = 20
 # Вердикт тест-юзера: `## ✅ Тестовый пользователь: …` / `## ⚠️ Тестовый
 # пользователь: …` на founding-issue (пишет `work / test-user`).
 VERDICT_OK = "✅"
@@ -173,19 +179,32 @@ class GitHub:
         self, repo: str, number: int, per_page: int = 100
     ) -> list[dict[str, Any]]:
         """Все комментарии issue: последний отчёт может быть не на 1-й странице."""
-        comments: list[dict[str, Any]] = []
-        for page in range(1, MAX_COMMENT_PAGES + 1):
+        return self._paginate(
+            f"/repos/{repo}/issues/{int(number)}/comments", per_page, MAX_COMMENT_PAGES
+        )
+
+    def _paginate(
+        self, path: str, per_page: int = 100, max_pages: int = MAX_LIST_PAGES
+    ) -> list[dict[str, Any]]:
+        """Все страницы списка GitHub (per_page=100 + page=N до короткой страницы).
+
+        REST отдаёт списки страницами: один запрос без пагинации видит только
+        первые 100 элементов и молча теряет остальные (блокер ревью P4.7).
+        Останавливаемся на первой неполной странице; ``max_pages`` защищает
+        от бесконечного роста.
+        """
+        items: list[dict[str, Any]] = []
+        for page in range(1, max_pages + 1):
+            sep = "&" if "?" in path else "?"
             data = self._request(
-                "GET",
-                f"/repos/{repo}/issues/{int(number)}/comments"
-                f"?per_page={int(per_page)}&page={page}",
+                "GET", f"{path}{sep}per_page={int(per_page)}&page={page}"
             )
             if not isinstance(data, list):
                 break
-            comments.extend(item for item in data if isinstance(item, dict))
+            items.extend(item for item in data if isinstance(item, dict))
             if len(data) < per_page:
                 break
-        return comments
+        return items
 
     def list_pulls(self, repo: str, state: str = "closed", per_page: int = 100) -> list[dict[str, Any]]:
         data = self._request(
@@ -202,16 +221,17 @@ class GitHub:
     def list_target_issues(
         self, repo: str, alias: str, per_page: int = 100
     ) -> list[dict[str, Any]]:
-        """Все issue проекта (открытые и закрытые) с лейблом target:<alias>."""
-        data = self._request(
-            "GET",
+        """Все issue проекта (открытые и закрытые) с лейблом target:<alias>.
+
+        Полный список: счётчики отчёта и карточки обязаны видеть все задачи,
+        а не первые 100 (REST отдаёт страницы).
+        """
+        issues = self._paginate(
             f"/repos/{repo}/issues?state=all&labels=target:{alias}"
-            f"&per_page={per_page}&sort=created&direction=desc",
+            f"&sort=created&direction=desc",
+            per_page,
         )
-        return [
-            i for i in data
-            if isinstance(i, dict) and not i.get("pull_request")
-        ]
+        return [i for i in issues if not i.get("pull_request")]
 
     def comment(self, repo: str, number: int, body: str) -> Any:
         """Комментарий в issue: POST /repos/{repo}/issues/{number}/comments."""
@@ -229,17 +249,45 @@ class GitHub:
         """Удалить комментарий: DELETE /repos/{repo}/issues/comments/{id}."""
         return self._request("DELETE", f"/repos/{repo}/issues/comments/{int(comment_id)}")
 
-    def list_sub_issues(self, repo: str, number: int) -> list[dict[str, Any]]:
-        """Дочерние саб-ишью: GET /repos/{repo}/issues/{number}/sub_issues."""
-        data = self._request("GET", f"/repos/{repo}/issues/{int(number)}/sub_issues")
-        return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+    def list_sub_issues(
+        self, repo: str, number: int, per_page: int = 100
+    ) -> list[dict[str, Any]]:
+        """Все дочерние саб-ишью: GET /repos/{repo}/issues/{number}/sub_issues.
 
-    def file_exists(self, repo: str, path: str) -> bool:
-        """Есть ли файл в репо (404 — нет; прочие ошибки пробрасываются)."""
+        Umbrella живёт годами и обрастает детьми: одна страница REST (100)
+        теряла бы остальные, а карточка показывала бы неполный счётчик.
+        """
+        return self._paginate(
+            f"/repos/{repo}/issues/{int(number)}/sub_issues", per_page
+        )
+
+    def file_exists(self, repo: str, path: str, ref: str | None = None) -> bool:
+        """Есть ли файл в репо на ``ref`` (404 — нет; прочие ошибки пробрасываются).
+
+        ``ref`` важен для target-проектов: SPEC.md живёт не обязательно на
+        дефолтной ветке, а на ветке из манифеста (``branch``). 404 неотличим
+        от «нет доступа» — это разрешает вызывающий (``spec_presence``).
+        """
+        query = f"?ref={urllib.parse.quote(str(ref))}" if ref else ""
         try:
-            self._request("GET", f"/repos/{repo}/contents/{path}")
+            self._request("GET", f"/repos/{repo}/contents/{path}{query}")
         except GitHubError as exc:
             if exc.status == 404:
+                return False
+            raise
+        return True
+
+    def repo_accessible(self, repo: str) -> bool:
+        """Читается ли репозиторий этим токеном (403/404 → нет).
+
+        Нужен, чтобы отличить «файла нет» от «репо не видно токену»: core-token
+        в daily имеет scope только на harness-core, и без этого различия
+        карточка писала бы ложное «надзор от исходного ишью» навсегда.
+        """
+        try:
+            self._request("GET", f"/repos/{repo}")
+        except GitHubError as exc:
+            if exc.status in (403, 404):
                 return False
             raise
         return True
@@ -265,6 +313,9 @@ def load_projects(targets_dir: Path) -> list[dict[str, Any]]:
         projects.append({
             "alias": str(doc.get("alias") or path.stem),
             "repo": str(doc["repo"]),
+            # SPEC.md читается с ветки проекта из манифеста (как test_user
+            # --spec-branch), а не с угаданного main.
+            "branch": str(doc.get("branch") or "main"),
             "founding_issue": int(doc.get("founding_issue") or 0),
             "url": str(deployment.get("url") or ""),
         })
@@ -611,6 +662,35 @@ def _task_row(issue: dict[str, Any], *, linked: bool) -> dict[str, Any]:
     }
 
 
+def spec_presence(gh: Any, repo: str, branch: str = "main") -> bool | None:
+    """Есть ли SPEC.md на ветке проекта: True / False / None (неизвестно).
+
+    ``None`` честнее ложного факта: core-token в daily имеет scope только на
+    harness-core, и target-репо ему может быть не виден вовсе. 404 contents
+    API не отличает «файла нет» от «репо не видно токену» — поэтому при 404
+    дополнительно проверяем доступность самого репо: доступен → файла
+    действительно нет (False), недоступен → неизвестно (None). Остальные
+    ошибки API пробрасываются: карточка fail-closed.
+    """
+    if not repo:
+        return None
+    try:
+        present = gh.file_exists(repo, "SPEC.md", ref=branch)
+    except GitHubError as exc:
+        if exc.status not in (403, 404):
+            raise
+        present = False
+    if present:
+        return True
+    try:
+        accessible = gh.repo_accessible(repo)
+    except GitHubError as exc:
+        if exc.status not in (403, 404):
+            raise
+        accessible = False
+    return False if accessible else None
+
+
 def collect_project_card(
     gh: Any,
     issue_repo: str,
@@ -629,6 +709,7 @@ def collect_project_card(
     """
     alias = str(project.get("alias") or "")
     repo = str(project.get("repo") or "")
+    branch = str(project.get("branch") or "main")
     founding = int(project.get("founding_issue") or 0)
     if not alias:
         raise ValueError("project alias is required for a card")
@@ -667,7 +748,7 @@ def collect_project_card(
         "founding_issue": founding,
         "chronicle_url": chronicle_project_url(alias, chronicle_url),
         "console_url": str(console_url or ""),
-        "spec_present": bool(gh.file_exists(repo, "SPEC.md")) if repo else False,
+        "spec_present": spec_presence(gh, repo, branch),
         "verdict": collect_last_verdict(gh, issue_repo, founding, strict=True),
         "open_tasks": open_tasks,
         "children": len(children_by_number),
@@ -702,7 +783,14 @@ def render_project_card(card: dict[str, Any]) -> str:
     if card.get("console_url"):
         lines.append(f"- Консоль: {card['console_url']}")
 
-    supervision = "от SPEC.md" if card.get("spec_present") else "от исходного ишью"
+    # Надзор за проектом: от SPEC.md target-репо, от исходного ишью или
+    # «неизвестно», если target токену недоступен (не выдаём догадку за факт).
+    if card.get("spec_present") is None:
+        supervision = "неизвестно (нет доступа к target)"
+    elif card.get("spec_present"):
+        supervision = "от SPEC.md"
+    else:
+        supervision = "от исходного ишью"
     verdict = card.get("verdict") or {}
     if verdict:
         mark = str(verdict.get("mark") or (VERDICT_OK if verdict.get("ok") else VERDICT_WARN))
