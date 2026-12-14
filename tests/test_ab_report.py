@@ -15,8 +15,11 @@ from scripts.ab_report import (  # noqa: E402
     baseline_prompt_check,
     build_report,
     derive_mode,
+    feature_key,
+    features_of,
     group_pairs,
     render_markdown,
+    sidecar_quality,
 )
 
 
@@ -29,6 +32,8 @@ def make_run(
     cost: float = 0.5,
     issue_body: str | None = None,
     prompt: str | None = None,
+    extra_meta: dict | None = None,
+    files: dict[str, str] | None = None,
 ) -> Path:
     run = root / name
     run.mkdir(parents=True)
@@ -44,11 +49,15 @@ def make_run(
     }
     if issue_body is not None:
         meta["issue_body"] = issue_body
+    if extra_meta:
+        meta.update(extra_meta)
     (run / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
     if memory is not None:
         (run / "memory.json").write_text(json.dumps(memory), encoding="utf-8")
     if prompt is not None:
         (run / "prompt.txt").write_text(prompt, encoding="utf-8")
+    for filename, content in (files or {}).items():
+        (run / filename).write_text(content, encoding="utf-8")
     (run / "usage.json").write_text(
         json.dumps({"api_calls": 3, "input_tokens": 100, "output_tokens": 50,
                     "estimated_cost": cost}),
@@ -85,7 +94,13 @@ class AbReportTest(unittest.TestCase):
         )
         self.assertEqual(
             derive_mode({"playbook": True, "shadow": False, "enabled": True}),
-            "retrieved",
+            "full",
+        )
+        # full = обе memory-секции в prompt; shadow с playbook без enabled
+        # остаётся shadow (prompt не меняется).
+        self.assertEqual(
+            derive_mode({"playbook": True, "shadow": True, "enabled": True}),
+            "full",
         )
 
     def test_report_groups_modes_and_aggregates(self) -> None:
@@ -457,6 +472,180 @@ class AbPairGroupingTest(unittest.TestCase):
 
 def by_hash(report: dict, run: str) -> str:
     return next(r["issue_sha256"] for r in report["rows"] if r["run"] == run)
+
+
+class AbFeaturesReportTest(unittest.TestCase):
+    """Aggregate by arm features + quality: tri-state не занижает rate."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name) / "artifacts"
+        self.dir.mkdir()
+
+    def row(self, report: dict, run: str) -> dict:
+        return next(r for r in report["rows"] if r["run"] == run)
+
+    def test_features_of_source_priority(self) -> None:
+        memory = {"enabled": True}
+        self.assertEqual(
+            features_of(memory, {"memory_mode": "full", "en_prompt_ru_response": "on"},
+                        {"features": ["memory_lessons"]}, ["en_prompt"]),
+            (["en_prompt"], "arms"),
+        )
+        self.assertEqual(
+            features_of(memory, {"memory_mode": "full"}, {"features": ["memory_lessons"]}),
+            (["memory_full"], "features.json"),
+        )
+        self.assertEqual(
+            features_of(memory, {}, {"features": ["memory_full", "en_prompt"]}),
+            (["memory_full", "en_prompt"], "batch-report"),
+        )
+        self.assertEqual(features_of(memory), (["memory_lessons"], "memory"))
+        self.assertEqual(features_of({}), ([], "memory"))
+
+    def test_by_features_groups_same_feature_set(self) -> None:
+        for name in ("pair1-retrieved", "pair2-retrieved"):
+            make_run(self.dir, name, status="success", memory={"enabled": True},
+                     files={"features.json": json.dumps(
+                         {"memory_mode": "full", "en_prompt_ru_response": "on"})})
+        make_run(self.dir, "pair1-baseline", status="success", memory={})
+        report = build_report(self.dir, None)
+
+        grouped = report["by_features"]
+        self.assertEqual(set(grouped), {"bare", "en_prompt+memory_full"})
+        full = grouped["en_prompt+memory_full"]
+        self.assertEqual(full["runs"], 2)
+        self.assertEqual(full["features"], ["memory_full", "en_prompt"])
+        self.assertTrue(full["little_data"])  # 2 < 3
+        self.assertEqual(grouped["bare"]["runs"], 1)
+        self.assertEqual(self.row(report, "pair1-retrieved")["features_source"], "features.json")
+        self.assertEqual(self.row(report, "pair1-baseline")["feature_key"], "bare")
+
+    def test_tristate_rate_ignores_unknown(self) -> None:
+        batch = Path(self.dir.parent) / "ab_batch_report.json"
+        batch.write_text(json.dumps({"pairs": [
+            {"pair": "p1", "features": {"baseline": [], "retrieved": ["memory_full"]},
+             "baseline": {"issue": 1, "run_id": 11, "valid_pr": True, "verify_passed": False,
+                          "patch_size": {"files": 2, "additions": 5, "deletions": 1, "lines": 6},
+                          "review_verdict": "pass"},
+             "retrieved": {"issue": 2, "run_id": 12, "valid_pr": None, "verify_passed": None,
+                           "patch_size": {"files": 2, "additions": 5, "deletions": 1, "lines": 6},
+                           "review_verdict": "missing"}},
+            {"pair": "p2", "features": {"baseline": [], "retrieved": ["memory_full"]},
+             "baseline": {"issue": 3, "run_id": 13, "valid_pr": True, "verify_passed": True,
+                          "review_verdict": "pass"},
+             "retrieved": {"issue": 4, "run_id": 14, "valid_pr": None, "verify_passed": True,
+                           "review_verdict": "missing"}},
+        ]}), encoding="utf-8")
+        make_run(self.dir, "run-a", status="success", memory={}, extra_meta={"run_id": 11})
+        make_run(self.dir, "run-b", status="success", memory={"enabled": True},
+                 extra_meta={"run_id": 12})
+        make_run(self.dir, "run-c", status="success", memory={}, extra_meta={"run_id": 13})
+        make_run(self.dir, "run-d", status="success", memory={"enabled": True},
+                 extra_meta={"run_id": 14})
+        report = build_report(self.dir, None, batch_report_path=batch)
+
+        # bare: valid_pr True+True, verify False+True → rate не разбавлен None
+        bare = report["by_features"]["bare"]
+        self.assertEqual(bare["valid_pr"], {"known": 2, "passed": 2, "rate": 1.0})
+        self.assertEqual(bare["verify_passed"], {"known": 2, "passed": 1, "rate": 0.5})
+        # memory_full: valid_pr оба None → нет rate (не 0%!), verify True у одного
+        full = report["by_features"]["memory_full"]
+        self.assertEqual(full["valid_pr"], {"known": 0, "passed": 0, "rate": None})
+        self.assertEqual(full["verify_passed"], {"known": 1, "passed": 1, "rate": 1.0})
+        # patch_size из батч-отчёта попал в строку и в средние
+        self.assertEqual(full["avg_patch_files"], 2.0)
+        self.assertEqual(full["avg_patch_lines"], 6.0)
+
+    def test_arms_override_and_batch_report_index(self) -> None:
+        batch = Path(self.dir.parent) / "ab_batch_report.json"
+        batch.write_text(json.dumps({"pairs": [
+            {"pair": "p1", "features": {"retrieved": ["memory_full"]},
+             "baseline": {"issue": 7, "run_id": 21, "verify_passed": True},
+             "retrieved": {"issue": 8, "run_id": 22, "verify_passed": False}},
+        ]}), encoding="utf-8")
+        arms = Path(self.dir.parent) / "arms.json"
+        arms.write_text(json.dumps({"run-a": ["en_prompt"]}), encoding="utf-8")
+        make_run(self.dir, "run-a", status="success", memory={}, extra_meta={"run_id": 21})
+        make_run(self.dir, "run-b", status="success", memory={"enabled": True},
+                 extra_meta={"run_id": 22})
+        report = build_report(self.dir, None, batch_report_path=batch, arms_path=arms)
+
+        a, b = self.row(report, "run-a"), self.row(report, "run-b")
+        self.assertEqual((a["features"], a["features_source"]), (["en_prompt"], "arms"))
+        self.assertEqual((b["features"], b["features_source"]), (["memory_full"], "batch-report"))
+        self.assertEqual(a["verify_passed"], True)  # quality из батч-отчёта
+        self.assertEqual(b["verify_passed"], False)
+
+    def test_by_mode_unchanged_by_features(self) -> None:
+        make_run(self.dir, "pair1-baseline", status="success", memory={})
+        make_run(self.dir, "pair1-retrieved", status="success", memory={"enabled": True})
+        before = build_report(self.dir, None)["by_mode"]
+        for name in ("pair1-baseline", "pair1-retrieved"):
+            (self.dir / name / "features.json").write_text(
+                json.dumps({"memory_mode": "full", "en_prompt_ru_response": "on"}),
+                encoding="utf-8",
+            )
+        after = build_report(self.dir, None)
+        self.assertEqual(after["by_mode"], before)
+        # by_mode группирует по memory.json (derive_mode), а не по features.json
+        self.assertEqual(after["by_mode"]["baseline"]["runs"], 1)
+        self.assertEqual(after["by_mode"]["retrieved"]["runs"], 1)
+        self.assertEqual(after["by_mode"]["full"]["runs"], 0)
+        self.assertEqual(after["rows"][0]["feature_key"], "en_prompt+memory_full")
+
+    def test_quality_from_sidecars(self) -> None:
+        make_run(
+            self.dir, "run-a", status="success", memory={},
+            files={
+                "pr.json": json.dumps({
+                    "number": 12, "state": "open", "head": {"sha": "abc123"},
+                    "changed_files": 2, "additions": 10, "deletions": 3,
+                }),
+                "publish-report.json": json.dumps({"conclusion": "success"}),
+                "meta-review.json": json.dumps({"verdict": "approve"}),
+                "judge.json": json.dumps({"passed": True, "score": 0.8}),
+            },
+        )
+        row = self.row(build_report(self.dir, None), "run-a")
+        self.assertEqual(row["pr"], 12)
+        self.assertEqual(row["pr_head_sha"], "abc123")
+        self.assertEqual((row["patch_files"], row["patch_lines"]), (2, 13))
+        self.assertEqual(row["verify_passed"], True)
+        self.assertEqual(row["review_verdict"], "pass")
+        self.assertEqual(row["valid_pr"], True)
+        self.assertEqual(row["judge_score"], 0.8)
+        for name in ("pr.json", "publish-report.json", "meta-review.json", "judge.json"):
+            self.assertIn(name, row["quality_source"])
+
+    def test_sidecar_pending_is_unknown_not_failure(self) -> None:
+        make_run(
+            self.dir, "run-a", status="success", memory={},
+            files={
+                "publish-report.json": json.dumps({"conclusion": "queued"}),
+                "meta-review.json": json.dumps({"verdict": "pending"}),
+                "pr.json": json.dumps({"number": 13, "state": "open"}),
+            },
+        )
+        row = self.row(build_report(self.dir, None), "run-a")
+        self.assertIsNone(row["verify_passed"])  # pending ≠ False
+        self.assertEqual(row["review_verdict"], "missing")
+        self.assertIsNone(row["valid_pr"])  # PR есть, размер патча неизвестен
+        self.assertEqual(row["pr"], 13)
+
+    def test_no_sidecars_quality_unknown(self) -> None:
+        make_run(self.dir, "run-a", status="success", memory={})
+        self.assertEqual(sidecar_quality(self.dir / "run-a"), {})
+        row = self.row(build_report(self.dir, None), "run-a")
+        self.assertIsNone(row["valid_pr"])
+        self.assertIsNone(row["verify_passed"])
+        self.assertEqual(row["review_verdict"], "missing")
+
+    def test_feature_key_is_order_insensitive(self) -> None:
+        self.assertEqual(feature_key(["memory_full", "en_prompt"]), "en_prompt+memory_full")
+        self.assertEqual(feature_key([]), "bare")
+        self.assertEqual(feature_key(None), "bare")
 
 
 if __name__ == "__main__":

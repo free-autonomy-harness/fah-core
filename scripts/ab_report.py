@@ -26,9 +26,19 @@ P-H2.1 (парная группировка): опциональный `--pairs 
 - `retrieved` — enabled=true (уроки в промпте);
 - `playbook`  — playbook=true, shadow=false, enabled=false (статические правила
   в промпте, снапшот не читается);
+- `full`      — enabled=true и playbook=true (обе memory-секции в промпте);
 - `shadow`    — shadow=true, enabled=false (отчёт пишется, prompt не менялся;
   это также playbook+shadow, где правила намеренно не попали в prompt);
 - `baseline`  — все режимы выключены или memory.json отсутствует.
+
+Фичи arm'а (features) берутся по приоритету: `--arms` (явный JSON
+`run -> [features]`) → `features.json` прогона → запись `ab_batch_report.json`
+(`--batch-report`) → вывод из memory.json (`derive_mode`). Агрегат
+`by_features` группирует прогоны по набору фич и считает tri-state rate
+(valid PR, verify): неизвестное значение не считается провалом и не занижает
+долю. Quality-поля (PR, patch size, review, regression) дополнительно читаются
+из sidecar-файлов прогона, если они есть (`publish-report.json`, `pr.json`,
+`meta-review.json`, `judge.json`), и из батч-отчёта; отсутствие данных = None.
 """
 from __future__ import annotations
 
@@ -47,7 +57,30 @@ if str(ROOT) not in sys.path:
 from scripts.usage import aggregate, number  # noqa: E402
 from scripts.common import SUMMARY_END, SUMMARY_START  # noqa: E402
 
-MODES = ("baseline", "shadow", "playbook", "retrieved")
+MODES = ("baseline", "shadow", "playbook", "retrieved", "full")
+
+#: Фичи arm'а по режиму памяти (features.json отсутствует → fallback).
+MODE_FEATURES: dict[str, list[str]] = {
+    "baseline": [],
+    "shadow": ["memory_shadow"],
+    "playbook": ["meta_evo_playbook"],
+    "retrieved": ["memory_lessons"],
+    "full": ["memory_full"],
+}
+#: Флаги, которые features.json добавляет к memory-режиму.
+FLAG_FEATURES = (
+    ("en_prompt", "en_prompt_ru_response"),
+    ("complexity_grading", "complexity_grading"),
+)
+QUALITY_FIELDS = (
+    "valid_pr",
+    "verify_passed",
+    "patch_size",
+    "review_verdict",
+    "regression",
+    "pr",
+    "pr_head_sha",
+)
 
 # Конвенция имён подкаталогов артефактов: `pair<N>-<суффикс>` → пара `pair<N>`.
 PAIR_NAME_RE = re.compile(r"^(pair\d+)-")
@@ -57,15 +90,81 @@ def derive_mode(memory: dict[str, Any]) -> str:
     enabled = bool(memory.get("enabled"))
     shadow = bool(memory.get("shadow"))
     playbook = bool(memory.get("playbook"))
+    if shadow and not enabled:
+        # Shadow означает «prompt не менять»: playbook+shadow остаётся shadow.
+        return "shadow"
+    if enabled and playbook:
+        # Обе memory-секции в prompt: отдельный экспериментальный режим full.
+        return "full"
     if enabled:
         return "retrieved"
-    # playbook+shadow не меняет prompt и поэтому остаётся shadow-прогоном,
-    # а не отдельным экспериментальным режимом.
-    if playbook and not shadow:
+    if playbook:
         return "playbook"
-    if shadow:
-        return "shadow"
     return "baseline"
+
+
+def _flag_on(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return str(value).strip().lower() not in {"", "0", "false", "off", "no", "none"}
+
+
+def features_from_memory(memory: dict[str, Any]) -> list[str]:
+    """Фичи arm'а из memory.json (fallback, когда features.json нет)."""
+    return list(MODE_FEATURES.get(derive_mode(memory), []))
+
+
+def features_from_flags(data: dict[str, Any]) -> list[str]:
+    """Фичи arm'а из features.json: memory-режим + флаги Agent-шага."""
+    if not isinstance(data, dict) or not data:
+        return []
+    features: list[str] = []
+    mode = str(data.get("memory_mode") or "").strip().lower()
+    memory = data.get("memory") if isinstance(data.get("memory"), dict) else {}
+    if mode:
+        flags = {
+            "enabled": mode in {"retrieved", "full"},
+            "playbook": mode in {"playbook", "full"},
+            "shadow": mode == "shadow",
+        }
+        features.extend(features_from_memory(flags))
+    elif memory:
+        features.extend(features_from_memory(memory))
+    else:
+        features.extend(features_from_memory(data))
+    for feature, key in FLAG_FEATURES:
+        if _flag_on(data.get(key)):
+            features.append(feature)
+    return list(dict.fromkeys(features))
+
+
+def feature_key(features: list[str] | tuple[str, ...] | None) -> str:
+    """Ключ группы by_features: отсортированные фичи или bare."""
+    return "+".join(sorted(str(f) for f in (features or []))) or "bare"
+
+
+def features_of(
+    memory: dict[str, Any],
+    features_data: dict[str, Any] | None = None,
+    batch_info: dict[str, Any] | None = None,
+    arms_features: list[str] | None = None,
+) -> tuple[list[str], str]:
+    """Фичи arm'а и источник: --arms → features.json → batch report → memory.
+
+    Последняя ступень выводит memory-режим из memory.json (derive_mode):
+    без features.json и батч-отчёта старые прогоны группируются как раньше,
+    поэтому by_mode не меняется.
+    """
+    if arms_features is not None:
+        return list(arms_features), "arms"
+    if features_data:
+        return features_from_flags(features_data), "features.json"
+    if batch_info is not None:
+        return list(batch_info.get("features") or []), "batch-report"
+    return features_from_memory(memory), "memory"
+
 
 
 def load_json(path: Path) -> dict[str, Any]:
@@ -149,6 +248,95 @@ def load_pairs(path: Path | None, strict: bool = False) -> dict[str, str]:
             )
         return {}
     return {str(k): str(v) for k, v in raw.items() if isinstance(v, (str, int))}
+
+
+def load_batch_index(path: Path | None, strict: bool = False) -> dict[str, Any]:
+    """Индекс ab_batch_report.json: features/quality по issue и run_id.
+
+    Артефакты прогонов не всегда знают run_id (meta.json содержит issue), а
+    батч-отчёт содержит и issue, и run_id — индексируем по обоим ключам.
+    """
+    empty: dict[str, Any] = {"by_issue": {}, "by_run": {}, "pairs": {}}
+    if not path:
+        return empty
+    if not path.exists():
+        if strict:
+            raise ValueError(f"--batch-report: файл не найден: {path}")
+        return empty
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        if strict:
+            raise ValueError(f"--batch-report: не читается JSON ({path}): {exc}") from exc
+        return empty
+    if not isinstance(data, dict) or not isinstance(data.get("pairs"), list):
+        if strict:
+            raise ValueError(
+                f"--batch-report: ожидается JSON ab_batch_report.json с pairs[], "
+                f"получено {type(data).__name__}: {path}"
+            )
+        return empty
+    index: dict[str, Any] = {"by_issue": {}, "by_run": {}, "pairs": {}}
+    for entry in data["pairs"]:
+        if not isinstance(entry, dict):
+            continue
+        pair_name = entry.get("pair")
+        if pair_name:
+            index["pairs"][str(pair_name)] = entry
+        raw_features = entry.get("features")
+        features = raw_features if isinstance(raw_features, dict) else {}
+        for mode in ("baseline", "retrieved"):
+            record = entry.get(mode)
+            if not isinstance(record, dict):
+                continue
+            info = {
+                "pair": pair_name,
+                "mode": mode,
+                "features": list(features.get(mode) or record.get("features") or []),
+                "quality": {field: record.get(field) for field in QUALITY_FIELDS},
+                "arm_inputs": record.get("arm_inputs"),
+                "wall_s": record.get("wall_s"),
+                "cost_usd": record.get("cost_usd"),
+            }
+            issue = record.get("issue")
+            if issue is not None:
+                index["by_issue"][str(issue)] = info
+            run_id = record.get("run_id")
+            if run_id is not None:
+                index["by_run"][str(run_id)] = info
+    return index
+
+
+def load_arms(path: Path | None, strict: bool = False) -> dict[str, list[str]]:
+    """JSON ``run -> [features]`` из --arms (альтернатива --batch-report)."""
+    if not path:
+        return {}
+    if not path.exists():
+        if strict:
+            raise ValueError(f"--arms: файл не найден: {path}")
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        if strict:
+            raise ValueError(f"--arms: не читается JSON ({path}): {exc}") from exc
+        return {}
+    if not isinstance(raw, dict):
+        if strict:
+            raise ValueError(
+                f"--arms: ожидается JSON-объект run -> [features], получено "
+                f"{type(raw).__name__}: {path}"
+            )
+        return {}
+    out: dict[str, list[str]] = {}
+    for run, value in raw.items():
+        if isinstance(value, str):
+            out[str(run)] = [value] if value else []
+        elif isinstance(value, list):
+            out[str(run)] = [str(item) for item in value if str(item).strip()]
+        elif strict:
+            raise ValueError(f"--arms: у {run!r} ожидается список фич, получено {value!r}")
+    return out
 
 
 def group_pairs(
@@ -256,11 +444,288 @@ def baseline_prompt_check(
     return violations
 
 
-def summarize_run(run_dir: Path, outcomes: dict[str, Any]) -> dict[str, Any] | None:
+REVIEW_PASS = {"pass", "passed", "success", "ok", "approve", "approved", "lgtm"}
+REVIEW_FAIL = {"fail", "failed", "failure", "error", "reject", "rejected", "request_changes"}
+VERIFY_OK = {"ok", "pass", "passed", "success", "true"}
+VERIFY_FAIL = {"fail", "failed", "error", "failure", "false"}
+
+
+def review_state(value: Any) -> str:
+    if isinstance(value, bool):
+        return "pass" if value else "fail"
+    if isinstance(value, dict):
+        value = value.get("result") or value.get("verdict") or value.get("passed")
+    text = str(value or "").strip().lower()
+    if text in REVIEW_PASS:
+        return "pass"
+    if text in REVIEW_FAIL:
+        return "fail"
+    return "missing"
+
+
+def tri_verify(value: Any) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if text in VERIFY_OK:
+        return True
+    if text in VERIFY_FAIL:
+        return False
+    return None
+
+
+def combine_tristate(values: list[bool | None]) -> bool | None:
+    """Свести tri-state: явный False важнее; True только если все известные True.
+
+    None (нет данных/pending) не считается провалом и не тянет результат вниз.
+    """
+    known = [value for value in values if value is not None]
+    if any(value is False for value in known):
+        return False
+    if known and len(known) == len(values) and all(value is True for value in known):
+        return True
+    return None
+
+
+def _int_unknown(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _str_unknown(value: Any) -> str | None:
+    text = str(value).strip() if value is not None else ""
+    return text or None
+
+
+def _first_key(data: dict[str, Any], *keys: str) -> Any:
+    for key in keys:
+        if data.get(key) is not None:
+            return data[key]
+    return None
+
+
+
+def patch_size_from_meta(run_dir: Path, meta: dict[str, Any]) -> dict[str, Any] | None:
+    """Fallback patch_size без PR API: meta.files + статистика patch.diff."""
+    files = meta.get("files")
+    size: dict[str, Any] = {
+        "files": len(files) if isinstance(files, list) else None,
+        "additions": None,
+        "deletions": None,
+        "lines": None,
+    }
+    patch = run_dir / "patch.diff"
+    if patch.is_file():
+        additions = deletions = 0
+        diff_files = 0
+        try:
+            text = patch.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        for line in text.splitlines():
+            if line.startswith("diff --git "):
+                diff_files += 1
+            elif line.startswith("+") and not line.startswith("+++"):
+                additions += 1
+            elif line.startswith("-") and not line.startswith("---"):
+                deletions += 1
+        if diff_files or additions or deletions:
+            size["files"] = diff_files or size["files"]
+            size["additions"] = additions
+            size["deletions"] = deletions
+            size["lines"] = additions + deletions
+    if all(size.get(key) is None for key in ("files", "additions", "deletions")):
+        return None
+    return size
+
+
+def regression_flag(row: dict[str, Any]) -> bool | None:
+    reg = row.get("regression")
+    if isinstance(reg, dict) and isinstance(reg.get("has_regression"), bool):
+        return reg["has_regression"]
+    return None
+
+
+#: Sidecar-файлы прогона (роль → имена по порядку; читается первый найденный).
+#: Их может положить рядом с meta.json сборщик A/B-артефактов; отсутствие любого
+#: из них штатно: quality-поле остаётся None (неизвестно), а не «провал».
+SIDECAR_FILES = (
+    ("publish-report", ("publish-report.json", "publish_report.json")),
+    ("pr", ("pr.json", "pull-request.json")),
+    ("meta-review", ("meta-review.json", "meta_review.json")),
+    ("judge", ("judge.json", "judged.json")),
+)
+
+
+def _tri_conclusion(value: Any) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    text = str(value or "").strip().lower()
+    if text in {"success", "succeeded", "passed", "pass", "ok", "completed", "true"}:
+        return True
+    if text in {
+        "failure", "failed", "fail", "error", "cancelled", "timed_out",
+        "timed-out", "action_required", "startup_failure", "false",
+    }:
+        return False
+    return None
+
+
+def _checks_tristate(checks: Any) -> bool | None:
+    """Сводка check-runs: dict name→conclusion или список {name, conclusion}."""
+    values: list[bool | None] = []
+    if isinstance(checks, dict):
+        values = [_tri_conclusion(value) for value in checks.values()]
+    elif isinstance(checks, list):
+        for item in checks:
+            if isinstance(item, dict):
+                values.append(_tri_conclusion(_first_key(item, "conclusion", "state", "status", "result")))
+            else:
+                values.append(_tri_conclusion(item))
+    return combine_tristate(values) if values else None
+
+
+def _pr_number(value: Any) -> int | None:
+    if isinstance(value, dict):
+        value = _first_key(value, "number", "pr", "pull", "pr_number")
+    number = _int_unknown(value)
+    return number if number is not None and number > 0 else None
+
+
+def sidecar_quality(run_dir: Path) -> dict[str, Any]:
+    """Quality-поля из sidecar-файлов прогона, если они есть.
+
+    Читаются (первый найденный файл роли, см. ``SIDECAR_FILES``):
+    - ``publish-report.json``: ``pr``/``number``, ``conclusion``/``status``/
+      ``result``, ``merged``, ``checks`` (dict или список);
+    - ``pr.json``: ``number``, ``state``, ``merged``/``merged_at``,
+      ``head.sha``/``head_sha``, ``changed_files``/``additions``/``deletions``;
+    - ``meta-review.json``: ``verdict``/``result``/``conclusion``/``review``;
+    - ``judge.json``: ``verdict``/``result``/``passed``/``pass``/``score``.
+
+    Всё tri-state: нет файла/поля или проверка pending → None, это НЕ провал.
+    Возвращает поля в форме записи батч-отчёта (pr, pr_head_sha, pr_state,
+    valid_pr, verify_passed, patch_size, review_verdict), judge_score и
+    quality_sources (имена прочитанных файлов).
+    """
+    files: dict[str, dict[str, Any]] = {}
+    sources: list[str] = []
+    for role, names in SIDECAR_FILES:
+        for name in names:
+            path = run_dir / name
+            if not path.is_file():
+                continue
+            data = load_json(path)
+            if data:
+                files[role] = data
+                sources.append(path.name)
+            break
+    if not files:
+        return {}
+    publish = files.get("publish-report") or {}
+    pr_data = files.get("pr") or {}
+    review = files.get("meta-review") or {}
+    judge = files.get("judge") or {}
+
+    quality: dict[str, Any] = {}
+    pr_number = _pr_number(
+        _first_key(pr_data, "number", "pr", "pull_number", "pull")
+    )
+    if pr_number is None:
+        pr_number = _pr_number(_first_key(publish, "pr", "pull", "pr_number", "number"))
+    if pr_number is not None:
+        quality["pr"] = pr_number
+    head = pr_data.get("head")
+    head_sha = _str_unknown(
+        (head.get("sha") if isinstance(head, dict) else None)
+        or pr_data.get("head_sha")
+        or publish.get("head_sha")
+    )
+    if head_sha:
+        quality["pr_head_sha"] = head_sha
+    state = _str_unknown(pr_data.get("state") or publish.get("state"))
+    if pr_data.get("merged_at") or pr_data.get("merged") is True or publish.get("merged") is True:
+        state = "merged"
+    if state:
+        quality["pr_state"] = state.lower()
+
+    files_n = _int_unknown(_first_key(pr_data, "changed_files", "files"))
+    additions = _int_unknown(pr_data.get("additions"))
+    deletions = _int_unknown(pr_data.get("deletions"))
+    if files_n is None:
+        files_n = _int_unknown(_first_key(publish, "changed_files", "files"))
+    if additions is None:
+        additions = _int_unknown(publish.get("additions"))
+    if deletions is None:
+        deletions = _int_unknown(publish.get("deletions"))
+    if any(value is not None for value in (files_n, additions, deletions)):
+        quality["patch_size"] = {
+            "files": files_n,
+            "additions": additions,
+            "deletions": deletions,
+            "lines": (
+                additions + deletions
+                if additions is not None and deletions is not None
+                else None
+            ),
+        }
+
+    verify_values: list[bool | None] = []
+    publish_tri = _tri_conclusion(_first_key(publish, "conclusion", "status", "result"))
+    if publish_tri is not None:
+        verify_values.append(publish_tri)
+    if publish.get("checks") is not None:
+        verify_values.append(_checks_tristate(publish.get("checks")))
+    if pr_data.get("checks") is not None:
+        verify_values.append(_checks_tristate(pr_data.get("checks")))
+    verify_passed = combine_tristate(verify_values) if verify_values else None
+    if verify_passed is not None:
+        quality["verify_passed"] = verify_passed
+
+    review_values = [
+        review_state(_first_key(review, "verdict", "result", "conclusion", "review")),
+        review_state(_first_key(judge, "verdict", "result", "passed", "pass")),
+    ]
+    if any(value == "fail" for value in review_values):
+        quality["review_verdict"] = "fail"
+    elif any(value == "pass" for value in review_values):
+        quality["review_verdict"] = "pass"
+
+    # valid_pr: явный провал публикации → False; PR открыт/смержен → True
+    # только при известном непустом патче, иначе None (неизвестно).
+    if verify_passed is False:
+        quality["valid_pr"] = False
+    elif pr_number is not None and quality.get("pr_state") in {"open", "merged"}:
+        patch = quality.get("patch_size") or {}
+        if patch.get("files") is not None:
+            quality["valid_pr"] = int(patch["files"]) > 0
+        elif patch.get("lines") is not None:
+            quality["valid_pr"] = int(patch["lines"]) > 0
+    score = _first_key(judge, "score", "grade")
+    if isinstance(score, (int, float)) and not isinstance(score, bool):
+        quality["judge_score"] = float(score)
+    quality["quality_sources"] = sources
+    return quality
+
+
+
+def summarize_run(
+    run_dir: Path,
+    outcomes: dict[str, Any],
+    batch: dict[str, Any] | None = None,
+    arms: dict[str, list[str]] | None = None,
+) -> dict[str, Any] | None:
     meta = load_json(run_dir / "meta.json")
     if not meta:
         return None
     memory = load_json(run_dir / "memory.json")
+    features_data = load_json(run_dir / "features.json")
     usage = aggregate(run_dir)
     filtered = memory.get("filtered") or {}
     skipped = filtered.get("skipped") or {}
@@ -270,13 +735,72 @@ def summarize_run(run_dir: Path, outcomes: dict[str, Any]) -> dict[str, Any] | N
     oc = outcomes.get(run_dir.name)
     if not isinstance(oc, dict):
         oc = {}
+
+    # features: явный --arms → features.json → ab_batch_report.json → memory.
+    info = None
+    if batch:
+        run_id = meta.get("run_id")
+        if run_id is None and isinstance(meta.get("run"), dict):
+            run_id = meta["run"].get("id")
+        if run_id is not None:
+            info = batch["by_run"].get(str(run_id))
+        if info is None and meta.get("issue") is not None:
+            info = batch["by_issue"].get(str(meta["issue"]))
+    arms_features = (
+        arms.get(run_dir.name) if arms and run_dir.name in arms else None
+    )
+    features, features_source = features_of(memory, features_data, info, arms_features)
+
+    review_values = [
+        review_state(a.get("review")) for a in attempts
+        if isinstance(a, dict) and "review" in a
+    ]
+    if any(value == "fail" for value in review_values):
+        agent_review = "fail"
+    elif any(value == "pass" for value in review_values):
+        agent_review = "pass"
+    else:
+        agent_review = "missing"
+    verify_values = [
+        tri_verify(a.get("verify")) for a in attempts
+        if isinstance(a, dict) and "verify" in a
+    ]
+    verify_agent = combine_tristate(verify_values) if verify_values else None
+
+    quality: dict[str, Any] = {field: None for field in QUALITY_FIELDS}
+    if info is not None:
+        quality.update({k: v for k, v in (info.get("quality") or {}).items()})
+    sidecar = sidecar_quality(run_dir)
+    for key, value in sidecar.items():
+        if key in {"quality_sources", "judge_score"}:
+            continue
+        if value is not None and quality.get(key) is None:
+            quality[key] = value
+    fallback_patch = patch_size_from_meta(run_dir, meta)
+    if quality.get("patch_size") is None and fallback_patch is not None:
+        quality["patch_size"] = fallback_patch
+    if quality.get("review_verdict") is None:
+        quality["review_verdict"] = "fail" if agent_review == "fail" else "missing"
+    if quality.get("verify_passed") is None and verify_agent is False:
+        quality["verify_passed"] = False
+    quality_sources = list(sidecar.get("quality_sources") or [])
+    if info is not None:
+        quality_sources.insert(0, "batch-report")
+    if not quality_sources:
+        quality_sources = ["artifact"]
+
+    patch = quality.get("patch_size") if isinstance(quality.get("patch_size"), dict) else {}
     row = {
         "run": run_dir.name,
         "pair": None,
         "mode": derive_mode(memory),
+        "features": features,
+        "feature_key": feature_key(features),
+        "features_source": features_source,
         "status": meta.get("status"),
         "route": meta.get("route"),
         "model": meta.get("model"),
+        "issue": meta.get("issue"),
         "attempts": len([a for a in attempts if isinstance(a, dict) and a.get("kind") == "route"]),
         "wall_time_s": round(
             sum(number(a.get("duration_s")) for a in attempts if isinstance(a, dict)), 1
@@ -293,6 +817,19 @@ def summarize_run(run_dir: Path, outcomes: dict[str, Any]) -> dict[str, Any] | N
         "reverted": oc.get("reverted"),
         "pr_iterations": oc.get("iterations"),
         "memory_error": memory.get("error"),
+        "pr": quality.get("pr"),
+        "pr_head_sha": quality.get("pr_head_sha"),
+        "valid_pr": quality.get("valid_pr"),
+        "verify_passed": quality.get("verify_passed"),
+        "verify_agent": verify_agent,
+        "review_agent": agent_review,
+        "patch_size": quality.get("patch_size"),
+        "patch_files": patch.get("files"),
+        "patch_lines": patch.get("lines"),
+        "review_verdict": quality.get("review_verdict"),
+        "regression": quality.get("regression"),
+        "judge_score": sidecar.get("judge_score"),
+        "quality_source": ",".join(quality_sources),
     }
     return row
 
@@ -302,6 +839,8 @@ def build_report(
     outcomes_path: Path | None,
     pairs_path: Path | None = None,
     strict: bool = False,
+    batch_report_path: Path | None = None,
+    arms_path: Path | None = None,
 ) -> dict[str, Any]:
     outcomes: dict[str, Any] = {}
     if outcomes_path:
@@ -325,9 +864,11 @@ def build_report(
                     f"iterations}}, получено {type(raw).__name__}: {outcomes_path}"
                 )
     pairs = load_pairs(pairs_path, strict=strict)
+    batch = load_batch_index(batch_report_path, strict=strict)
+    arms = load_arms(arms_path, strict=strict)
     rows: list[dict[str, Any]] = []
     for run_dir in sorted(p for p in artifact_dir.iterdir() if p.is_dir()):
-        row = summarize_run(run_dir, outcomes)
+        row = summarize_run(run_dir, outcomes, batch, arms)
         if row:
             rows.append(row)
     by_mode: dict[str, list[dict[str, Any]]] = {mode: [] for mode in MODES}
@@ -352,6 +893,30 @@ def build_report(
         values = [number(i.get(field)) for i in items if i.get(field) is not None]
         return round(sum(values) / len(values), 2) if values else None
 
+    def rate_summary(items: list[dict[str, Any]], field: str) -> dict[str, Any]:
+        """Tri-state rate: знаменатель — только известные True/False."""
+        known = [i[field] for i in items if isinstance(i.get(field), bool)]
+        if not known:
+            return {"known": 0, "passed": 0, "rate": None}
+        passed = sum(1 for value in known if value)
+        return {
+            "known": len(known),
+            "passed": passed,
+            "rate": round(passed / len(known), 4),
+        }
+
+    def avg_field(items: list[dict[str, Any]], field: str) -> float | None:
+        values = [
+            float(i[field]) for i in items
+            if isinstance(i.get(field), (int, float)) and not isinstance(i.get(field), bool)
+        ]
+        return round(sum(values) / len(values), 2) if values else None
+
+    def regressions_of(items: list[dict[str, Any]]) -> tuple[int, int]:
+        values = [regression_flag(i) for i in items]
+        known = [value for value in values if value is not None]
+        return sum(1 for value in known if value), len(known)
+
     summary: dict[str, Any] = {}
     for mode in MODES:
         items = by_mode.get(mode) or []
@@ -364,10 +929,41 @@ def build_report(
             "total_cost_usd": round(sum(number(i.get("cost_usd")) for i in items), 4),
             "avg_lessons_selected": avg(items, "lessons_selected"),
         }
+
+    by_features: dict[str, Any] = {}
+    for row in rows:
+        by_features.setdefault(row["feature_key"], []).append(row)
+    features_summary: dict[str, Any] = {}
+    for key, items in sorted(by_features.items()):
+        review = {"pass": 0, "fail": 0, "missing": 0}
+        for item in items:
+            verdict = item.get("review_verdict")
+            review[verdict if verdict in review else "missing"] += 1
+        regressions, regression_known = regressions_of(items)
+        features_summary[key] = {
+            "features": list(items[0]["features"]),
+            "runs": len(items),
+            "little_data": len(items) < 3,
+            "valid_pr": rate_summary(items, "valid_pr"),
+            "verify_passed": rate_summary(items, "verify_passed"),
+            "merged_rate": merge_rate(items),
+            "revert_rate": revert_rate(items),
+            "avg_patch_files": avg_field(items, "patch_files"),
+            "avg_patch_lines": avg_field(items, "patch_lines"),
+            "review": review,
+            "regressions": regressions,
+            "regression_known": regression_known,
+            "avg_attempts": avg(items, "attempts"),
+            "avg_wall_time_s": avg(items, "wall_time_s"),
+            "total_cost_usd": round(sum(number(i.get("cost_usd")) for i in items), 4),
+            "avg_lessons_selected": avg(items, "lessons_selected"),
+        }
+
     by_pair = group_pairs(rows, pairs)
     return {
         "rows": rows,
         "by_mode": summary,
+        "by_features": features_summary,
         "by_pair": by_pair,
         "baseline_check": baseline_prompt_check(artifact_dir, pairs),
     }
@@ -379,8 +975,45 @@ def _fmt_merged(value: Any) -> str:
     return "да" if value else "нет"
 
 
+def _fmt_rate(value: dict[str, Any] | None) -> str:
+    if not isinstance(value, dict) or not value.get("known"):
+        return "—"
+    rate = value.get("rate")
+    if rate is None:
+        return "—"
+    return f"{rate:.0%} ({value.get('passed')}/{value.get('known')})"
+
+
+def _fmt_any(value: Any) -> str:
+    return "—" if value is None else str(value)
+
+
 def render_markdown(report: dict[str, Any]) -> str:
-    lines = ["# A/B: память агента (baseline vs shadow vs playbook vs retrieved)", ""]
+    lines = ["# A/B: память агента (baseline vs shadow vs playbook vs retrieved vs full)", ""]
+    features_agg = report.get("by_features") or {}
+    if features_agg:
+        lines += ["## По фичам arm'а: качество кода", ""]
+        lines.append("| features | runs | valid PR | verify | avg patch files/lines | review pass/fail/missing | regressions | merge/revert |")
+        lines.append("|---|---|---|---|---|---|---|---|")
+        for key, agg in features_agg.items():
+            marker = " ⚠ мало данных" if agg.get("little_data") else ""
+            review = agg.get("review") or {}
+            merged, reverted = agg.get("merged_rate"), agg.get("revert_rate")
+            lines.append(
+                f"| {key}{marker} | {agg['runs']} "
+                f"| {_fmt_rate(agg.get('valid_pr'))} "
+                f"| {_fmt_rate(agg.get('verify_passed'))} "
+                f"| {_fmt_any(agg.get('avg_patch_files'))} / {_fmt_any(agg.get('avg_patch_lines'))} "
+                f"| {review.get('pass', 0)}/{review.get('fail', 0)}/{review.get('missing', 0)} "
+                f"| {agg.get('regressions', 0)}/{agg.get('regression_known', 0)} "
+                f"| {'—' if merged is None else f'{merged:.0%}'}/{'—' if reverted is None else f'{reverted:.0%}'} |"
+            )
+        lines += [
+            "",
+            "Rate считается только по известным значениям (tri-state: неизвестное "
+            "не считается провалом). При runs < 3 — «мало данных», выводов не делать.",
+        ]
+    lines += ["", "## По режимам памяти", ""]
     lines.append("| режим | прогонов | merge rate | revert rate | avg attempts | avg wall, с | cost, $ | уроков в промпте |")
     lines.append("|---|---|---|---|---|---|---|---|")
     for mode, agg in report["by_mode"].items():
@@ -460,6 +1093,18 @@ def render_markdown(report: dict[str, Any]) -> str:
                 "Нарушений нет: baseline-промпты побайтово идентичны внутри "
                 "каждой пары, флаги памяти (enabled/playbook) выключены."
             )
+    features_agg = report.get("by_features") or {}
+    if features_agg:
+        lines += ["", "## Диагностика (не решающие метрики: wall-time и cost)", ""]
+        lines.append("| features | avg wall, с | cost, $ | avg attempts | avg уроков |")
+        lines.append("|---|---|---|---|---|")
+        for key, agg in features_agg.items():
+            lines.append(
+                f"| {key} | {_fmt_any(agg.get('avg_wall_time_s'))} "
+                f"| {agg.get('total_cost_usd')} "
+                f"| {_fmt_any(agg.get('avg_attempts'))} "
+                f"| {_fmt_any(agg.get('avg_lessons_selected'))} |"
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -472,6 +1117,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pairs", type=Path, default=None,
                          help="JSON: run -> pair_id (пары A/B); fallback — имя "
                               "подкаталога pair<N>-...")
+    parser.add_argument("--batch-report", type=Path, default=None,
+                         help="ab_batch_report.json: features и quality-поля по issue/run_id")
+    parser.add_argument("--arms", type=Path, default=None,
+                         help="JSON: run -> [features] (альтернатива --batch-report)")
     parser.add_argument("--report", type=Path, default=None,
                         help="куда записать JSON-отчёт")
     parser.add_argument("--markdown", type=Path, default=None,
@@ -482,7 +1131,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {args.artifacts} is not a directory", file=sys.stderr)
         return 1
     try:
-        report = build_report(args.artifacts, args.outcomes, args.pairs, strict=True)
+        report = build_report(
+            args.artifacts,
+            args.outcomes,
+            args.pairs,
+            strict=True,
+            batch_report_path=args.batch_report,
+            arms_path=args.arms,
+        )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

@@ -4,7 +4,7 @@
 Вход — тот же каталог артефактов, что у `ab_report`: один подкаталог на
 прогон с `meta.json` (+ опционально `memory.json`/`usage*.json`). Пробой
 считается ТОЛЬКО прогон экспериментального режима (`derive_mode` из
-`ab_report` даёт `playbook` или `retrieved`); baseline/shadow прогоны
+`ab_report` даёт `playbook`, `retrieved` или `full`); baseline/shadow прогоны
 пробами не являются и в бюджет не попадают. Стоимость — сумма
 `estimated_cost` из `usage*.json` прогонов (`scripts/usage.aggregate`),
 новых источников стоимости скрипт не вводит.
@@ -38,7 +38,8 @@ from scripts.common import GitHub, GitHubError, HarnessError  # noqa: E402
 from scripts.usage import aggregate, number  # noqa: E402
 
 #: Режимы, прогон в которых — проба (экспериментальная часть пакета A/B).
-EXPERIMENT_MODES = ("playbook", "retrieved")
+#: full = playbook+lessons в одном prompt (обе memory-секции).
+EXPERIMENT_MODES = ("playbook", "retrieved", "full")
 
 #: Repo variable с бюджетом проб (число probe-прогонов на пакет).
 BUDGET_VARIABLE = "HARNESS_PROBE_BUDGET"

@@ -1048,5 +1048,224 @@ class RunModeActiveSlotTest(unittest.TestCase):
             self.assertEqual(entry["retrieved"]["conclusion"], "success")
 
 
+class ArmFeaturesConfigTest(unittest.TestCase):
+    """arm_features: закрытый реестр, профили, дефолты и fingerprint."""
+
+    def test_defaults_preserve_old_behavior(self):
+        self.assertEqual(ab_batch.pair_features({"pair": "p"}, "baseline"), [])
+        self.assertEqual(ab_batch.pair_features({"pair": "p"}, "retrieved"), ["memory_lessons"])
+        self.assertEqual(ab_batch.arm_agent_inputs([]), {"memory_mode": "baseline"})
+        self.assertEqual(ab_batch.arm_agent_inputs(["memory_lessons"]), {"memory_mode": "retrieved"})
+        self.assertEqual(ab_batch.arm_agent_inputs(["memory_full"]), {"memory_mode": "full"})
+
+    def test_unknown_feature_fails_closed_with_allowed_list(self):
+        with self.assertRaises(HarnessError) as ctx:
+            ab_batch.normalize_arm_features(["nope"])
+        message = str(ctx.exception)
+        self.assertIn("nope", message)
+        for name in ab_batch.ARM_FEATURES:
+            self.assertIn(name, message)
+        with self.assertRaises(HarnessError):
+            ab_batch.normalize_arm_features("nope")
+        with self.assertRaises(HarnessError):
+            ab_batch.normalize_arm_features({"memory_lessons": True})
+        with self.assertRaises(HarnessError):
+            ab_batch.normalize_pair_features(["memory_lessons"])  # нужен mapping arm->фичи
+        with self.assertRaises(HarnessError):
+            ab_batch.normalize_pair_features({"shadow": ["memory_shadow"]})  # arm'ов только 2
+
+    def test_memory_features_are_mutually_exclusive(self):
+        self.assertEqual(
+            ab_batch.MEMORY_FEATURES,
+            {"memory_shadow", "meta_evo_playbook", "memory_lessons", "memory_full"},
+        )
+        for left, right in (
+            ("memory_lessons", "memory_full"),
+            ("memory_full", "memory_lessons"),
+            ("memory_shadow", "meta_evo_playbook"),
+            ("memory_full", "memory_shadow"),
+        ):
+            with self.assertRaises(HarnessError):
+                ab_batch.normalize_arm_features([left, right])
+        # дубликаты схлопываются, не-память комбинируется с любой memory-фичей
+        self.assertEqual(
+            ab_batch.normalize_arm_features(["memory_lessons", "memory_lessons", "en_prompt"]),
+            ["memory_lessons", "en_prompt"],
+        )
+
+    def test_profile_resolution(self):
+        profiles = {"bare": [], "lessons": ["memory_lessons"],
+                    "full": ["memory_full", "en_prompt"]}
+        self.assertEqual(ab_batch.normalize_arm_features("full", profiles),
+                         ["memory_full", "en_prompt"])
+        self.assertEqual(ab_batch.normalize_arm_features("bare", profiles), [])
+        self.assertEqual(ab_batch.normalize_arm_features("memory_shadow", profiles),
+                         ["memory_shadow"])
+        pair = {"pair": "pairX",
+                "arm_features": {"baseline": "bare", "retrieved": "full"}}
+        self.assertEqual(ab_batch.pair_features(pair, "baseline", profiles), [])
+        self.assertEqual(ab_batch.pair_features(pair, "retrieved", profiles),
+                         ["memory_full", "en_prompt"])
+        # явно задан только retrieved: baseline получает дефолт режима
+        pair = {"pair": "pairX", "arm_features": {"retrieved": "lessons"}}
+        self.assertEqual(ab_batch.pair_features(pair, "baseline", profiles), [])
+
+    def test_arm_agent_inputs_flags(self):
+        self.assertEqual(
+            ab_batch.arm_agent_inputs(["memory_full", "en_prompt", "complexity_grading"]),
+            {"memory_mode": "full", "en_prompt_ru_response": "on",
+             "complexity_grading": "on"},
+        )
+        self.assertEqual(ab_batch.arm_agent_inputs(["en_prompt"]),
+                         {"memory_mode": "baseline", "en_prompt_ru_response": "on"})
+
+    def test_fingerprint_is_order_insensitive_and_changes_with_features(self):
+        default = {"baseline": [], "retrieved": ["memory_lessons"]}
+        self.assertEqual(ab_batch.features_fingerprint(default),
+                         ab_batch.features_fingerprint(dict(default)))
+        self.assertEqual(
+            ab_batch.features_fingerprint({"baseline": [], "retrieved": ["memory_full", "en_prompt"]}),
+            ab_batch.features_fingerprint({"baseline": [], "retrieved": ["en_prompt", "memory_full"]}),
+        )
+        self.assertNotEqual(ab_batch.features_fingerprint(default),
+                            ab_batch.features_fingerprint({"baseline": [], "retrieved": ["memory_full"]}))
+
+    def test_manifest_profiles_and_pair_features(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.yml"
+            path.write_text(
+                "target: fain\n"
+                "model_route: glm-5.3-flash-nvidia\n"
+                "arm_profiles:\n"
+                "  bare: []\n"
+                "  full: [memory_full, en_prompt]\n"
+                "pairs:\n"
+                "  - {pair: pair41, baseline: 130, retrieved: 131,\n"
+                "     arm_features: {baseline: bare, retrieved: full}}\n"
+                "  - {pair: pair42, baseline: 132, retrieved: 133}\n"
+                "new_pairs:\n"
+                "  - {pair: pair43, title: t, body: b,\n"
+                "     arm_features: {retrieved: full}}\n",
+                encoding="utf-8",
+            )
+            pairs, defaults = ab_batch.load_pairs_file(path)
+        self.assertEqual(defaults["arm_profiles"]["full"], ["memory_full", "en_prompt"])
+        self.assertEqual(pairs[0]["arm_features"],
+                         {"baseline": [], "retrieved": ["memory_full", "en_prompt"]})
+        self.assertNotIn("arm_features", pairs[1])  # без поля поведение не меняется
+        self.assertEqual(defaults["new_pairs"][0]["arm_features"], {"retrieved": ["memory_full", "en_prompt"]})
+
+
+class ArmFeaturesRunTest(unittest.TestCase):
+    """Прогон батча: dispatch inputs arm'ов и запись features/arm_inputs."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.fake = FakeGitHub()
+
+    def good_artifacts(self):
+        for run_id in (1002, 1004):
+            self.fake.artifacts[run_id] = fake_artifact(make_meta())
+
+    def agent_calls(self):
+        return [c for c in self.fake.dispatch_log if c["workflow"] == "agent.yml"]
+
+    def test_full_arm_dispatch_inputs_and_record(self):
+        self.good_artifacts()
+        pair = {"pair": "pair41", "baseline": 46, "retrieved": 47,
+                "arm_features": {"baseline": [], "retrieved": ["memory_full", "en_prompt"]}}
+        report = run_batch(self.fake, make_config(self.tmp.name, [pair]))
+
+        calls = self.agent_calls()
+        self.assertEqual([c["inputs"]["memory_mode"] for c in calls], ["baseline", "full"])
+        self.assertNotIn("en_prompt_ru_response", calls[0]["inputs"])
+        self.assertEqual(calls[1]["inputs"]["en_prompt_ru_response"], "on")
+        entry = report["pairs"][0]
+        self.assertEqual(entry["features"],
+                         {"baseline": [], "retrieved": ["memory_full", "en_prompt"]})
+        self.assertEqual(entry["arm_inputs"]["retrieved"],
+                         {"memory_mode": "full", "en_prompt_ru_response": "on"})
+        self.assertEqual(entry["baseline"]["features"], [])
+        self.assertEqual(entry["retrieved"]["features"], ["memory_full", "en_prompt"])
+        self.assertEqual(entry["retrieved"]["arm_inputs"]["memory_mode"], "full")
+        self.assertEqual(entry["retrieved"]["memory_mode"], "full")
+
+    def test_default_pair_inputs_are_byte_identical(self):
+        self.good_artifacts()
+        report = run_batch(self.fake, make_config(self.tmp.name, PAIRS[:1]))
+
+        calls = self.agent_calls()
+        self.assertEqual([c["inputs"]["memory_mode"] for c in calls], ["baseline", "retrieved"])
+        self.assertFalse(any("en_prompt_ru_response" in c["inputs"] for c in calls))
+        entry = report["pairs"][0]
+        self.assertEqual(entry["features"],
+                         {"baseline": [], "retrieved": ["memory_lessons"]})
+
+    def test_profiles_resolve_in_batch(self):
+        self.good_artifacts()
+        pair = {"pair": "pair41", "baseline": 46, "retrieved": 47,
+                "arm_features": {"baseline": "bare", "retrieved": "full"}}
+        cfg = make_config(self.tmp.name, [pair],
+                          arm_profiles={"bare": [], "full": ["memory_full", "en_prompt"]})
+        run_batch(self.fake, cfg)
+        self.assertEqual([c["inputs"]["memory_mode"] for c in self.agent_calls()],
+                         ["baseline", "full"])
+
+    def test_memory_shadow_warns_but_runs(self):
+        self.good_artifacts()
+        pair = {"pair": "pair42", "baseline": 46, "retrieved": 47,
+                "arm_features": {"baseline": [],
+                                 "retrieved": ["memory_shadow", "complexity_grading"]}}
+        report = run_batch(self.fake, make_config(self.tmp.name, [pair]))
+
+        self.assertIn("memory_shadow", " ".join(report.get("warnings") or []))
+        calls = self.agent_calls()
+        self.assertEqual(calls[1]["inputs"]["memory_mode"], "shadow")
+        self.assertEqual(calls[1]["inputs"]["complexity_grading"], "on")
+        self.assertEqual(report["pairs"][0]["status"], "done")
+
+    def write_done_report(self, features: dict[str, list[str]], *, fingerprint: bool = True):
+        entry = {
+            "pair": "pair11", "status": "done",
+            "features": features,
+            "baseline": {"status": "success", "run_id": 555},
+            "retrieved": {"status": "success", "run_id": 556},
+        }
+        if fingerprint:
+            entry["features_fingerprint"] = ab_batch.features_fingerprint(features)
+        (Path(self.tmp.name) / "ab_batch_report.json").write_text(
+            json.dumps({"version": 1, "pairs": [entry]}), encoding="utf-8"
+        )
+
+    def test_feature_mismatch_blocks_done_pair(self):
+        self.write_done_report({"baseline": [], "retrieved": ["memory_lessons"]})
+        pair = {"pair": "pair11", "baseline": 46, "retrieved": 47,
+                "arm_features": {"retrieved": ["memory_full"]}}
+        report = run_batch(self.fake, make_config(self.tmp.name, [pair]))
+
+        self.assertEqual(report["status"], "feature_mismatch")
+        self.assertEqual(report["pairs"][0]["status"], "feature_mismatch")
+        self.assertIn("arm_features", report["pairs"][0]["error"])
+        self.assertEqual(self.agent_calls(), [])
+
+    def test_same_fingerprint_done_pair_is_skipped(self):
+        self.write_done_report({"baseline": [], "retrieved": ["memory_lessons"]})
+        report = run_batch(self.fake, make_config(self.tmp.name, [PAIRS[0]]))
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(self.agent_calls(), [])
+
+    def test_legacy_done_entry_without_features_is_skipped(self):
+        entry = {"pair": "pair11", "status": "done",
+                 "baseline": {"status": "success", "run_id": 555},
+                 "retrieved": {"status": "success", "run_id": 556}}
+        (Path(self.tmp.name) / "ab_batch_report.json").write_text(
+            json.dumps({"version": 1, "pairs": [entry]}), encoding="utf-8"
+        )
+        report = run_batch(self.fake, make_config(self.tmp.name, [PAIRS[0]]))
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(self.agent_calls(), [])
+
+
 if __name__ == "__main__":
     unittest.main()
