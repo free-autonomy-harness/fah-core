@@ -241,6 +241,132 @@ class PremergeInputCollectionTest(unittest.TestCase):
         )
 
 
+class RealisticShapeTest(unittest.TestCase):
+    """Real GitHub shapes: list statuses have creator but no per-status sha;
+    combined statuses have neither; check-run details_url carry /job/<id>."""
+
+    class RealisticApi:
+        def commit_statuses(self, repo: str, sha: str) -> list[dict]:
+            # GET /commits/{sha}/statuses shape: creator present, sha absent.
+            return [
+                {
+                    "context": "harness/verify",
+                    "state": "success",
+                    "creator": {"login": "free-autonomy-harness-bot[bot]"},
+                },
+                {
+                    "context": "external/verify",
+                    "state": "success",
+                    "creator": {"login": "free-autonomy-harness-bot[bot]"},
+                },
+                {
+                    "context": "coverage",
+                    "state": "success",
+                    "creator": {"login": "github-actions[bot]"},
+                },
+            ]
+
+        def combined_status(self, repo: str, sha: str) -> dict:
+            # Real combined shape: top-level sha only, no creator/sha per
+            # status.  Collect must NOT use this when the list endpoint
+            # is available — otherwise no evidence could ever be trusted.
+            return {
+                "sha": sha,
+                "statuses": [
+                    {"context": "harness/verify", "state": "success"},
+                ],
+            }
+
+        def check_runs(self, repo: str, sha: str) -> list[dict]:
+            return [
+                {
+                    "id": 10,
+                    "name": "test",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "head_sha": sha,
+                    "app": {"id": 15368, "slug": "github-actions"},
+                    "details_url": f"https://github.com/{repo}/actions/runs/10/job/999",
+                },
+                {
+                    "id": 11,
+                    "name": "meta-review",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "head_sha": sha,
+                    "app": {"id": int(REVIEWER_APP_ID), "slug": "reviewer"},
+                    "details_url": (
+                        "https://github.com/o/verify/actions/runs/11/job/888/attempts/1"
+                    ),
+                },
+            ]
+
+    def test_list_statuses_without_sha_and_job_details_urls_pass_gate(self) -> None:
+        inputs = collect_premerge_inputs(
+            self.RealisticApi(),
+            "o/target",
+            "b" * 40,
+            finished=True,
+            force_merge=False,
+            review_run_id=11,
+            review_repo="o/verify",
+            reviewer_app_id=REVIEWER_APP_ID,
+        )
+        self.assertTrue(inputs["review_success"])
+        # Native status (coverage, no per-status sha) + native check run
+        # (details_url с /job/) both count, with endpoint-bound head_sha.
+        self.assertEqual(
+            sorted(item["name"] for item in inputs["native_tests"]),
+            ["coverage", "test"],
+        )
+        for record in inputs["checks"] + inputs["native_tests"]:
+            self.assertEqual(record.get("head_sha"), "b" * 40, record)
+        ok, reasons = premerge_gate(inputs)
+        self.assertTrue(ok, reasons)
+
+    def test_list_status_without_creator_is_not_trusted(self) -> None:
+        class CreatorlessApi(self.RealisticApi):
+            def commit_statuses(self, repo: str, sha: str) -> list[dict]:
+                # Combined-endpoint shape served by the list method: no
+                # creator at all -> channel evidence must fail closed.
+                return [{"context": "harness/verify", "state": "success"}]
+
+        inputs = collect_premerge_inputs(
+            CreatorlessApi(),
+            "o/target",
+            "b" * 40,
+            finished=True,
+            force_merge=False,
+            review_run_id=11,
+            review_repo="o/verify",
+            reviewer_app_id=REVIEWER_APP_ID,
+        )
+        ok, reasons = premerge_gate(inputs)
+        self.assertFalse(ok)
+        self.assertTrue(any("harness/verify" in reason for reason in reasons), reasons)
+
+    def test_incomplete_changed_files_through_collect_blocks_gate(self) -> None:
+        inputs = collect_premerge_inputs(
+            self.RealisticApi(),
+            "o/target",
+            "b" * 40,
+            finished=True,
+            force_merge=False,
+            review_run_id=11,
+            review_repo="o/verify",
+            reviewer_app_id=REVIEWER_APP_ID,
+            changed_files=["src/app.py"],
+            changed_files_complete=False,
+            immune_paths=["manage-settings/", "verify/"],
+        )
+        self.assertFalse(inputs["changed_files_complete"])
+        ok, reasons = premerge_gate(inputs)
+        self.assertFalse(ok)
+        self.assertTrue(
+            any("changed files are unknown" in reason for reason in reasons), reasons
+        )
+
+
 class NamedChannelGateTest(unittest.TestCase):
     def test_missing_harness_verify_blocks_even_with_green_checks(self) -> None:
         inputs = {

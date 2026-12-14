@@ -58,6 +58,7 @@ from scripts.premerge_gate import (  # noqa: E402
     _trusted_status,
     collect_premerge_inputs,
     dispatch_and_wait_meta_review,
+    fetch_commit_statuses,
     fetch_pull_changed_files,
     gate_block_error,
     premerge_gate,
@@ -306,9 +307,9 @@ def wait_for_statuses(
         DEFAULT_STATUS_CREATOR,
     )
     while time.monotonic() < deadline:
-        payload = api.combined_status(repo, sha) or {}
-        raw_statuses = payload.get("statuses") or []
-        by_context = _latest_statuses(raw_statuses)
+        # Creator-bearing statuses from the SHA-bound list endpoint; the
+        # combined payload has no creator and could never be trusted.
+        by_context = _latest_statuses(fetch_commit_statuses(api, repo, sha))
         ready = True
         for context in contexts:
             status = by_context.get(context)

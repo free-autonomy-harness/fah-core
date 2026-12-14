@@ -207,27 +207,63 @@ def _channel_ok(value: Any, channel: str) -> bool:
     return False
 
 
+def _positive_int_segment(value: str) -> bool:
+    # Length cap keeps int() away from absurd digit strings; real GitHub
+    # run/job ids fit easily (and leading zeros remain accepted).
+    return (
+        bool(re.fullmatch(r"[0-9]+", value or ""))
+        and len(value) <= 19
+        and int(value) > 0
+    )
+
+
 def check_run_source_repo(run: Any) -> str:
     """Repository that produced a check run (empty when it cannot be proven).
 
     Only a strict GitHub Actions URL is accepted:
-    ``https://github.com/<owner>/<repo>/actions/runs/<numeric-id>``.  A missing
-    or malformed URL has unknown provenance and cannot satisfy a native gate.
+    ``https://github.com/<owner>/<repo>/actions/runs/<numeric-id>`` with
+    optional tails ``/job/<numeric-id>`` and/or ``/attempts/<n>`` (in either
+    order, each at most once — real check-run ``details_url`` values point
+    at a job, e.g. ``.../actions/runs/123/job/456``).  A missing or malformed
+    URL has unknown provenance and cannot satisfy a native gate.
     """
     if not isinstance(run, Mapping):
         return ""
     details_url = str(run.get("details_url") or "").strip()
-    parsed = urlsplit(details_url)
-    if parsed.scheme != "https" or parsed.netloc.casefold() != "github.com":
+    try:
+        parsed = urlsplit(details_url)
+    except ValueError:
         return ""
-    parts = [part for part in parsed.path.strip("/").split("/") if part]
-    if len(parts) != 5:
+    if parsed.scheme.casefold() != "https" or parsed.netloc.casefold() != "github.com":
         return ""
-    owner, repo, actions, runs, run_id = parts
+    if parsed.query or parsed.fragment:
+        return ""
+    if not parsed.path.startswith("/"):
+        return ""
+    parts = parsed.path.strip("/").split("/") if parsed.path.strip("/") else []
+    if len(parts) < 5 or any(not part for part in parts):
+        return ""
+    owner, repo, actions, runs, run_id = parts[:5]
     if actions.casefold() != "actions" or runs.casefold() != "runs":
         return ""
-    if not run_id.isdigit() or int(run_id) <= 0:
+    if not _REPO_RE.fullmatch(f"{owner}/{repo}"):
         return ""
+    if not _positive_int_segment(run_id):
+        return ""
+    seen_job = False
+    seen_attempts = False
+    index = 5
+    while index < len(parts):
+        tail = parts[index].casefold()
+        if index + 1 >= len(parts) or not _positive_int_segment(parts[index + 1]):
+            return ""
+        if tail == "job" and not seen_job:
+            seen_job = True
+        elif tail == "attempts" and not seen_attempts:
+            seen_attempts = True
+        else:
+            return ""
+        index += 2
     return f"{owner}/{repo}"
 
 
@@ -271,10 +307,21 @@ def _trusted_status(
     head_sha: str,
     allowed_creators: set[str],
 ) -> bool:
-    """Whether a commit status is bound to the exact SHA and trusted creator."""
+    """Whether a commit status is trusted evidence for the exact SHA.
+
+    Statuses are collected from the SHA-bound ``GET /commits/{sha}/statuses``
+    endpoint, so binding to ``head_sha`` is guaranteed by the endpoint and a
+    per-status ``sha`` is *not* required (the real payload carries none).
+    If a payload nevertheless carries a ``sha`` field it must not contradict
+    the endpoint binding.  A trusted ``creator.login`` is always required:
+    the combined-status payload has no creator and can never satisfy this.
+    """
     if not isinstance(status, Mapping):
         return False
-    if str(status.get("sha") or "").strip() != head_sha:
+    if not str(head_sha or "").strip():
+        return False
+    status_sha = str(status.get("sha") or "").strip()
+    if status_sha and status_sha != str(head_sha).strip():
         return False
     creator = status_creator_login(status)
     if not creator or creator.casefold() not in allowed_creators:
@@ -299,7 +346,9 @@ def _trusted_check_run(
     return bool(app_id and app_id in allowed_app_ids)
 
 
-def _status_record(status: Mapping[str, Any], repo: str) -> dict[str, Any]:
+def _status_record(
+    status: Mapping[str, Any], repo: str, head_sha: str = ""
+) -> dict[str, Any]:
     name = str(status.get("context") or status.get("name") or "").strip()
     state = str(status.get("state") or "").strip().lower()
     return {
@@ -309,7 +358,9 @@ def _status_record(status: Mapping[str, Any], repo: str) -> dict[str, Any]:
         "kind": "status",
         "creator": status_creator_login(status),
         "source_repo": str(repo or ""),
-        "head_sha": str(status.get("sha") or ""),
+        # Real /statuses entries carry no per-status sha; the SHA-bound
+        # endpoint (see fetch_commit_statuses) supplies the binding.
+        "head_sha": str(status.get("sha") or head_sha or ""),
         "trusted": True,
     }
 
@@ -782,6 +833,44 @@ def dispatch_and_wait_meta_review(
         time.sleep(max(0.2, int(poll)))
 
 
+def fetch_commit_statuses(api: Any, repo: str, head_sha: str) -> list[Any]:
+    """Creator-bearing statuses for one exact SHA, as a plain list.
+
+    Preferred source is ``api.commit_statuses(repo, head_sha)`` — the real
+    client backs it with ``GET /repos/{repo}/commits/{sha}/statuses``, whose
+    entries carry ``creator.login`` and are bound to the SHA by the endpoint.
+    ``list_statuses``/``statuses`` spellings are accepted for test doubles.
+
+    ``combined_status`` is only a fallback for API objects without the list
+    method (legacy test doubles): its real payload has neither per-status
+    ``sha`` nor ``creator``, so :func:`_trusted_status` still fails closed
+    on it.  A ``Mock``-style unconfigured list method (non-sequence result)
+    likewise falls back instead of masquerading as evidence.
+    """
+    for method_name in ("commit_statuses", "list_statuses", "statuses"):
+        method = getattr(api, method_name, None)
+        if not callable(method):
+            continue
+        result = method(repo, head_sha)
+        if isinstance(result, Mapping):
+            raw = result.get("statuses") or []
+            if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+                return list(raw)
+            continue
+        if isinstance(result, Sequence) and not isinstance(result, (str, bytes)):
+            return list(result)
+        # Unconfigured mock / malformed shape: fall through to combined.
+        continue
+    payload = api.combined_status(repo, head_sha) or {}
+    if isinstance(payload, Mapping):
+        raw_statuses = payload.get("statuses") or []
+        if isinstance(raw_statuses, Sequence) and not isinstance(
+            raw_statuses, (str, bytes)
+        ):
+            return list(raw_statuses)
+    return []
+
+
 def _latest_statuses(statuses: Sequence[Any]) -> dict[str, dict[str, Any]]:
     """Latest status per context, regardless of creator."""
     latest: dict[str, dict[str, Any]] = {}
@@ -888,13 +977,9 @@ def collect_premerge_inputs(
     check_runs: list[Any] = []
     if not force_merge:
         try:
-            payload = api.combined_status(repo, head_sha) or {}
-            if isinstance(payload, Mapping):
-                raw_statuses = payload.get("statuses") or []
-                if isinstance(raw_statuses, Sequence) and not isinstance(
-                    raw_statuses, (str, bytes)
-                ):
-                    statuses = list(raw_statuses)
+            # Creator-bearing statuses from the SHA-bound list endpoint;
+            # the combined payload has no creator and could never pass.
+            statuses = fetch_commit_statuses(api, repo, head_sha)
         except Exception:  # noqa: BLE001 — missing evidence must fail closed
             statuses = []
         try:
@@ -939,13 +1024,13 @@ def collect_premerge_inputs(
             if creator_key in channel_creators and _trusted_status(
                 status, repo, head_sha, channel_creators
             ):
-                checks.append(_status_record(status, repo))
+                checks.append(_status_record(status, repo, head_sha))
         if (
             is_native_test_name(name)
             and creator_key in native_creators
             and _trusted_status(status, repo, head_sha, native_creators)
         ):
-            record = _status_record(status, repo)
+            record = _status_record(status, repo, head_sha)
             checks.append(record)
             native_tests.append(record)
 

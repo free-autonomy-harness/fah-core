@@ -5,7 +5,12 @@ import io
 import unittest
 from unittest import mock
 
-from scripts.premerge_gate import gate_block_error, gate_verdict, premerge_gate
+from scripts.premerge_gate import (
+    check_run_source_repo,
+    gate_block_error,
+    gate_verdict,
+    premerge_gate,
+)
 
 
 def valid_inputs() -> dict:
@@ -188,6 +193,60 @@ class ImmunePathsTest(unittest.TestCase):
         inputs["changed_files"] = None
         ok, reasons = premerge_gate(inputs)
         self.assertTrue(ok, reasons)
+
+    def test_explicit_incomplete_changed_files_block_even_when_list_looks_clean(
+        self,
+    ) -> None:
+        # changed_files_complete=False: список может выглядеть чистым, но
+        # неполнота перечня делает это доказательство недействительным.
+        inputs = valid_inputs()
+        inputs["changed_files"] = ["docs/readme.md", "src/app.py"]
+        inputs["changed_files_complete"] = False
+        inputs["immune_paths"] = ["manage-settings/", "verify/"]
+        ok, reasons = premerge_gate(inputs)
+        self.assertFalse(ok)
+        self.assertTrue(
+            any("changed files are unknown" in reason for reason in reasons), reasons
+        )
+
+
+class CheckRunSourceRepoTest(unittest.TestCase):
+    def _source(self, url: str) -> str:
+        return check_run_source_repo({"details_url": url})
+
+    def test_real_job_details_url_is_accepted(self) -> None:
+        # Реальный shape GitHub: .../actions/runs/<id>/job/<job-id> (7 сегментов).
+        self.assertEqual(
+            self._source("https://github.com/o/target/actions/runs/123/job/456"),
+            "o/target",
+        )
+
+    def test_bare_run_and_attempt_tails_are_accepted(self) -> None:
+        for url in (
+            "https://github.com/o/target/actions/runs/123",
+            "https://github.com/o/target/actions/runs/123/attempts/2",
+            "https://github.com/o/target/actions/runs/123/job/456/attempts/2",
+            "https://github.com/o/target/actions/runs/123/attempts/2/job/456",
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(self._source(url), "o/target")
+
+    def test_malformed_details_urls_are_rejected(self) -> None:
+        for url in (
+            "",
+            "http://github.com/o/target/actions/runs/123/job/456",
+            "https://example.com/o/target/actions/runs/123/job/456",
+            "https://github.com/o/target/actions/runs/abc/job/456",
+            "https://github.com/o/target/actions/runs/0/job/456",
+            "https://github.com/o/target/actions/runs/123/job/abc",
+            "https://github.com/o/target/actions/runs/123/job",
+            "https://github.com/o/target/actions/runs/123/job/456/extra/1",
+            "https://github.com/o/target/actions/runs/123/job/456/job/789",
+            "https://github.com/o/target/actions/runs/123?foo=bar",
+            "https://github.com/o/target/tree/main",
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(self._source(url), "")
 
 
 class GateVerdictTest(unittest.TestCase):

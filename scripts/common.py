@@ -1172,12 +1172,43 @@ class GitHub:
         return self.post(f"/repos/{repo}/statuses/{sha}", payload)
 
     def combined_status(self, repo: str, ref: str) -> dict[str, Any]:
+        """Combined status payload for ``ref`` (signature/shape unchanged).
+
+        NOTE: the combined payload carries the commit SHA only at the top
+        level and its per-status entries have no ``sha`` and no ``creator``.
+        Trusted evidence paths must therefore use :meth:`commit_statuses`,
+        whose endpoint is bound to the exact SHA and returns creators.
+        """
         try:
             return self.get(f"/repos/{repo}/commits/{ref}/status")
         except GitHubError as exc:
             if exc.status == 404:
                 return {}
             raise
+
+    def commit_statuses(self, repo: str, ref: str) -> list[dict[str, Any]]:
+        """Creator-bearing commit statuses for one exact ``ref``/SHA.
+
+        ``GET /repos/{repo}/commits/{ref}/statuses`` lists every status for
+        that SHA — unlike the combined endpoint each entry carries
+        ``creator.login`` (and no per-status ``sha``: binding to the SHA is
+        guaranteed by the endpoint itself).  Callers that prove provenance
+        (premerge gate, channel/native-CI evidence) must use this
+        list instead of the combined payload.
+        """
+        try:
+            data = self.get(f"/repos/{repo}/commits/{ref}/statuses?per_page=100")
+        except GitHubError as exc:
+            if exc.status == 404:
+                return []
+            raise
+        if isinstance(data, list):
+            return [item for item in data if isinstance(item, dict)]
+        if isinstance(data, dict):
+            raw = data.get("statuses") or []
+            if isinstance(raw, list):
+                return [item for item in raw if isinstance(item, dict)]
+        return []
 
     def check_runs(self, repo: str, ref: str) -> list[dict[str, Any]]:
         try:

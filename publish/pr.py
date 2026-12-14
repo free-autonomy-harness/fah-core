@@ -28,6 +28,7 @@ from scripts.premerge_gate import (  # noqa: E402
     _latest_statuses,
     _trusted_check_run,
     _trusted_status,
+    fetch_commit_statuses,
     is_native_test_name,
 )
 
@@ -260,9 +261,9 @@ def wait_for_checks(
     )
 
     while time.monotonic() < deadline:
-        statuses_payload = api.combined_status(repo, sha) or {}
-        raw_statuses = statuses_payload.get("statuses") or []
-        statuses = _latest_statuses(raw_statuses)
+        # Creator-bearing statuses from the SHA-bound list endpoint; the
+        # combined payload has no creator and could never be trusted.
+        statuses = _latest_statuses(fetch_commit_statuses(api, repo, sha))
         checks = api.check_runs(repo, sha) or []
 
         def channel_evidence(name: str) -> dict[str, Any] | None:
