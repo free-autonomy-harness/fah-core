@@ -21,16 +21,31 @@ from scripts.common import (  # noqa: E402
     HarnessError,
     env,
     parse_state_comment,
+    pending_stage_updates,
     truthy,
     upsert_progress,
 )
 from scripts.failures import reset_failures  # noqa: E402
 
+# Маркер комментария о лимите итераций: resume не должен писать его повторно.
+LIMIT_MARKER = "`core / resume`: лимит итераций"
+# Лейблы очереди/эксперимента, которые снимаются при возврате в blocked.
+QUEUE_LABELS = (
+    "harness:task",
+    "harness:continue",
+    "harness:dry-run",
+    "harness:failed",
+)
 
-def latest_bot_state(api: GitHub, repo: str, issue: int) -> dict | None:
+
+def _bot_login() -> str:
+    return env("HARNESS_BOT_LOGIN") or "free-autonomy-harness-bot[bot]"
+
+
+def latest_bot_state(comments: list[dict]) -> dict | None:
     """Состояние задавать может только бот — issue публичные."""
-    bot = env("HARNESS_BOT_LOGIN") or "free-autonomy-harness-bot[bot]"
-    for comment in reversed(api.issue_comments(repo, issue)):
+    bot = _bot_login()
+    for comment in reversed(comments):
         author = str((comment.get("user") or {}).get("login") or "")
         if bot and author != bot:
             continue
@@ -38,6 +53,44 @@ def latest_bot_state(api: GitHub, repo: str, issue: int) -> dict | None:
         if parsed:
             return parsed
     return None
+
+
+def leave_blocked(api: GitHub, repo: str, number: int, comments: list[dict]) -> None:
+    """Лимит итераций: оставить задачу в harness:blocked, снять очередь/dry-run.
+
+    Иначе resume каждый раз возвращает ту же задачу и снова упирается в лимит.
+    Комментарий пишется один раз: повторные resume не спамят issue.
+    """
+    for label in QUEUE_LABELS:
+        api.remove_label(repo, number, label)
+    api.add_labels(repo, number, ["harness:blocked"])
+    upsert_progress(
+        api,
+        repo,
+        number,
+        done={"state": "failed", "detail": "лимит итераций исчерпан"},
+    )
+    bot = _bot_login()
+    already_noted = any(
+        LIMIT_MARKER in str(comment.get("body") or "")
+        for comment in comments
+        if not bot or str((comment.get("user") or {}).get("login") or "") == bot
+    )
+    if not already_noted:
+        api.comment(
+            repo,
+            number,
+            f"{LIMIT_MARKER} ({MAX_ITERATIONS}) уже исчерпан, задача оставлена "
+            "в `harness:blocked`. Переформулируйте задачу.",
+        )
+
+
+def _label_names(issue: dict) -> set[str]:
+    return {
+        str(label.get("name") or "")
+        for label in issue.get("labels") or []
+        if isinstance(label, dict)
+    }
 
 
 def main() -> int:
@@ -61,27 +114,21 @@ def main() -> int:
             targets[int(issue["number"])] = issue
     requeued = False
     for number in sorted(targets):
-        state = latest_bot_state(api, repo, number)
+        issue = targets[number]
+        # publish уже работает с этим issue (открытый PR): очередь/resume
+        # одновременно с ним гонял бы два процесса по одной задаче.
+        if "harness:publish" in _label_names(issue):
+            print(f"[resume] #{number}: harness:publish in flight, skip")
+            continue
+        comments = api.issue_comments(repo, number)
+        state = latest_bot_state(comments)
         try:
             iteration = int(state.get("iteration") or 1) if state else 0
         except (TypeError, ValueError):
             iteration = 0
         if iteration > MAX_ITERATIONS:
-            # Иначе Resume каждый раз будет возвращать ту же задачу и снова
-            # упираться в лимит. accumulated-код остаётся в -continue ветке.
-            api.comment(
-                repo,
-                number,
-                f"`core / resume`: лимит итераций ({MAX_ITERATIONS}) уже исчерпан, "
-                "задача оставлена заблокированной. Переформулируйте задачу.",
-            )
-            upsert_progress(
-                api,
-                repo,
-                number,
-                done={"state": "failed", "detail": "лимит итераций исчерпан"},
-            )
-            print(f"[resume] #{number}: iteration limit, skip")
+            leave_blocked(api, repo, number, comments)
+            print(f"[resume] #{number}: iteration limit, blocked")
             continue
 
         resume_label = (
@@ -109,13 +156,13 @@ def main() -> int:
             reset_failures(api, repo, number)
         except HarnessError as exc:
             print(f"[resume] cannot reset failures of #{number}: {exc}", file=sys.stderr)
-        upsert_progress(
-            api,
-            repo,
-            number,
-            queued={"state": "running", "detail": f"core / resume -> `{resume_label}`"},
-            done={"state": "pending"},
-        )
+        # Этапы прошлого прогона сбрасываются общим helper'ом: иначе agent
+        # running / verify failed из старой попытки читались как состояние
+        # нового прогона.
+        updates = pending_stage_updates(keep=("queued", "done"))
+        updates["queued"] = {"state": "running", "detail": f"core / resume -> `{resume_label}`"}
+        updates["done"] = {"state": "pending"}
+        upsert_progress(api, repo, number, **updates)
         requeued = True
         api.comment(
             repo,

@@ -398,8 +398,42 @@ def normalize_progress_transitions(progress: dict[str, Any]) -> None:
     queued["detail"] = "dispatch выполнен, issue в работе"
 
 
-def upsert_progress(api: GitHub, repo: str, issue: int, **updates: dict[str, Any]) -> None:
-    """Обновить один комментарий-статус в issue (не создавать новый каждый раз)."""
+def pending_stage_updates(*, keep: Iterable[str] = ()) -> dict[str, dict[str, str]]:
+    """Сбросить этапы прошлого прогона в pending перед возвратом issue в очередь.
+
+    core / resume возвращает задачу из blocked/failed/dry-run в очередь, но
+    старые этапы (agent running, verify failed, merge done, ...) оставались в
+    progress-комментарии и читались как состояние нового прогона. Один общий
+    helper вместо ручного списка в каждом вызывающем.
+    """
+    kept = set(keep)
+    return {
+        key: {"state": "pending"}
+        for key, _label in PROGRESS_STAGES
+        if key not in kept
+    }
+
+
+def upsert_progress(
+    api: GitHub,
+    repo: str,
+    issue: int,
+    *,
+    bump_heartbeat: bool = True,
+    expected: dict[str, str] | None = None,
+    **updates: dict[str, Any],
+) -> bool:
+    """Обновить один комментарий-статус в issue (не создавать новый каждый раз).
+
+    ``bump_heartbeat=False`` не трогает ``heartbeat_at``: health-обзор не
+    должен выглядеть как признак жизни прогона (idle watchdog dispatch
+    считает именно ``heartbeat_at``).
+
+    ``expected`` — compare-and-set: писать только если у перечисленных этапов
+    в свежем progress-блоке всё ещё ожидаемое состояние. Иначе запись
+    пропускается (не воскрешаем ``running`` поверх уже завершённого этапа) и
+    возвращается False.
+    """
     try:
         # Installation token не имеет права GET /user (403). Логин бота фиксирован.
         bot_login = env("HARNESS_BOT_LOGIN") or "free-autonomy-harness-bot[bot]"
@@ -431,12 +465,28 @@ def upsert_progress(api: GitHub, repo: str, issue: int, **updates: dict[str, Any
             )
         comments = api.issue_comments(repo, issue)
         progress = load_progress(comments, bot_login)
+        if expected:
+            moved = {
+                key: {
+                    "expected": want,
+                    "actual": str((progress.get(key) or {}).get("state") or ""),
+                }
+                for key, want in expected.items()
+                if str((progress.get(key) or {}).get("state") or "") != want
+            }
+            if moved:
+                print(
+                    f"[progress] skip {repo}#{issue}: state moved on: {moved}",
+                    file=sys.stderr,
+                )
+                return False
         progress.update(updates)
         if "queued" not in updates and ({"dispatch", "agent", "merge", "done"} & set(updates)):
             normalize_progress_transitions(progress)
         # Любой существенный переход оставляет видимый heartbeat. Health
         # обновляет тот же комментарий, поэтому оператор видит, что harness жив.
-        progress["heartbeat_at"] = utcnow()
+        if bump_heartbeat:
+            progress["heartbeat_at"] = utcnow()
         body = render_progress(progress)
         # Действие — изменение комментария: PATCH последнего живого блока,
         # POST только если его ещё нет. Иначе при нескольких старых блоках
@@ -446,8 +496,10 @@ def upsert_progress(api: GitHub, repo: str, issue: int, **updates: dict[str, Any
             api.update_comment(repo, int(existing["id"]), body)
         else:
             api.comment(repo, issue, body)
+        return True
     except HarnessError as exc:
         print(f"[progress] cannot update issue: {exc}", file=sys.stderr)
+        return False
 
 
 SUMMARY_START = "<!-- harness-summary v1 -->"
@@ -507,15 +559,35 @@ def upsert_state(
     state: dict[str, Any],
     *,
     bot_login: str | None = None,
+    comments: list[dict[str, Any]] | None = None,
+    expected_comment_id: int | None = None,
 ) -> str:
     """Опубликовать состояние в одном комментарии (PATCH), вернуть 'updated'/'created'.
 
     Используется и dispatch (заготовка состояния до прогона), и publish
     (реальный план из патча), и manual `core / state`. Все пишут в одно место.
+
+    ``comments`` позволяет передать уже скачанный снапшот комментариев (один
+    GET на read-modify-write вместо двух). ``expected_comment_id`` добавляет
+    compare-and-set: если самый свежий state-комментарий в снапшоте уже не
+    тот, который читал вызывающий, запись отменяется с HarnessError вместо
+    затирания чужого обновления.
     """
     bot = bot_login if bot_login is not None else (env("HARNESS_BOT_LOGIN") or DEFAULT_BOT_LOGIN)
-    comments = api.issue_comments(repo, issue)
+    if comments is None:
+        comments = api.issue_comments(repo, issue)
     existing = latest_marked_comment(comments, STATE_MARKER, bot)
+    if expected_comment_id is not None:
+        actual_id = (
+            int(existing["id"])
+            if existing is not None and existing.get("id") is not None
+            else None
+        )
+        if actual_id != int(expected_comment_id):
+            raise HarnessError(
+                "state comment changed concurrently: "
+                f"expected {expected_comment_id}, latest {actual_id}; retry"
+            )
     body = state_comment(state)
     if existing is not None:
         # Сохраняем «хвост» комментария (cost-отчёт notify и т.п.): общий

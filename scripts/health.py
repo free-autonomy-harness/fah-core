@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -20,6 +21,7 @@ from scripts.common import (  # noqa: E402
     load_progress,
     load_target,
     parse_state_comment,
+    truthy,
     upsert_progress,
 )
 
@@ -61,6 +63,7 @@ def progress_check_line(
             number,
             contradictions,
             bot=bot,
+            # Комментарии уже скачаны health'ом: не делаем второй GET.
             comments=comments,
         )
     except Exception as exc:  # noqa: BLE001 — проверка не роняет health
@@ -74,6 +77,25 @@ def progress_check_line(
         file=sys.stderr,
     )
     return f"- issue #{number}: ОТЧЁТ ПРОТИВОРЕЧИТ СЕБЕ: {len(contradictions)} ({action})"
+
+
+def _parse_timestamp(raw: object) -> datetime | None:
+    """ISO-время из API/progress в UTC; naive-значение считается UTC.
+
+    GitHub отдаёт ``...Z``, но progress-поля и старые комментарии могут быть
+    без зоны. Раньше вычитание naive из aware падало с TypeError (не
+    ValueError) — поэтому ловим оба и возвращаем None для мусора.
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
 def heartbeat(api: GitHub, repo: str, issues: list[dict]) -> None:
@@ -95,16 +117,24 @@ def heartbeat(api: GitHub, repo: str, issues: list[dict]) -> None:
             continue
         # heartbeat сам обновляет issue.updated_at; длительность считаем от
         # фактического dispatch, как и watchdog.
-        raw = str(progress.get("run_started_at") or issue.get("updated_at") or "")
-        try:
-            started = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-            minutes = max(0, int((now - started).total_seconds() // 60))
-        except ValueError:
-            minutes = 0
+        started = _parse_timestamp(
+            progress.get("run_started_at") or issue.get("updated_at")
+        )
+        minutes = (
+            max(0, int((now - started).total_seconds() // 60))
+            if started is not None
+            else 0
+        )
         upsert_progress(
             api,
             repo,
             number,
+            # Это обзор, а не признак жизни прогона: heartbeat_at (по нему
+            # idle watchdog dispatch решает, что run мёртв) не продлеваем.
+            bump_heartbeat=False,
+            # Compare-and-set: пока читали комментарии, work/agent мог
+            # завершить этап. Не воскрешаем running поверх done/failed.
+            expected={"agent": "running"},
             agent={
                 "state": "running",
                 "detail": f"агент выполняется ~{minutes} мин, ждём work / notify",
@@ -119,6 +149,8 @@ def heartbeat(api: GitHub, repo: str, issues: list[dict]) -> None:
 DEFAULT_NEWS_STALE_MINUTES = 90
 NEWS_WORKFLOW = "news-update.yml"
 NEWS_WORKFLOW_NAME = "Update news"
+# Сколько страниц истории news-прогонов читать максимум (100 на страницу).
+NEWS_RUNS_MAX_PAGES = 3
 
 
 def _news_watchdog_enabled() -> bool:
@@ -155,34 +187,40 @@ def _news_repo_and_branch() -> tuple[str, str]:
     return repo, branch
 
 
-def _news_workflow_runs(api: GitHub, repo: str) -> list[dict]:
-    """Return recent ``Update news`` runs from the Actions API."""
-    path = f"/repos/{repo}/actions/runs?per_page=100"
-    data = api.get(path) or {}
-    runs = data.get("workflow_runs", []) if isinstance(data, dict) else []
+def _news_workflow_runs(api: GitHub, repo: str, branch: str) -> list[dict]:
+    """Return recent ``Update news`` runs of ``branch`` from the Actions API.
+
+    Раньше читалась одна страница общего ``/actions/runs``: при десятках
+    workflow свежий news-run мог оказаться за пределами первых 100 записей,
+    а успех на другой ветке считался свежим для целевой. Теперь фильтр по
+    workflow и ветке делает сам API, а страницы читаются до конца (с
+    предохранителем от бесконечной истории).
+    """
+    runs: list[dict] = []
+    quoted_branch = urllib.parse.quote(branch, safe="")
+    for page in range(1, NEWS_RUNS_MAX_PAGES + 1):
+        path = (
+            f"/repos/{repo}/actions/workflows/{NEWS_WORKFLOW}/runs"
+            f"?per_page=100&branch={quoted_branch}&page={page}"
+        )
+        data = api.get(path) or {}
+        batch = data.get("workflow_runs", []) if isinstance(data, dict) else []
+        runs.extend(run for run in batch if isinstance(run, dict))
+        if len(batch) < 100:
+            break
     return [
         run
         for run in runs
-        if isinstance(run, dict)
-        and (
-            str(run.get("name") or "") == NEWS_WORKFLOW_NAME
-            or str(run.get("path") or "").endswith(f"/{NEWS_WORKFLOW}")
-        )
+        if str(run.get("name") or "") == NEWS_WORKFLOW_NAME
+        or str(run.get("path") or "").endswith(f"/{NEWS_WORKFLOW}")
     ]
 
 
 def _run_time(run: dict, *keys: str) -> datetime | None:
     for key in keys:
-        raw = str(run.get(key) or "").strip()
-        if not raw:
-            continue
-        try:
-            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        except ValueError:
-            continue
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        return parsed.astimezone(timezone.utc)
+        parsed = _parse_timestamp(run.get(key))
+        if parsed is not None:
+            return parsed
     return None
 
 
@@ -208,7 +246,7 @@ def news_watchdog(
         return f"- news watchdog: warning: cannot resolve fain target: {exc}"
 
     try:
-        runs = _news_workflow_runs(api, repo)
+        runs = _news_workflow_runs(api, repo, branch)
     except GitHubError as exc:
         if exc.status in {403, 404}:
             print(
@@ -228,14 +266,12 @@ def news_watchdog(
         )
         return f"- news watchdog: warning: cannot inspect {repo} Actions runs; no dispatch"
 
+    # status != completed покрывает не только queued/in_progress, но и
+    # waiting/requested/pending: любой незавершённый прогон блокирует kick.
     active = [
         run
         for run in runs
-        if str(run.get("status") or "").lower() in {"queued", "in_progress"}
-        and (
-            str(run.get("name") or "") == NEWS_WORKFLOW_NAME
-            or str(run.get("path") or "").endswith(f"/{NEWS_WORKFLOW}")
-        )
+        if str(run.get("status") or "").strip().lower() != "completed"
     ]
     if active:
         return "- news watchdog: active news-update run exists; no dispatch"
@@ -340,13 +376,15 @@ def main() -> int:
     repo = env("GITHUB_REPOSITORY", required=True)
     api = GitHub()
 
-    paused = (api.get_variable(repo, "HARNESS_PAUSED") or "").lower() in {"1", "true", "yes", "on"}
+    paused = truthy(api.get_variable(repo, "HARNESS_PAUSED"))
     failures = api.get_variable(repo, "HARNESS_FAILURES") or "0"
-    dry_run = (api.get_variable(repo, "HARNESS_DRY_RUN") or "").lower() in {"1", "true", "yes", "on"}
+    dry_run = truthy(api.get_variable(repo, "HARNESS_DRY_RUN"))
 
     labels = {
         "blocked": api.list_issues(repo, labels="harness:blocked"),
-        "active": api.list_issues(repo, labels="harness:active"),
+        # active может быть уже закрыт (задачу закрыли, лейбл остался) —
+        # state/plan-обзор должен видеть и такие issue.
+        "active": api.list_issues(repo, labels="harness:active", state="all"),
         "continue": api.list_issues(repo, labels="harness:continue"),
         "task": api.list_issues(repo, labels="harness:task"),
         # dry-run (A/B-эксперимент): dispatch их не запускает, но оператор
@@ -354,6 +392,12 @@ def main() -> int:
         "dry-run": api.list_issues(repo, labels="harness:dry-run"),
         # Ниже failed входит в state/plan report: ключ обязан существовать.
         "failed": api.list_issues(repo, labels="harness:failed"),
+        # Терминальные/полуручные состояния: publish replay, approve и
+        # guard-лейблы ждут человека, но их progress/state тоже должен быть
+        # виден в health, а не теряться между группами.
+        "publish": api.list_issues(repo, labels="harness:publish"),
+        "needs-approval": api.list_issues(repo, labels="harness:needs-approval"),
+        "needs-labels": api.list_issues(repo, labels="harness:needs-labels"),
     }
 
     lines = [
@@ -386,7 +430,17 @@ def main() -> int:
     bot = env("HARNESS_BOT_LOGIN") or "free-autonomy-harness-bot[bot]"
     # State и план должны быть видны и для активной задачи: в issue #10 их не
     #было именно потому, что state создавался только после успешного publish.
-    for group in ("active", "continue", "failed", "blocked", "dry-run"):
+    for group in (
+        "active",
+        "continue",
+        "failed",
+        "blocked",
+        "dry-run",
+        "task",
+        "publish",
+        "needs-approval",
+        "needs-labels",
+    ):
         for issue in labels[group]:
             number = int(issue["number"])
             state = None
@@ -405,13 +459,13 @@ def main() -> int:
                 plan = state.get("plan")
                 steps = len(plan) if isinstance(plan, list) else 0
                 try:
-                    failures = int(state.get("failures") or 0)
+                    state_failures = int(state.get("failures") or 0)
                 except (TypeError, ValueError):
-                    failures = 0
+                    state_failures = 0
                 lines.append(
                     f"- issue #{number}: iteration {state.get('iteration')}, "
                     f"finished={state.get('finished')}, plan_steps={steps}, "
-                    f"failures={failures}, "
+                    f"failures={state_failures}, "
                     f"next={str(state.get('next') or '')[:120]}"
                 )
             else:
