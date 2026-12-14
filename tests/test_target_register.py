@@ -607,7 +607,10 @@ class TriageRegistersTargetTest(unittest.TestCase):
             dispatch.AUTO_CREATE_DAILY: "2",
             "HARNESS_TARGET_HARNESS_NOTES": json.dumps({"alias": "harness-notes"}),
         }.get(name)
-        dispatch._triage_create_repo(self.api, "o/core", 7, self.decision, "LLM")
+        dispatch._triage_create_repo(
+            self.api, "o/core", 7, self.decision, "LLM",
+            issue_body="template: vite\nЗадача.",
+        )
         workflows = [call.args[1] for call in self.api.dispatch_workflow.call_args_list]
         self.assertIn(dispatch.TARGET_REGISTER_WORKFLOW, workflows)
 
@@ -621,7 +624,10 @@ class TriageRegistersTargetTest(unittest.TestCase):
             return {}
 
         self.api.get.side_effect = get
-        dispatch._triage_create_repo(self.api, "o/core", 7, self.decision, "LLM")
+        dispatch._triage_create_repo(
+            self.api, "o/core", 7, self.decision, "LLM",
+            issue_body="template: vite\nЗадача.",
+        )
         workflows = [call.args[1] for call in self.api.dispatch_workflow.call_args_list]
         self.assertNotIn(dispatch.TARGET_REGISTER_WORKFLOW, workflows)
         self.api.set_variable.assert_not_called()

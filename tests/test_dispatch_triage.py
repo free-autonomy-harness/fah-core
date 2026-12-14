@@ -961,10 +961,16 @@ class TriageCreateRepoIdempotencyTest(unittest.TestCase):
         # BR-2: ни манифеста, ни PR (регистрация не удалась) → повторяем,
         # а не считаем target зарегистрированным по variable-мосту.
         api = FakeRepoCreateApi(repo_exists=True)
-        dispatch._triage_create_repo(api, "o/core", 7, self.decision, "LLM")
+        dispatch._triage_create_repo(
+            api, "o/core", 7, self.decision, "LLM",
+            issue_body="template: vite\nЗадача.",
+        )
         api.registered = False
         api.dispatches.clear()
-        dispatch._triage_create_repo(api, "o/core", 7, self.decision, "LLM")
+        dispatch._triage_create_repo(
+            api, "o/core", 7, self.decision, "LLM",
+            issue_body="template: vite\nЗадача.",
+        )
         registers = [
             item for item in api.dispatches if item[1] == dispatch.TARGET_REGISTER_WORKFLOW
         ]
@@ -1045,7 +1051,8 @@ class TriageRepoExistsBootstrapIncompleteTest(unittest.TestCase):
 
     def _create(self):
         return dispatch._triage_create_repo(
-            self.api, "o/core", 7, self.decision, "LLM"
+            self.api, "o/core", 7, self.decision, "LLM",
+            issue_body="template: vite\nЗадача.",
         )
 
     def _with_artifact(self, payload: dict) -> None:

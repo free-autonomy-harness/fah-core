@@ -2093,7 +2093,7 @@ def _triage_create_repo(
                 if attempts < max_attempts:
                     ok, dispatch_reason = _dispatch_repo_new(
                         api, core_repo, number, alias, target_repo,
-                        manage_repo, attempts + 1,
+                        manage_repo, attempts + 1, template,
                     )
                     if ok or dispatch_reason.startswith("busy"):
                         log(
