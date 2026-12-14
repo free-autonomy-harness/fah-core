@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -36,7 +37,47 @@ AB_PAIR_MARK = "<!-- ab-pair:"
 # юзер (вердикт done) и саб-ишью. Остаточный счётчик держим только как
 # ЗАПАСНОЙ предохранитель от зацикливания продолжений: превысил -> harness:blocked
 # на разбор человеку, а не автозаброс задачи. Override через переменную.
-MAX_ITERATIONS = int(os.environ.get("HARNESS_MAX_CONTINUES_PER_ISSUE", "30"))
+_DEFAULT_MAX_ITERATIONS = 30
+_MAX_ITERATIONS_WARNED = False
+
+
+def max_iterations() -> int:
+    """Лимит продолжений: env читается при обращении, битое значение не роняет импорт."""
+    global _MAX_ITERATIONS_WARNED
+    raw = os.environ.get("HARNESS_MAX_CONTINUES_PER_ISSUE")
+    if raw is None or not str(raw).strip():
+        return _DEFAULT_MAX_ITERATIONS
+    try:
+        return max(1, int(str(raw).strip()))
+    except (TypeError, ValueError):
+        if not _MAX_ITERATIONS_WARNED:
+            _MAX_ITERATIONS_WARNED = True
+            print(
+                f"warning: invalid HARNESS_MAX_CONTINUES_PER_ISSUE={raw!r}, "
+                f"using {_DEFAULT_MAX_ITERATIONS}",
+                file=sys.stderr,
+            )
+        return _DEFAULT_MAX_ITERATIONS
+
+
+def __getattr__(name: str) -> Any:
+    # MAX_ITERATIONS остаётся атрибутом модуля для старых импортов
+    # (`from scripts.common import MAX_ITERATIONS`), но парсится лениво:
+    # битая env-переменная не должна ломать импорт common.
+    if name == "MAX_ITERATIONS":
+        return max_iterations()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _json_for_fence(data: Any) -> str:
+    """JSON для ```json-блока: обратные кавычки экранируются в ``\\u0060``.
+
+    ``` внутри строки (summary с примером кода) закрывал бы fence раньше
+    времени: extract_marked_json брал обрезанный JSON и state/progress
+    round-trip ломался. ``\\u0060`` — валидный JSON-escape, json.loads
+    возвращает исходную строку.
+    """
+    return json.dumps(data, indent=2, ensure_ascii=False).replace("`", "\\u0060")
 
 
 def extract_marked_json(body: str, marker: str) -> dict[str, Any] | None:
@@ -45,25 +86,36 @@ def extract_marked_json(body: str, marker: str) -> dict[str, Any] | None:
     старый вариант брал первый `{` и последний `}` после маркера: если в
     комментарии оказывалось два маркера, JSON ломался и комментарий
     пропускался. Здесь берётся только блок, следующий за конкретным маркером.
+
+    Разбор структурный (JSONDecoder.raw_decode), а не по первому ```:
+    ``` внутри JSON-строки не должен обрезать блок.
     """
     if marker not in body:
         return None
     payload = body.split(marker, 1)[1]
-    match = re.search(r"```json\s*(.*?)\s*```", payload, re.DOTALL)
+    match = re.search(r"```json\s*", payload)
     if match:
-        # Берём всё содержимое блока: JSON с вложенными объектами ({...})
-        # не должен обрезаться на первой закрывающей скобке.
-        match_payload = match.group(1).strip()
+        candidate = payload[match.end() :].lstrip()
+        try:
+            data, _ = json.JSONDecoder().raw_decode(candidate)
+        except json.JSONDecodeError:
+            # Старый/обрезанный блок: пробуем границу до последнего ```.
+            end = candidate.rfind("```")
+            if end < 0:
+                return None
+            try:
+                data = json.loads(candidate[:end].strip())
+            except json.JSONDecodeError:
+                return None
     else:
         # Обратная совместимость со старыми комментариями без обёртки.
         start, end = payload.find("{"), payload.rfind("}")
         if start < 0 or end <= start:
             return None
-        match_payload = payload[start : end + 1]
-    try:
-        data = json.loads(match_payload)
-    except json.JSONDecodeError:
-        return None
+        try:
+            data = json.loads(payload[start : end + 1])
+        except json.JSONDecodeError:
+            return None
     return data if isinstance(data, dict) else None
 
 
@@ -103,6 +155,19 @@ def state_extra(body: str) -> str:
     if marker_at < 0:
         return ""
     rest = body[marker_at + len(STATE_MARKER) :]
+    open_at = rest.find("```json")
+    if open_at >= 0:
+        # Структурный конец JSON: ``` внутри строки (старый комментарий без
+        # экранирования) не считается концом блока.
+        candidate = rest[open_at + len("```json") :].lstrip()
+        try:
+            _, end = json.JSONDecoder().raw_decode(candidate)
+        except json.JSONDecodeError:
+            pass
+        else:
+            tail = candidate[end:]
+            fence_at = tail.find("```")
+            return (tail[fence_at + 3 :] if fence_at >= 0 else tail).strip()
     open_at = rest.find("```")
     if open_at < 0:
         return ""
@@ -154,7 +219,7 @@ def state_comment(state: dict[str, Any]) -> str:
         + "\n\n"
         + STATE_MARKER
         + "\n```json\n"
-        + json.dumps(state, indent=2, ensure_ascii=False)
+        + _json_for_fence(state)
         + "\n```\n"
     )
 
@@ -198,7 +263,7 @@ def normalize_state(
     raw_iteration = state.get("iteration")
     try:
         state["iteration"] = int(float(raw_iteration))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         if raw_iteration is not None:
             warnings.append(f"iteration {raw_iteration!r} не число — поле удалено")
         state.pop("iteration", None)
@@ -343,7 +408,7 @@ def render_progress(progress: dict[str, Any]) -> str:
         + "\n\n"
         + PROGRESS_MARKER
         + "\n```json\n"
-        + json.dumps(progress, indent=2, ensure_ascii=False)
+        + _json_for_fence(progress)
         + "\n```\n"
     )
 
@@ -398,6 +463,11 @@ def normalize_progress_transitions(progress: dict[str, Any]) -> None:
     queued["detail"] = "dispatch выполнен, issue в работе"
 
 
+# Ограниченные попытки read-modify-write для upsert_*: после конфликта
+# (409/422) перечитываем комментарий и сливаем ещё раз, а не затираем.
+UPSERT_ATTEMPTS = 3
+
+
 def upsert_progress(api: GitHub, repo: str, issue: int, **updates: dict[str, Any]) -> None:
     """Обновить один комментарий-статус в issue (не создавать новый каждый раз)."""
     try:
@@ -429,23 +499,49 @@ def upsert_progress(api: GitHub, repo: str, issue: int, **updates: dict[str, Any
             updates["verify"].setdefault(
                 "url", f"{server}/{repo}/actions/runs/{publish_run}"
             )
-        comments = api.issue_comments(repo, issue)
-        progress = load_progress(comments, bot_login)
-        progress.update(updates)
-        if "queued" not in updates and ({"dispatch", "agent", "merge", "done"} & set(updates)):
-            normalize_progress_transitions(progress)
-        # Любой существенный переход оставляет видимый heartbeat. Health
-        # обновляет тот же комментарий, поэтому оператор видит, что harness жив.
-        progress["heartbeat_at"] = utcnow()
-        body = render_progress(progress)
+        def prepared(comments: list[dict[str, Any]]) -> dict[str, Any]:
+            progress = load_progress(comments, bot_login)
+            progress.update(updates)
+            if "queued" not in updates and (
+                {"dispatch", "agent", "merge", "done"} & set(updates)
+            ):
+                normalize_progress_transitions(progress)
+            # Любой существенный переход оставляет видимый heartbeat. Health
+            # обновляет тот же комментарий, поэтому оператор видит, что harness жив.
+            progress["heartbeat_at"] = utcnow()
+            return progress
+
         # Действие — изменение комментария: PATCH последнего живого блока,
         # POST только если его ещё нет. Иначе при нескольких старых блоках
         # core и work редактируют разные комментарии.
-        existing = latest_marked_comment(comments, PROGRESS_MARKER, bot_login)
-        if existing is not None:
-            api.update_comment(repo, int(existing["id"]), body)
-        else:
-            api.comment(repo, issue, body)
+        # Read-modify-write: непосредственно перед PATCH перечитываем ленту и
+        # сливаем по ключам с самым свежим блоком (другой writer мог успеть
+        # обновить другие stages между нашим GET и PATCH).
+        for attempt in range(1, UPSERT_ATTEMPTS + 1):
+            comments = api.issue_comments(repo, issue)
+            existing = latest_marked_comment(comments, PROGRESS_MARKER, bot_login)
+            if existing is None:
+                api.comment(repo, issue, render_progress(prepared(comments)))
+                return
+            fresh = api.issue_comments(repo, issue)
+            latest = latest_marked_comment(fresh, PROGRESS_MARKER, bot_login)
+            if latest is None:
+                # Лента не увидела комментарий (eventual consistency) — не
+                # теряем уже прочитанные stages, сливаем с первым чтением.
+                fresh = comments
+                latest = existing
+            body = render_progress(prepared(fresh))
+            try:
+                api.update_comment(repo, int(latest["id"]), body)
+                return
+            except GitHubError as exc:
+                if exc.status in (404, 410):
+                    # Комментарий удалили между GET и PATCH — заводим заново.
+                    api.comment(repo, issue, body)
+                    return
+                if exc.status in (409, 422) and attempt < UPSERT_ATTEMPTS:
+                    continue
+                raise
     except HarnessError as exc:
         print(f"[progress] cannot update issue: {exc}", file=sys.stderr)
 
@@ -514,25 +610,46 @@ def upsert_state(
     (реальный план из патча), и manual `core / state`. Все пишут в одно место.
     """
     bot = bot_login if bot_login is not None else (env("HARNESS_BOT_LOGIN") or DEFAULT_BOT_LOGIN)
-    comments = api.issue_comments(repo, issue)
-    existing = latest_marked_comment(comments, STATE_MARKER, bot)
-    body = state_comment(state)
-    if existing is not None:
+    action = "created"
+    # Read-modify-write с ограниченными попытками: перед PATCH перечитываем
+    # комментарий и сливаем state по ключам (наши ключи побеждают, чужие поля
+    # другого writer'а сохраняются). Fallback на POST — только когда
+    # комментарий реально исчез (404/410), а не на любую ошибку API.
+    for attempt in range(1, UPSERT_ATTEMPTS + 1):
+        comments = api.issue_comments(repo, issue)
+        existing = latest_marked_comment(comments, STATE_MARKER, bot)
+        if existing is None:
+            api.comment(repo, issue, state_comment(state))
+            action = "created"
+            break
+        fresh = api.issue_comments(repo, issue)
+        latest = latest_marked_comment(fresh, STATE_MARKER, bot)
+        if latest is None:
+            # Не создаём дубль на неполном чтении: PATCH по первому чтению
+            # вернёт 404/410, если комментарий действительно удалён.
+            latest = existing
+        current = extract_marked_json(str(latest.get("body") or ""), STATE_MARKER) or {}
+        merged = dict(current)
+        merged.update(state)
+        body = state_comment(merged)
         # Сохраняем «хвост» комментария (cost-отчёт notify и т.п.): общий
         # канал не должен терять то, что дописал другой участник конвейера.
-        extra = state_extra(str(existing.get("body") or ""))
+        extra = state_extra(str(latest.get("body") or ""))
         if extra:
             body = body.rstrip() + "\n\n" + extra
         try:
-            api.update_comment(repo, int(existing["id"]), body)
+            api.update_comment(repo, int(latest["id"]), body)
             action = "updated"
-        except HarnessError:
-            # Комментарий могли удалить между GET и PATCH: план не теряем.
-            api.comment(repo, issue, body)
-            action = "created"
-    else:
-        api.comment(repo, issue, body)
-        action = "created"
+            break
+        except GitHubError as exc:
+            if exc.status in (404, 410):
+                # Комментарий удалили между GET и PATCH: план не теряем.
+                api.comment(repo, issue, body)
+                action = "created"
+                break
+            if exc.status in (409, 422) and attempt < UPSERT_ATTEMPTS:
+                continue
+            raise
     # Комментарий редактируется на месте и не поднимается вверх ленты —
     # дублируем краткую сводку в тело issue, чтобы результат был виден сразу.
     upsert_issue_summary(api, repo, issue, state)
@@ -564,6 +681,25 @@ class CrossHostRedirectHandler(urllib.request.HTTPRedirectHandler):
     """
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        method = req.get_method()
+        if method not in ("GET", "HEAD"):
+            # urllib по умолчанию превращает POST в GET (body теряется) на
+            # 301/302/303, а PUT и вовсе отклоняет. Для мутации это опасно:
+            # GET-ответ по новому URL вернулся бы вызывающему как «успех»
+            # POST/PUT. Переотправляем тем же методом и с тем же body.
+            new = urllib.request.Request(
+                newurl,
+                data=req.data,
+                headers=dict(req.header_items()),
+                origin_req_host=req.origin_req_host,
+                unverifiable=True,
+                method=method,
+            )
+            old_host = urllib.parse.urlsplit(req.full_url).netloc
+            new_host = urllib.parse.urlsplit(newurl).netloc
+            if new_host != old_host:
+                new.remove_header("Authorization")
+            return new
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new is None:
             return None
@@ -679,13 +815,16 @@ class GitHub:
         return self.get_repo(repo).get("default_branch", "main")
 
     def branch_sha(self, repo: str, branch: str) -> str:
+        # safe='/': имена веток содержат слэши (harness/<task>, fix/<x>) —
+        # %2F в пути GitHub не резолвит и отдаёт 404 на существующую ветку.
+        quoted = urllib.parse.quote(branch, safe="/")
         try:
-            ref = self.get(f"/repos/{repo}/git/ref/heads/{urllib.parse.quote(branch, safe='')}")
+            ref = self.get(f"/repos/{repo}/git/ref/heads/{quoted}")
             return ref["object"]["sha"]
         except GitHubError as exc:
             if exc.status != 404:
                 raise
-            data = self.get(f"/repos/{repo}/branches/{urllib.parse.quote(branch, safe='')}")
+            data = self.get(f"/repos/{repo}/branches/{quoted}")
             return data["commit"]["sha"]
 
     # ----------------------------------------------------------------- issues
@@ -778,15 +917,17 @@ class GitHub:
         # Принимаем список меток как удобство вызывающего: раньше list уходил
         # в query строкой repr(['a']) — GitHub не находил такой метки и молча
         # отдавал пустой список (живой баг daily workflow, 2026-12-08).
-        if isinstance(labels, (list, tuple)):
-            labels = ",".join(
-                str(item).strip() for item in labels if str(item).strip()
-            )
-        elif labels is not None:
-            labels = str(labels).strip()
+        # Для GraphQL держим именно список: `labels:[String!]` не понимает
+        # склеенную через запятую строку (это формат REST-query).
+        if labels is None:
+            label_list: list[str] = []
+        elif isinstance(labels, str):
+            label_list = [part.strip() for part in labels.split(",") if part.strip()]
+        else:
+            label_list = [str(item).strip() for item in labels if str(item).strip()]
         query = {"state": state, "sort": sort, "direction": direction, "per_page": "100"}
-        if labels:
-            query["labels"] = labels
+        if label_list:
+            query["labels"] = ",".join(label_list)
         out: list[dict[str, Any]] = []
         page = 1
         while len(out) < limit:
@@ -803,19 +944,24 @@ class GitHub:
         # миграции репозитория на новый backend индекс отстаёт). GraphQL видит
         # их сразу; добираем недостающие по номеру, чтобы dispatch не терял
         # очередь. Ошибка GraphQL не должна ронять REST-путь.
-        try:
-            states = {
-                "open": ["OPEN"],
-                "closed": ["CLOSED"],
-                "all": ["OPEN", "CLOSED"],
-            }.get(state, ["OPEN"])
-            extra = self._graphql_issues(
-                repo,
-                labels=[labels] if labels else [],
-                states=states,
-                limit=limit,
-            )
-        except (HarnessError, GitHubError, KeyError, ValueError):
+        # Фолбэк нужен только при недоборе: если REST уже отдал limit,
+        # лишний GraphQL-запрос ничего не добавляет.
+        if len(out) < limit:
+            try:
+                states = {
+                    "open": ["OPEN"],
+                    "closed": ["CLOSED"],
+                    "all": ["OPEN", "CLOSED"],
+                }.get(state, ["OPEN"])
+                extra = self._graphql_issues(
+                    repo,
+                    labels=label_list,
+                    states=states,
+                    limit=limit,
+                )
+            except (HarnessError, GitHubError, KeyError, ValueError):
+                extra = []
+        else:
             extra = []
         seen = {int(item["number"]) for item in out if item.get("number") is not None}
         merged = out + [item for item in extra if int(item["number"]) not in seen]
@@ -861,10 +1007,19 @@ class GitHub:
         Поверхность совпадает с scripts.subissues.GitHub, поэтому
         sync_parent_closure принимает любой из двух клиентов.
         """
-        result = self.get(f"/repos/{repo}/issues/{number}/sub_issues")
-        if not isinstance(result, list):
-            return []
-        return [item for item in result if isinstance(item, dict)]
+        out: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            result = self.get(
+                f"/repos/{repo}/issues/{number}/sub_issues?per_page=100&page={page}"
+            )
+            if not isinstance(result, list):
+                break
+            out.extend(item for item in result if isinstance(item, dict))
+            if len(result) < 100:
+                break
+            page += 1
+        return out
 
     def add_sub_issue(self, repo: str, parent_number: int, child_issue_id: int) -> Any:
         """Привязать саб-ишью к родителю: POST /repos/{repo}/issues/{n}/sub_issues.
@@ -941,6 +1096,17 @@ class GitHub:
         вызывающий не должен двигать watermark мимо непрочитанного разрыва.
         """
         out: "CommentPage" = CommentPage()
+        if stop_at_id is not None and int(stop_at_id) > 0 and (
+            sort != "created" or direction != "desc"
+        ):
+            # Watermark-обход листает сверху вниз и останавливается по самому
+            # старому id страницы. При sort=updated (или direction=asc) id и
+            # порядок не монотонны: можно остановиться выше watermark и
+            # потерять непрочитанные команды. Лучше честная ошибка.
+            raise HarnessError(
+                "repo_issue_comments: stop_at_id requires sort=created and "
+                f"direction=desc (got sort={sort!r}, direction={direction!r})"
+            )
         if stop_at_id is None or int(stop_at_id) <= 0:
             for page in range(1, max(1, max_pages) + 1):
                 batch = self.get(
@@ -1002,6 +1168,16 @@ class GitHub:
             except GitHubError as create_exc:
                 if create_exc.status != 422:
                     raise
+                # 422 = метка уже есть (гонка) ИЛИ невалидные name/color.
+                # Повторный GET отличает одно от другого: молча продолжать
+                # нельзя, иначе add_labels упадёт позже и непонятно почему.
+                try:
+                    self.get(f"/repos/{repo}/labels/{quoted}")
+                except GitHubError as verify_exc:
+                    raise HarnessError(
+                        f"cannot create label {name!r} in {repo}: "
+                        f"{create_exc.body[:300]}"
+                    ) from verify_exc
         self._labels_checked.add(key)
 
     def add_labels(self, repo: str, number: int, names: Iterable[str]) -> Any:
@@ -1053,7 +1229,16 @@ class GitHub:
 
     # ----------------------------------------------------------------- actions
     def dispatch_workflow(self, repo: str, workflow: str, ref: str, inputs: dict[str, Any]) -> None:
-        payload = {"ref": ref, "inputs": {k: str(v) for k, v in inputs.items()}}
+        # workflow_dispatch inputs типизируются строкой: str(True) == "True",
+        # а boolean input в GitHub ожидает "true"/"false" (иначе 422 или
+        # молчаливое false).
+        payload = {
+            "ref": ref,
+            "inputs": {
+                k: ("true" if v else "false") if isinstance(v, bool) else str(v)
+                for k, v in inputs.items()
+            },
+        }
         self.post(
             f"/repos/{repo}/actions/workflows/{urllib.parse.quote(workflow, safe='')}/dispatches",
             payload,
@@ -1087,11 +1272,28 @@ class GitHub:
         artifact = self.find_artifact(repo, run_id, name)
         if not artifact:
             raise HarnessError(f"artifact {name!r} not found in {repo} run {run_id}")
-        zip_path = dest_dir.parent / f"{name}-{run_id}.zip"
-        self.download_artifact(repo, int(artifact["id"]), zip_path)
+        dest_dir = Path(dest_dir)
         dest_dir.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(zip_path) as zf:
-            zf.extractall(dest_dir)
+        # mkstemp: имя артефакта/run_id не участвуют в пути (иначе имя с '/' или
+        # '..' увело бы zip-файл за пределы dest_dir).
+        fd, tmp_name = tempfile.mkstemp(prefix="harness-artifact-", suffix=".zip")
+        os.close(fd)
+        zip_path = Path(tmp_name)
+        try:
+            self.download_artifact(repo, int(artifact["id"]), zip_path)
+            root = dest_dir.resolve()
+            with zipfile.ZipFile(zip_path) as zf:
+                for member in zf.infolist():
+                    target = (root / member.filename).resolve()
+                    # Защита от zip-slip: член архива не может выйти из dest_dir
+                    # (../evil, абсолютный путь, symlink-цепочка).
+                    if target != root and root not in target.parents:
+                        raise HarnessError(
+                            f"unsafe path in artifact {name!r}: {member.filename!r}"
+                        )
+                    zf.extract(member, root)
+        finally:
+            zip_path.unlink(missing_ok=True)
         return dest_dir
 
     # ------------------------------------------------------------------- pulls
@@ -1201,13 +1403,31 @@ class GitHub:
         return []
 
     def check_runs(self, repo: str, ref: str) -> list[dict[str, Any]]:
-        try:
-            data = self.get(f"/repos/{repo}/commits/{ref}/check-runs?per_page=100")
-        except GitHubError as exc:
-            if exc.status == 404:
-                return []
-            raise
-        return (data or {}).get("check_runs", [])
+        """Все check-runs коммита: страницы до короткой, а не только первая 100.
+
+        Один per_page=100 отдавал максимум 100 чеков: если падающий чек лежал
+        на второй странице, merge-гейт видел только зелёные и пропускал
+        сломанный SHA (ложный зелёный).
+        """
+        out: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            try:
+                data = self.get(
+                    f"/repos/{repo}/commits/{ref}/check-runs"
+                    f"?per_page=100&page={page}"
+                )
+            except GitHubError as exc:
+                if exc.status == 404:
+                    return out
+                raise
+            batch = (data or {}).get("check_runs") or []
+            out.extend(item for item in batch if isinstance(item, dict))
+            total = (data or {}).get("total_count")
+            if len(batch) < 100 or (isinstance(total, int) and len(out) >= total):
+                break
+            page += 1
+        return out
 
     # --------------------------------------------------------------- variables
     def get_variable(self, repo: str, name: str) -> str | None:
@@ -1274,11 +1494,19 @@ def redact_secrets(text: str) -> str:
 # которых нет в os.environ (приехали в черновике урока из чужих логов).
 SECRET_VALUE_RES = [
     re.compile(r"nvapi-[A-Za-z0-9_-]{20,}"),
-    re.compile(r"ghp_[A-Za-z0-9]{20,}"),
+    # Все GitHub token-префиксы: ghp (classic), ghs/gho/ghu/ghr (server,
+    # oauth, user, refresh) и fine-grained github_pat_.
+    re.compile(r"gh[psour]_[A-Za-z0-9]{20,}"),
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
     re.compile(r"sk-[A-Za-z0-9_-]{20,}"),
     re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"),
     re.compile(r"AKIA[0-9A-Z]{16}"),
+    # Полный приватный ключ BEGIN..END редится целиком (маркер ниже остаётся
+    # для обрезанного/одинокого BEGIN без END).
+    re.compile(
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+        re.DOTALL,
+    ),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
 ]
 
@@ -1322,6 +1550,29 @@ def target_variable_name(alias: str) -> str:
     return f"HARNESS_TARGET_{normalized}"
 
 
+# Известные ключи target-манифеста. Опечатка в имени (require_native_c i т.п.)
+# раньше молча игнорировалась и target ехал на дефолтах; теперь предупреждаем.
+TARGET_MANIFEST_KEYS = {
+    "alias",
+    "repo",
+    "branch",
+    "enabled",
+    "founding_issue",
+    "live_url",
+    "auto_labels",
+    "allow_guard_paths",
+    "require_native_ci",
+    "require_external_verify",
+    "profile",
+    "profiles",
+    "profile_options",
+    "mode",
+    "deployment",
+    "verify",
+    "kernel_paths",
+}
+
+
 def load_target(
     alias: str, *, bridge: Callable[[str], str | None] | None = None
 ) -> dict[str, Any]:
@@ -1360,26 +1611,58 @@ def load_target(
         raise HarnessError(f"unknown target {alias!r}: {path} not found")
     if not isinstance(data, dict):
         raise HarnessError(f"target {alias}: manifest must be a mapping")
+    unknown_keys = sorted(set(data) - TARGET_MANIFEST_KEYS)
+    if unknown_keys:
+        print(
+            f"warning: target {alias}: unknown manifest keys {unknown_keys}",
+            file=sys.stderr,
+        )
+    # Манифест, загруженный под чужим alias (опечатка в bridge/файле), не
+    # должен молча подменить target.
+    if "alias" in data and str(data["alias"]) != alias:
+        raise HarnessError(
+            f"target {alias}: manifest alias {data['alias']!r} != requested {alias!r}"
+        )
     data.setdefault("alias", alias)
     for field in ("repo", "branch"):
-        if not data.get(field):
+        value = data.get(field)
+        if not value:
             raise HarnessError(f"target {alias}: missing {field}")
-    if "/" not in str(data["repo"]):
+        if not isinstance(value, str):
+            raise HarnessError(
+                f"target {alias}: {field} must be a string (got {type(value).__name__})"
+            )
+    if "/" not in data["repo"]:
         raise HarnessError(f"target {alias}: repo must be owner/name")
-    data.setdefault("verify", [])
-    data.setdefault("kernel_paths", [])
     data.setdefault("require_native_ci", alias != "sandbox")
     data.setdefault("require_external_verify", False)
-    data.setdefault("profiles", [])
     data.setdefault("profile_options", {})
-    data.setdefault("profile", "")
+
+    # verify: список {name, run}; null/строка/объект — ошибка манифеста, а не
+    # TypeError на итерации (иначе target падал трейсбеком вместо HarnessError).
+    if "verify" not in data:
+        data["verify"] = []
+    if not isinstance(data["verify"], list):
+        raise HarnessError(f"target {alias}: verify must be a list")
     for check in data["verify"]:
         if not isinstance(check, dict) or not check.get("name") or not check.get("run"):
             raise HarnessError(f"target {alias}: each verify entry needs name and run")
 
+    # kernel_paths: список непустых строк (guard сравнивает пути).
+    if "kernel_paths" not in data:
+        data["kernel_paths"] = []
+    if not isinstance(data["kernel_paths"], list) or any(
+        not isinstance(item, str) or not item.strip() for item in data["kernel_paths"]
+    ):
+        raise HarnessError(
+            f"target {alias}: kernel_paths must be a list of non-empty strings"
+        )
+
     # Verification profiles: манифест называет только профиль, команды
     # генерирует core/verify/profiles.py. Импорт ленивый, чтобы не было
     # цикла импортов (verify.profiles импортирует scripts.common).
+    if "profiles" not in data:
+        data["profiles"] = []
     profiles = data["profiles"]
     if not isinstance(profiles, list) or any(
         not isinstance(p, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", p) for p in profiles
@@ -1403,10 +1686,11 @@ def load_target(
         from verify.profiles import normalize_profile  # noqa: E402
 
         try:
-            normalize_profile(profile)
+            # Сохраняем КАНОНИЧЕСКОЕ имя: node-vite -> node-app, иначе
+            # потребители видят алиас, а REGISTRY знает только канон.
+            data["profile"] = normalize_profile(profile)
         except HarnessError as exc:
             raise HarnessError(f"target {alias}: {exc}") from exc
-        data["profile"] = profile
     else:
         data["profile"] = ""
 
@@ -1417,10 +1701,9 @@ def load_target(
         from verify.profiles import normalize_mode  # noqa: E402
 
         try:
-            normalize_mode(mode)
+            data["mode"] = normalize_mode(mode)
         except HarnessError as exc:
             raise HarnessError(f"target {alias}: {exc}") from exc
-        data["mode"] = mode
     else:
         data["mode"] = ""
 
@@ -1555,18 +1838,27 @@ def run(
     check: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     cmd = [str(x) for x in args]
-    proc = subprocess.run(
-        cmd,
-        cwd=str(cwd) if cwd else None,
-        env=env,
-        text=True,
-        capture_output=True,
-        timeout=timeout,
-    )
-    if check and proc.returncode != 0:
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
         raise HarnessError(
-            f"command failed ({proc.returncode}): {' '.join(cmd[:6])}\n"
-            f"stdout:\n{proc.stdout[-4000:]}\nstderr:\n{proc.stderr[-4000:]}"
+            f"command timed out after {timeout}s: {' '.join(cmd[:6])}"
+        ) from exc
+    if check and proc.returncode != 0:
+        # Хвосты stdout/stderr попадают в issue/PR и логи: редитим и env-секреты,
+        # и токены/ключи по паттернам, прежде чем показать их.
+        raise HarnessError(
+            redact_obj(
+                f"command failed ({proc.returncode}): {' '.join(cmd[:6])}\n"
+                f"stdout:\n{proc.stdout[-4000:]}\nstderr:\n{proc.stderr[-4000:]}"
+            )
         )
     return proc
 
@@ -1576,9 +1868,27 @@ def git(repo: str | Path, *args: Any, token: str | None = None, check: bool = Tr
 
 
 def write_json(path: str | Path, data: Any) -> None:
+    """Атомарная запись JSON: temp в том же каталоге + os.replace.
+
+    Читатель (другой процесс/субагент) не увидит полузаписанный файл:
+    p.write_text оставляет окно с пустым/обрезанным содержимым.
+    """
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=p.name + ".", suffix=".tmp", dir=str(p.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, p)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def read_json(path: str | Path) -> Any:
