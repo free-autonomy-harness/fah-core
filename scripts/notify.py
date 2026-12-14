@@ -130,6 +130,18 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"cannot dispatch publish: {exc}", file=sys.stderr)
         return 1
+    # Publish dispatch уже отправлен (publish-side сам остановится на
+    # give-up), но финальный progress поверх terminal не записываем.
+    # Неопределённость live-read пропускает только cosmetic-запись.
+    try:
+        live = live_issue_labels(api, args.repo, args.issue)
+    except Exception as exc:  # noqa: BLE001 — dispatch состоялся, progress косметичен
+        print(f"cannot recheck give-up state after publish dispatch for #{args.issue}: {exc}")
+        print(f"dispatched publish for {args.target} #{args.issue} run {args.run_id}")
+        return 0
+    if GIVE_UP_LABEL in live:
+        print(f"publish skipped for #{args.issue}: {GIVE_UP_LABEL} is terminal")
+        return 0
     upsert_progress(
         api,
         args.repo,

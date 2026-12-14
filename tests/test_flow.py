@@ -46,6 +46,14 @@ def comment_event(
 class FlowTest(unittest.TestCase):
     def test_manual_task_retry_clears_failed(self) -> None:
         api = mock.Mock()
+        api.get_issue.return_value = {
+            "number": 9,
+            "labels": [
+                {"name": "target:sandbox"},
+                {"name": "harness:task"},
+                {"name": "harness:failed"},
+            ],
+        }
         api.issue_comments.return_value = []
         labels = acknowledge_manual_retry(
             api,
@@ -110,6 +118,7 @@ class FlowTest(unittest.TestCase):
 
     def test_early_continue_event_cannot_pass_active_guard(self) -> None:
         api = mock.Mock()
+        api.get_issue.return_value = {"number": 9, "labels": []}
         publish_run.transition_to_continue(api, "o/r", 9)
         calls = [
             call
@@ -126,6 +135,7 @@ class FlowTest(unittest.TestCase):
 
     def test_next_iteration_has_explicit_dispatch_wakeup(self) -> None:
         api = mock.Mock()
+        api.get_issue.return_value = {"number": 9, "labels": []}
         api.default_branch.return_value = "main"
         publish_run.dispatch_next_iteration(api, "o/r", 9, 2)
         api.dispatch_workflow.assert_called_once_with("o/r", "dispatch.yml", "main", {})
