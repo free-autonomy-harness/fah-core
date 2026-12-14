@@ -120,14 +120,12 @@ def _diff_target_path(header: str) -> str | None:
     return None
 
 
-def added_lines_with_paths(patch_path: Path | None) -> list[tuple[str | None, str]]:
-    """Добавленные строки патча вместе с путём файла-источника."""
-    if not patch_path or not patch_path.exists():
-        return []
+def _added_lines_from_diff(diff_text: str) -> list[tuple[str | None, str]]:
+    """Добавленные строки unified diff вместе с путём файла-источника."""
     result: list[tuple[str | None, str]] = []
     current_path: str | None = None
     in_hunk = False
-    for line in patch_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in diff_text.splitlines():
         if line.startswith("diff --git "):
             current_path = None
             in_hunk = False
@@ -149,17 +147,68 @@ def added_lines_with_paths(patch_path: Path | None) -> list[tuple[str | None, st
     return result
 
 
+def added_lines_with_paths(patch_path: Path | None) -> list[tuple[str | None, str]]:
+    """Добавленные строки патча вместе с путём файла-источника."""
+    if not patch_path or not patch_path.exists():
+        return []
+    return _added_lines_from_diff(
+        patch_path.read_text(encoding="utf-8", errors="replace")
+    )
+
+
 def added_lines(patch_path: Path | None) -> list[str]:
     """Строки, добавленные патчем (без заголовков diff)."""
     return [line for _, line in added_lines_with_paths(patch_path)]
 
 
-def gitleaks(repo: Path) -> list[str]:
+def _staged_added_lines(repo: Path) -> list[str] | None:
+    """Добавленные строки staged diff; None, если diff получить не удалось.
+
+    Без `--binary`: у бинарных файлов текстовых added lines нет, а
+    base85-literal бинарного патча — не содержимое файла.
+    """
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "diff", "--cached"],
+        text=True,
+        errors="replace",
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        return None
+    return [line for _, line in _added_lines_from_diff(proc.stdout or "")]
+
+
+def gitleaks(repo: Path, patch_path: Path | None = None) -> list[str]:
+    """Gitleaks только по добавленным строкам staged diff PR, не по дереву.
+
+    Whole-tree скан (`--source <весь clone> --no-git`) валит PR за
+    предсуществующие фейк-секреты в неизменённых файлах базы (producer
+    smoke #238: guard_pass=false из-за фикстур в тестах, которых PR не
+    трогал). Сканируем лишь строки, которые PR реально добавляет:
+    added lines из `git diff --cached` подаются в
+    `gitleaks detect --pipe`. Скан изменённых файлов целиком отвергнут:
+    он валит за секрет в context-строке тронутого файла, который PR не
+    добавлял, — тот же класс ложных отказов.
+
+    Бинарные файлы в text-скан не попадают (см. выше), но молча не
+    проходят: добавленный/изменённый бинарь в check() отклоняется по
+    deny_binary (fail-closed), кроме явных allow-assets ассетов под
+    лейблом allow-assets; удалённый бинарь нового содержимого не вносит.
+    """
     if not shutil.which("gitleaks"):
         return []
-    # gitleaks v8: detect --source <dir> --no-git
+    lines = _staged_added_lines(repo)
+    if lines is None:
+        # Staged diff недоступен — fallback на переданный патч, а не пропуск.
+        lines = added_lines(patch_path)
+    if not lines:
+        return []
     proc = subprocess.run(
-        ["gitleaks", "detect", "--source", str(repo), "--no-git", "--redact", "--exit-code", "1"],
+        [
+            "gitleaks", "detect", "--pipe", "--redact", "--exit-code", "1",
+            "--no-banner", "--no-color", "-v",
+        ],
+        input="\n".join(lines) + "\n",
         text=True,
         capture_output=True,
     )
@@ -278,7 +327,7 @@ def check(
                         break
 
     if use_gitleaks and rules.get("secrets", {}).get("gitleaks", True):
-        violations.extend(gitleaks(repo))
+        violations.extend(gitleaks(repo, patch_path))
 
     return {
         "ok": not violations,
