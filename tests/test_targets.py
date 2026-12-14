@@ -138,6 +138,26 @@ class TargetsTest(unittest.TestCase):
         self.assertIn(".github/", manifest["kernel_paths"])
         self.assertTrue(manifest["require_native_ci"])
 
+    def test_work_manifest(self) -> None:
+        # fah-work (harness-work): python-воркер AI-цепочки. Манифест живёт
+        # в core: консоль читает target-манифесты из harness-core.
+        manifest = load_target("work")
+        self.assertEqual(manifest["alias"], "work")
+        self.assertEqual(manifest["repo"], "free-autonomy-harness/harness-work")
+        self.assertEqual(manifest["branch"], "main")
+        self.assertEqual(manifest["mode"], "python")
+        self.assertTrue(manifest["require_native_ci"])
+        self.assertTrue(manifest["require_external_verify"])
+        # Профиль не объявлен: набор проверок задаёт mode python + verify.
+        self.assertEqual(manifest["profile"], "")
+        self.assertEqual(manifest["profiles"], [])
+        verify_names = [check["name"] for check in manifest["verify"]]
+        self.assertEqual(verify_names, ["unit-tests"])
+        unit = manifest["verify"][0]
+        self.assertIn("pip install -r requirements.txt", unit["run"])
+        self.assertIn("bash tests/test_runner.sh", unit["run"])
+        self.assertGreaterEqual(unit["timeout_seconds"], 60)
+
     def test_allow_guard_paths_rejects_globs_and_outside_workflows(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
