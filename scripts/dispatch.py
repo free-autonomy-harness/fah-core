@@ -59,6 +59,8 @@ from scripts.slot_lease import (  # noqa: E402
     release_slot_lease,
 )
 from scripts import subissues  # noqa: E402
+from scripts import target_register  # noqa: E402
+from scripts.target_register import new_target_manifest  # noqa: E402
 
 
 ALLOWED_TASK_AUTHORS = frozenset({"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"})
@@ -1263,32 +1265,6 @@ def count_autocreated_today(api: GitHub, core_repo: str) -> int:
     )
 
 
-def new_target_manifest(alias: str, repo: str, branch: str = "main") -> dict[str, Any]:
-    """Минимальный манифест нового target'а (образец `targets/console.yml`).
-
-    Vite-template: `mode: app`; проверки добавит agent/verify по мере
-    bootstrap'а. `allow-tests` разрешаем сразу — новый проект приходит без
-    тестов, и guard иначе остановил бы первый же патч.
-
-    `require_external_verify: true` — как в main target-register workflow
-    (`dbf9d6b`) и в смерженных targets (#171/#173/#174): variable-мост до
-    merge не должен быть слабее файла манифеста.
-    """
-    return {
-        "alias": alias,
-        "repo": repo,
-        "branch": branch,
-        "mode": "app",
-        "verify": [],
-        "auto_labels": ["allow-tests"],
-        "require_external_verify": True,
-        # Первый bootstrap-PR ещё не имеет native CI workflow (guard запрещает
-        # агенту создавать `.github/workflows/**`). Иначе publish падает с
-        # `native CI checks are missing` до того, как scaffold сможет доставить CI.
-        "require_native_ci": False,
-    }
-
-
 def register_target(
     api: GitHub, core_repo: str, alias: str, repo: str, number: int
 ) -> dict[str, Any]:
@@ -1296,8 +1272,11 @@ def register_target(
 
     (а) `target-register.yml` открывает PR с `core/targets/<alias>.yml`;
     (б) variable `HARNESS_TARGET_<ALIAS>` (JSON манифеста) — временный мост,
-    пока PR не смержен: `load_target` читает его, если файла ещё нет.
-    Обе части пробуем независимо: даже если workflow не запустился, мост
+    пока PR не смержен: `load_target` читает его, если файла ещё нет;
+    (в) umbrella-ишью проекта (`harness:project` + `target:<alias>`) —
+    владелец сразу получает точку входа для задач; идемпотентно и fail-soft.
+
+    Все части пробуем независимо: даже если workflow не запустился, мост
     позволяет задаче поехать, а PR догонит следующим dispatch.
     """
     manifest = new_target_manifest(alias, repo)
@@ -1323,6 +1302,10 @@ def register_target(
         )
     except (GitHubError, HarnessError) as exc:
         log(f"target-register: variable bridge failed for {alias}: {exc}")
+    # Umbrella проекта: создаётся один раз, дальше тело обновляется
+    # идемпотентно. Ошибка API уже проглочена внутри (fail-soft) — регистрация
+    # target'а не зависит от вспомогательного ишью.
+    target_register.ensure_umbrella_issue(api, core_repo, alias, repo)
     return manifest
 
 
