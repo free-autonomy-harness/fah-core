@@ -61,6 +61,34 @@ class DiaryWorkflowTest(unittest.TestCase):
         self.assertIn('labels="harness:backlog"', step["run"])
         self.assertNotIn('labels=["harness:backlog"]', step["run"])
 
+    def test_dry_run_input_defaults_to_live(self) -> None:
+        # PyYAML 1.1 превращает ключ `on` в True.
+        triggers = self.data.get("on", self.data.get(True))
+        dry_run = triggers["workflow_dispatch"]["inputs"]["dry_run"]
+        self.assertIs(dry_run["default"], False)
+        self.assertFalse(dry_run["required"])
+        self.assertEqual(dry_run["type"], "boolean")
+
+    def test_test_user_dispatch_passes_dry_run_as_string(self) -> None:
+        """dry_run в dispatch payload — строго строка "true"/"false".
+
+        Schedule/manual-default без input дают live ("false"), а не boolean
+        или пустую строку: test-user читает именно строковый флаг.
+        """
+        step = next(s for s in self.steps if s.get("name") == "Dispatch test-user per live project")
+        self.assertEqual(
+            step["env"]["DRY_RUN"],
+            "${{ github.event.inputs.dry_run || 'false' }}",
+        )
+        run = step["run"]
+        self.assertIn(
+            'dry_run = "true" if os.environ.get("DRY_RUN", "").strip().lower() == "true" else "false"',
+            run,
+        )
+        self.assertIn('"dry_run": dry_run,', run)
+        self.assertNotIn('"dry_run": "false",', run)
+        self.assertNotIn('"dry_run": "true",', run)
+
     def test_test_user_dispatch_passes_spec_branch_from_manifest(self) -> None:
         """SPEC.md читается и пишется в базовой ветке проекта из манифеста.
 

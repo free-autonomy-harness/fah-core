@@ -28,6 +28,11 @@ on:
         required: false
         type: boolean
         default: true
+      dry_run:
+        description: "Dry-run тестирующего юзера (по умолчанию live)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -256,6 +261,8 @@ jobs:
           GH_TOKEN: ${{ steps.work-token.outputs.token }}
           ISSUE_REPO: ${{ github.repository }}
           DIARY_ISSUE: ${{ github.event.inputs.diary_issue || '15' }}
+          # schedule: inputs пуст -> 'false' (live); ручной boolean -> 'true'/'false'
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
         run: |
           python - <<'PY'
           import os, sys
@@ -263,6 +270,8 @@ jobs:
           from scripts.daily import enumerate_projects
           from scripts.common import GitHub
 
+          # строго строка "true"/"false": всё, кроме явного true, — live
+          dry_run = "true" if os.environ.get("DRY_RUN", "").strip().lower() == "true" else "false"
           gh = GitHub(os.environ["GH_TOKEN"])
           projects = enumerate_projects("targets")
           print(f"live projects: {len(projects)}")
@@ -293,7 +302,7 @@ jobs:
                       # сводка вердикта — в дневник (A3: интеграция test-user
                       # в diary): дневной дайджест собирает её по маркеру
                       "diary_issue": os.environ["DIARY_ISSUE"],
-                      "dry_run": "false",
+                      "dry_run": dry_run,
                   },
               )
               print(f"dispatched test-user: {project['alias']} (issue #{issue})")
