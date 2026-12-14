@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
+import os
 import unittest
 from datetime import datetime, timezone
 from unittest import mock
@@ -43,9 +45,16 @@ class FakeAPI:
         self.status_times: dict[tuple[str, str], str] = {}
         self.pulls: list[dict] = []
         self.merged: list[tuple[int, str]] = []
+        self.merge_messages: list[str] = []
         self.deleted: list[str] = []
         self.branches = {"main": "base-sha"}
         self.commit_counter = 0
+        # Check runs на head SHA (native CI + meta-review) и «свежий»
+        # meta-review run, который появляется после dispatch (как в жизни:
+        # до dispatch его нет — иначе gate нельзя было бы удовлетворить).
+        self.checks: list[dict] = []
+        self.fresh_review_sha: str = ""
+        self.fresh_review_app: dict = {"id": 15368, "slug": "github-actions"}
 
     # ------------------------------------------------------------------ read
     def get(self, path: str) -> object:
@@ -70,7 +79,7 @@ class FakeAPI:
     def put(self, path: str, data: dict) -> object:
         self.puts.append((path, data))
         self.commit_counter += 1
-        return {"commit": {"sha": f"commit-{self.commit_counter}"}}
+        return {"commit": {"sha": f"{self.commit_counter:040x}"}}
 
     def post(self, path: str, data: dict) -> object:
         self.posts.append((path, data))
@@ -93,6 +102,8 @@ class FakeAPI:
                 "context": context,
                 "state": state,
                 "description": description,
+                "sha": sha,
+                "creator": {"login": "free-autonomy-harness-bot[bot]"},
                 "updated_at": self.status_times.get((sha, context), ""),
             }
             for sha, context, state, description in self.statuses
@@ -104,11 +115,32 @@ class FakeAPI:
                     "context": "external/verify",
                     "state": self.external,
                     "description": "external",
+                    "sha": ref,
+                    "creator": {"login": "free-autonomy-harness-bot[bot]"},
                     "updated_at": self.external_updated_at
                     or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 }
             )
         return {"statuses": items}
+
+    def check_runs(self, repo: str, sha: str) -> list[dict]:
+        runs = list(self.checks)
+        if self.fresh_review_sha and self.fresh_review_sha == sha:
+            runs.append(
+                {
+                    "id": 99,
+                    "name": "meta-review",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "head_sha": sha,
+                    "details_url": "https://github.com/o/fah-verify/actions/runs/99",
+                    "app": dict(self.fresh_review_app),
+                }
+            )
+        return runs
+
+    def pull_files(self, repo: str, number: int, *, max_pages: int = 100) -> list[dict]:
+        return [{"filename": WORKFLOW_PATH}]
 
     def list_pulls(self, repo: str, *, state: str = "open", head: str | None = None, base: str | None = None) -> list[dict]:
         return list(self.pulls)
@@ -120,10 +152,31 @@ class FakeAPI:
 
     def merge_pull(self, repo: str, number: int, sha: str, **kwargs) -> dict:
         self.merged.append((number, sha))
+        self.merge_messages.append(str(kwargs.get("message") or ""))
         return {"merged": True, "sha": sha}
 
     def delete_branch(self, repo: str, branch: str) -> None:
         self.deleted.append(branch)
+
+
+class ReviewDispatcher:
+    """Токен-клиент verify-репо: dispatch ставит свежий meta-review run.
+
+    Эмулирует настоящий контур: до dispatch на SHA нет свежего вердикта,
+    после — независимый ревьюер публикует check run `meta-review` на точном
+    head SHA (иначе доверенный scaffold/chronicle путь deadlock'ился бы).
+    """
+
+    def __init__(self, target: FakeAPI) -> None:
+        self.target = target
+        self.posts: list[tuple[str, dict]] = []
+
+    def post(self, path: str, payload: dict) -> dict:
+        self.posts.append((path, payload))
+        if path.endswith("/dispatches"):
+            client_payload = payload.get("client_payload") or {}
+            self.target.fresh_review_sha = str(client_payload.get("head_sha") or "")
+        return {}
 
 
 def manifest(**deployment) -> dict:
@@ -292,12 +345,35 @@ class ScaffoldTargetTest(unittest.TestCase):
     def test_creates_pr_and_merges(self) -> None:
         api = FakeAPI(files())
         verify = FakeAPI(files())
-        result = scaffold_target(
-            api, "sandbox", manifest(), verify_repo="o/fah-verify", verify_api=verify
-        )
+        dispatcher = ReviewDispatcher(api)
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "VERIFY_REPO": "o/fah-verify",
+                    "VERIFY_TOKEN": "verify-token",
+                    "META_REVIEW_APP_ID": "15368",
+                    "HARNESS_APP_ID": "15368",
+                },
+                clear=True,
+            ),
+            mock.patch(
+                "scripts.premerge_gate.GitHub", return_value=dispatcher
+            ) as dispatcher_client,
+        ):
+            result = scaffold_target(
+                api,
+                "sandbox",
+                manifest(),
+                verify_repo="o/fah-verify",
+                verify_api=verify,
+                poll=0,
+            )
         self.assertEqual(result["action"], "create")
         self.assertEqual(result["pr"], 1)
         self.assertTrue(result["merged"])
+        self.assertFalse(result["forced"])
+        self.assertTrue(result["premerge_gate"]["ok"])
         path, payload = api.puts[0]
         self.assertEqual(path, f"{PREFIX}contents/{WORKFLOW_PATH}")
         self.assertEqual(payload["branch"], result["branch"])
@@ -310,6 +386,11 @@ class ScaffoldTargetTest(unittest.TestCase):
         self.assertTrue(any(path.endswith("/dispatches") for path, _ in verify.posts))
         self.assertEqual(api.merged[0][0], 1)
         self.assertIn(result["branch"], api.deleted)
+        # Свежий независимый вердикт запрошен на точном head SHA.
+        dispatcher_client.assert_called_once()
+        dispatches = [p for p, _ in dispatcher.posts if p.endswith("/dispatches")]
+        self.assertEqual(len(dispatches), 1)
+        self.assertEqual(dispatcher.target.fresh_review_sha, result["head_sha"])
 
     def test_dry_run_writes_nothing(self) -> None:
         api = FakeAPI(files())
@@ -339,7 +420,7 @@ class ScaffoldTargetTest(unittest.TestCase):
 
     def test_base_path_defaults_to_repo_name(self) -> None:
         api = FakeAPI(files())
-        result = scaffold_target(api, "sandbox", manifest())
+        result = scaffold_target(api, "sandbox", manifest(), merge=False)
         self.assertEqual(result["base_path"], "/harness-sandbox/")
         content = base64.b64decode(api.puts[0][1]["content"]).decode("utf-8")
         self.assertIn("does not use the Pages base path /harness-sandbox/", content)
@@ -357,7 +438,7 @@ class ScaffoldTargetTest(unittest.TestCase):
         data = files()
         data[WORKFLOW_PATH] = f"# {MANAGED_MARKER}\nстарая версия\n"
         api = FakeAPI(data)
-        result = scaffold_target(api, "sandbox", manifest())
+        result = scaffold_target(api, "sandbox", manifest(), merge=False)
         self.assertEqual(result["action"], "update")
         payload = api.puts[0][1]
         self.assertEqual(payload["sha"], f"sha-{WORKFLOW_PATH}")
@@ -370,7 +451,12 @@ class ScaffoldTargetTest(unittest.TestCase):
         api = FakeAPI(files())
         verify = FakeAPI(files())
         result = scaffold_target(
-            api, "sandbox", manifest(), verify_repo="o/fah-verify", verify_api=verify
+            api,
+            "sandbox",
+            manifest(),
+            verify_repo="o/fah-verify",
+            verify_api=verify,
+            merge=False,
         )
         since = result["since"]
         status_time = api.status_times[(result["head_sha"], HARNESS_CONTEXT)]
@@ -390,9 +476,128 @@ class ScaffoldTargetTest(unittest.TestCase):
                 base_path="/harness-sandbox/",
             )
         }
-        result = scaffold_target(api, "sandbox", manifest())
+        result = scaffold_target(api, "sandbox", manifest(), merge=False)
         self.assertEqual(result["head_sha"], "branch-tip")
         self.assertEqual(api.puts, [])
+
+
+class ScaffoldGateTest(unittest.TestCase):
+    """Gate на merge scaffold: fresh review, блокировки, FORCE_MERGE."""
+
+    def _merge_with_review(
+        self, api: FakeAPI, env: dict[str, str] | None = None
+    ) -> dict:
+        dispatcher = ReviewDispatcher(api)
+        full_env = {
+            "VERIFY_REPO": "o/fah-verify",
+            "VERIFY_TOKEN": "verify-token",
+            "META_REVIEW_APP_ID": "15368",
+            "HARNESS_APP_ID": "15368",
+            **(env or {}),
+        }
+        with (
+            mock.patch.dict(os.environ, full_env, clear=True),
+            mock.patch("scripts.premerge_gate.GitHub", return_value=dispatcher),
+        ):
+            return scaffold_target(
+                api,
+                "sandbox",
+                manifest(),
+                verify_repo="o/fah-verify",
+                verify_api=FakeAPI(files()),
+                poll=0,
+            )
+
+    def test_scaffold_without_fresh_review_does_not_deadlock(self) -> None:
+        """До dispatch свежего meta-review нет — dispatch/wait создаёт его.
+
+        Раньше gate требовал независимый вердикт, который на доверенном
+        пути никто не запрашивал: merge был возможен только через
+        FORCE_MERGE (deadlock).
+        """
+        api = FakeAPI(files())
+        self.assertFalse(api.check_runs("o/harness-sandbox", api.branches["main"]))
+        result = self._merge_with_review(api)
+        self.assertTrue(result["merged"])
+        self.assertTrue(result["premerge_gate"]["ok"])
+        # Свежий run появился именно на head SHA PR, а не был старым.
+        self.assertEqual(api.fresh_review_sha, result["head_sha"])
+
+    def test_reviewer_app_identity_is_enforced_when_configured(self) -> None:
+        api = FakeAPI(files())
+        with self.assertRaisesRegex(HarnessError, "reviewer app"):
+            self._merge_with_review(api, env={"META_REVIEW_APP_ID": "999999"})
+
+    def test_reviewer_app_identity_accepts_configured_app(self) -> None:
+        api = FakeAPI(files())
+        result = self._merge_with_review(api, env={"META_REVIEW_APP_ID": "15368"})
+        self.assertTrue(result["merged"])
+
+    def test_missing_gate_evidence_blocks_merge(self) -> None:
+        api = FakeAPI(files())
+        api.checks = []
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch(
+                "deploy.scaffold.dispatch_and_wait_meta_review",
+                return_value={"id": 44},
+            ),
+        ):
+            with self.assertRaisesRegex(HarnessError, "premerge gate blocked merge"):
+                scaffold_target(api, "sandbox", manifest(), poll=0)
+        self.assertEqual(api.merged, [])
+        self.assertEqual(api.deleted, [])
+
+    def test_blocked_gate_outputs_structured_verdict(self) -> None:
+        """ok/forced/reasons не теряются при блокировке: вердикт печатается
+        в stderr и дублируется в сообщении HarnessError."""
+        api = FakeAPI(files())
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch(
+                "deploy.scaffold.dispatch_and_wait_meta_review",
+                return_value={"id": 44},
+            ),
+            mock.patch(
+                "deploy.scaffold.premerge_gate",
+                return_value=(False, ["checks are missing or not successful"]),
+            ),
+            mock.patch("sys.stderr", new_callable=io.StringIO) as err,
+        ):
+            with self.assertRaises(HarnessError) as ctx:
+                scaffold_target(api, "sandbox", manifest(), poll=0)
+        message = str(ctx.exception)
+        self.assertIn("premerge gate blocked merge", message)
+        self.assertIn('"ok": false', message)
+        self.assertIn('"forced": false', message)
+        self.assertIn("checks are missing or not successful", message)
+        self.assertIn("premerge_gate=", message)
+        self.assertIn("premerge_gate=", err.getvalue())
+
+    def test_lowercase_force_merge_is_not_a_bypass(self) -> None:
+        api = FakeAPI(files())
+        api.checks = []
+        with (
+            mock.patch.dict(os.environ, {"force_merge": "true"}, clear=True),
+            mock.patch(
+                "deploy.scaffold.dispatch_and_wait_meta_review",
+                return_value={"id": 44},
+            ),
+        ):
+            with self.assertRaisesRegex(HarnessError, "premerge gate blocked merge"):
+                scaffold_target(api, "sandbox", manifest(), poll=0)
+        self.assertEqual(api.merged, [])
+
+    def test_force_merge_is_the_only_bypass(self) -> None:
+        api = FakeAPI(files())
+        api.checks = []
+        with mock.patch.dict(os.environ, {"FORCE_MERGE": "true"}, clear=True):
+            result = scaffold_target(api, "sandbox", manifest(), poll=0)
+        self.assertTrue(result["merged"])
+        self.assertTrue(result["premerge_gate"]["forced"])
+        self.assertTrue(result["forced"])
+        self.assertEqual(len(api.merged), 1)
+        self.assertIn("FORCE_MERGE", api.merge_messages[0])
 
 
 if __name__ == "__main__":

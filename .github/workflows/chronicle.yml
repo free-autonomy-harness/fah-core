@@ -77,7 +77,9 @@ concurrency:
 jobs:
   chronicle:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 50
+    env:
+      HARNESS_BOT_LOGIN: free-autonomy-harness-bot[bot]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -110,8 +112,8 @@ jobs:
           repositories: ${{ github.event.repository.name }}
           permission-issues: read
 
-      # Запись в репозиторий-хронику: ветка + PR (contents: write,
-      # pull_requests: write). Merge не делается — это делает оператор.
+      # Запись в репозиторий-хронику: ветка + PR, статус harness/verify и
+      # чтение check-runs для premerge gate.
       - name: Chronicle write token
         id: chronicle-token
         continue-on-error: true
@@ -123,6 +125,37 @@ jobs:
           repositories: ${{ steps.repos.outputs.name }}
           permission-contents: write
           permission-pull-requests: write
+          permission-statuses: write
+          permission-checks: read
+          permission-actions: read
+
+      # Независимый reviewer живёт в fah-verify: отдельный токен нужен для
+      # repository_dispatch meta-review (Contents: write).
+      - name: Resolve verify repo
+        id: verify
+        env:
+          VERIFY_REPO: ${{ vars.HARNESS_VERIFY_REPO }}
+        run: |
+          if [ -n "$VERIFY_REPO" ]; then echo "name=${VERIFY_REPO#*/}" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Require verifier configuration
+        env:
+          VERIFY_REPO: ${{ vars.HARNESS_VERIFY_REPO }}
+        run: |
+          if [ -z "$VERIFY_REPO" ]; then
+            echo "HARNESS_VERIFY_REPO is required for the premerge reviewer" >&2
+            exit 1
+          fi
+
+      - name: Verify token (dispatch meta-review)
+        id: verify-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.verify.outputs.name }}
+          permission-contents: write
 
       # Уже опубликованное дерево — в локальный вид: без этого сайт знал бы
       # только про сегодняшний день, а sync (аддитивный) всё равно сохранил бы
@@ -180,6 +213,11 @@ jobs:
           CHRONICLE_REPO: ${{ steps.repos.outputs.full }}
           BASE_BRANCH: ${{ github.event.inputs.base_branch || 'main' }}
           OUT: chronicle
+          VERIFY_REPO: ${{ vars.HARNESS_VERIFY_REPO }}
+          VERIFY_TOKEN: ${{ steps.verify-token.outputs.token }}
+          META_REVIEW_WAIT_SECONDS: "1800"
+          META_REVIEW_APP_ID: ${{ secrets.REVIEWER_APP_ID || secrets.APP_ID }}
+          HARNESS_APP_ID: ${{ secrets.APP_ID }}
         run: |
           python scripts/chronicle.py sync \
             --out "$OUT" \

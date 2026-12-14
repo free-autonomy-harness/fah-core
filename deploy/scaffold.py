@@ -15,7 +15,13 @@
    шаблон из core, агент к нему отношения не имеет);
 4. `external/verify` проверяет код target'а на head SHA PR (реальные
    npm ci/typecheck/test/build) — без него merge заблокирован защитой ветки;
-5. PR мержается (squash), ветка удаляется.
+5. независимый ревьюер ставит check run `meta-review` на head SHA
+   (dispatch/wait на exact SHA из publish-кода, identity по App
+   `META_REVIEW_APP_ID`, если задан);
+6. общий premerge gate (`scripts/premerge_gate.py`) проверяет evidence на
+   точном head SHA; единственный bypass — `FORCE_MERGE`, он виден в
+   merge-сообщении и в вердикте gate;
+7. PR мержается (squash), ветка удаляется.
 
 Свойства:
 
@@ -42,7 +48,21 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.common import GitHub, GitHubError, HarnessError  # noqa: E402
+from scripts.common import GitHub, GitHubError, HarnessError, truthy  # noqa: E402
+from scripts.premerge_gate import (  # noqa: E402
+    DEFAULT_STATUS_CREATOR,
+    REVIEW_MODE_MANUAL_CHANNEL,
+    STATUS_CREATOR_ENV,
+    _creator_set,
+    _latest_statuses,
+    _trusted_status,
+    collect_premerge_inputs,
+    dispatch_and_wait_meta_review,
+    fetch_commit_statuses,
+    fetch_pull_changed_files,
+    gate_block_error,
+    premerge_gate,
+)
 
 MANAGED_MARKER = "harness-managed: pages-deploy v1"
 WORKFLOW_PATH = ".github/workflows/deploy.yml"
@@ -281,14 +301,24 @@ def wait_for_statuses(
     """
     deadline = time.monotonic() + timeout
     last: dict[str, str] = {}
+    channel_creators = _creator_set(
+        os.environ.get(STATUS_CREATOR_ENV, "")
+        or os.environ.get("HARNESS_BOT_LOGIN", ""),
+        DEFAULT_STATUS_CREATOR,
+    )
     while time.monotonic() < deadline:
-        statuses = api.combined_status(repo, sha).get("statuses", [])
-        by_context = {str(s.get("context")): s for s in statuses}
+        # Creator-bearing statuses from the SHA-bound list endpoint; the
+        # combined payload has no creator and could never be trusted.
+        by_context = _latest_statuses(fetch_commit_statuses(api, repo, sha))
         ready = True
         for context in contexts:
             status = by_context.get(context)
             if status is None:
                 last[context] = "missing"
+                ready = False
+                continue
+            if not _trusted_status(status, repo, sha, channel_creators):
+                last[context] = "untrusted provenance"
                 ready = False
                 continue
             updated = str(status.get("updated_at") or status.get("created_at") or "")
@@ -468,12 +498,85 @@ def scaffold_target(
             )
 
     if merge:
-        merged = api.merge_pull(repo, pr_number, head_sha, method="squash")
+        # Единый pre-merge gate обязателен даже для доверенного scaffold:
+        # merge без evidence на точном head SHA невозможен. Fresh
+        # независимый вердикт диспетчеризуется здесь же (dispatch/wait на
+        # exact SHA) — иначе доверенный путь deadlock'ился бы у gate без
+        # meta-review. Единственный явный bypass — FORCE_MERGE.
+        force_merge = truthy(os.environ.get("FORCE_MERGE", ""))
+        review_run = None
+        if not force_merge:
+            review_run = dispatch_and_wait_meta_review(
+                api,
+                verify_repo,
+                os.environ.get("VERIFY_TOKEN", ""),
+                repo,
+                pr_number,
+                head_sha,
+                timeout=int(os.environ.get("META_REVIEW_WAIT_SECONDS", "1800")),
+                poll=poll,
+                mode=REVIEW_MODE_MANUAL_CHANNEL,
+                channel_id=str(alias or repo.split("/", 1)[-1]).strip().lower(),
+                head_ref=work_branch,
+            )
+        if force_merge:
+            scaffold_files = [WORKFLOW_PATH]
+            scaffold_files_complete = False
+        else:
+            scaffold_files = fetch_pull_changed_files(
+                api,
+                repo,
+                pr_number,
+                expected_count=pr.get("changed_files"),
+            )
+            scaffold_files_complete = True
+        gate_inputs = collect_premerge_inputs(
+            api,
+            repo,
+            head_sha,
+            finished=True,
+            force_merge=force_merge,
+            review_run_id=(review_run or {}).get("id"),
+            review_repo=verify_repo,
+            # Scaffold создаёт первый деплой-workflow: нативного CI на head
+            # PR ещё нет (см. a068968), требовать его нельзя.
+            require_native_ci=False,
+            require_external=bool(verify_repo),
+            changed_files=scaffold_files,
+            changed_files_complete=scaffold_files_complete,
+        )
+        gate_ok, gate_reasons = premerge_gate(gate_inputs)
+        reasons = [str(reason) for reason in gate_reasons]
+        verdict = {
+            "ok": bool(gate_ok),
+            "forced": force_merge,
+            "reasons": reasons,
+        }
+        result["premerge_gate"] = verdict
+        if not gate_ok:
+            # Структурированный вердикт gate не теряется при блокировке:
+            # ok/forced/reasons уходят в stderr и в сообщение исключения.
+            raise gate_block_error(
+                f"merge of scaffold PR #{pr_number} in {repo}",
+                gate_inputs,
+                (gate_ok, reasons),
+            )
+        merge_message = (
+            "Premerge gate: forced merge (FORCE_MERGE)." if force_merge else None
+        )
+        merged = api.merge_pull(
+            repo,
+            pr_number,
+            head_sha,
+            method="squash",
+            message=merge_message,
+        )
         if not (merged or {}).get("merged"):
             raise HarnessError(
                 f"{repo}: cannot merge scaffold PR #{pr_number}: {merged}"
             )
         result["merged"] = True
+        result["forced"] = force_merge
         api.delete_branch(repo, work_branch)
     return result
 
