@@ -19,7 +19,7 @@
 - target (прод — `fain`; `sandbox`/`lab` удалены 2026-12-09, их манифесты
   архивные `enabled: false`) — код, PR и `SPEC.md`; локальных harness-issues
   там быть не должно.
-- служебные листья (`harness-chronicle`, `harness-integrations`) — не target'ы:
+- служебные листья (`fah-chronicle`, `harness-integrations`) — не target'ы:
   создаются `manage / repo-new` с `template=leaf` (public + `auto_init` +
   Pages «Deploy from a branch», без первого issue/манифеста — CV123),
   `homepage` = Pages URL (CV124); пишут в них только доверенные PR из core.
@@ -239,8 +239,12 @@ repo variable `HARNESS_WORK_REPO`; вход — `lesson_id`, `component` и ли
 
 ## Хроника, интеграции и гигиена (P4 / A6)
 
-- **Хроника** — лист `harness-chronicle` (Pages): `core / chronicle` собирает
-  факты дня (`YYYY-MM/YYYY-MM-DD.md`) и сайт `index.html`. Формат v2 (P4.6,
+- **Хроника** — лист `fah-chronicle` (Pages,
+  https://free-autonomy-harness.github.io/fah-chronicle/ — канонический URL,
+  не `harness-chronicle`): `core / chronicle` собирает
+  факты дня (`YYYY-MM/YYYY-MM-DD.md`) и сайт `index.html`. Анкоры сайта —
+  стабильный контракт для карточки P4.7 и консоли: `#r-<alias>` (секция
+  репозитория), `#d-<alias>-<YYYY-MM-DD>` (карточка дня). Формат v2 (P4.6,
   CV131): факты группируются по репозиториям → внутри по дням; задачи — по
   событиям issue (создана / взята в работу / PR / закрыта) с блоком
   «Сделано/Проверено/Осталось», плюс провалы и вердикты тест-юзера; фонового
