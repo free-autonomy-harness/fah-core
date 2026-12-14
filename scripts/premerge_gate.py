@@ -15,10 +15,17 @@ repository's workflow (verifier, mirror, …) is never counted as native CI.
 
 Direct merges additionally use :func:`dispatch_and_wait_meta_review`.  That
 helper requests a fresh independent review on the exact head SHA and waits for
-its terminal verdict before the caller collects gate evidence.  When
-``META_REVIEW_APP_ID`` (or the ``reviewer_app_id`` argument) is configured,
-the fresh verdict must also be created by that GitHub App — a matching
-``details_url`` alone does not prove reviewer identity.
+its terminal verdict before the caller collects gate evidence.  The reviewer
+identity is mandatory: ``META_REVIEW_APP_ID`` must be a positive numeric App
+id and the verdict's ``app.id`` must match it exactly.  Slugs are never used
+as identity and a missing ``app`` field is never accepted.
+
+The request has two explicit contracts.  ``legacy`` keeps compatibility with
+the deployed reviewer, which selects its kernel mode from a
+``harness/issue-<n>`` branch and reads the issue from the PR repository.
+``manual-channel`` is used for scaffold/chronicle/revert branches and for
+issues in another repository; it carries a strict channel id and the exact
+cross-repository issue coordinates.
 
 On a blocked merge the callers raise :class:`HarnessError` built by
 :func:`gate_block_error`; the structured verdict (ok/forced/reasons) is
@@ -42,14 +49,90 @@ _TEST_NAME_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:test|tests|coverage)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
+_EXACT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_NUMERIC_APP_ID_RE = re.compile(r"^[1-9][0-9]*$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_MANUAL_CHANNEL_ID_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$"
+)
 
 # Mandatory named check channels (single source of truth for publish/pr.py,
 # deploy/scaffold.py and every other merge path).
 HARNESS_CONTEXT = "harness/verify"
 EXTERNAL_CONTEXT = "external/verify"
-# Env var with the GitHub App (numeric id or slug) allowed to publish the
-# fresh independent review.  Unset keeps the details_url-only check.
+META_REVIEW_CHECK_NAME = "meta-review"
+
+# App identities.  The reviewer id is mandatory for every fresh review.
+# Harness channel ids and native-CI ids are separate allowlists so a control
+# plane App cannot masquerade as the target repository's native CI.
 REVIEWER_APP_ENV = "META_REVIEW_APP_ID"
+HARNESS_APP_ENV = "HARNESS_APP_ID"
+NATIVE_CI_APP_IDS_ENV = "NATIVE_CI_APP_IDS"
+DEFAULT_NATIVE_CI_APP_IDS = "15368"  # GitHub Actions app
+
+# Commit statuses expose a creator login, but no App id.  Named channels are
+# accepted only from the trusted harness bot; native test statuses only from
+# the explicitly trusted native status creators.
+STATUS_CREATOR_ENV = "HARNESS_STATUS_CREATOR"
+NATIVE_STATUS_CREATORS_ENV = "HARNESS_NATIVE_STATUS_CREATORS"
+DEFAULT_STATUS_CREATOR = "free-autonomy-harness-bot[bot]"
+DEFAULT_NATIVE_STATUS_CREATORS = "github-actions[bot]"
+
+# Reviewer request contracts.  ``legacy`` intentionally has no ``mode`` field
+# in the repository_dispatch payload: that is the shape understood by the
+# already deployed verifier.  The newer verifier treats an empty mode as
+# ``auto``.  ``manual-channel`` is an explicit opt-in contract.
+REVIEW_MODE_LEGACY = "legacy"
+REVIEW_MODE_MANUAL_CHANNEL = "manual-channel"
+
+
+def select_review_mode(
+    *,
+    issue_repo: str,
+    target_repo: str,
+    branch: str,
+    issue_number: int,
+) -> str:
+    """Choose the reviewer contract for one PR/issue relationship.
+
+    The deployed reviewer supports the legacy kernel contract only for a local
+    issue on an exact ``harness/issue-<n>`` branch.  Every other case (leaf,
+    scaffold, chronicle, revert, or a cross-repository issue) must use the
+    explicit manual-channel contract.
+    """
+    try:
+        issue = int(issue_number)
+    except (TypeError, ValueError):
+        return REVIEW_MODE_MANUAL_CHANNEL
+    if (
+        str(issue_repo or "").casefold() == str(target_repo or "").casefold()
+        and str(branch or "") == f"harness/issue-{issue}"
+    ):
+        return REVIEW_MODE_LEGACY
+    return REVIEW_MODE_MANUAL_CHANNEL
+
+
+def numeric_app_id(value: Any, label: str = "GitHub App id") -> str:
+    """Return a positive numeric App id or fail closed.
+
+    GitHub App slugs are intentionally unsupported: a slug can be renamed and
+    is not the immutable identity exposed as ``app.id`` on check runs.
+    """
+    raw = str(value or "").strip()
+    if not _NUMERIC_APP_ID_RE.fullmatch(raw):
+        raise HarnessError(
+            f"{label} must be a positive numeric app.id (slug is forbidden), got {raw!r}"
+        )
+    return raw
+
+
+def _creator_set(value: Any, default: str) -> set[str]:
+    raw = str(value or "").strip() or default
+    return {
+        item.strip().casefold()
+        for item in raw.split(",")
+        if item.strip()
+    }
 
 
 def _explicit_true(value: Any) -> bool:
@@ -127,24 +210,125 @@ def _channel_ok(value: Any, channel: str) -> bool:
 def check_run_source_repo(run: Any) -> str:
     """Repository that produced a check run (empty when it cannot be proven).
 
-    ``details_url`` of a GitHub Actions check run is
-    ``https://github.com/<owner>/<repo>/actions/runs/<id>``; anything else is
-    treated as unknown provenance.
+    Only a strict GitHub Actions URL is accepted:
+    ``https://github.com/<owner>/<repo>/actions/runs/<numeric-id>``.  A missing
+    or malformed URL has unknown provenance and cannot satisfy a native gate.
     """
     if not isinstance(run, Mapping):
         return ""
-    details_url = str(run.get("details_url") or "")
-    path = urlsplit(details_url).path.strip("/")
-    parts = [part for part in path.split("/") if part]
-    if len(parts) >= 4 and parts[2] == "actions" and parts[3] == "runs":
-        return f"{parts[0]}/{parts[1]}"
-    return ""
+    details_url = str(run.get("details_url") or "").strip()
+    parsed = urlsplit(details_url)
+    if parsed.scheme != "https" or parsed.netloc.casefold() != "github.com":
+        return ""
+    parts = [part for part in parsed.path.strip("/").split("/") if part]
+    if len(parts) != 5:
+        return ""
+    owner, repo, actions, runs, run_id = parts
+    if actions.casefold() != "actions" or runs.casefold() != "runs":
+        return ""
+    if not run_id.isdigit() or int(run_id) <= 0:
+        return ""
+    return f"{owner}/{repo}"
 
 
 def foreign_check_run(run: Any, repo: str) -> bool:
-    """A check produced by another repository's workflow is not native CI."""
+    """A check with missing or foreign source provenance is not native CI."""
     source = check_run_source_repo(run)
-    return bool(source) and source.casefold() != str(repo or "").casefold()
+    return source.casefold() != str(repo or "").casefold()
+
+
+def is_native_test_name(name: str) -> bool:
+    """Whether a check/status name denotes a native test or coverage check."""
+    return bool(_TEST_NAME_RE.search(str(name or "")))
+
+
+def check_run_app_id(run: Any) -> str:
+    """Numeric ``app.id`` of a check run (empty when it cannot be proven)."""
+    if not isinstance(run, Mapping):
+        return ""
+    app = run.get("app")
+    if not isinstance(app, Mapping):
+        return ""
+    try:
+        return numeric_app_id(app.get("id"), "check run app.id")
+    except HarnessError:
+        return ""
+
+
+def status_creator_login(status: Any) -> str:
+    """Creator login attached to a commit status."""
+    if not isinstance(status, Mapping):
+        return ""
+    creator = status.get("creator")
+    if not isinstance(creator, Mapping):
+        return ""
+    return str(creator.get("login") or "").strip()
+
+
+def _trusted_status(
+    status: Any,
+    repo: str,
+    head_sha: str,
+    allowed_creators: set[str],
+) -> bool:
+    """Whether a commit status is bound to the exact SHA and trusted creator."""
+    if not isinstance(status, Mapping):
+        return False
+    if str(status.get("sha") or "").strip() != head_sha:
+        return False
+    creator = status_creator_login(status)
+    if not creator or creator.casefold() not in allowed_creators:
+        return False
+    return bool(str(repo or "").strip())
+
+
+def _trusted_check_run(
+    run: Any,
+    repo: str,
+    head_sha: str,
+    allowed_app_ids: set[str],
+) -> bool:
+    """Whether a check run is bound to the exact SHA, source repo and App id."""
+    if not isinstance(run, Mapping):
+        return False
+    if str(run.get("head_sha") or "").strip() != head_sha:
+        return False
+    if check_run_source_repo(run).casefold() != str(repo or "").casefold():
+        return False
+    app_id = check_run_app_id(run)
+    return bool(app_id and app_id in allowed_app_ids)
+
+
+def _status_record(status: Mapping[str, Any], repo: str) -> dict[str, Any]:
+    name = str(status.get("context") or status.get("name") or "").strip()
+    state = str(status.get("state") or "").strip().lower()
+    return {
+        "name": name,
+        "state": state,
+        "ok": state == "success",
+        "kind": "status",
+        "creator": status_creator_login(status),
+        "source_repo": str(repo or ""),
+        "head_sha": str(status.get("sha") or ""),
+        "trusted": True,
+    }
+
+
+def _check_record(run: Mapping[str, Any], repo: str) -> dict[str, Any]:
+    status = str(run.get("status") or "").strip().lower()
+    conclusion = str(run.get("conclusion") or "").strip().lower()
+    return {
+        "name": str(run.get("name") or "").strip(),
+        "id": str(run.get("id") or "").strip(),
+        "status": status,
+        "conclusion": conclusion,
+        "ok": status == "completed" and conclusion == "success",
+        "kind": "check",
+        "app_id": check_run_app_id(run),
+        "source_repo": check_run_source_repo(run),
+        "head_sha": str(run.get("head_sha") or ""),
+        "trusted": True,
+    }
 
 
 def _collection_success(value: Any) -> tuple[bool, list[str]]:
@@ -261,7 +445,12 @@ def premerge_gate(inputs: Mapping[str, Any]) -> tuple[bool, list[str]]:
         patterns = [str(path) for path in immune_paths if str(path).strip()]
         if patterns:
             changed = inputs.get("changed_files")
-            if changed is None:
+            complete = inputs.get("changed_files_complete")
+            if complete is False:
+                reasons.append(
+                    "immune paths are configured but changed files are unknown"
+                )
+            elif changed is None:
                 reasons.append(
                     "immune paths are configured but changed files are unknown"
                 )
@@ -270,9 +459,15 @@ def premerge_gate(inputs: Mapping[str, Any]) -> tuple[bool, list[str]]:
                     changed = [changed]
                 offenders: list[str] = []
                 if isinstance(changed, Sequence) and not isinstance(changed, (str, bytes)):
-                    offenders = sorted(
-                        {str(path) for path in changed if matches_any(str(path), patterns)}
-                    )
+                    paths = [str(path) for path in changed]
+                    if not paths or any(not path.strip() for path in paths):
+                        reasons.append("changed_files are invalid")
+                    elif len(set(paths)) != len(paths):
+                        reasons.append("changed_files are invalid or contain duplicates")
+                    else:
+                        offenders = sorted(
+                            {path for path in paths if matches_any(path, patterns)}
+                        )
                 else:
                     reasons.append("changed_files are invalid")
                 if offenders:
@@ -322,10 +517,6 @@ def gate_block_error(
     return HarnessError(message)
 
 
-META_REVIEW_CHECK_NAME = "meta-review"
-_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-
-
 def _review_run_id(run: Mapping[str, Any]) -> str:
     return str(run.get("id") or "")
 
@@ -339,23 +530,85 @@ def _review_run_sort_key(run: Mapping[str, Any]) -> int:
 
 def _review_source_matches(run: Mapping[str, Any], verify_repo: str) -> bool:
     """A fresh verdict must point at the independent verifier workflow."""
-    details_url = str(run.get("details_url") or "")
-    path = urlsplit(details_url).path.rstrip("/")
-    prefix = f"/{verify_repo}/actions/runs/"
-    return path.casefold().startswith(prefix.casefold())
+    return check_run_source_repo(run).casefold() == str(verify_repo or "").casefold()
 
 
 def _review_app_matches(run: Mapping[str, Any], reviewer_app: str) -> bool:
-    """Whether the check run was created by the configured reviewer app."""
+    """Whether the check run was created by the configured numeric reviewer App."""
+    if not isinstance(run, Mapping):
+        return False
     app = run.get("app")
     if not isinstance(app, Mapping):
         return False
-    app_id = str(app.get("id") or "").strip()
-    app_slug = str(app.get("slug") or "").strip().casefold()
-    wanted = reviewer_app.strip()
-    if wanted.isdigit():
-        return app_id == wanted or (app_slug == wanted and bool(app_id))
-    return app_slug == wanted.casefold()
+    try:
+        actual = numeric_app_id(app.get("id"), "review check run app.id")
+        wanted = numeric_app_id(reviewer_app, "META_REVIEW_APP_ID")
+    except HarnessError:
+        return False
+    return actual == wanted
+
+
+def _validate_review_context(
+    *,
+    mode: str,
+    repo: str,
+    pr_number: int,
+    head_sha: str,
+    channel_id: str,
+    issue_repo: str,
+    issue_number: int,
+    head_ref: str,
+) -> tuple[str, str, int]:
+    """Validate one explicit reviewer request contract."""
+    if mode not in (REVIEW_MODE_LEGACY, REVIEW_MODE_MANUAL_CHANNEL):
+        raise HarnessError(f"unsupported meta-review mode {mode!r}")
+    if not _REPO_RE.fullmatch(repo):
+        raise HarnessError(f"meta-review target repository is invalid: {repo!r}")
+    if int(pr_number) <= 0:
+        raise HarnessError("meta-review requires a positive PR number")
+    if not _EXACT_SHA_RE.fullmatch(head_sha):
+        raise HarnessError(
+            "meta-review requires an exact 40-character lowercase head SHA"
+        )
+
+    issue_repo = str(issue_repo or "").strip().rstrip("/")
+    try:
+        issue_number = int(issue_number or 0)
+    except (TypeError, ValueError) as exc:
+        raise HarnessError("meta-review issue number must be numeric") from exc
+    if bool(issue_repo) != bool(issue_number):
+        raise HarnessError(
+            "meta-review issue context requires both issue_repo and issue_number"
+        )
+    if issue_repo and not _REPO_RE.fullmatch(issue_repo):
+        raise HarnessError(
+            f"meta-review issue repository must be owner/name, got {issue_repo!r}"
+        )
+    if issue_number < 0:
+        raise HarnessError("meta-review issue number must be positive")
+
+    if mode == REVIEW_MODE_LEGACY:
+        if not issue_repo or issue_number <= 0:
+            raise HarnessError(
+                "legacy meta-review requires an explicit issue repo and number"
+            )
+        if issue_repo.casefold() != repo.casefold():
+            raise HarnessError(
+                "legacy meta-review only supports an issue in the target repository; "
+                "use manual-channel for a cross-repository issue"
+            )
+        if head_ref != f"harness/issue-{issue_number}":
+            raise HarnessError(
+                "legacy meta-review requires an exact harness/issue-<number> branch, "
+                f"got {head_ref!r}"
+            )
+        channel_id = ""
+    else:
+        if not _MANUAL_CHANNEL_ID_RE.fullmatch(str(channel_id or "")):
+            raise HarnessError(
+                "manual-channel meta-review requires a strict lowercase channel_id"
+            )
+    return mode, issue_repo, issue_number
 
 
 def dispatch_and_wait_meta_review(
@@ -369,17 +622,24 @@ def dispatch_and_wait_meta_review(
     timeout: int = 1800,
     poll: int = 15,
     reviewer_app_id: str | int | None = None,
+    mode: str = REVIEW_MODE_LEGACY,
+    channel_id: str = "",
+    issue_repo: str = "",
+    issue_number: int = 0,
+    head_ref: str = "",
 ) -> dict[str, Any]:
     """Request and wait for a fresh independent review on one exact head SHA.
 
     The pre-dispatch check-run IDs are excluded from the wait.  Consequently an
     old successful review on the same commit cannot satisfy a newly requested
     review.  The accepted run must be completed with ``success``, name
-    ``meta-review``, carry the exact ``head_sha``, and point to a workflow run
-    in the verifier repository.  When ``reviewer_app_id`` (or the
-    ``META_REVIEW_APP_ID`` env var) is configured, the run must also be created
-    by that GitHub App — a forged ``details_url`` alone cannot prove reviewer
-    identity.
+    ``meta-review``, carry the exact ``head_sha``, point to a workflow run in
+    the verifier repository and have the mandatory numeric reviewer App id.
+
+    ``legacy`` is compatible with the deployed reviewer: it requires an issue
+    in the PR repository and a ``harness/issue-<n>`` branch.  ``manual-channel``
+    is the explicit contract for scaffold/chronicle/revert and cross-repository
+    issues; it carries a strict channel id and optional paired issue context.
 
     Every transport/configuration problem is fail-closed: the function raises
     :class:`HarnessError` and the caller must not merge.
@@ -397,10 +657,17 @@ def dispatch_and_wait_meta_review(
         )
     if not verify_token:
         raise HarnessError("meta-review is not configured: VERIFY_TOKEN is missing")
-    if not _REPO_RE.fullmatch(repo):
-        raise HarnessError(f"meta-review target repository is invalid: {repo!r}")
-    if not head_sha:
-        raise HarnessError("meta-review requires an exact non-empty head SHA")
+    reviewer_app = numeric_app_id(reviewer_app, "META_REVIEW_APP_ID")
+    mode, issue_repo, issue_number = _validate_review_context(
+        mode=str(mode or "").strip().lower(),
+        repo=repo,
+        pr_number=int(pr_number),
+        head_sha=head_sha,
+        channel_id=str(channel_id or "").strip(),
+        issue_repo=issue_repo,
+        issue_number=issue_number,
+        head_ref=str(head_ref or "").strip(),
+    )
 
     try:
         before = target_api.check_runs(repo, head_sha) or []
@@ -416,11 +683,33 @@ def dispatch_and_wait_meta_review(
         if str(run.get("name") or "") != META_REVIEW_CHECK_NAME:
             continue
         run_id = _review_run_id(run)
-        if not run_id:
+        if not run_id.isdigit() or int(run_id) <= 0:
             raise HarnessError(
                 "cannot identify an existing meta-review run; fresh-review proof is ambiguous"
             )
         previous_ids.add(run_id)
+
+    client_payload: dict[str, Any] = {
+        "repo": repo,
+        "pr": int(pr_number),
+        "head_sha": head_sha,
+    }
+    if mode == REVIEW_MODE_MANUAL_CHANNEL:
+        client_payload.update(
+            {
+                "mode": REVIEW_MODE_MANUAL_CHANNEL,
+                "channel_id": channel_id,
+            }
+        )
+        if issue_repo:
+            client_payload["issue_repo"] = issue_repo
+            client_payload["issue_number"] = issue_number
+    else:
+        # The deployed reviewer ignores these fields, but carrying the exact
+        # coordinates makes the legacy contract explicit and prevents a
+        # cross-repository issue from being silently treated as local.
+        client_payload["issue_repo"] = issue_repo
+        client_payload["issue_number"] = issue_number
 
     verify_api = GitHub(verify_token)
     try:
@@ -428,11 +717,7 @@ def dispatch_and_wait_meta_review(
             f"/repos/{verify_repo}/dispatches",
             {
                 "event_type": META_REVIEW_CHECK_NAME,
-                "client_payload": {
-                    "repo": repo,
-                    "pr": int(pr_number),
-                    "head_sha": head_sha,
-                },
+                "client_payload": client_payload,
             },
         )
     except Exception as exc:  # noqa: BLE001 — reviewer failure blocks merge
@@ -456,18 +741,23 @@ def dispatch_and_wait_meta_review(
             if str(run.get("name") or "") != META_REVIEW_CHECK_NAME:
                 continue
             run_id = _review_run_id(run)
-            if not run_id or run_id in previous_ids:
+            if not run_id.isdigit() or int(run_id) <= 0:
+                raise HarnessError("fresh meta-review run has no valid numeric id")
+            if run_id in previous_ids:
                 continue
             if str(run.get("head_sha") or "") != head_sha:
-                continue
+                raise HarnessError(
+                    "fresh meta-review run has no matching exact head SHA"
+                )
             if not _review_source_matches(run, verify_repo):
                 raise HarnessError(
-                    "fresh meta-review run is not from the configured verifier repository"
+                    "fresh meta-review run is not from the configured verifier repository "
+                    "or has no valid details_url"
                 )
-            if reviewer_app and not _review_app_matches(run, reviewer_app):
+            if not _review_app_matches(run, reviewer_app):
                 raise HarnessError(
                     "fresh meta-review run was not created by the configured "
-                    f"reviewer app ({reviewer_app})"
+                    f"numeric reviewer app ({reviewer_app})"
                 )
             fresh.append(run)
 
@@ -492,6 +782,78 @@ def dispatch_and_wait_meta_review(
         time.sleep(max(0.2, int(poll)))
 
 
+def _latest_statuses(statuses: Sequence[Any]) -> dict[str, dict[str, Any]]:
+    """Latest status per context, regardless of creator."""
+    latest: dict[str, dict[str, Any]] = {}
+    for status in statuses:
+        if not isinstance(status, Mapping):
+            continue
+        name = str(status.get("context") or status.get("name") or "").strip()
+        if not name:
+            continue
+        current = latest.get(name)
+        stamp = str(
+            status.get("updated_at")
+            or status.get("created_at")
+            or ""
+        )
+        current_stamp = str(
+            (current or {}).get("updated_at")
+            or (current or {}).get("created_at")
+            or ""
+        )
+        if current is None or (stamp and stamp >= current_stamp):
+            latest[name] = dict(status)
+    return latest
+
+
+def _app_id_set(value: Any, default: str = "") -> set[str]:
+    """Parse a comma-separated numeric App-id allowlist."""
+    raw = str(value or "").strip() or default
+    out: set[str] = set()
+    for item in raw.split(","):
+        candidate = item.strip()
+        if not candidate:
+            continue
+        out.add(numeric_app_id(candidate, "GitHub App id"))
+    return out
+
+
+def _trusted_review_evidence(
+    check_runs: Sequence[Any],
+    *,
+    review_run_id: int | str | None,
+    review_repo: str,
+    head_sha: str,
+    reviewer_app_id: str,
+) -> dict[str, Any] | None:
+    """Return the exact fresh reviewer run if every identity field matches."""
+    if review_run_id is None:
+        return None
+    wanted = str(review_run_id).strip()
+    try:
+        reviewer_app = numeric_app_id(reviewer_app_id, "META_REVIEW_APP_ID")
+    except HarnessError:
+        return None
+    for run in check_runs:
+        if not isinstance(run, Mapping):
+            continue
+        if _review_run_id(run) != wanted:
+            continue
+        if str(run.get("name") or "") != META_REVIEW_CHECK_NAME:
+            continue
+        if str(run.get("head_sha") or "") != head_sha:
+            continue
+        if not _review_source_matches(run, review_repo):
+            continue
+        if not _review_app_matches(run, reviewer_app):
+            continue
+        record = _check_record(run, review_repo)
+        record["source_repo"] = str(review_repo or "")
+        return record
+    return None
+
+
 def collect_premerge_inputs(
     api: Any,
     repo: str,
@@ -500,9 +862,12 @@ def collect_premerge_inputs(
     finished: bool,
     force_merge: bool,
     review_run_id: int | str | None = None,
+    review_repo: str = "",
+    reviewer_app_id: str | int | None = None,
     require_native_ci: bool = True,
     require_external: bool = False,
     changed_files: Sequence[str] | None = None,
+    changed_files_complete: bool | None = None,
     immune_paths: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Collect current-SHA check evidence for :func:`premerge_gate`.
@@ -541,86 +906,90 @@ def collect_premerge_inputs(
         except Exception:  # noqa: BLE001 — missing evidence must fail closed
             check_runs = []
 
+    reviewer_app = str(
+        reviewer_app_id
+        if reviewer_app_id is not None
+        else env(REVIEWER_APP_ENV, "")
+    ).strip()
+    if reviewer_app:
+        reviewer_app = numeric_app_id(reviewer_app, "META_REVIEW_APP_ID")
+    # Named-channel check runs and native CI come from different Apps.  Never
+    # reuse the reviewer identity as an implicit harness-channel identity: the
+    # workflow must configure HARNESS_APP_ID explicitly.
+    harness_apps = _app_id_set(env(HARNESS_APP_ENV, ""))
+    native_apps = _app_id_set(
+        env(NATIVE_CI_APP_IDS_ENV, ""), DEFAULT_NATIVE_CI_APP_IDS
+    )
+    channel_creators = _creator_set(
+        env(STATUS_CREATOR_ENV, "") or env("HARNESS_BOT_LOGIN", ""),
+        DEFAULT_STATUS_CREATOR,
+    )
+    native_creators = _creator_set(
+        env(NATIVE_STATUS_CREATORS_ENV, ""),
+        DEFAULT_NATIVE_STATUS_CREATORS,
+    )
+
+    latest = _latest_statuses(statuses)
     checks: list[dict[str, Any]] = []
-    latest_statuses: dict[str, dict[str, Any]] = {}
-    for status in statuses:
-        if not isinstance(status, Mapping):
-            continue
-        name = str(status.get("context") or status.get("name") or "status")
-        current = latest_statuses.get(name)
-        created = str(status.get("created_at") or "")
-        current_created = str((current or {}).get("created_at") or "")
-        if current is None or (created and created > current_created):
-            latest_statuses[name] = dict(status)
-    for name, status in latest_statuses.items():
-        state = str(status.get("state") or "").strip().lower()
-        checks.append({"name": name, "ok": state == "success", "kind": "status"})
-
-    for run in check_runs:
-        if not isinstance(run, Mapping):
-            continue
-        name = str(run.get("name") or "check")
-        run_id = str(run.get("id") or "")
-        run_head = str(run.get("head_sha") or "")
-        if run_head and run_head != head_sha:
-            continue
-        if (
-            review_run_id is not None
-            and name == META_REVIEW_CHECK_NAME
-            and run_id != str(review_run_id)
-        ):
-            # Only the fresh verdict requested by the caller may satisfy the
-            # review gate.  An older run on the same SHA is stale evidence.
-            continue
-        run_status = str(run.get("status") or "").strip().lower()
-        conclusion = str(run.get("conclusion") or "").strip().lower()
-        checks.append(
-            {
-                "name": name,
-                "ok": run_status == "completed" and conclusion == "success",
-                "kind": "check",
-            }
-        )
-
-    # Native CI: test/coverage-named evidence of this repository only.  A
-    # check run whose details_url points at another repository (verifier,
-    # mirror, …) is postоронний and never satisfies the native requirement.
     native_tests: list[dict[str, Any]] = []
+    for name, status in latest.items():
+        creator = status_creator_login(status)
+        creator_key = creator.casefold()
+        if name in (HARNESS_CONTEXT, EXTERNAL_CONTEXT):
+            if creator_key in channel_creators and _trusted_status(
+                status, repo, head_sha, channel_creators
+            ):
+                checks.append(_status_record(status, repo))
+        if (
+            is_native_test_name(name)
+            and creator_key in native_creators
+            and _trusted_status(status, repo, head_sha, native_creators)
+        ):
+            record = _status_record(status, repo)
+            checks.append(record)
+            native_tests.append(record)
+
     for run in check_runs:
         if not isinstance(run, Mapping):
             continue
-        name = str(run.get("name") or "check")
-        if name in (HARNESS_CONTEXT, EXTERNAL_CONTEXT, META_REVIEW_CHECK_NAME):
+        name = str(run.get("name") or "").strip()
+        if name == META_REVIEW_CHECK_NAME:
             continue
-        if not _TEST_NAME_RE.search(name):
-            continue
-        run_head = str(run.get("head_sha") or "")
-        if run_head and run_head != head_sha:
-            continue
-        if foreign_check_run(run, repo):
-            continue
-        run_status = str(run.get("status") or "").strip().lower()
-        conclusion = str(run.get("conclusion") or "").strip().lower()
-        native_tests.append(
-            {
-                "name": name,
-                "ok": run_status == "completed" and conclusion == "success",
-                "kind": "check",
-            }
-        )
-    for name, status in latest_statuses.items():
         if name in (HARNESS_CONTEXT, EXTERNAL_CONTEXT):
+            # A native Actions workflow in the target must not be able to
+            # impersonate the harness channel merely by choosing its name.
+            if _trusted_check_run(run, repo, head_sha, harness_apps):
+                checks.append(_check_record(run, repo))
             continue
-        if not _TEST_NAME_RE.search(name):
-            continue
-        state = str(status.get("state") or "").strip().lower()
-        native_tests.append({"name": name, "ok": state == "success", "kind": "status"})
+        if _trusted_check_run(run, repo, head_sha, native_apps):
+            record = _check_record(run, repo)
+            checks.append(record)
+            if is_native_test_name(name):
+                native_tests.append(record)
 
-    review_success = any(
-        str(check["name"]).strip().lower() == "meta-review" and check["ok"]
-        for check in checks
+    review_record = _trusted_review_evidence(
+        check_runs,
+        review_run_id=review_run_id,
+        review_repo=review_repo or env("VERIFY_REPO", ""),
+        head_sha=head_sha,
+        reviewer_app_id=reviewer_app,
+    )
+    if review_record is not None:
+        checks.append(review_record)
+
+    review_success = bool(
+        review_record
+        and review_record.get("ok") is True
+        and str(review_record.get("name") or "").strip().lower()
+        == META_REVIEW_CHECK_NAME
+    )
+    complete = (
+        bool(changed_files_complete)
+        if changed_files_complete is not None
+        else changed_files is not None
     )
     return {
+        "repo": repo,
         "head_sha": head_sha,
         "checks": checks,
         "native_tests": native_tests,
@@ -630,5 +999,71 @@ def collect_premerge_inputs(
         "require_native_ci": require_native_ci,
         "require_external": require_external,
         "changed_files": list(changed_files) if changed_files is not None else None,
+        "changed_files_complete": complete,
         "immune_paths": list(immune_paths),
     }
+
+
+def fetch_pull_changed_files(
+    api: Any,
+    repo: str,
+    pr_number: int,
+    *,
+    max_pages: int = 100,
+    expected_count: int | None = None,
+) -> list[str]:
+    """Return a complete, validated PR file list or fail closed.
+
+    The GitHub client paginates ``pulls/<n>/files``.  Any API error, malformed
+    page, empty list or duplicate filename is an error: an unknown file set can
+    never be used to prove that immune paths were untouched.
+    """
+    if not _REPO_RE.fullmatch(str(repo or "")):
+        raise HarnessError(f"invalid repository for PR files: {repo!r}")
+    if int(pr_number) <= 0:
+        raise HarnessError("invalid PR number for changed files")
+    if expected_count is not None:
+        if isinstance(expected_count, bool) or not isinstance(expected_count, int):
+            raise HarnessError(
+                f"GitHub returned an invalid changed-file count for {repo}#{pr_number}"
+            )
+        if expected_count < 0:
+            raise HarnessError(
+                f"GitHub returned an invalid changed-file count for {repo}#{pr_number}"
+            )
+    if not hasattr(api, "pull_files"):
+        raise HarnessError("GitHub client cannot enumerate PR files")
+    try:
+        raw = api.pull_files(str(repo), int(pr_number), max_pages=max_pages)
+    except HarnessError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — API failure must not become []
+        raise HarnessError(
+            f"cannot enumerate changed files for {repo}#{pr_number}: {exc}"
+        ) from exc
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        raise HarnessError(
+            f"GitHub returned an invalid changed-files payload for {repo}#{pr_number}"
+        )
+    files: list[str] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            raise HarnessError(
+                f"GitHub returned a malformed changed-files entry for {repo}#{pr_number}"
+            )
+        filename = str(item.get("filename") or "").strip()
+        if not filename:
+            raise HarnessError(
+                f"GitHub returned a changed file without filename for {repo}#{pr_number}"
+            )
+        files.append(filename)
+    if not files:
+        raise HarnessError(f"PR {repo}#{pr_number} has no provable changed files")
+    if len(set(files)) != len(files):
+        raise HarnessError(f"PR {repo}#{pr_number} changed-file list contains duplicates")
+    if expected_count is not None and len(files) != expected_count:
+        raise HarnessError(
+            f"PR {repo}#{pr_number} changed-file list is incomplete: "
+            f"expected {expected_count}, got {len(files)}"
+        )
+    return files

@@ -79,7 +79,7 @@ class FakeAPI:
     def put(self, path: str, data: dict) -> object:
         self.puts.append((path, data))
         self.commit_counter += 1
-        return {"commit": {"sha": f"commit-{self.commit_counter}"}}
+        return {"commit": {"sha": f"{self.commit_counter:040x}"}}
 
     def post(self, path: str, data: dict) -> object:
         self.posts.append((path, data))
@@ -102,6 +102,8 @@ class FakeAPI:
                 "context": context,
                 "state": state,
                 "description": description,
+                "sha": sha,
+                "creator": {"login": "free-autonomy-harness-bot[bot]"},
                 "updated_at": self.status_times.get((sha, context), ""),
             }
             for sha, context, state, description in self.statuses
@@ -113,6 +115,8 @@ class FakeAPI:
                     "context": "external/verify",
                     "state": self.external,
                     "description": "external",
+                    "sha": ref,
+                    "creator": {"login": "free-autonomy-harness-bot[bot]"},
                     "updated_at": self.external_updated_at
                     or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 }
@@ -134,6 +138,9 @@ class FakeAPI:
                 }
             )
         return runs
+
+    def pull_files(self, repo: str, number: int, *, max_pages: int = 100) -> list[dict]:
+        return [{"filename": WORKFLOW_PATH}]
 
     def list_pulls(self, repo: str, *, state: str = "open", head: str | None = None, base: str | None = None) -> list[dict]:
         return list(self.pulls)
@@ -342,7 +349,12 @@ class ScaffoldTargetTest(unittest.TestCase):
         with (
             mock.patch.dict(
                 os.environ,
-                {"VERIFY_REPO": "o/fah-verify", "VERIFY_TOKEN": "verify-token"},
+                {
+                    "VERIFY_REPO": "o/fah-verify",
+                    "VERIFY_TOKEN": "verify-token",
+                    "META_REVIEW_APP_ID": "15368",
+                    "HARNESS_APP_ID": "15368",
+                },
                 clear=True,
             ),
             mock.patch(
@@ -479,6 +491,8 @@ class ScaffoldGateTest(unittest.TestCase):
         full_env = {
             "VERIFY_REPO": "o/fah-verify",
             "VERIFY_TOKEN": "verify-token",
+            "META_REVIEW_APP_ID": "15368",
+            "HARNESS_APP_ID": "15368",
             **(env or {}),
         }
         with (

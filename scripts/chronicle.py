@@ -77,8 +77,10 @@ from scripts.common import (  # noqa: E402
 from scripts.daily import TEST_USER_MARKER, parse_test_user_fields  # noqa: E402
 from scripts.premerge_gate import (  # noqa: E402
     HARNESS_CONTEXT,
+    REVIEW_MODE_MANUAL_CHANNEL,
     collect_premerge_inputs,
     dispatch_and_wait_meta_review,
+    fetch_pull_changed_files,
     gate_block_error,
     premerge_gate,
 )
@@ -1430,6 +1432,7 @@ def sync_tree(
         "pr_created": created_pull,
         "pr_number": int(pull.get("number") or 0),
         "pr_url": str(pull.get("html_url") or ""),
+        "changed_files": pull.get("changed_files"),
         "dry_run": False,
     }
 
@@ -1566,7 +1569,21 @@ def _cmd_sync(args: argparse.Namespace) -> int:
                 pr_number,
                 head_sha,
                 timeout=int(os.environ.get("META_REVIEW_WAIT_SECONDS", "1800")),
+                mode=REVIEW_MODE_MANUAL_CHANNEL,
+                channel_id="chronicle",
+                head_ref=str(result.get("branch") or args.branch or DEFAULT_SYNC_BRANCH),
             )
+        if force_merge:
+            chronicle_files = [str(path) for path in result.get("files") or []]
+            chronicle_files_complete = False
+        else:
+            chronicle_files = fetch_pull_changed_files(
+                gh,
+                repo,
+                pr_number,
+                expected_count=result.get("changed_files"),
+            )
+            chronicle_files_complete = True
         gate_inputs = collect_premerge_inputs(
             gh,
             repo,
@@ -1574,10 +1591,12 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             finished=True,
             force_merge=force_merge,
             review_run_id=(review_run or {}).get("id"),
+            review_repo=os.environ.get("VERIFY_REPO", "").strip(),
             # В репозитории-хронике нет тестового CI: требовать native CI
             # нельзя, merge никогда бы не прошёл.
             require_native_ci=False,
-            changed_files=[str(path) for path in result.get("files") or []],
+            changed_files=chronicle_files,
+            changed_files_complete=chronicle_files_complete,
         )
         gate_ok, gate_reasons = premerge_gate(gate_inputs)
         reasons = [str(reason) for reason in gate_reasons]

@@ -56,6 +56,7 @@ class ReviewDispatcher:
 
 DAY = "2026-12-07"
 OTHER_DAY = "2026-11-30"
+COMMIT_SHA = "c" * 40
 
 # Манифесты target'ов для тестов: без чтения core/targets/*.yml.
 TARGETS = [
@@ -225,7 +226,13 @@ class FakeGitHub:
         return "base-sha"
 
     def combined_status(self, repo: str, sha: str) -> dict[str, Any]:
-        return {"statuses": list(self.statuses)}
+        statuses = []
+        for status in self.statuses:
+            item = dict(status)
+            item.setdefault("sha", sha)
+            item.setdefault("creator", {"login": "free-autonomy-harness-bot[bot]"})
+            statuses.append(item)
+        return {"statuses": statuses}
 
     def check_runs(self, repo: str, sha: str) -> list[dict[str, Any]]:
         runs = list(self.checks)
@@ -253,8 +260,18 @@ class FakeGitHub:
         target_url: str | None = None,
     ) -> dict[str, Any]:
         self.statuses_created.append((sha, context, state))
-        self.statuses.append({"context": context, "state": state})
+        self.statuses.append(
+            {
+                "context": context,
+                "state": state,
+                "sha": sha,
+                "creator": {"login": "free-autonomy-harness-bot[bot]"},
+            }
+        )
         return {}
+
+    def pull_files(self, repo: str, number: int, *, max_pages: int = 100) -> list[dict[str, Any]]:
+        return [{"filename": "2026-12/2026-12-07.md"}]
 
     def merge_pull(self, repo: str, number: int, sha: str, **kwargs: Any) -> dict[str, Any]:
         self.merged.append((repo, int(number), sha))
@@ -272,9 +289,9 @@ class FakeGitHub:
         if path.endswith("/git/trees"):
             return {"sha": "new-tree-sha"}
         if path.endswith("/git/commits"):
-            return {"sha": "new-commit-sha"}
+            return {"sha": COMMIT_SHA}
         if path.endswith("/git/refs"):
-            return {"ref": (data or {}).get("ref"), "object": {"sha": "new-commit-sha"}}
+            return {"ref": (data or {}).get("ref"), "object": {"sha": COMMIT_SHA}}
         return {}
 
     def patch(self, path: str, data: Any = None, **kwargs: Any) -> Any:
@@ -750,7 +767,7 @@ class SyncTest(unittest.TestCase):
             if path.endswith("/git/refs/heads/harness/chronicle")
         ]
         self.assertEqual(len(ref_patches), 1)
-        self.assertEqual(ref_patches[0][1]["sha"], "new-commit-sha")
+        self.assertEqual(ref_patches[0][1]["sha"], COMMIT_SHA)
         self.assertIs(ref_patches[0][1]["force"], True)
 
     def test_sync_merge_squashes_own_pr(self) -> None:
@@ -770,14 +787,19 @@ class SyncTest(unittest.TestCase):
                 mock.patch("scripts.premerge_gate.GitHub", return_value=dispatcher),
                 mock.patch.dict(
                     os.environ,
-                    {"VERIFY_REPO": "o/fah-verify", "VERIFY_TOKEN": "verify-token"},
+                    {
+                        "VERIFY_REPO": "o/fah-verify",
+                        "VERIFY_TOKEN": "verify-token",
+                        "META_REVIEW_APP_ID": "15368",
+                        "HARNESS_APP_ID": "15368",
+                    },
                 ),
             ):
                 rc = chronicle.main([
                     "sync", "--out", str(root), "--repo", "o/chronicle", "--merge",
                 ])
         self.assertEqual(rc, 0)
-        self.assertEqual(gh.merged, [("o/chronicle", 7, "new-commit-sha")])
+        self.assertEqual(gh.merged, [("o/chronicle", 7, COMMIT_SHA)])
         # Обычный merge без FORCE_MERGE: пометки обхода в merge-сообщении нет.
         self.assertEqual(gh.merge_messages, [""])
         # Named-канал harness/verify выставлен на head SHA до gate.
@@ -785,7 +807,7 @@ class SyncTest(unittest.TestCase):
             any(ctx == "harness/verify" and state == "success" for _, ctx, state in gh.statuses_created)
         )
         # Свежий независимый вердикт запрошен на точном head SHA PR.
-        self.assertEqual(gh.fresh_review_sha, "new-commit-sha")
+        self.assertEqual(gh.fresh_review_sha, COMMIT_SHA)
         self.assertTrue(
             any(path.endswith("/dispatches") for path, _ in dispatcher.posts)
         )
@@ -806,7 +828,12 @@ class SyncTest(unittest.TestCase):
                 mock.patch("scripts.premerge_gate.GitHub", return_value=dispatcher),
                 mock.patch.dict(
                     os.environ,
-                    {"VERIFY_REPO": "o/fah-verify", "VERIFY_TOKEN": "verify-token"},
+                    {
+                        "VERIFY_REPO": "o/fah-verify",
+                        "VERIFY_TOKEN": "verify-token",
+                        "META_REVIEW_APP_ID": "15368",
+                        "HARNESS_APP_ID": "15368",
+                    },
                 ),
             ):
                 rc = chronicle.main([
@@ -844,7 +871,12 @@ class SyncTest(unittest.TestCase):
                 mock.patch("scripts.premerge_gate.GitHub", return_value=dispatcher),
                 mock.patch.dict(
                     os.environ,
-                    {"VERIFY_REPO": "o/fah-verify", "VERIFY_TOKEN": "verify-token"},
+                    {
+                        "VERIFY_REPO": "o/fah-verify",
+                        "VERIFY_TOKEN": "verify-token",
+                        "META_REVIEW_APP_ID": "15368",
+                        "HARNESS_APP_ID": "15368",
+                    },
                 ),
                 mock.patch.object(
                     chronicle,
@@ -874,7 +906,12 @@ class SyncTest(unittest.TestCase):
                 mock.patch("scripts.premerge_gate.GitHub", return_value=dispatcher),
                 mock.patch.dict(
                     os.environ,
-                    {"VERIFY_REPO": "o/fah-verify", "VERIFY_TOKEN": "verify-token"},
+                    {
+                        "VERIFY_REPO": "o/fah-verify",
+                        "VERIFY_TOKEN": "verify-token",
+                        "META_REVIEW_APP_ID": "15368",
+                        "HARNESS_APP_ID": "15368",
+                    },
                 ),
             ):
                 rc = chronicle.main([
@@ -882,7 +919,7 @@ class SyncTest(unittest.TestCase):
                 ])
         self.assertEqual(rc, 0)
         self.assertTrue(gh.merged)
-        self.assertEqual(gh.fresh_review_sha, "new-commit-sha")
+        self.assertEqual(gh.fresh_review_sha, COMMIT_SHA)
 
     def test_blocked_sync_merge_outputs_structured_verdict(self) -> None:
         """ok/forced/reasons не теряются при блокировке: вердикт печатается
@@ -897,7 +934,12 @@ class SyncTest(unittest.TestCase):
                 mock.patch("scripts.premerge_gate.GitHub", return_value=dispatcher),
                 mock.patch.dict(
                     os.environ,
-                    {"VERIFY_REPO": "o/fah-verify", "VERIFY_TOKEN": "verify-token"},
+                    {
+                        "VERIFY_REPO": "o/fah-verify",
+                        "VERIFY_TOKEN": "verify-token",
+                        "META_REVIEW_APP_ID": "15368",
+                        "HARNESS_APP_ID": "15368",
+                    },
                 ),
                 mock.patch.object(
                     chronicle,
@@ -943,7 +985,7 @@ class SyncTest(unittest.TestCase):
                     "sync", "--out", str(root), "--repo", "o/chronicle", "--merge",
                 ])
         self.assertEqual(rc, 0)
-        self.assertEqual(gh.merged, [("o/chronicle", 7, "new-commit-sha")])
+        self.assertEqual(gh.merged, [("o/chronicle", 7, COMMIT_SHA)])
         self.assertIn("FORCE_MERGE", gh.merge_messages[0])
 
     def test_sync_does_not_publish_unmanaged_files(self) -> None:

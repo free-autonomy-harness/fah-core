@@ -118,6 +118,7 @@ class DirtyPrFlowTest(unittest.TestCase):
 
         core = mock.Mock()
         target = mock.Mock()
+        target.pull_files.return_value = [{"filename": "x.py"}]
         core.get_issue.return_value = {
             "number": 66,
             "title": "[console] P6.4",

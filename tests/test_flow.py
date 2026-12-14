@@ -311,6 +311,7 @@ class FlowTest(unittest.TestCase):
         core = mock.Mock()
         target = mock.Mock()
         target.get.return_value = {"status": "behind"}
+        target.pull_files.return_value = [{"filename": "src/App.tsx"}]
         core.get_issue.return_value = {
             "number": 9,
             "title": "[sandbox] test",
@@ -438,6 +439,7 @@ class FlowTest(unittest.TestCase):
         """Финальная итерация без правок обязана тестировать накопленный PR."""
         core = mock.Mock()
         target = mock.Mock()
+        target.pull_files.return_value = [{"filename": "src/App.tsx"}]
         core.get_issue.return_value = {
             "number": 9,
             "title": "[sandbox] test",

@@ -17,8 +17,10 @@ from publish.merge import merge_pr  # noqa: E402
 from publish.pr import EXTERNAL_CONTEXT, set_status, wait_for_checks  # noqa: E402
 from scripts.common import GitHub, HarnessError, env, git, truthy  # noqa: E402
 from scripts.premerge_gate import (  # noqa: E402
+    REVIEW_MODE_MANUAL_CHANNEL,
     collect_premerge_inputs,
     dispatch_and_wait_meta_review,
+    fetch_pull_changed_files,
     gate_block_error,
     gate_verdict,
     premerge_gate,
@@ -115,6 +117,9 @@ def revert_merge(
     manifest: dict[str, Any],
     reason: str,
     run_url: str | None = None,
+    *,
+    issue_repo: str = "",
+    issue_number: int = 0,
 ) -> dict[str, Any]:
     workdir = Path(tempfile.mkdtemp(prefix="harness-revert-"))
     target = workdir / "target"
@@ -209,6 +214,9 @@ def revert_merge(
         force_merge = truthy(env("FORCE_MERGE"))
         review_run = None
         if not force_merge:
+            review_channel = str(
+                manifest.get("alias") or repo.split("/", 1)[-1]
+            ).strip().lower()
             review_run = dispatch_and_wait_meta_review(
                 api,
                 verify_repo,
@@ -217,6 +225,11 @@ def revert_merge(
                 int(pr["number"]),
                 sha,
                 timeout=int(env("META_REVIEW_WAIT_SECONDS", "1800")),
+                mode=REVIEW_MODE_MANUAL_CHANNEL,
+                channel_id=review_channel,
+                issue_repo=issue_repo,
+                issue_number=issue_number,
+                head_ref=revert_branch,
             )
         ok, message = wait_for_checks(
             api,
@@ -229,6 +242,17 @@ def revert_merge(
         )
         if not ok:
             raise HarnessError(f"revert PR checks failed: {message}")
+        if force_merge:
+            revert_files = None
+            revert_files_complete = False
+        else:
+            revert_files = fetch_pull_changed_files(
+                api,
+                repo,
+                int(pr["number"]),
+                expected_count=pr.get("changed_files"),
+            )
+            revert_files_complete = True
         gate_inputs = collect_premerge_inputs(
             api,
             repo,
@@ -236,8 +260,12 @@ def revert_merge(
             finished=True,
             force_merge=force_merge,
             review_run_id=(review_run or {}).get("id"),
+            review_repo=verify_repo,
             require_native_ci=bool(manifest.get("require_native_ci", True)),
             require_external=external_enabled,
+            changed_files=revert_files,
+            changed_files_complete=revert_files_complete,
+            immune_paths=list(manifest.get("immune_paths") or ()),
         )
         result = merge_pr_with_gate(
             api,

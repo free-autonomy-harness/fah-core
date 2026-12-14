@@ -1064,6 +1064,47 @@ class GitHub:
     def get_pull(self, repo: str, number: int) -> dict[str, Any]:
         return self.get(f"/repos/{repo}/pulls/{number}")
 
+    def pull_files(
+        self,
+        repo: str,
+        number: int,
+        *,
+        max_pages: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Return every page of a PR's changed-file list.
+
+        The merge gate treats this list as security evidence (immune paths),
+        so pagination exhaustion and malformed responses must fail closed
+        instead of silently returning the first page (or an empty list).
+        """
+        if int(number) <= 0:
+            raise HarnessError(f"invalid PR number for changed files: {number}")
+        if int(max_pages) <= 0:
+            raise HarnessError("invalid max_pages for changed files")
+        out: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            data = self.get(
+                f"/repos/{repo}/pulls/{int(number)}/files?per_page=100&page={page}"
+            )
+            if not isinstance(data, list):
+                raise HarnessError(
+                    f"GitHub returned a non-list PR files payload for {repo}#{number}"
+                )
+            if any(not isinstance(item, dict) for item in data):
+                raise HarnessError(
+                    f"GitHub returned a malformed PR files payload for {repo}#{number}"
+                )
+            out.extend(data)
+            if len(data) < 100:
+                break
+            page += 1
+            if page > int(max_pages):
+                raise HarnessError(
+                    f"PR files pagination exceeded {max_pages} pages for {repo}#{number}"
+                )
+        return out
+
     def list_pulls(
         self,
         repo: str,

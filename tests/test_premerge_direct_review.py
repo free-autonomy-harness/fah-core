@@ -17,6 +17,16 @@ from scripts.premerge_gate import (
 
 
 HEAD = "a" * 40
+REVIEWER_APP_ID = "4242"
+LEGACY_CONTEXT = {
+    "issue_repo": "o/target",
+    "issue_number": 7,
+    "head_ref": "harness/issue-7",
+}
+REVIEW_CONTEXT = {
+    "reviewer_app_id": REVIEWER_APP_ID,
+    **LEGACY_CONTEXT,
+}
 
 
 def review_run(
@@ -26,6 +36,7 @@ def review_run(
     head_sha: str = HEAD,
     verify_repo: str = "o/verify",
     app: dict | None = None,
+    include_app: bool = True,
 ) -> dict:
     run = {
         "id": run_id,
@@ -35,8 +46,8 @@ def review_run(
         "head_sha": head_sha,
         "details_url": f"https://github.com/{verify_repo}/actions/runs/{run_id}",
     }
-    if app is not None:
-        run["app"] = app
+    if include_app:
+        run["app"] = app or {"id": int(REVIEWER_APP_ID), "slug": "reviewer"}
     return run
 
 
@@ -77,6 +88,7 @@ class FreshMetaReviewTest(unittest.TestCase):
                 HEAD,
                 timeout=1,
                 poll=0,
+                **REVIEW_CONTEXT,
             )
 
         self.assertEqual(result["id"], 11)
@@ -92,6 +104,8 @@ class FreshMetaReviewTest(unittest.TestCase):
                     "repo": "o/target",
                     "pr": 7,
                     "head_sha": HEAD,
+                    "issue_repo": "o/target",
+                    "issue_number": 7,
                 },
             },
         )
@@ -112,6 +126,7 @@ class FreshMetaReviewTest(unittest.TestCase):
                     HEAD,
                     timeout=0,
                     poll=0,
+                    **REVIEW_CONTEXT,
                 )
 
         self.assertEqual(len(verify.posts), 1)
@@ -132,6 +147,7 @@ class FreshMetaReviewTest(unittest.TestCase):
                     HEAD,
                     timeout=1,
                     poll=0,
+                    **REVIEW_CONTEXT,
                 )
 
     def test_run_from_another_repository_is_not_independent_review(self) -> None:
@@ -150,6 +166,7 @@ class FreshMetaReviewTest(unittest.TestCase):
                     HEAD,
                     timeout=1,
                     poll=0,
+                    **REVIEW_CONTEXT,
                 )
 
     def test_run_of_foreign_app_is_rejected_when_app_id_configured(self) -> None:
@@ -171,11 +188,12 @@ class FreshMetaReviewTest(unittest.TestCase):
                     timeout=1,
                     poll=0,
                     reviewer_app_id="15368",
+                    **LEGACY_CONTEXT,
                 )
 
     def test_run_without_app_info_is_rejected_when_app_id_configured(self) -> None:
         """Без app-поля личность ревьюера недоказуема — fail-closed."""
-        anonymous = review_run(11)
+        anonymous = review_run(11, include_app=False)
         target = SequenceTarget([[], [anonymous]])
         verify = FakeVerify()
 
@@ -191,28 +209,44 @@ class FreshMetaReviewTest(unittest.TestCase):
                     timeout=1,
                     poll=0,
                     reviewer_app_id=15368,
+                    **LEGACY_CONTEXT,
                 )
 
-    def test_run_of_configured_app_is_accepted_by_id_and_slug(self) -> None:
-        for app in ({"id": 15368, "slug": "github-actions"}, {"id": 7, "slug": "github-actions"}):
-            with self.subTest(app=app):
-                fresh = review_run(11, app=app)
-                target = SequenceTarget([[], [fresh]])
-                verify = FakeVerify()
+    def test_reviewer_identity_uses_numeric_app_id_only(self) -> None:
+        """Slug не является identity; совпадающий slug при другом app.id
+        также не принимается.  Только точное числовое app.id допустимо."""
+        mismatched = review_run(11, app={"id": 7, "slug": "github-actions"})
+        target = SequenceTarget([[], [mismatched]])
+        verify = FakeVerify()
+        with mock.patch("scripts.premerge_gate.GitHub", return_value=verify):
+            with self.assertRaisesRegex(HarnessError, "numeric reviewer app"):
+                dispatch_and_wait_meta_review(
+                    target,
+                    "o/verify",
+                    "verify-token",
+                    "o/target",
+                    7,
+                    HEAD,
+                    timeout=1,
+                    poll=0,
+                    reviewer_app_id="4242",
+                    **LEGACY_CONTEXT,
+                )
 
-                with mock.patch("scripts.premerge_gate.GitHub", return_value=verify):
-                    result = dispatch_and_wait_meta_review(
-                        target,
-                        "o/verify",
-                        "verify-token",
-                        "o/target",
-                        7,
-                        HEAD,
-                        timeout=1,
-                        poll=0,
-                        reviewer_app_id="github-actions",
-                    )
-                self.assertEqual(result["id"], 11)
+        with mock.patch("scripts.premerge_gate.GitHub", return_value=verify):
+            with self.assertRaisesRegex(HarnessError, "numeric app.id"):
+                dispatch_and_wait_meta_review(
+                    target,
+                    "o/verify",
+                    "verify-token",
+                    "o/target",
+                    7,
+                    HEAD,
+                    timeout=1,
+                    poll=0,
+                    reviewer_app_id="github-actions",
+                    **LEGACY_CONTEXT,
+                )
 
     def test_reviewer_app_id_defaults_to_env(self) -> None:
         """Без аргумента identity берётся из META_REVIEW_APP_ID."""
@@ -232,35 +266,48 @@ class FreshMetaReviewTest(unittest.TestCase):
                         HEAD,
                         timeout=1,
                         poll=0,
+                        **LEGACY_CONTEXT,
                     )
 
-    def test_app_id_is_optional_when_not_configured(self) -> None:
-        """META_REVIEW_APP_ID не задан — identity по details_url (как раньше)."""
-        fresh = review_run(11)  # без app-поля
+    def test_app_id_is_mandatory_when_not_configured(self) -> None:
+        """Без META_REVIEW_APP_ID reviewer не запускается: identity недоказуема."""
+        fresh = review_run(11)
         target = SequenceTarget([[], [fresh]])
         verify = FakeVerify()
 
         with mock.patch("scripts.premerge_gate.GitHub", return_value=verify):
             with mock.patch.dict(os.environ, {}, clear=True):
-                result = dispatch_and_wait_meta_review(
-                    target,
-                    "o/verify",
-                    "verify-token",
-                    "o/target",
-                    7,
-                    HEAD,
-                    timeout=1,
-                    poll=0,
-                )
-        self.assertEqual(result["id"], 11)
+                with self.assertRaisesRegex(HarnessError, "numeric app.id"):
+                    dispatch_and_wait_meta_review(
+                        target,
+                        "o/verify",
+                        "verify-token",
+                        "o/target",
+                        7,
+                        HEAD,
+                        timeout=1,
+                        poll=0,
+                        **LEGACY_CONTEXT,
+                    )
+        self.assertEqual(verify.posts, [])
 
     def test_gate_uses_only_the_fresh_review_run(self) -> None:
         class Api:
             def combined_status(self, repo: str, sha: str) -> dict:
                 return {
                     "statuses": [
-                        {"context": "harness/verify", "state": "success"},
-                        {"context": "external/verify", "state": "success"},
+                        {
+                            "context": "harness/verify",
+                            "state": "success",
+                            "sha": HEAD,
+                            "creator": {"login": "free-autonomy-harness-bot[bot]"},
+                        },
+                        {
+                            "context": "external/verify",
+                            "state": "success",
+                            "sha": HEAD,
+                            "creator": {"login": "free-autonomy-harness-bot[bot]"},
+                        },
                     ]
                 }
 
@@ -274,6 +321,8 @@ class FreshMetaReviewTest(unittest.TestCase):
                         "status": "completed",
                         "conclusion": "success",
                         "head_sha": HEAD,
+                        "app": {"id": 15368, "slug": "github-actions"},
+                        "details_url": "https://github.com/o/target/actions/runs/12",
                     },
                 ]
 
@@ -284,6 +333,8 @@ class FreshMetaReviewTest(unittest.TestCase):
             finished=True,
             force_merge=False,
             review_run_id=11,
+            review_repo="o/verify",
+            reviewer_app_id=REVIEWER_APP_ID,
         )
         self.assertTrue(inputs["review_success"])
         self.assertEqual(len(inputs["native_tests"]), 1)
@@ -295,8 +346,18 @@ class FreshMetaReviewTest(unittest.TestCase):
             def combined_status(self, repo: str, sha: str) -> dict:
                 return {
                     "statuses": [
-                        {"context": "harness/verify", "state": "success"},
-                        {"context": "external/verify", "state": "success"},
+                        {
+                            "context": "harness/verify",
+                            "state": "success",
+                            "sha": HEAD,
+                            "creator": {"login": "free-autonomy-harness-bot[bot]"},
+                        },
+                        {
+                            "context": "external/verify",
+                            "state": "success",
+                            "sha": HEAD,
+                            "creator": {"login": "free-autonomy-harness-bot[bot]"},
+                        },
                     ]
                 }
 
@@ -310,6 +371,8 @@ class FreshMetaReviewTest(unittest.TestCase):
                         "status": "completed",
                         "conclusion": "success",
                         "head_sha": HEAD,
+                        "app": {"id": 15368, "slug": "github-actions"},
+                        "details_url": "https://github.com/o/target/actions/runs/12",
                     },
                 ]
 
@@ -326,7 +389,16 @@ class FreshMetaReviewTest(unittest.TestCase):
     def test_meta_review_alone_does_not_satisfy_native_ci(self) -> None:
         class Api:
             def combined_status(self, repo: str, sha: str) -> dict:
-                return {"statuses": [{"context": "harness/verify", "state": "success"}]}
+                return {
+                    "statuses": [
+                        {
+                            "context": "harness/verify",
+                            "state": "success",
+                            "sha": HEAD,
+                            "creator": {"login": "free-autonomy-harness-bot[bot]"},
+                        }
+                    ]
+                }
 
             def check_runs(self, repo: str, sha: str) -> list[dict]:
                 return [review_run(11)]
@@ -347,6 +419,7 @@ class RevertDirectReviewTest(unittest.TestCase):
         sha = HEAD
         api = mock.Mock()
         api.create_pull.return_value = {"number": 9, "html_url": "https://example/pr/9"}
+        api.pull_files.return_value = [{"filename": "reverted.py"}]
         return (
             mock.patch.dict(
                 os.environ,

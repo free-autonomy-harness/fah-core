@@ -50,8 +50,15 @@ if str(ROOT) not in sys.path:
 
 from scripts.common import GitHub, GitHubError, HarnessError, truthy  # noqa: E402
 from scripts.premerge_gate import (  # noqa: E402
+    DEFAULT_STATUS_CREATOR,
+    REVIEW_MODE_MANUAL_CHANNEL,
+    STATUS_CREATOR_ENV,
+    _creator_set,
+    _latest_statuses,
+    _trusted_status,
     collect_premerge_inputs,
     dispatch_and_wait_meta_review,
+    fetch_pull_changed_files,
     gate_block_error,
     premerge_gate,
 )
@@ -293,14 +300,24 @@ def wait_for_statuses(
     """
     deadline = time.monotonic() + timeout
     last: dict[str, str] = {}
+    channel_creators = _creator_set(
+        os.environ.get(STATUS_CREATOR_ENV, "")
+        or os.environ.get("HARNESS_BOT_LOGIN", ""),
+        DEFAULT_STATUS_CREATOR,
+    )
     while time.monotonic() < deadline:
-        statuses = api.combined_status(repo, sha).get("statuses", [])
-        by_context = {str(s.get("context")): s for s in statuses}
+        payload = api.combined_status(repo, sha) or {}
+        raw_statuses = payload.get("statuses") or []
+        by_context = _latest_statuses(raw_statuses)
         ready = True
         for context in contexts:
             status = by_context.get(context)
             if status is None:
                 last[context] = "missing"
+                ready = False
+                continue
+            if not _trusted_status(status, repo, sha, channel_creators):
+                last[context] = "untrusted provenance"
                 ready = False
                 continue
             updated = str(status.get("updated_at") or status.get("created_at") or "")
@@ -497,7 +514,21 @@ def scaffold_target(
                 head_sha,
                 timeout=int(os.environ.get("META_REVIEW_WAIT_SECONDS", "1800")),
                 poll=poll,
+                mode=REVIEW_MODE_MANUAL_CHANNEL,
+                channel_id=str(alias or repo.split("/", 1)[-1]).strip().lower(),
+                head_ref=work_branch,
             )
+        if force_merge:
+            scaffold_files = [WORKFLOW_PATH]
+            scaffold_files_complete = False
+        else:
+            scaffold_files = fetch_pull_changed_files(
+                api,
+                repo,
+                pr_number,
+                expected_count=pr.get("changed_files"),
+            )
+            scaffold_files_complete = True
         gate_inputs = collect_premerge_inputs(
             api,
             repo,
@@ -505,11 +536,13 @@ def scaffold_target(
             finished=True,
             force_merge=force_merge,
             review_run_id=(review_run or {}).get("id"),
+            review_repo=verify_repo,
             # Scaffold создаёт первый деплой-workflow: нативного CI на head
             # PR ещё нет (см. a068968), требовать его нельзя.
             require_native_ci=False,
             require_external=bool(verify_repo),
-            changed_files=[WORKFLOW_PATH],
+            changed_files=scaffold_files,
+            changed_files_complete=scaffold_files_complete,
         )
         gate_ok, gate_reasons = premerge_gate(gate_inputs)
         reasons = [str(reason) for reason in gate_reasons]

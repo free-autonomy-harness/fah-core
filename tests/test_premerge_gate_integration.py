@@ -13,26 +13,56 @@ from scripts.common import HarnessError
 from scripts.premerge_gate import collect_premerge_inputs, premerge_gate
 
 
+SHA = "b" * 40
+REVIEWER_APP_ID = "4242"
+
+
+def channel_status(name: str, *, sha: str = SHA) -> dict:
+    return {
+        "context": name,
+        "state": "success",
+        "sha": sha,
+        "creator": {"login": "free-autonomy-harness-bot[bot]"},
+    }
+
+
+def native_status(name: str, *, sha: str = SHA) -> dict:
+    return {
+        "context": name,
+        "state": "success",
+        "sha": sha,
+        "creator": {"login": "github-actions[bot]"},
+    }
+
+
 class FakeApi:
     def combined_status(self, repo: str, sha: str) -> dict:
         return {
             "statuses": [
-                {"context": "harness/verify", "state": "success"},
-                {"context": "external/verify", "state": "success"},
+                channel_status("harness/verify", sha=sha),
+                channel_status("external/verify", sha=sha),
             ]
         }
 
     def check_runs(self, repo: str, sha: str) -> list[dict]:
         return [
             {
+                "id": 10,
                 "name": "test",
                 "status": "completed",
                 "conclusion": "success",
+                "head_sha": sha,
+                "app": {"id": 15368, "slug": "github-actions"},
+                "details_url": f"https://github.com/{repo}/actions/runs/10",
             },
             {
+                "id": 11,
                 "name": "meta-review",
                 "status": "completed",
                 "conclusion": "success",
+                "head_sha": sha,
+                "app": {"id": int(REVIEWER_APP_ID), "slug": "reviewer"},
+                "details_url": "https://github.com/o/verify/actions/runs/11",
             },
         ]
 
@@ -45,6 +75,9 @@ class PremergeInputCollectionTest(unittest.TestCase):
             "b" * 40,
             finished=True,
             force_merge=False,
+            review_run_id=11,
+            review_repo="o/verify",
+            reviewer_app_id=REVIEWER_APP_ID,
         )
         self.assertEqual(inputs["head_sha"], "b" * 40)
         self.assertTrue(inputs["review_success"])
@@ -58,6 +91,9 @@ class PremergeInputCollectionTest(unittest.TestCase):
             "b" * 40,
             finished=True,
             force_merge=False,
+            review_run_id=11,
+            review_repo="o/verify",
+            reviewer_app_id=REVIEWER_APP_ID,
             require_native_ci=False,
             require_external=True,
         )
@@ -79,6 +115,7 @@ class PremergeInputCollectionTest(unittest.TestCase):
                         "status": "completed",
                         "conclusion": "success",
                         "head_sha": ref,
+                        "app": {"id": 15368, "slug": "github-actions"},
                         "details_url": "https://github.com/o/verify/actions/runs/1",
                     },
                 ]
@@ -86,8 +123,8 @@ class PremergeInputCollectionTest(unittest.TestCase):
         inputs = collect_premerge_inputs(
             ForeignApi(), "o/target", sha, finished=True, force_merge=False
         )
-        # Чужая «test»-проверка остаётся в checks (зелёная), но native не
-        # закрывает: единственная test-проверка чужая → gate блокирует.
+        # Чужая «test»-проверка не является доверенным native-свидетельством:
+        # единственная test-проверка чужая → gate блокирует.
         self.assertEqual(inputs["native_tests"], [])
         ok, reasons = premerge_gate(inputs)
         self.assertFalse(ok)
@@ -104,17 +141,29 @@ class PremergeInputCollectionTest(unittest.TestCase):
                         "status": "completed",
                         "conclusion": "success",
                         "head_sha": ref,
+                        "app": {"id": 15368, "slug": "github-actions"},
                         "details_url": f"https://github.com/{repo}/actions/runs/2",
                     },
                     {
+                        "id": 11,
                         "name": "meta-review",
                         "status": "completed",
                         "conclusion": "success",
+                        "head_sha": ref,
+                        "app": {"id": int(REVIEWER_APP_ID), "slug": "reviewer"},
+                        "details_url": "https://github.com/o/verify/actions/runs/11",
                     },
                 ]
 
         inputs = collect_premerge_inputs(
-            NativeApi(), "o/target", sha, finished=True, force_merge=False
+            NativeApi(),
+            "o/target",
+            sha,
+            finished=True,
+            force_merge=False,
+            review_run_id=11,
+            review_repo="o/verify",
+            reviewer_app_id=REVIEWER_APP_ID,
         )
         self.assertEqual(
             [check["name"] for check in inputs["native_tests"]], ["test"]
@@ -130,23 +179,34 @@ class PremergeInputCollectionTest(unittest.TestCase):
             def combined_status(self, repo: str, sha: str) -> dict:
                 return {
                     "statuses": [
-                        {"context": "harness/verify", "state": "success"},
-                        {"context": "external/verify", "state": "success"},
-                        {"context": "coverage", "state": "success"},
+                        channel_status("harness/verify"),
+                        channel_status("external/verify"),
+                        native_status("coverage"),
                     ]
                 }
 
             def check_runs(self, repo: str, sha: str) -> list[dict]:
                 return [
                     {
+                        "id": 11,
                         "name": "meta-review",
                         "status": "completed",
                         "conclusion": "success",
+                        "head_sha": sha,
+                        "app": {"id": int(REVIEWER_APP_ID), "slug": "reviewer"},
+                        "details_url": "https://github.com/o/verify/actions/runs/11",
                     },
                 ]
 
         inputs = collect_premerge_inputs(
-            StatusApi(), "o/target", "b" * 40, finished=True, force_merge=False
+            StatusApi(),
+            "o/target",
+            "b" * 40,
+            finished=True,
+            force_merge=False,
+            review_run_id=11,
+            review_repo="o/verify",
+            reviewer_app_id=REVIEWER_APP_ID,
         )
         self.assertEqual(
             [check["name"] for check in inputs["native_tests"]], ["coverage"]
