@@ -489,17 +489,30 @@ def combine_tristate(values: list[bool | None]) -> bool | None:
     return None
 
 
-def _int_unknown(value: Any) -> int | None:
-    if isinstance(value, bool) or value is None:
+def _opt_number(value: Any) -> float | None:
+    """Число или None: bool числом не считается, строки не угадываются.
+
+    Отсутствие значения даёт None, а не 0/False: неизвестное не должно
+    выглядеть как измеренный ноль (контракт sidecar-полей).
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
+    return float(value)
 
 
-def _str_unknown(value: Any) -> str | None:
-    text = str(value).strip() if value is not None else ""
+def _opt_int(value: Any) -> int | None:
+    """Целое число или None; bool и дробные значения отбрасываются."""
+    number = _opt_number(value)
+    if number is None or not number.is_integer():
+        return None
+    return int(number)
+
+
+def _opt_str(value: Any) -> str | None:
+    """Непустая строка или None; bool/числа не превращаются в строку."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
     return text or None
 
 
@@ -561,6 +574,9 @@ SIDECAR_FILES = (
     ("meta-review", ("meta-review.json", "meta_review.json")),
     ("judge", ("judge.json", "judged.json")),
 )
+#: Роли sidecar'ов в фиксированном порядке и обратный индекс «имя файла → роль».
+SIDECAR_ROLES = tuple(role for role, _ in SIDECAR_FILES)
+SIDECAR_FILE_ROLES = {name: role for role, names in SIDECAR_FILES for name in names}
 
 
 def _tri_conclusion(value: Any) -> bool | None:
@@ -591,79 +607,167 @@ def _checks_tristate(checks: Any) -> bool | None:
     return combine_tristate(values) if values else None
 
 
-def _pr_number(value: Any) -> int | None:
-    if isinstance(value, dict):
-        value = _first_key(value, "number", "pr", "pull", "pr_number")
-    number = _int_unknown(value)
-    return number if number is not None and number > 0 else None
+def _norm_verdict(value: Any) -> str | None:
+    """pass/fail/None из bool, строки или dict с verdict/result/passed/...
 
-
-def sidecar_quality(run_dir: Path) -> dict[str, Any]:
-    """Quality-поля из sidecar-файлов прогона, если они есть.
-
-    Читаются (первый найденный файл роли, см. ``SIDECAR_FILES``):
-    - ``publish-report.json``: ``pr``/``number``, ``conclusion``/``status``/
-      ``result``, ``merged``, ``checks`` (dict или список);
-    - ``pr.json``: ``number``, ``state``, ``merged``/``merged_at``,
-      ``head.sha``/``head_sha``, ``changed_files``/``additions``/``deletions``;
-    - ``meta-review.json``: ``verdict``/``result``/``conclusion``/``review``;
-    - ``judge.json``: ``verdict``/``result``/``passed``/``pass``/``score``.
-
-    Всё tri-state: нет файла/поля или проверка pending → None, это НЕ провал.
-    Возвращает поля в форме записи батч-отчёта (pr, pr_head_sha, pr_state,
-    valid_pr, verify_passed, patch_size, review_verdict), judge_score и
-    quality_sources (имена прочитанных файлов).
+    pending/queued/неизвестные слова дают None: отсутствие вердикта не равно
+    провалу (tri-state контракт).
     """
-    files: dict[str, dict[str, Any]] = {}
-    sources: list[str] = []
-    for role, names in SIDECAR_FILES:
+    if isinstance(value, bool):
+        return "pass" if value else "fail"
+    if isinstance(value, dict):
+        for key in (
+            "verdict", "result", "conclusion", "review", "passed", "pass",
+            "status", "state",
+        ):
+            if key in value:
+                return _norm_verdict(value[key])
+        return None
+    text = _opt_str(value)
+    if text is None:
+        return None
+    text = text.lower()
+    if text in REVIEW_PASS:
+        return "pass"
+    if text in REVIEW_FAIL:
+        return "fail"
+    return None
+
+
+def _norm_merged(data: dict[str, Any]) -> bool | None:
+    """merged: только явный bool, state=merged или непустой merged_at.
+
+    Строки/числа в ``merged`` не угадываются (bool ≠ число), отсутствие поля
+    даёт None, а не False.
+    """
+    if not isinstance(data, dict):
+        return None
+    value = data.get("merged")
+    if isinstance(value, bool):
+        return value
+    state = _opt_str(data.get("state"))
+    if state and state.lower() == "merged":
+        return True
+    if _opt_str(data.get("merged_at")):
+        return True
+    return None
+
+
+def load_sidecar(run_dir: Path, role: str) -> dict[str, Any] | None:
+    """Первый найденный sidecar роли: ``{"file": имя, "data": JSON}`` или None."""
+    for candidate, names in SIDECAR_FILES:
+        if candidate != role:
+            continue
         for name in names:
             path = run_dir / name
             if not path.is_file():
                 continue
             data = load_json(path)
             if data:
-                files[role] = data
-                sources.append(path.name)
-            break
+                return {"file": path.name, "data": data}
+            return None  # файл есть, но пустой/битый: второй не подменяет его
+    return None
+
+
+def load_sidecars(run_dir: Path) -> dict[str, dict[str, Any]]:
+    """Все найденные sidecar'ы прогона: роль -> ``{"file", "data"}``."""
+    found: dict[str, dict[str, Any]] = {}
+    for role in SIDECAR_ROLES:
+        item = load_sidecar(run_dir, role)
+        if item is not None:
+            found[role] = item
+    return found
+
+
+def sidecar_coverage(items: list[dict[str, Any]]) -> dict[str, Any]:
+    """Coverage sidecar'ов по строкам отчёта (роль из quality_source).
+
+    ``with_sidecars`` — строки, где прочитан хотя бы один sidecar; по ролям —
+    сколько строк имеют каждый файл. Строки без sidecar'ов не считаются
+    «провалом», просто не входят в покрытие.
+    """
+    coverage: dict[str, Any] = {
+        "runs": len(items),
+        "with_sidecars": 0,
+        **{role: 0 for role in SIDECAR_ROLES},
+    }
+    for item in items:
+        names = {
+            part.strip()
+            for part in str(item.get("quality_source") or "").split(",")
+        }
+        roles = {SIDECAR_FILE_ROLES[name] for name in names if name in SIDECAR_FILE_ROLES}
+        if roles:
+            coverage["with_sidecars"] += 1
+        for role in roles:
+            coverage[role] += 1
+    return coverage
+
+
+def sidecar_quality(run_dir: Path) -> dict[str, Any]:
+    """Quality-поля из sidecar-файлов прогона, если они есть.
+
+    Контракт ``SIDECAR_FILES`` (первый найденный файл роли):
+    - ``publish-report.json``: ``pr``/``number``, ``conclusion``/``status``/
+      ``result``, ``merged``/``state``/``merged_at``, ``checks`` (dict/список);
+    - ``pr.json``: ``number``, ``state``, ``merged``/``merged_at``,
+      ``head.sha``/``head_sha``, ``changed_files``/``additions``/``deletions``;
+    - ``meta-review.json``: ``verdict``/``result``/``conclusion``/``review``;
+    - ``judge.json``: ``verdict``/``result``/``passed``/``pass``/``score``.
+
+    Все значения опциональны и нормализуются через ``_opt_*``/``_norm_*``:
+    bool не считается числом, отсутствие поля или pending-статус дают None
+    (не False/0), merged известен только как явный bool/state=merged/merged_at.
+    Возвращает поля записи батч-отчёта (pr, pr_head_sha, pr_state, merged,
+    valid_pr, verify_passed, patch_size, review_verdict), judge_score и
+    quality_sources (имена прочитанных файлов).
+    """
+    files = load_sidecars(run_dir)
     if not files:
         return {}
-    publish = files.get("publish-report") or {}
-    pr_data = files.get("pr") or {}
-    review = files.get("meta-review") or {}
-    judge = files.get("judge") or {}
+    sources = [item["file"] for item in files.values()]
+    publish = (files.get("publish-report") or {}).get("data") or {}
+    pr_data = (files.get("pr") or {}).get("data") or {}
+    review = (files.get("meta-review") or {}).get("data") or {}
+    judge = (files.get("judge") or {}).get("data") or {}
 
     quality: dict[str, Any] = {}
-    pr_number = _pr_number(
-        _first_key(pr_data, "number", "pr", "pull_number", "pull")
-    )
+    pr_number = _opt_int(_first_key(pr_data, "number", "pr", "pull_number", "pull"))
     if pr_number is None:
-        pr_number = _pr_number(_first_key(publish, "pr", "pull", "pr_number", "number"))
-    if pr_number is not None:
+        pr_number = _opt_int(_first_key(publish, "pr", "pull", "pr_number", "number"))
+    if pr_number is not None and pr_number > 0:
         quality["pr"] = pr_number
+
     head = pr_data.get("head")
-    head_sha = _str_unknown(
+    head_sha = _opt_str(
         (head.get("sha") if isinstance(head, dict) else None)
         or pr_data.get("head_sha")
         or publish.get("head_sha")
     )
     if head_sha:
         quality["pr_head_sha"] = head_sha
-    state = _str_unknown(pr_data.get("state") or publish.get("state"))
-    if pr_data.get("merged_at") or pr_data.get("merged") is True or publish.get("merged") is True:
+
+    # merged: приоритет pr.json → publish-report.json (outcomes выше — в строке).
+    merged = _norm_merged(pr_data)
+    if merged is None:
+        merged = _norm_merged(publish)
+    if merged is not None:
+        quality["merged"] = merged
+    state = _opt_str(pr_data.get("state")) or _opt_str(publish.get("state"))
+    if merged is True:
         state = "merged"
     if state:
         quality["pr_state"] = state.lower()
 
-    files_n = _int_unknown(_first_key(pr_data, "changed_files", "files"))
-    additions = _int_unknown(pr_data.get("additions"))
-    deletions = _int_unknown(pr_data.get("deletions"))
+    files_n = _opt_int(_first_key(pr_data, "changed_files", "files"))
+    additions = _opt_int(pr_data.get("additions"))
+    deletions = _opt_int(pr_data.get("deletions"))
     if files_n is None:
-        files_n = _int_unknown(_first_key(publish, "changed_files", "files"))
+        files_n = _opt_int(_first_key(publish, "changed_files", "files"))
     if additions is None:
-        additions = _int_unknown(publish.get("additions"))
+        additions = _opt_int(publish.get("additions"))
     if deletions is None:
-        deletions = _int_unknown(publish.get("deletions"))
+        deletions = _opt_int(publish.get("deletions"))
     if any(value is not None for value in (files_n, additions, deletions)):
         quality["patch_size"] = {
             "files": files_n,
@@ -689,8 +793,8 @@ def sidecar_quality(run_dir: Path) -> dict[str, Any]:
         quality["verify_passed"] = verify_passed
 
     review_values = [
-        review_state(_first_key(review, "verdict", "result", "conclusion", "review")),
-        review_state(_first_key(judge, "verdict", "result", "passed", "pass")),
+        _norm_verdict(_first_key(review, "verdict", "result", "conclusion", "review", "approved")),
+        _norm_verdict(_first_key(judge, "verdict", "result", "passed", "pass")),
     ]
     if any(value == "fail" for value in review_values):
         quality["review_verdict"] = "fail"
@@ -708,7 +812,7 @@ def sidecar_quality(run_dir: Path) -> dict[str, Any]:
         elif patch.get("lines") is not None:
             quality["valid_pr"] = int(patch["lines"]) > 0
     score = _first_key(judge, "score", "grade")
-    if isinstance(score, (int, float)) and not isinstance(score, bool):
+    if _opt_number(score) is not None:
         quality["judge_score"] = float(score)
     quality["quality_sources"] = sources
     return quality
@@ -789,6 +893,12 @@ def summarize_run(
     if not quality_sources:
         quality_sources = ["artifact"]
 
+    # merged: outcomes.json → pr.json → publish-report.json. Не-bool значение
+    # (строка/число) считается неизвестным и не перебивает следующий источник.
+    merged = oc.get("merged")
+    if not isinstance(merged, bool):
+        merged = sidecar.get("merged")
+
     patch = quality.get("patch_size") if isinstance(quality.get("patch_size"), dict) else {}
     row = {
         "run": run_dir.name,
@@ -813,12 +923,13 @@ def summarize_run(
         "playbook": bool(memory.get("playbook")),
         "playbook_sha256": str(memory.get("playbook_sha256") or ""),
         "issue_sha256": issue_body_sha256(meta),
-        "merged": oc.get("merged"),
+        "merged": merged,
         "reverted": oc.get("reverted"),
         "pr_iterations": oc.get("iterations"),
         "memory_error": memory.get("error"),
         "pr": quality.get("pr"),
         "pr_head_sha": quality.get("pr_head_sha"),
+        "pr_state": quality.get("pr_state"),
         "valid_pr": quality.get("valid_pr"),
         "verify_passed": quality.get("verify_passed"),
         "verify_agent": verify_agent,
@@ -917,6 +1028,16 @@ def build_report(
         known = [value for value in values if value is not None]
         return sum(1 for value in known if value), len(known)
 
+    def approve_rate(items: list[dict[str, Any]]) -> float | None:
+        """Доля approve среди известных вердиктов review (pass/fail)."""
+        known = [
+            item.get("review_verdict") for item in items
+            if item.get("review_verdict") in {"pass", "fail"}
+        ]
+        if not known:
+            return None
+        return round(sum(1 for value in known if value == "pass") / len(known), 4)
+
     summary: dict[str, Any] = {}
     for mode in MODES:
         items = by_mode.get(mode) or []
@@ -928,6 +1049,9 @@ def build_report(
             "avg_wall_time_s": avg(items, "wall_time_s"),
             "total_cost_usd": round(sum(number(i.get("cost_usd")) for i in items), 4),
             "avg_lessons_selected": avg(items, "lessons_selected"),
+            "approve_rate": approve_rate(items),
+            "avg_judge_score": avg_field(items, "judge_score"),
+            "sidecars": sidecar_coverage(items),
         }
 
     by_features: dict[str, Any] = {}
@@ -1014,21 +1138,39 @@ def render_markdown(report: dict[str, Any]) -> str:
             "не считается провалом). При runs < 3 — «мало данных», выводов не делать.",
         ]
     lines += ["", "## По режимам памяти", ""]
-    lines.append("| режим | прогонов | merge rate | revert rate | avg attempts | avg wall, с | cost, $ | уроков в промпте |")
-    lines.append("|---|---|---|---|---|---|---|---|")
+    # Новые quality-колонки добавляются только при данных и одинаково во всех
+    # строках таблицы (header/separator/каждый режим).
+    mode_quality = any(
+        agg.get("approve_rate") is not None or agg.get("avg_judge_score") is not None
+        for agg in report["by_mode"].values()
+    )
+    mode_header = [
+        "режим", "прогонов", "merge rate", "revert rate", "avg attempts",
+        "avg wall, с", "cost, $", "уроков в промпте",
+    ]
+    if mode_quality:
+        mode_header += ["approve rate", "avg judge"]
+    lines.append("| " + " | ".join(mode_header) + " |")
+    lines.append("|" + "|".join("---" for _ in mode_header) + "|")
     for mode, agg in report["by_mode"].items():
         merged = agg["merged_rate"]
         reverted = agg["revert_rate"]
         lessons = agg["avg_lessons_selected"]
-        lines.append(
-            f"| {mode} | {agg['runs']} "
-            f"| {'—' if merged is None else f'{merged:.0%}'} "
-            f"| {'—' if reverted is None else f'{reverted:.0%}'} "
-            f"| {agg['avg_attempts'] if agg['avg_attempts'] is not None else '—'} "
-            f"| {agg['avg_wall_time_s'] if agg['avg_wall_time_s'] is not None else '—'} "
-            f"| {agg['total_cost_usd']} "
-            f"| {'—' if lessons is None else lessons} |"
-        )
+        cells = [
+            mode,
+            str(agg["runs"]),
+            "—" if merged is None else f"{merged:.0%}",
+            "—" if reverted is None else f"{reverted:.0%}",
+            "—" if agg["avg_attempts"] is None else str(agg["avg_attempts"]),
+            "—" if agg["avg_wall_time_s"] is None else str(agg["avg_wall_time_s"]),
+            str(agg["total_cost_usd"]),
+            "—" if lessons is None else str(lessons),
+        ]
+        if mode_quality:
+            approve = agg.get("approve_rate")
+            cells.append("—" if approve is None else f"{approve:.0%}")
+            cells.append(_fmt_any(agg.get("avg_judge_score")))
+        lines.append("| " + " | ".join(cells) + " |")
     lines += [
         "",
         "Вердикт по совокупности метрик принимает оператор (не по одному прогону)",
@@ -1037,9 +1179,70 @@ def render_markdown(report: dict[str, Any]) -> str:
 
     by_pair = report.get("by_pair") or {}
     if by_pair:
+        def pair_rows_of(entry: dict[str, Any]) -> list[dict[str, Any]]:
+            found = [
+                entry[mode] for mode in MODES if isinstance(entry.get(mode), dict)
+            ]
+            for dups in (entry.get("duplicates") or {}).values():
+                found.extend(d for d in dups if isinstance(d, dict))
+            return found
+
+        all_pair_rows = [
+            row for entry in by_pair.values() for row in pair_rows_of(entry)
+        ]
+        # Новые колонки — только при данных; набор колонок общий для header,
+        # обычных, dup- и «пустой» строк, чтобы число колонок не расходилось.
+        optional: list[str] = []
+        if any(row.get("pr") is not None for row in all_pair_rows):
+            optional.append("PR")
+        if any(
+            row.get("patch_files") is not None or row.get("patch_lines") is not None
+            for row in all_pair_rows
+        ):
+            optional.append("patch files/lines")
+        if any(row.get("review_verdict") in {"pass", "fail"} for row in all_pair_rows):
+            optional.append("review")
+        if any(row.get("judge_score") is not None for row in all_pair_rows):
+            optional.append("judge")
+
+        def quality_cells(row: dict[str, Any]) -> list[str]:
+            cells: list[str] = []
+            if "PR" in optional:
+                cells.append(_fmt_any(row.get("pr")))
+            if "patch files/lines" in optional:
+                files, diff_lines = row.get("patch_files"), row.get("patch_lines")
+                cells.append(
+                    "—" if files is None and diff_lines is None
+                    else f"{_fmt_any(files)}/{_fmt_any(diff_lines)}"
+                )
+            if "review" in optional:
+                cells.append(_fmt_any(row.get("review_verdict")))
+            if "judge" in optional:
+                cells.append(_fmt_any(row.get("judge_score")))
+            return cells
+
+        def pair_line(pair_id: str, mode: str, row: dict[str, Any], body: str) -> str:
+            pr_iter = row.get("pr_iterations")
+            cells = [
+                pair_id,
+                mode,
+                str(row.get("run")),
+                _fmt_merged(row.get("merged")),
+                str(row.get("attempts")),
+                str(row.get("wall_time_s")),
+                str(row.get("cost_usd")),
+                "—" if pr_iter is None else str(pr_iter),
+                body,
+            ] + quality_cells(row)
+            return "| " + " | ".join(cells) + " |"
+
         lines += ["", "## Пары: один issue на набор режимов (P-H2.1)", ""]
-        lines.append("| пара | режим | прогон | merged | attempts | wall, с | cost, $ | PR iter | body |")
-        lines.append("|---|---|---|---|---|---|---|---|---|")
+        pair_header = [
+            "пара", "режим", "прогон", "merged", "attempts", "wall, с",
+            "cost, $", "PR iter", "body",
+        ] + optional
+        lines.append("| " + " | ".join(pair_header) + " |")
+        lines.append("|" + "|".join("---" for _ in pair_header) + "|")
         for pair_id in sorted(by_pair):
             entry = by_pair[pair_id]
             mismatch = bool(entry.get("body_mismatch"))
@@ -1050,37 +1253,24 @@ def render_markdown(report: dict[str, Any]) -> str:
                 row = entry.get(mode)
                 if not isinstance(row, dict):
                     continue
-                pr = row.get("pr_iterations")
-                lines.append(
-                    f"| {pair_id if first else ''} | {mode} | {row['run']} "
-                    f"| {_fmt_merged(row.get('merged'))} "
-                    f"| {row.get('attempts')} "
-                    f"| {row.get('wall_time_s')} "
-                    f"| {row.get('cost_usd')} "
-                    f"| {'—' if pr is None else pr} "
-                    f"| {body_cell if first else ''} |"
-                )
+                lines.append(pair_line(
+                    pair_id if first else "", mode, row, body_cell if first else ""
+                ))
                 first = False
             # Повторные прогоны того же режима — отдельными строками (dup):
             # они не должны исчезать из отчёта и участвуют в сверке тел.
             for mode, dups in sorted((entry.get("duplicates") or {}).items()):
                 for dup in dups:
-                    pr = dup.get("pr_iterations")
-                    lines.append(
-                        f"| {pair_id if first else ''} | {mode} (dup) | {dup['run']} "
-                        f"| {_fmt_merged(dup.get('merged'))} "
-                        f"| {dup.get('attempts')} "
-                        f"| {dup.get('wall_time_s')} "
-                        f"| {dup.get('cost_usd')} "
-                        f"| {'—' if pr is None else pr} "
-                        f"| {body_cell if first else ''} |"
-                    )
+                    lines.append(pair_line(
+                        pair_id if first else "", f"{mode} (dup)", dup,
+                        body_cell if first else "",
+                    ))
                     first = False
             if first:  # пара без распознанных режимов — всё равно видна
-                lines.append(
-                    f"| {pair_id} | — | нет строк | — | — | — | — | — "
-                    f"| {body_cell} |"
-                )
+                cells = [
+                    pair_id, "—", "нет строк", "—", "—", "—", "—", "—", body_cell,
+                ] + ["—"] * len(optional)
+                lines.append("| " + " | ".join(cells) + " |")
 
     baseline = report.get("baseline_check")
     if baseline is not None:

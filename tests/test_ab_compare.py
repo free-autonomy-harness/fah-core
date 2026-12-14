@@ -4,9 +4,11 @@ import io
 import json
 import sys
 import tempfile
+import types
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -270,6 +272,227 @@ class CompareTest(unittest.TestCase):
         with redirect_stdout(buf), redirect_stderr(io.StringIO()):
             code = ab_compare.main([str(self.root / "nope")])
         self.assertEqual(code, 2)
+
+
+# ---------------------------------------------------------------- quality
+def make_quality_module() -> types.ModuleType:
+    """Мини-двойник scripts.quality с тем же контрактом aggregate_pairs."""
+    module = types.ModuleType("scripts.quality")
+
+    def quality_score(run):
+        score = run.get("judge_score")
+        if isinstance(score, bool) or not isinstance(score, (int, float)):
+            return {"score": None}
+        return {"score": float(score)}
+
+    def aggregate_pairs(pairs):
+        valid = [p for p in pairs if p.get("a") is not None and p.get("b") is not None]
+        better = sum(1 for p in valid if p["b"] > p["a"])
+        worse = sum(1 for p in valid if p["b"] < p["a"])
+        equal = len(valid) - better - worse
+        if len(valid) < 3:
+            verdict = "inconclusive"
+        elif worse == 0 and better >= 2:
+            verdict = "all_features_better"
+        elif better == 0 and worse >= 2:
+            verdict = "bare_better"
+        elif valid and equal == len(valid):
+            verdict = "tie"
+        else:
+            verdict = "inconclusive"
+        return {
+            "pairs": len(valid),
+            "excluded": len(pairs) - len(valid),
+            "better": better,
+            "worse": worse,
+            "equal": equal,
+            "verdict": verdict,
+            "significant": verdict in {"all_features_better", "bare_better"},
+        }
+
+    module.quality_score = quality_score
+    module.aggregate_pairs = aggregate_pairs
+    return module
+
+
+@contextmanager
+def quality_module():
+    with mock.patch.dict(sys.modules, {"scripts.quality": make_quality_module()}):
+        yield
+
+
+@contextmanager
+def missing_quality_module():
+    # None в sys.modules -> importlib бросает ImportError (модуль недоступен).
+    with mock.patch.dict(sys.modules, {"scripts.quality": None}):
+        yield
+
+
+def scored(arm_result: dict, score) -> dict:
+    data = dict(arm_result)
+    data["judge_score"] = score
+    return data
+
+
+class QualityCompareTest(unittest.TestCase):
+    """--quality: отдельный блок, graceful missing, legacy не мутируется."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def write(self, data: dict) -> Path:
+        return write_report(self.root / "ab_batch_report.json", data)
+
+    def quality_pairs(self, count: int = 3, *, retrieved_missing: int = 0) -> list[dict]:
+        pairs = []
+        for i in range(count):
+            # Пара сравнима (обе руки success), но у retrieved нет оценки.
+            retrieved = (
+                scored(arm(pr=2), None) if i < retrieved_missing
+                else scored(arm(pr=2), 0.6)
+            )
+            pairs.append(pair(f"p{i}", scored(arm(pr=1), 0.2), retrieved))
+        return pairs
+
+    def test_quality_block_only_with_flag(self) -> None:
+        path = self.write(report(self.quality_pairs()))
+        with quality_module():
+            plain = ab_compare.compare([str(path)])
+            with_quality = ab_compare.compare([str(path)], quality=True)
+        self.assertNotIn("quality", plain)
+        self.assertIn("quality", with_quality)
+
+    def test_missing_module_is_graceful(self) -> None:
+        path = self.write(report(self.quality_pairs()))
+        with missing_quality_module():
+            result = ab_compare.compare([str(path)], quality=True, min_pairs=3)
+        quality = result["quality"]
+        self.assertIs(quality["quality_module_missing"], True)
+        self.assertIsNone(quality["aggregate"])
+        self.assertEqual(quality["pairs"], [])
+        self.assertIs(quality["has_data"], False)
+        # Legacy-вердикт считается как обычно.
+        self.assertEqual(result["winner"], "tie")
+
+    def test_quality_pairs_and_aggregate_with_module(self) -> None:
+        path = self.write(report(self.quality_pairs(count=4)))
+        with quality_module():
+            result = ab_compare.compare([str(path)], quality=True)
+        quality = result["quality"]
+        self.assertIs(quality["quality_module_missing"], False)
+        self.assertIs(quality["has_data"], True)
+        self.assertEqual(len(quality["pairs"]), 4)
+        self.assertEqual(quality["pairs"][0], {"pair": "p0", "a": 0.2, "b": 0.6})
+        agg = quality["aggregate"]
+        self.assertEqual((agg["pairs"], agg["excluded"]), (4, 0))
+        self.assertEqual(agg["better"], 4)
+        self.assertEqual(agg["verdict"], "all_features_better")
+        self.assertIs(agg["significant"], True)
+
+    def test_one_sided_pairs_excluded_but_visible(self) -> None:
+        path = self.write(report(self.quality_pairs(count=3, retrieved_missing=3)))
+        with quality_module():
+            result = ab_compare.compare([str(path)], quality=True)
+        quality = result["quality"]
+        self.assertEqual(len(quality["pairs"]), 3)
+        self.assertTrue(all(p["b"] is None for p in quality["pairs"]))
+        self.assertEqual(quality["aggregate"]["excluded"], 3)
+        self.assertEqual(quality["aggregate"]["pairs"], 0)
+        self.assertIs(quality["has_data"], False)
+
+    def test_has_quality_data_needs_min_pairs(self) -> None:
+        two = [{"a": 0.1, "b": 0.2}, {"a": 0.1, "b": 0.2}]
+        three = two + [{"a": 0.1, "b": 0.2}]
+        self.assertIs(ab_compare.has_quality_data(two), False)
+        self.assertIs(ab_compare.has_quality_data(three), True)
+        self.assertEqual(ab_compare.QUALITY_MIN_PAIRS, 3)
+        # односторонняя пара не считается
+        self.assertIs(
+            ab_compare.has_quality_data(three + [{"a": 0.1, "b": None}]), True
+        )
+        self.assertIs(ab_compare.has_quality_data([{"a": 0.1, "b": None}] * 3), False)
+
+    def test_quality_arm_rejects_bool_and_respects_missing_module(self) -> None:
+        with quality_module():
+            self.assertEqual(ab_compare.quality_arm({"judge_score": 0}), 0.0)
+            self.assertIsNone(ab_compare.quality_arm({"judge_score": True}))
+            self.assertIsNone(ab_compare.quality_arm({"judge_score": "0.5"}))
+            self.assertIsNone(ab_compare.quality_arm(None))
+        with missing_quality_module():
+            self.assertIsNone(ab_compare.quality_arm({"judge_score": 0.9}))
+
+    def test_quality_does_not_mutate_legacy_metrics(self) -> None:
+        path = self.write(report(self.quality_pairs(count=4)))
+        with quality_module():
+            legacy = ab_compare.compare([str(path)])
+            with_quality = ab_compare.compare([str(path)], quality=True)
+        quality = with_quality.pop("quality")
+        self.assertIs(quality["has_data"], True)
+        self.assertEqual(with_quality, legacy)
+
+    def test_md_quality_section_only_with_flag(self) -> None:
+        path = self.write(report(self.quality_pairs()))
+        with quality_module():
+            legacy_md = ab_compare.format_md(ab_compare.compare([str(path)]))
+            quality_md = ab_compare.format_md(
+                ab_compare.compare([str(path)], quality=True)
+            )
+        with missing_quality_module():
+            missing_md = ab_compare.format_md(
+                ab_compare.compare([str(path)], quality=True)
+            )
+        self.assertNotIn("## Качество", legacy_md)
+        self.assertIn("## Качество", quality_md)
+        self.assertIn("недоступен", missing_md)
+
+    def test_cli_quality_flag(self) -> None:
+        path = self.write(report(self.quality_pairs()))
+        with quality_module():
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = ab_compare.main([str(path), "--quality", "--format", "json"])
+            self.assertEqual(code, 0)
+            parsed = json.loads(buf.getvalue())
+            self.assertIn("quality", parsed)
+            self.assertEqual(parsed["quality"]["aggregate"]["verdict"],
+                             "all_features_better")
+            plain_buf = io.StringIO()
+            with redirect_stdout(plain_buf):
+                ab_compare.main([str(path), "--format", "json"])
+            self.assertNotIn("quality", json.loads(plain_buf.getvalue()))
+
+    def test_legacy_golden_unchanged(self) -> None:
+        data = report([
+            pair("p1", arm(pr=1, attempts=1, wall_s=10.0, cost_usd=0.5),
+                 arm(pr=2, attempts=2, wall_s=20.0, cost_usd=1.0)),
+            pair("p2", arm(pr=None, attempts=3, wall_s=30.0, cost_usd=0.0),
+                 arm(pr=4, attempts=4, wall_s=40.0, cost_usd=2.0)),
+            pair("p3", arm(pr=5, attempts=5, wall_s=50.0, cost_usd=0.25),
+                 arm(pr=None, attempts=6, wall_s=60.0, cost_usd=0.75)),
+        ])
+        path = self.write(data)
+        result = ab_compare.compare([str(path)], min_pairs=3)
+        golden = {
+            "winner": "baseline",
+            "winner_reason": "success PR равны, медиана wall_s: 30.0 vs 40.0",
+            "pairs_total": 3,
+            "pairs_done": 3,
+            "comparable_pairs": 3,
+            "delta": {
+                "success_pr": 0,
+                "success_pr_rate": 0.0,
+                "attempts_avg": 1.0,
+                "wall_s_avg": 10.0,
+                "wall_s_median": 10.0,
+                "cost_usd_sum": 3.0,
+                "lessons_sum": 0,
+            },
+        }
+        self.assertEqual({key: result[key] for key in golden}, golden)
 
 
 if __name__ == "__main__":

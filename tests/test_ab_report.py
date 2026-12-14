@@ -12,13 +12,22 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.ab_report import (  # noqa: E402
+    SIDECAR_FILES,
+    _norm_merged,
+    _norm_verdict,
+    _opt_int,
+    _opt_number,
+    _opt_str,
     baseline_prompt_check,
     build_report,
     derive_mode,
     feature_key,
     features_of,
     group_pairs,
+    load_sidecar,
+    load_sidecars,
     render_markdown,
+    sidecar_coverage,
     sidecar_quality,
 )
 
@@ -646,6 +655,218 @@ class AbFeaturesReportTest(unittest.TestCase):
         self.assertEqual(feature_key(["memory_full", "en_prompt"]), "en_prompt+memory_full")
         self.assertEqual(feature_key([]), "bare")
         self.assertEqual(feature_key(None), "bare")
+
+
+class AbReportQualitySidecarTest(unittest.TestCase):
+    """Sidecar-контракт: None вместо False/0, merged, by_mode и markdown."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name) / "artifacts"
+        self.dir.mkdir()
+
+    def row(self, report: dict, run: str) -> dict:
+        return next(r for r in report["rows"] if r["run"] == run)
+
+    # ---- нормализаторы ---------------------------------------------------
+    def test_opt_normalizers_bool_is_not_number_and_absence_is_none(self) -> None:
+        self.assertIsNone(_opt_number(True))
+        self.assertIsNone(_opt_number(False))
+        self.assertIsNone(_opt_number(None))
+        self.assertIsNone(_opt_number("0.5"))
+        self.assertEqual(_opt_number(0), 0.0)
+        self.assertEqual(_opt_number(7), 7.0)
+        self.assertIsNone(_opt_int(True))
+        self.assertIsNone(_opt_int(False))
+        self.assertIsNone(_opt_int(1.5))
+        self.assertEqual(_opt_int(2.0), 2)
+        self.assertIsNone(_opt_str(0))
+        self.assertIsNone(_opt_str(False))
+        self.assertIsNone(_opt_str("   "))
+        self.assertEqual(_opt_str(" main "), "main")
+
+    def test_norm_verdict(self) -> None:
+        self.assertEqual(_norm_verdict(True), "pass")
+        self.assertEqual(_norm_verdict(False), "fail")
+        self.assertEqual(_norm_verdict("approve"), "pass")
+        self.assertEqual(_norm_verdict("request_changes"), "fail")
+        self.assertEqual(_norm_verdict({"verdict": "LGTM"}), "pass")
+        self.assertEqual(_norm_verdict({"passed": False}), "fail")
+        self.assertIsNone(_norm_verdict("pending"))
+        self.assertIsNone(_norm_verdict(None))
+        self.assertIsNone(_norm_verdict(1))  # число не угадывается в pass
+
+    def test_norm_merged_only_bool_state_or_merged_at(self) -> None:
+        self.assertIsNone(_norm_merged({}))
+        self.assertIsNone(_norm_merged({"merged": "true"}))
+        self.assertIsNone(_norm_merged({"merged": 1}))
+        self.assertIsNone(_norm_merged({"state": "closed"}))
+        self.assertIs(_norm_merged({"merged": False}), False)
+        self.assertIs(_norm_merged({"merged": True}), True)
+        self.assertIs(_norm_merged({"state": "merged"}), True)
+        self.assertIs(_norm_merged({"merged_at": "2026-01-01T00:00:00Z"}), True)
+
+    # ---- sidecar-файлы ---------------------------------------------------
+    def test_load_sidecars_roles_and_aliases(self) -> None:
+        run = make_run(self.dir, "run-a", status="success", memory={}, files={
+            "publish_report.json": json.dumps({"conclusion": "success"}),
+            "pr.json": json.dumps({"number": 1}),
+            "judge.json": json.dumps({"score": 0.5}),
+        })
+        found = load_sidecars(run)
+        self.assertEqual(set(found), {"publish-report", "pr", "judge"})
+        self.assertEqual(found["publish-report"]["file"], "publish_report.json")
+        self.assertIsNone(load_sidecar(run, "meta-review"))
+        self.assertEqual(
+            [role for role, _ in SIDECAR_FILES],
+            ["publish-report", "pr", "meta-review", "judge"],
+        )
+
+    def test_broken_first_sidecar_alias_is_not_replaced(self) -> None:
+        run = make_run(self.dir, "run-a", status="success", memory={}, files={
+            "publish-report.json": "{broken",
+            "publish_report.json": json.dumps({"conclusion": "success"}),
+        })
+        self.assertIsNone(load_sidecar(run, "publish-report"))
+        self.assertEqual(load_sidecars(run), {})
+
+    # ---- merged ----------------------------------------------------------
+    def test_merged_priority_outcomes_pr_publish(self) -> None:
+        make_run(self.dir, "run-a", status="success", memory={}, files={
+            "pr.json": json.dumps({"merged": True}),
+            "publish-report.json": json.dumps({"merged": True}),
+        })
+        make_run(self.dir, "run-b", status="success", memory={}, files={
+            "pr.json": json.dumps({"merged": False}),
+            "publish-report.json": json.dumps({"merged": True}),
+        })
+        make_run(self.dir, "run-c", status="success", memory={}, files={
+            "publish-report.json": json.dumps({"merged": True}),
+        })
+        make_run(self.dir, "run-d", status="success", memory={}, files={
+            "publish-report.json": json.dumps({"merged": "true"}),
+        })
+        outcomes = {"run-a": {"merged": False}}
+        (self.dir.parent / "outcomes.json").write_text(json.dumps(outcomes))
+        report = build_report(self.dir, self.dir.parent / "outcomes.json")
+        self.assertIs(self.row(report, "run-a")["merged"], False)  # outcomes главнее
+        self.assertIs(self.row(report, "run-b")["merged"], False)  # pr главнее publish
+        self.assertIs(self.row(report, "run-c")["merged"], True)
+        self.assertIsNone(self.row(report, "run-d")["merged"])  # строка ≠ bool
+        self.assertAlmostEqual(report["by_mode"]["baseline"]["merged_rate"], 1 / 3)
+
+    # ---- строка отчёта ---------------------------------------------------
+    def test_row_quality_fields_default_none_without_sidecars(self) -> None:
+        make_run(self.dir, "run-a", status="success", memory={})
+        row = self.row(build_report(self.dir, None), "run-a")
+        for field in (
+            "pr", "pr_head_sha", "pr_state", "valid_pr", "verify_passed",
+            "patch_size", "patch_files", "patch_lines", "regression",
+            "judge_score", "merged",
+        ):
+            self.assertIn(field, row)
+            self.assertIsNone(row[field], field)
+        self.assertEqual(row["review_verdict"], "missing")
+        self.assertEqual(row["quality_source"], "artifact")
+
+    def test_judge_score_rejects_bool_and_string(self) -> None:
+        cases = {"run-bool": True, "run-str": "0.9", "run-zero": 0}
+        for name, value in cases.items():
+            make_run(self.dir, name, status="success", memory={},
+                     files={"judge.json": json.dumps({"score": value})})
+        make_run(self.dir, "run-empty", status="success", memory={},
+                 files={"judge.json": "{}"})
+        report = build_report(self.dir, None)
+        self.assertIsNone(self.row(report, "run-bool")["judge_score"])
+        self.assertIsNone(self.row(report, "run-str")["judge_score"])
+        self.assertEqual(self.row(report, "run-zero")["judge_score"], 0.0)
+        self.assertIsNone(self.row(report, "run-empty")["judge_score"])
+
+    # ---- by_mode: approve_rate/avg_judge_score/sidecars ------------------
+    def test_by_mode_approve_rate_avg_judge_and_sidecars(self) -> None:
+        make_run(self.dir, "r1", status="success", memory={"enabled": True}, files={
+            "meta-review.json": json.dumps({"verdict": "approve"}),
+            "judge.json": json.dumps({"score": 0.8}),
+        })
+        make_run(self.dir, "r2", status="success", memory={"enabled": True}, files={
+            "meta-review.json": json.dumps({"verdict": "reject"}),
+            "judge.json": json.dumps({"score": 0.4}),
+        })
+        make_run(self.dir, "r3", status="success", memory={"enabled": True}, files={
+            "meta-review.json": json.dumps({"verdict": "pending"}),
+            "judge.json": json.dumps({"score": "0.9"}),
+        })
+        make_run(self.dir, "r4", status="success", memory={})
+        report = build_report(self.dir, None)
+        retrieved = report["by_mode"]["retrieved"]
+        self.assertEqual(retrieved["approve_rate"], 0.5)
+        self.assertEqual(retrieved["avg_judge_score"], 0.6)
+        self.assertEqual(
+            retrieved["sidecars"],
+            {"runs": 3, "with_sidecars": 3, "publish-report": 0, "pr": 0,
+             "meta-review": 3, "judge": 3},
+        )
+        baseline = report["by_mode"]["baseline"]
+        self.assertIsNone(baseline["approve_rate"])
+        self.assertIsNone(baseline["avg_judge_score"])
+        self.assertEqual(baseline["sidecars"]["with_sidecars"], 0)
+        self.assertEqual(
+            sidecar_coverage(report["rows"])["with_sidecars"], 3
+        )
+
+    # ---- markdown --------------------------------------------------------
+    def test_markdown_quality_columns_only_with_data_and_same_width(self) -> None:
+        make_run(self.dir, "pair1-baseline", status="success", memory={})
+        make_run(self.dir, "pair1-retrieved", status="success",
+                 memory={"enabled": True})
+        plain = render_markdown(build_report(self.dir, None))
+        self.assertNotIn("approve rate", plain)
+        self.assertNotIn("avg judge", plain)
+        self.assertNotIn("| judge |", plain)
+
+        files = {
+            "pr.json": json.dumps({
+                "number": 7, "state": "open", "changed_files": 2,
+                "additions": 3, "deletions": 1,
+            }),
+            "meta-review.json": json.dumps({"verdict": "approve"}),
+            "judge.json": json.dumps({"score": 0.75}),
+        }
+        make_run(self.dir, "pair2-first-baseline", status="success", memory={},
+                 files=files)
+        make_run(self.dir, "pair2-second-baseline", status="success", memory={},
+                 files=files)  # dup того же режима
+        make_run(self.dir, "pair2-retrieved", status="success",
+                 memory={"enabled": True}, files=files)
+        report = build_report(self.dir, None)
+        # Пара без распознанных режимов (ветка «нет строк») — вручную: через
+        # derive_mode такой пары не получить, но рендер обязан держать ширину.
+        report["by_pair"]["pair-empty"] = {
+            "body_mismatch": False, "body_unverified": False,
+        }
+        text = render_markdown(report)
+        self.assertIn("approve rate", text)
+        self.assertIn("avg judge", text)
+        self.assertIn("| judge |", text)
+        self.assertIn("(dup)", text)
+        self.assertIn("| pair-empty | — | нет строк |", text)
+
+        # Внутри каждой markdown-таблицы одинаковое число колонок во всех
+        # ветках: header/separator/обычные/dup/без-режимов строки.
+        blocks: list[list[str]] = []
+        current: list[str] = []
+        for line in text.splitlines():
+            if line.startswith("|"):
+                current.append(line)
+            elif current:
+                blocks.append(current)
+                current = []
+        if current:
+            blocks.append(current)
+        self.assertTrue(blocks)
+        for block in blocks:
+            self.assertEqual(len({line.count("|") for line in block}), 1, block)
 
 
 if __name__ == "__main__":

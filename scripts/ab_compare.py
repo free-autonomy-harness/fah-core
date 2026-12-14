@@ -15,6 +15,11 @@
 Победитель: больше успешных PR; при равенстве — меньше медианный ``wall_s``
 (ниже лучше), затем меньше суммарный ``cost_usd``; иначе ``tie``.
 
+``--quality`` добавляет отдельный quality-блок (legacy-метрики не меняются):
+оценки рук через ``scripts.quality`` (если модуль установлен), пары оценок и
+попарный вердикт ``aggregate_pairs``. Без модуля — ``quality_module_missing``,
+порог пар для вердикта — ``QUALITY_MIN_PAIRS``.
+
 Ничего не запускает и не меняет: только читает отчёты и печатает JSON/Markdown.
 Перед выводом все строки проходят redaction секретов и query-параметров
 ``api_key``/``token`` — в отчёт не попадают ни токены, ни ссылки с ними.
@@ -22,6 +27,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import re
 import statistics
@@ -39,6 +45,8 @@ from scripts.common import redact_obj  # noqa: E402
 MODES = ("baseline", "retrieved")
 REPORT_GLOB = "*ab_batch_report*.json"
 DEFAULT_MIN_PAIRS = 50
+#: Минимум пар с оценками обеих рук для quality-вердикта (см. --quality).
+QUALITY_MIN_PAIRS = 3
 
 # Токены в query-строке: ?api_key=...&token=... -> ***. Значение не захватываем
 # в вывод, поэтому даже случайный секрет не переживёт redaction.
@@ -277,6 +285,99 @@ def mode_stats(states: list[dict[str, Any]], mode: str, comparable: list[dict[st
     return stats
 
 
+# ---------------------------------------------------------------- quality
+def _quality_module() -> Any | None:
+    """Ленивый import ``scripts.quality``; None, если модуля нет.
+
+    Модуль качества может быть не установлен в этой ветке/сборке: это штатная
+    ситуация (quality_module_missing), а не ошибка сравнения.
+    """
+    try:
+        return importlib.import_module("scripts.quality")
+    except ImportError:
+        return None
+
+
+def quality_arm(result: dict[str, Any] | None) -> float | None:
+    """0..1 оценка качества руки через ``scripts.quality.quality_score``.
+
+    None, если руки нет, модуль качества недоступен или оценка неизвестна.
+    """
+    if not isinstance(result, dict):
+        return None
+    module = _quality_module()
+    if module is None:
+        return None
+    scorer = getattr(module, "quality_score", None)
+    if not callable(scorer):
+        return None
+    try:
+        scored = scorer(result)
+    except Exception:  # noqa: BLE001 — quality не должен ронять сравнение
+        return None
+    if isinstance(scored, dict):
+        scored = scored.get("score")
+    return num(scored)
+
+
+def quality_pairs_payload(states: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Пары оценок для ``aggregate_pairs``: ``{"pair", "a", "b"}``.
+
+    ``a`` — baseline, ``b`` — retrieved. Пары, где обе оценки неизвестны, не
+    включаются; односторонние остаются, ``aggregate_pairs`` сам считает их
+    excluded (неизвестное ≠ 0 и не тянет вердикт).
+    """
+    payload: list[dict[str, Any]] = []
+    for state in states:
+        modes = state.get("modes") or {}
+        baseline = modes.get("baseline") if isinstance(modes.get("baseline"), dict) else {}
+        retrieved = modes.get("retrieved") if isinstance(modes.get("retrieved"), dict) else {}
+        a = quality_arm(baseline.get("result"))
+        b = quality_arm(retrieved.get("result"))
+        if a is None and b is None:
+            continue
+        payload.append({"pair": state.get("pair"), "a": a, "b": b})
+    return payload
+
+
+def has_quality_data(
+    pairs: list[dict[str, Any]], min_pairs: int = QUALITY_MIN_PAIRS
+) -> bool:
+    """Достаточно ли пар с обеими известными оценками для quality-вердикта."""
+    valid = sum(
+        1 for item in pairs
+        if item.get("a") is not None and item.get("b") is not None
+    )
+    return valid >= min_pairs
+
+
+def quality_report(states: list[dict[str, Any]]) -> dict[str, Any]:
+    """Отдельный quality-блок (legacy-метрики не мутируются).
+
+    Если ``scripts.quality`` недоступен — ``quality_module_missing: true`` и
+    ``aggregate: null`` вместо падения.
+    """
+    module = _quality_module()
+    if module is None:
+        return {
+            "min_pairs": QUALITY_MIN_PAIRS,
+            "quality_module_missing": True,
+            "pairs": [],
+            "has_data": False,
+            "aggregate": None,
+        }
+    payload = quality_pairs_payload(states)
+    aggregate_fn = getattr(module, "aggregate_pairs", None)
+    aggregate = aggregate_fn(payload) if callable(aggregate_fn) else None
+    return {
+        "min_pairs": QUALITY_MIN_PAIRS,
+        "quality_module_missing": False,
+        "pairs": payload,
+        "has_data": has_quality_data(payload),
+        "aggregate": aggregate,
+    }
+
+
 def delta_value(retrieved: Any, baseline: Any) -> Any:
     if retrieved is None or baseline is None:
         return None
@@ -304,7 +405,9 @@ def choose_winner(baseline: dict[str, Any], retrieved: dict[str, Any], comparabl
 
 
 # ---------------------------------------------------------------- compare
-def compare(paths: list[str], min_pairs: int = DEFAULT_MIN_PAIRS) -> dict[str, Any]:
+def compare(
+    paths: list[str], min_pairs: int = DEFAULT_MIN_PAIRS, quality: bool = False
+) -> dict[str, Any]:
     files = discover_reports(paths)
     reports: list[tuple[Path, dict[str, Any]]] = []
     skipped: list[dict[str, str]] = []
@@ -362,6 +465,10 @@ def compare(paths: list[str], min_pairs: int = DEFAULT_MIN_PAIRS) -> dict[str, A
         "reports": report_rows,
         "skipped_files": skipped,
     }
+    # Quality-блок считается отдельно и только по запросу: legacy-метрики
+    # (baseline/retrieved/delta/winner) не мутируются.
+    if quality:
+        result["quality"] = quality_report(comparable)
     return redact_payload(result)
 
 
@@ -415,6 +522,23 @@ def format_md(result: dict[str, Any]) -> str:
         lines += ["", f"Дубликатов pair+mode (взята последняя запись): {len(result['duplicates'])}."]
     if result.get("skipped_files"):
         lines += ["", f"Пропущено файлов: {len(result['skipped_files'])}."]
+    quality = result.get("quality")
+    if isinstance(quality, dict):
+        lines += ["", "## Качество (quality-score)", ""]
+        if quality.get("quality_module_missing"):
+            lines.append("Модуль `scripts.quality` недоступен: quality-блок не посчитан.")
+        else:
+            agg = quality.get("aggregate") or {}
+            lines.append(
+                f"Пар: {agg.get('pairs', 0)}, исключено: {agg.get('excluded', 0)}, "
+                f"лучше/хуже/равно: {agg.get('better', 0)}/{agg.get('worse', 0)}"
+                f"/{agg.get('equal', 0)}; вердикт: **{agg.get('verdict', 'inconclusive')}**"
+            )
+            if not quality.get("has_data"):
+                lines.append(
+                    f"Мало данных: нужно ≥ {quality.get('min_pairs')} пар "
+                    "с оценками обеих рук."
+                )
     return "\n".join(lines) + "\n"
 
 
@@ -425,11 +549,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--format", choices=("json", "md"), default="json")
     parser.add_argument("--min-pairs", type=int, default=DEFAULT_MIN_PAIRS,
                         help=f"порог сравнимых пар для вердикта (по умолчанию {DEFAULT_MIN_PAIRS})")
+    parser.add_argument("--quality", action="store_true",
+                        help="добавить quality-блок (scripts.quality, если установлен)")
     parser.add_argument("--out", default=None, help="записать результат в файл (по умолчанию stdout)")
     args = parser.parse_args(argv)
 
     try:
-        result = compare(args.paths, min_pairs=args.min_pairs)
+        result = compare(args.paths, min_pairs=args.min_pairs, quality=args.quality)
     except FileNotFoundError as exc:
         print(f"ошибка: {exc}", file=sys.stderr)
         return 2
