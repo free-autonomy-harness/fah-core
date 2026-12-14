@@ -106,6 +106,19 @@ class PromoteSubissuesTest(unittest.TestCase):
             "/repos/o/core/issues/36/labels", {"labels": ["harness:task"]}
         )
 
+    def test_promoted_subissue_is_not_promoted_twice(self) -> None:
+        """Одноразовость: после promote (backlog+task) повторный run — no-op.
+
+        Это и держит цикл: backlog-событие будит dispatch, promote ставит
+        task, следующий run видит task и ничего не мутирует.
+        """
+        api = mock.MagicMock()
+        api.list_issues.return_value = [
+            issue(36, "Задача\n\nРодитель: o/r#1", labels=["harness:backlog", "harness:task"])
+        ]
+        self.assertEqual(dispatch.promote_subissues(api, "o/core"), [])
+        api.post.assert_not_called()
+
 
 class ProjectParentTest(unittest.TestCase):
     """project_parent: founding_issue из реальных манифестов targets/*.yml."""
@@ -287,6 +300,17 @@ class QueueParentGuardTest(unittest.TestCase):
         api.update_issue.assert_not_called()
         api.add_sub_issue.assert_not_called()
         api.list_sub_issues.assert_not_called()
+
+    def test_promote_runs_before_pause_exit(self) -> None:
+        """P4.8: promote стоит ДО paused-проверки — backlog-событие полезно и в паузе."""
+        api = self._api({})
+        api.get_variable.side_effect = (
+            lambda repo, name: "true" if name == "HARNESS_PAUSED" else None
+        )
+        with mock.patch.object(dispatch, "promote_subissues") as promote:
+            code = self._run_main(api)
+        self.assertEqual(code, 0)
+        promote.assert_called_once_with(api, CORE_REPO)
 
     def test_guard_keeps_normal_task_working_and_links_it(self) -> None:
         """Рядом с родителем обычная задача идёт штатно и линкуется к нему."""

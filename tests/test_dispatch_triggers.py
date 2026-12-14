@@ -7,6 +7,7 @@ cron */15). Слот должен освобождаться немедленн�
 """
 from __future__ import annotations
 
+import re
 import unittest
 from pathlib import Path
 
@@ -38,6 +39,35 @@ class DispatchTriggersTest(unittest.TestCase):
         self.assertIn("opened", self.on["issues"]["types"])
         self.assertIn("github.event.action == 'opened'", self.job_if)
         self.assertIn("contains(github.event.issue.labels.*.name, 'harness:task')", self.job_if)
+
+    def test_backlog_label_starts_dispatch(self) -> None:
+        # P4.8: саб-ишью тест-юзера получает harness:backlog -> promote_subissues
+        # должен сработать сразу, а не со следующим cron/daily.
+        self.assertIn("labeled", self.on["issues"]["types"])
+        self.assertIn("github.event.label.name == 'harness:backlog'", self.job_if)
+
+    def test_opened_with_backlog_label_starts_dispatch(self) -> None:
+        # Саб-ишью может родиться сразу с harness:backlog (opened) — тот же запуск.
+        self.assertIn(
+            "contains(github.event.issue.labels.*.name, 'harness:backlog')",
+            self.job_if,
+        )
+
+    def test_backlog_wake_is_one_shot(self) -> None:
+        # Цикл не зацикливается: dispatch будит только labeled (unlabeled нет),
+        # promote ставит harness:task -> следующий run, где promote для issue
+        # с task уже no-op (test_dispatch_subissues). Новых backlog-событий
+        # прогон не порождает: dispatch не навешивает harness:backlog.
+        self.assertNotIn("unlabeled", self.on["issues"]["types"])
+        self.assertIn("github.event.label.name == 'harness:task'", self.job_if)
+
+    def test_label_triggers_are_known_queue_labels(self) -> None:
+        # Полный набор label-триггеров: новый лейбл = осознанное решение
+        # (и проверка на цикл), а не случайное зацикливание.
+        self.assertEqual(
+            set(re.findall(r"github\.event\.label\.name == '([^']+)'", self.job_if)),
+            {"harness:task", "harness:publish", "harness:continue", "harness:backlog"},
+        )
 
     def test_triage_has_nvidia_key(self) -> None:
         # LLM-triage живёт в core/dispatch: без env ключа он всегда fail-soft.
