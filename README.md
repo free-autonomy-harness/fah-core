@@ -83,7 +83,7 @@ PR и выкатывает изменения на сайт. Руками зап
 
 ## Секреты и права: что реально нужно завести руками
 
-Разовая настройка (подробный инвентарь — [docs/operator-runbook.md](docs/operator-runbook.md)):
+Разовая настройка (подробный инвентарь — [operator-runbook в fah-docs](https://github.com/free-autonomy-harness/fah-docs/blob/main/runbooks/operator-runbook.md)):
 
 - **Два GitHub App** и их секреты: бот `free-autonomy-harness-bot`
   (`APP_ID`/`APP_PRIVATE_KEY`, org secrets) и Admin App
@@ -110,15 +110,28 @@ PR и выкатывает изменения на сайт. Руками зап
   AI-review + trusted merger; `harness:needs-approval` — только fallback, когда
   этот контур недоступен.
 
-## Карта документации: какой документ для кого
+## Документация
 
-| Документ | Для кого | Что внутри |
-|---|---|---|
-| `README.md` (этот файл) | для обычных людей | что такое FAH простым языком, быстрый старт, жизненный цикл, ссылки, секреты |
-| [docs/agent-guide.md](docs/agent-guide.md) | для агента / харнеса | точные workflow и скрипты, лейблы и FSM, манифесты target'ов, dry-run vs live, A/B, kernel auto-merge, guard/verify, модульность `fah-connection`, тесты |
-| [docs/operator-runbook.md](docs/operator-runbook.md) | для оператора | статусы и «краны», секреты и права, живой A/B, разбор упавшего прогона, инвентарь того, что остаётся руками |
-| [docs/CAPABILITIES.md](docs/CAPABILITIES.md) | живой реестр фактов | append-only реестр возможностей CVxx со статусами и датами живых проверок |
-| [docs/architecture.md](docs/architecture.md), [docs/operations.md](docs/operations.md), [docs/security.md](docs/security.md), [docs/spec-flow.md](docs/spec-flow.md), [docs/bootstrap.md](docs/bootstrap.md) | для погружения | техническая детализация: цепочка, эксплуатация, безопасность, SPEC.md, установка с нуля |
+Публичная документация FAH живёт в репозитории
+[`fah-docs`](https://github.com/free-autonomy-harness/fah-docs):
+
+- [agent-guide-core](https://github.com/free-autonomy-harness/fah-docs/blob/main/guides/agent-guide-core.md)
+  — для агента / харнеса: точные workflow и скрипты, лейблы и FSM, манифесты
+  target'ов, dry-run vs live, A/B, kernel auto-merge, guard/verify,
+  модульность `fah-connection`, тесты.
+- [operator-runbook](https://github.com/free-autonomy-harness/fah-docs/blob/main/runbooks/operator-runbook.md)
+  — для оператора: статусы и «краны», секреты и права, живой A/B, разбор
+  упавшего прогона, инвентарь того, что остаётся руками.
+- [CAPABILITIES](https://github.com/free-autonomy-harness/fah-docs/blob/main/guides/CAPABILITIES.md)
+  — живой реестр фактов: append-only реестр возможностей CVxx со статусами
+  и датами живых проверок.
+- [architecture](https://github.com/free-autonomy-harness/fah-docs/blob/main/architecture/architecture.md),
+  [operations](https://github.com/free-autonomy-harness/fah-docs/blob/main/operations/operations.md),
+  [security](https://github.com/free-autonomy-harness/fah-docs/blob/main/guides/security.md),
+  [spec-flow](https://github.com/free-autonomy-harness/fah-docs/blob/main/guides/spec-flow.md),
+  [bootstrap](https://github.com/free-autonomy-harness/fah-docs/blob/main/guides/bootstrap.md)
+  — для погружения: техническая детализация: цепочка, эксплуатация,
+  безопасность, SPEC.md, установка с нуля.
 
 Планы workspace (`docs/plan/*.md`) — внутренние документы сессии, в публичный
 репозиторий не публикуются.
@@ -129,8 +142,8 @@ PR и выкатывает изменения на сайт. Руками зап
 патча до PR; `verify/` — проверки target'ов и профили `static-site`/`node-app`;
 `publish/` — clone/apply/guard/verify/PR/merge/post-deploy/revert; `deploy/` —
 dostavка Pages workflow в target; `targets/` — манифесты target-репозиториев;
-`memory/`, `docs/`, `tests/`, `.github/workflows/`. Подробная карта — в
-[docs/agent-guide.md](docs/agent-guide.md).
+`memory/`, `tests/`, `.github/workflows/`. Подробная карта — в
+[agent-guide-core в fah-docs](https://github.com/free-autonomy-harness/fah-docs/blob/main/guides/agent-guide-core.md).
 
 ## Локальная проверка
 
@@ -138,7 +151,6 @@ dostavка Pages workflow в target; `targets/` — манифесты target-р
 pip install -r requirements.txt
 python -m unittest discover -s tests -v
 python scripts/check_config.py   # манифесты, guard rules, workflow всех репо
-python scripts/check_docs.py     # битые относительные ссылки в *.md, нумерация CVxx
 ```
 
 Все четыре репо сразу: `./check_all.sh` из корня workspace. Числа тестов не
