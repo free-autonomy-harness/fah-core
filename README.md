@@ -138,8 +138,14 @@ dostavка Pages workflow в target; `targets/` — манифесты target-р
 pip install -r requirements.txt
 python -m unittest discover -s tests -v
 python scripts/check_config.py   # манифесты, guard rules, workflow всех репо
-python scripts/check_docs.py     # битые относительные ссылки в *.md, нумерация CVxx
+python scripts/check_docs.py     # битые относительные ссылки в *.md, нумерация CVxx (авторитетный гейт CI)
 ```
+
+CI дополнительно запускает `check_docs.py` из закреплённого checkout `fah-docs`
+(shadow, `continue-on-error`): скрипт fah-docs ждёт `guides/CAPABILITIES.md` и
+строгую сортировку CVxx, поэтому авторитетным гейтом остаётся локальная копия,
+пока не сделан cutover (путь реестра + сортировка + удаление локального скрипта
+отдельным изменением).
 
 Все четыре репо сразу: `./check_all.sh` из корня workspace. Числа тестов не
 зашиты в документацию — они растут с каждым регрессионным исправлением.
