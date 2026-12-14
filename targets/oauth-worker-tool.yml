@@ -1,8 +1,16 @@
-# Target `oauth-worker-tool`: репозиторий создан харнесом (triage create_repo).
-# Манифест минимальный: verify/профили дополняются по мере bootstrap.
+# Target `oauth-worker-tool`: серверный Cloudflare Worker (OAuth), не node-app и не сайт.
 repo: "free-autonomy-harness/oauth-worker-tool"
 branch: "main"
-mode: "app"
-verify: []
-auto_labels: ["allow-tests"]
+require_native_ci: true
 require_external_verify: true
+auto_labels: ["allow-tests"]
+verify:
+  - name: worker-syntax
+    run: node --check worker.js
+    timeout_seconds: 60
+  - name: wrangler-config
+    run: test -s wrangler.toml
+    timeout_seconds: 60
+  - name: unit-tests
+    run: npm test
+    timeout_seconds: 120

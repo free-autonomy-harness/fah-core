@@ -27,8 +27,13 @@ from scripts.common import PARENT_MARK, PROJECT_LABEL, GitHubError  # noqa: E402
 CORE_REPO = "o/r"
 
 
-def issue(number: int, body: str = "") -> dict:
-    return {"number": number, "title": f"task {number}", "body": body}
+def issue(number: int, body: str = "", labels: list[str] | None = None) -> dict:
+    return {
+        "number": number,
+        "title": f"task {number}",
+        "body": body,
+        "labels": [{"name": name} for name in (labels or [])],
+    }
 
 
 def child_issue(number: int, body: str = "Сделать фичу") -> dict:
@@ -67,6 +72,39 @@ class PromoteSubissuesTest(unittest.TestCase):
         promoted = dispatch.promote_subissues(api, "o/core")
         self.assertEqual(promoted, [])
         api.post.assert_not_called()
+
+    def test_active_subissue_not_promoted(self) -> None:
+        """Инцидент #180: backlog+active+task не возвращается в очередь."""
+        api = mock.MagicMock()
+        api.list_issues.return_value = [
+            issue(
+                180,
+                "Задача от тестирующего юзера.\n\nРодитель: o/r#48",
+                labels=["harness:backlog", "harness:active", "harness:task"],
+            )
+        ]
+        self.assertEqual(dispatch.promote_subissues(api, "o/core"), [])
+        api.post.assert_not_called()
+
+    def test_terminal_subissue_not_promoted(self) -> None:
+        for terminal in ("harness:done", "harness:failed", "harness:blocked", "harness:dry-run"):
+            with self.subTest(terminal=terminal):
+                api = mock.MagicMock()
+                api.list_issues.return_value = [
+                    issue(7, "Задача\n\nРодитель: o/r#1", labels=["harness:backlog", terminal])
+                ]
+                self.assertEqual(dispatch.promote_subissues(api, "o/core"), [])
+                api.post.assert_not_called()
+
+    def test_backlog_subissue_without_queue_labels_is_promoted(self) -> None:
+        api = mock.MagicMock()
+        api.list_issues.return_value = [
+            issue(36, "Задача\n\nРодитель: o/r#1", labels=["harness:backlog"])
+        ]
+        self.assertEqual(dispatch.promote_subissues(api, "o/core"), [36])
+        api.post.assert_called_once_with(
+            "/repos/o/core/issues/36/labels", {"labels": ["harness:task"]}
+        )
 
 
 class ProjectParentTest(unittest.TestCase):
@@ -225,7 +263,7 @@ class QueueParentGuardTest(unittest.TestCase):
 
         api.get_variable.side_effect = get_variable
         api.set_variable.side_effect = set_variable
-        api.list_issues.side_effect = lambda repo, labels, **kwargs: list(
+        api.list_issues.side_effect = lambda repo, labels=None, **kwargs: list(
             issues_by_label.get(labels, [])
         )
         api.issue_comments.return_value = []

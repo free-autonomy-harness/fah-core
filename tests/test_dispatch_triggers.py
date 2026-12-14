@@ -4,6 +4,10 @@
 с лейблом done — job был skipped), а fain#25 ждал бы cron, который GitHub
 реально откладывает на часы (последние schedule-запуски: 00:32, 08:59 при
 cron */15). Слот должен освобождаться немедленно.
+
+С 2026-12-14 (#191) dispatch будят и issues `opened`/`labeled` с `target:*`:
+issue с target, но без harness:*, иначе никогда не попадал бы в очередь
+(intake в dispatch выдаёт harness:task/backlog, см. test_dispatch_intake.py).
 """
 from __future__ import annotations
 
@@ -38,6 +42,19 @@ class DispatchTriggersTest(unittest.TestCase):
         self.assertIn("opened", self.on["issues"]["types"])
         self.assertIn("github.event.action == 'opened'", self.job_if)
         self.assertIn("contains(github.event.issue.labels.*.name, 'harness:task')", self.job_if)
+
+    def test_opened_with_target_label_starts_dispatch(self) -> None:
+        # #191: issue, созданный сразу с target:* (без harness:*), должен будить
+        # dispatch: intake выдаст harness:task/backlog, иначе очередь не стартует.
+        self.assertIn("opened", self.on["issues"]["types"])
+        self.assertIn("github.event.action == 'opened'", self.job_if)
+        self.assertIn("contains(join(github.event.issue.labels.*.name, ','), 'target:')", self.job_if)
+
+    def test_labeled_with_target_prefix_starts_dispatch(self) -> None:
+        # Снятие/постановка target:* на существующий issue тоже будит dispatch
+        # (например, owner доразметил issue лейблом target:* после создания).
+        self.assertIn("labeled", self.on["issues"]["types"])
+        self.assertIn("startsWith(github.event.label.name, 'target:')", self.job_if)
 
     def test_triage_has_nvidia_key(self) -> None:
         # LLM-triage живёт в core/dispatch: без env ключа он всегда fail-soft.

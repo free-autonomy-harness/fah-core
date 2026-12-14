@@ -75,6 +75,7 @@ class PlanRepoBootstrapTest(unittest.TestCase):
     def plan(self, **kwargs):
         kwargs.setdefault("org", "acme")
         kwargs.setdefault("alias", "vite-app")
+        kwargs.setdefault("template", "vite")
         return plan_repo_bootstrap("app-vite", **kwargs)
 
     def test_steps_in_order(self) -> None:
@@ -208,28 +209,42 @@ class PlanRepoBootstrapTest(unittest.TestCase):
         self.assertEqual(plan["full_name"], "acme/app-vite")
         self.assertEqual(plan["steps"][0]["repo"], "acme/app-vite")
 
-    def test_default_template_is_vite(self) -> None:
-        plan = plan_repo_bootstrap("app-vite", org="acme", alias="t")
+    def test_explicit_vite_template(self) -> None:
+        plan = plan_repo_bootstrap("app-vite", org="acme", alias="t", template="vite")
         self.assertEqual(plan["template"], "vite")
 
+    def test_template_is_required_no_implicit_default(self) -> None:
+        # #228: implicit default vite убран — вызов без template невозможен.
+        with self.assertRaises(TypeError):
+            plan_repo_bootstrap("app-vite", org="acme", alias="t")  # type: ignore[call-arg]
+
+    def test_unknown_template_rejected_before_plan(self) -> None:
+        # #228: неизвестный шаблон — RepoError до плана и любых мутаций.
+        with self.assertRaisesRegex(RepoError, "unsupported template 'app'"):
+            plan_repo_bootstrap("app-vite", org="acme", alias="t", template="app")
+
+    def test_missing_template_rejected_before_plan(self) -> None:
+        with self.assertRaisesRegex(RepoError, "unsupported template"):
+            plan_repo_bootstrap("app-vite", org="acme", alias="t", template="")
+
     def test_without_org_full_name_is_bare_name(self) -> None:
-        plan = plan_repo_bootstrap("app-vite", org="", alias="t")
+        plan = plan_repo_bootstrap("app-vite", org="", alias="t", template="vite")
         self.assertEqual(plan["full_name"], "app-vite")
 
     def test_plan_is_pure_no_network(self) -> None:
         with mock.patch(
             "urllib.request.urlopen", side_effect=AssertionError("no network")
         ):
-            plan = plan_repo_bootstrap("app-vite", org="acme", alias="vite")
+            plan = plan_repo_bootstrap("app-vite", org="acme", alias="vite", template="vite")
         self.assertTrue(plan["steps"])
 
     def test_invalid_name_rejected(self) -> None:
         with self.assertRaises(RepoError):
-            plan_repo_bootstrap("Bad Name", org="acme", alias="t")
+            plan_repo_bootstrap("Bad Name", org="acme", alias="t", template="vite")
 
     def test_invalid_alias_rejected(self) -> None:
         with self.assertRaises(RepoError):
-            plan_repo_bootstrap("app", org="acme", alias="Bad Alias")
+            plan_repo_bootstrap("app", org="acme", alias="Bad Alias", template="vite")
 
 
 class LeafPlanTest(unittest.TestCase):
@@ -314,7 +329,9 @@ class LeafPlanTest(unittest.TestCase):
         # Совместимость: template=vite (по умолчанию) — прежний план, шаг
         # в шаг: create_repo → settings → initial_commit → labels →
         # variables → first_issue.
-        plan = plan_repo_bootstrap("app-vite", org="acme", alias="vite-app")
+        plan = plan_repo_bootstrap(
+            "app-vite", org="acme", alias="vite-app", template="vite"
+        )
         self.assertEqual(plan["template"], "vite")
         self.assertEqual(
             [step["id"] for step in plan["steps"]],
@@ -345,9 +362,9 @@ class ReconcileFirstIssueTest(unittest.TestCase):
         }
 
     def plan_issue(self) -> dict:
-        return plan_repo_bootstrap("app-vite", org="acme", alias="vite-app")[
-            "first_issue"
-        ]
+        return plan_repo_bootstrap(
+            "app-vite", org="acme", alias="vite-app", template="vite"
+        )["first_issue"]
 
     def test_no_match_creates_exactly_one(self) -> None:
         gh = mock.Mock()
@@ -387,6 +404,7 @@ class InitialCommitPlanTest(unittest.TestCase):
     def plan(self, **kwargs):
         kwargs.setdefault("org", "acme")
         kwargs.setdefault("alias", "vite-app")
+        kwargs.setdefault("template", "vite")
         return plan_repo_bootstrap("app-vite", **kwargs)
 
     def step(self, **kwargs):

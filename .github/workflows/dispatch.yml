@@ -15,9 +15,14 @@ on:
   # sandbox#24 закрылся в 14:51 (лейбл done — job был skipped), а fain#25
   # прождал бы до следующего cron, который GitHub реально откладывает на
   # часы (последние schedule-запуски: 00:32, 08:59 при cron */15).
+  # Расследование #191: issue с `target:*`, но без `harness:*`, никогда не
+  # попадал в очередь. Теперь opened с target-лейблом и labeled с target:*
+  # тоже будят dispatch — intake выдаёт harness:task идемпотентно (после
+  # выдачи у issue есть harness:*, повторный прогон его пропускает, цикла нет).
   issues:
     # opened тоже: задача, созданная сразу с harness:task (форма/API), иначе
     # не запускалась до ручного dispatch/cron (живой факт 2026-12-11, #60).
+    # С #191 — и задача, созданная сразу с target:* (intake выдаст harness:task).
     types: [opened, labeled, closed]
   issue_comment:
     types: [created]
@@ -35,11 +40,13 @@ jobs:
       (github.event_name != 'issues' && github.event_name != 'issue_comment')
       || (github.event_name == 'issues' && github.event.action == 'closed')
       || (github.event_name == 'issues' && github.event.action == 'opened'
-        && contains(github.event.issue.labels.*.name, 'harness:task'))
+        && (contains(github.event.issue.labels.*.name, 'harness:task')
+          || contains(join(github.event.issue.labels.*.name, ','), 'target:')))
       || (github.event_name == 'issues'
         && (github.event.label.name == 'harness:task'
           || github.event.label.name == 'harness:publish'
-          || github.event.label.name == 'harness:continue'))
+          || github.event.label.name == 'harness:continue'
+          || startsWith(github.event.label.name, 'target:')))
       || (github.event_name == 'issue_comment'
         && github.event.comment.user.type != 'Bot'
         && github.event.sender.type != 'Bot'

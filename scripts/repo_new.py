@@ -16,8 +16,9 @@ Contents API, заодно создаёт default-ветку.
 живёт в core (`<org>/fah-core`). Поэтому `first_issue` создаётся
 в `issue_repo` (по умолчанию `<org>/fah-core`), а не в новом репо.
 
-Шаблоны плана:
-- `vite` (по умолчанию) — target-репо под задачу: очередь задач в core,
+Шаблоны плана (только явные; #228 — без default, неизвестное значение
+отклоняется до плана):
+- `vite` — target-репо под задачу: очередь задач в core,
   target-лейблы, Actions variables, первое issue, манифест
   `core/targets/<alias>.yml` (его заводит оператор).
 - `leaf` — служебный лист (хроника, интеграции): create_repo (public,
@@ -324,8 +325,10 @@ def create_initial_commit(gh: GitHub, full_name: str, step: dict[str, Any]) -> s
 # ----------------------------------------------------------------- plan (pure)
 REPO_DESCRIPTION = "free-autonomy-harness: задача {alias} (template {template})"
 
-# Шаблон служебного листа (хроника, интеграции): не target, у него нет
-# очереди задач — контент публикуется только доверенными PR из core.
+# Шаблоны (только явные, #228): vite — target-репо под задачу, leaf —
+# служебный лист (хроника, интеграции): не target, у него нет очереди
+# задач — контент публикуется только доверенными PR из core.
+TEMPLATE_VITE = "vite"
 TEMPLATE_LEAF = "leaf"
 LEAF_DESCRIPTION = (
     "free-autonomy-harness: служебный лист (leaf) — содержимое публикуется "
@@ -539,13 +542,14 @@ def plan_repo_bootstrap(
     *,
     org: str,
     alias: str,
-    template: str = "vite",
+    template: str,
     issue_repo: str = "",
 ) -> dict[str, Any]:
     """План создания репо под задачу — чистая функция, без сети.
 
-    Шаблоны:
-    - `vite` (по умолчанию) — target-репо под задачу. Шаги строго по
+    Шаблоны (только явные, #228: без default; неизвестное значение —
+    RepoError ДО любых мутаций):
+    - `vite` — target-репо под задачу. Шаги строго по
       порядку: create_repo, settings, initial_commit, labels, variables,
       first_issue (последний). Имя проверяется validate_repo_name
       заранее. `initial_commit` обязателен: без него только что созданное
@@ -561,6 +565,12 @@ def plan_repo_bootstrap(
       доверенными PR из core. Alias у листа необязателен (пустой → имя
       репо), `issue_repo` игнорируется.
     """
+    if template not in (TEMPLATE_VITE, TEMPLATE_LEAF):
+        raise RepoError(
+            f"unsupported template {template!r}: expected "
+            f"'{TEMPLATE_VITE}' or '{TEMPLATE_LEAF}' (#228: template обязателен "
+            "и валидируется до плана)"
+        )
     name = validate_repo_name(name)
     if template == TEMPLATE_LEAF:
         leaf_alias = str(alias or "").strip()

@@ -305,7 +305,7 @@ class MainRunsRescueTest(unittest.TestCase):
 
         api.get_variable.side_effect = get_variable
         api.set_variable.side_effect = set_variable
-        api.list_issues.side_effect = lambda repo, labels, **kwargs: {
+        api.list_issues.side_effect = lambda repo, labels=None, **kwargs: {
             "harness:backlog": [],
             "harness:task": [make_issue(48, ["harness:task", "target:core"])],
             "harness:continue": [],

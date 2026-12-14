@@ -81,8 +81,11 @@ issue. Summary меняет только `body`; `issues:edited` не запус
 
 ## Хроника и гигиена ishью (автономно, без оператора)
 
-- `core / chronicle` — хроника в листе `harness-chronicle` (Pages
-  https://free-autonomy-harness.github.io/harness-chronicle/). Формат v2 (P4.6,
+- `core / chronicle` — хроника в листе `fah-chronicle` (Pages
+  https://free-autonomy-harness.github.io/fah-chronicle/ — канонический URL).
+  Анкоры сайта стабильны: `#r-<alias>` (секция репозитория) и
+  `#d-<alias>-<YYYY-MM-DD>` (карточка дня) — на них ссылаются карточка P4.7 и
+  консоль. Формат v2 (P4.6,
   CV131): факты дня группируются по репозиториям → внутри по дням; задачи — по
   событиям issue с блоком «Сделано/Проверено/Осталось», плюс провалы и вердикты
   тест-юзера; фонового шума (прогоны Actions, дайджест, health) нет. Запуск:
@@ -105,7 +108,7 @@ issue. Summary меняет только `body`; `issues:edited` не запус
 | `core / publish` | повторить публикацию artifact (target, issue, run_id, work_repo, при необходимости `force_merge=true`) |
 | `core / resume` | снять pause, сбросить failures, вернуть открытые failed/blocked в очередь |
 | `core / daily` | дневной цикл вне cron (дайджест, проектный отчёт, тест-юзер, продвижение backlog, wake dispatch); `diary_issue`, `dispatch_test_user`; ручная гигиена — `archive_days=N` сворачивает старые/повторные отчёты через `minimizeComment` (пусто = не архивировать; вердикты и state/progress не трогаются) |
-| `core / chronicle` | обновить хронику вне расписания (v2: факты по репо → дни, без шума; cron ежечасно + `workflow_run` после `core / daily`/`core / publish`; свой PR в `harness-chronicle` мержится сам через `sync --merge`) |
+| `core / chronicle` | обновить хронику вне расписания (v2: факты по репо → дни, без шума; cron ежечасно + `workflow_run` после `core / daily`/`core / publish`; свой PR в `fah-chronicle` мержится сам через `sync --merge`) |
 | `core / issues-cleanup` | ручная гигиена ishью (A/B-эксперименты по возрасту от `created_at`, `harness:failed`/`harness:dry-run` по давности, сироты удалённых target-репо); `--dry-run` печатает план без изменений |
 | `core / state` | аварийно обновить state/план issue (обычный конвейер пишет state сам) |
 | `core / selftest` | тесты, config check, guard dry-run |
