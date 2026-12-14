@@ -1,0 +1,17 @@
+# Воркер harness'а (fah-work): AI-цепочка моделей, патч артефактом.
+# Манифест нужен core, потому что консоль резолвит target-манифесты из
+# harness-core через contents API; локальный манифест в work — только эталон.
+alias: work
+repo: free-autonomy-harness/harness-work
+branch: main
+require_native_ci: true
+require_external_verify: true
+# Python-воркер: режим добавляет compile/tests/artefacts/secrets к проверкам.
+mode: python
+verify:
+  - name: unit-tests
+    # Штатный вход work-репо: зависимости + bash-раннер поверх unittest.
+    run: |
+      pip install -r requirements.txt
+      bash tests/test_runner.sh
+    timeout_seconds: 600
