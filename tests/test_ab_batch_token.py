@@ -35,19 +35,10 @@ CORE = "o/fah-core"
 WORK = "o/fah-work"
 TARGET_REPO = "o/fain"
 
-# Workflow-файлы внутри path-policy core-258. Проверяем только активные
-# значения YAML-ключей repositories/repository: historical comments и prose
-# не являются token scope и не должны заставлять workflow меняться.
-RENAME_POLICY_WORKFLOWS = (
-    ".github/workflows/chronicle.yml",
-    ".github/workflows/daily.yml",
-    ".github/workflows/dispatch.yml",
-    ".github/workflows/harness-edit.yml",
-    ".github/workflows/lessons.yml",
-    ".github/workflows/publish.yml",
-    ".github/workflows/state.yml",
-    ".github/workflows/target-register.yml",
-)
+# Проверяем только активные значения YAML-ключей repositories/repository во
+# всех workflow: historical comments и prose не являются token scope и не
+# должны заставлять workflow меняться.
+WORKFLOW_DIR = ROOT / ".github" / "workflows"
 STALE_REPO_NAMES = {"harness-core", "harness-work", "harness-console"}
 
 PAIRS = [
@@ -523,12 +514,13 @@ def _literal_repo_names(scope: str) -> set[str]:
 
 
 class WorkflowTokenScopeRenameTest(unittest.TestCase):
-    """Rename-регрессии для App-token scopes внутри core-258 path-policy."""
+    """Rename-регрессии для App-token scopes во всех workflow."""
 
-    def test_policy_workflows_have_no_stale_repo_scopes(self) -> None:
+    def test_all_workflows_have_no_stale_repo_scopes(self) -> None:
         stale: list[str] = []
-        for relative in RENAME_POLICY_WORKFLOWS:
-            data = yaml.safe_load((ROOT / relative).read_text(encoding="utf-8")) or {}
+        for path in sorted(WORKFLOW_DIR.glob("*.yml")):
+            relative = path.relative_to(ROOT)
+            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
             for scope in _workflow_scope_values(data):
                 for name in _literal_repo_names(scope):
                     if name in STALE_REPO_NAMES:

@@ -168,7 +168,7 @@ jobs:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.repository.name }},harness-work,${{ steps.target.outputs.name }}
+          repositories: ${{ github.event.repository.name }},fah-work,${{ steps.target.outputs.name }}
 
       - name: Run ab-batch
         id: batch
