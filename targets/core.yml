@@ -28,6 +28,7 @@ kernel_paths:
   - "scripts/usage.py"
   - "scripts/bootstrap_labels.py"
   - "scripts/check_config.py"
+  - "scripts/verify_pr.py"
 verify:
   - name: unit-tests
     run: python -m unittest discover -s tests -v

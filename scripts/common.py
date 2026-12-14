@@ -1186,15 +1186,13 @@ class GitHub:
                 return {}
             raise
 
-    def commit_statuses(self, repo: str, ref: str) -> list[dict[str, Any]]:
-        """Creator-bearing commit statuses for one exact ``ref``/SHA.
+    def list_statuses(self, repo: str, ref: str) -> list[dict[str, Any]]:
+        """GET /commits/{ref}/statuses — единственная форма с creator.
 
-        ``GET /repos/{repo}/commits/{ref}/statuses`` lists every status for
-        that SHA — unlike the combined endpoint each entry carries
-        ``creator.login`` (and no per-status ``sha``: binding to the SHA is
-        guaranteed by the endpoint itself).  Callers that prove provenance
-        (premerge gate, channel/native-CI evidence) must use this
-        list instead of the combined payload.
+        В combined-форме GET /commits/{ref}/status элементы statuses[]
+        creator НЕ содержат (drycheck #233), поэтому creator-гейты по ней
+        работать не могут. Этот endpoint сам привязан к ref (SHA из пути),
+        а каждый статус несёт creator.login.
         """
         try:
             data = self.get(f"/repos/{repo}/commits/{ref}/statuses?per_page=100")
@@ -1205,10 +1203,25 @@ class GitHub:
         if isinstance(data, list):
             return [item for item in data if isinstance(item, dict)]
         if isinstance(data, dict):
-            raw = data.get("statuses") or []
-            if isinstance(raw, list):
-                return [item for item in raw if isinstance(item, dict)]
+            items = data.get("statuses") or []
+            if isinstance(items, list):
+                return [item for item in items if isinstance(item, dict)]
         return []
+
+    def commit_statuses(self, repo: str, ref: str) -> list[dict[str, Any]]:
+        """Creator-bearing commit statuses for one exact ``ref``/SHA.
+
+        ``GET /repos/{repo}/commits/{ref}/statuses`` lists every status for
+        that SHA — unlike the combined endpoint each entry carries
+        ``creator.login`` (and no per-status ``sha``: binding to the SHA is
+        guaranteed by the endpoint itself).  Callers that prove provenance
+        (premerge gate, channel/native-CI evidence) must use this
+        list instead of the combined payload.
+
+        Alias of :meth:`list_statuses` (the name introduced on main); kept
+        because the premerge-gate call sites spell it this way.
+        """
+        return self.list_statuses(repo, ref)
 
     def check_runs(self, repo: str, ref: str) -> list[dict[str, Any]]:
         try:
