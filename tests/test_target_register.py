@@ -84,11 +84,21 @@ class TargetRegisterWorkflowTest(unittest.TestCase):
         self.assertIn("fah-verify,fah-manage-settings", self.text)
 
     def test_new_target_manifest_requires_external_verify(self) -> None:
-        self.assertIn('"require_external_verify": True', self.text)
-        self.assertNotIn('"require_external_verify": False', self.text)
+        # Манифест строит общий модуль scripts/target_register.py (workflow
+        # делегирует ему), поэтому поведение проверяется на функции.
+        self.assertIn("scripts/target_register.py ensure-target", self.text)
+        self.assertTrue(
+            dispatch.new_target_manifest("notes", "o/harness-notes")[
+                "require_external_verify"
+            ]
+        )
 
     def test_new_target_manifest_does_not_require_native_ci_before_scaffold(self) -> None:
-        self.assertIn('"require_native_ci": False', self.text)
+        self.assertFalse(
+            dispatch.new_target_manifest("notes", "o/harness-notes")[
+                "require_native_ci"
+            ]
+        )
 
 
 class LoadTargetBridgeTest(unittest.TestCase):

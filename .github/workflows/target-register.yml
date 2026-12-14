@@ -89,40 +89,16 @@ jobs:
           TARGET_REPO: ${{ inputs.repo }}
           BRANCH: ${{ inputs.branch }}
           RUNNER_TMP: ${{ runner.temp }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
         run: |
-          python3 - "$RUNNER_TMP/target.json" <<'PY'
-          import json
-          import os
-          import sys
-
-          alias = os.environ["ALIAS"]
-          manifest = {
-              "alias": alias,
-              "repo": os.environ["TARGET_REPO"],
-              "branch": os.environ.get("BRANCH") or "main",
-              "mode": "app",
-              "verify": [],
-              "auto_labels": ["allow-tests"],
-              "require_external_verify": True,
-              # До первого bootstrap PR native CI ещё не существует; иначе
-              # publish падает `native CI checks are missing` до scaffold.
-              "require_native_ci": False,
-          }
-          with open(sys.argv[1], "w", encoding="utf-8") as fh:
-              json.dump(manifest, fh, ensure_ascii=False)
-
-          # JSON — валидный YAML-flow; alias выводится из имени файла.
-          header = (
-              f"# Target `{alias}`: репозиторий создан харнесом (triage create_repo).\n"
-              "# Манифест минимальный: verify/профили дополняются по мере bootstrap.\n"
-          )
-          with open(f"targets/{alias}.yml", "w", encoding="utf-8") as fh:
-              fh.write(header)
-              for key, value in manifest.items():
-                  if key == "alias":
-                      continue
-                  fh.write(f"{key}: {json.dumps(value, ensure_ascii=False)}\n")
-          PY
+          # Манифест и JSON для variable-моста строит общий модуль
+          # (scripts/target_register.py): режим/профиль детектятся по
+          # содержимому репо, существующий targets/<alias>.yml не перезаписывается.
+          python3 scripts/target_register.py ensure-target \
+            --alias "$ALIAS" \
+            --repo "$TARGET_REPO" \
+            --branch "$BRANCH" \
+            --json-out "$RUNNER_TMP/target.json"
           git config user.name "free-autonomy-harness-bot"
           git config user.email "free-autonomy-harness-bot[bot]@users.noreply.github.com"
           git checkout -B "harness/target-register/$ALIAS"
@@ -191,6 +167,19 @@ jobs:
             gh issue comment "$ISSUE" --repo "$GITHUB_REPOSITORY" \
               --body "Target $ALIAS зарегистрирован автоматически: PR $url (файл targets/$ALIAS.yml). Variable-мост $variable выставлена до merge. Независимый review и trusted merge запрошены автоматически."
           fi
+
+      - name: Ensure umbrella issue
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          ALIAS: ${{ inputs.alias }}
+          TARGET_REPO: ${{ inputs.repo }}
+        run: |
+          # Идемпотентно: создаёт umbrella один раз, дальше обновляет тело.
+          # Ошибка API не валит регистрацию target'а (fail-soft внутри скрипта).
+          python3 scripts/target_register.py ensure-umbrella \
+            --core-repo "$GITHUB_REPOSITORY" \
+            --alias "$ALIAS" \
+            --repo "$TARGET_REPO"
 
       # У target-register нет agent artifact/publish: merger применяет специальный
       # строгий сценарий native test + независимый meta-review + ровно один
