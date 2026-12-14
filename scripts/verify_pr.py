@@ -70,6 +70,7 @@ from scripts.common import (  # noqa: E402
     git,
     load_target,
     read_json,
+    redact_secret_values,
     redact_secrets,
     utcnow,
     write_json,
@@ -507,6 +508,11 @@ def _run_guard(
         clone_target(plan["repo"], pin, repo_dir, token, depth=0)
         cloned_head = git(repo_dir, "rev-parse", "HEAD").stdout.strip().lower()
         if cloned_head != pin:
+            print(
+                f"[verify-pr] guard failed: cloned HEAD {cloned_head!r} "
+                f"!= pinned {pin!r}",
+                file=sys.stderr,
+            )
             return False
         patch_path = stage_pr_diff(repo_dir, base_ref=plan["base_ref"])
         guard_report = guard_check(
@@ -520,7 +526,21 @@ def _run_guard(
             use_gitleaks=True,
             patch_path=patch_path,
         )
-        return isinstance(guard_report, dict) and guard_report.get("ok") is True
+        if isinstance(guard_report, dict) and guard_report.get("ok") is True:
+            return True
+        # Иначе причина guard_pass=false не видна в CI-логе вообще:
+        # violations уже редакчены (gitleaks --redact), дополнительно
+        # прогоняем через redact_* перед stderr.
+        violations = (
+            guard_report.get("violations") if isinstance(guard_report, dict) else None
+        )
+        if violations:
+            for violation in violations:
+                text = redact_secret_values(redact_secrets(str(violation)))
+                print(f"[verify-pr] guard violation: {text[:500]}", file=sys.stderr)
+        else:
+            print("[verify-pr] guard failed: no violations reported", file=sys.stderr)
+        return False
     except Exception as exc:  # noqa: BLE001 — guard сбой = guard_pass false (fail-closed)
         print(f"[verify-pr] guard failed: {redact_secrets(str(exc))[:500]}", file=sys.stderr)
         return False

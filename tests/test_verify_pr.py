@@ -13,7 +13,9 @@ external, guard fail, stale external, сдвинувшийся base.
 """
 from __future__ import annotations
 
+import contextlib
 import copy
+import io
 import json
 import os
 import re
@@ -514,6 +516,28 @@ class VerifyPrV3Test(unittest.TestCase):
         self.assertEqual(self.verify_api.posts, [])
         self.assertEqual(self.verify_calls, [])
         self.assertNotIn("SECRETLOGTOKEN", json.dumps(record))
+
+    def test_prepare_guard_fail_prints_violations_to_stderr(self) -> None:
+        # Причина guard_pass=false обязана быть видна в CI-логе prepare:
+        # _run_guard печатает violations в stderr, но не в record/outputs.
+        self.guard_report = {
+            "ok": False,
+            "violations": [
+                "denied path: .env",
+                "gitleaks: leaks found: 1 REDACTED",
+            ],
+            "requires_approval": False,
+            "approval_paths": [],
+            "files": [".env"],
+        }
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            record = self._prepare_record()
+        self.assertFalse(record["guard_pass"])
+        output = stderr.getvalue()
+        self.assertIn("guard violation: denied path: .env", output)
+        self.assertIn("gitleaks:", output)
+        self.assertNotIn("gitleaks:", json.dumps(record))
 
     def test_prepare_dispatch_error_after_external_pending_raises(self) -> None:
         self.verify_api.error = HarnessError("dispatch rejected")
