@@ -22,6 +22,8 @@ from collections import deque
 from pathlib import Path
 from unittest import mock
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -32,6 +34,22 @@ from scripts.common import GitHubError, HarnessError  # noqa: E402
 CORE = "o/fah-core"
 WORK = "o/fah-work"
 TARGET_REPO = "o/fain"
+
+# Workflow-файлы внутри path-policy core-258. Проверяем только активные
+# значения YAML-ключей repositories/repository: historical comments и prose
+# не являются token scope и не должны заставлять workflow меняться.
+RENAME_POLICY_WORKFLOWS = (
+    ".github/workflows/chronicle.yml",
+    ".github/workflows/daily.yml",
+    ".github/workflows/dispatch.yml",
+    ".github/workflows/harness-edit.yml",
+    ".github/workflows/lessons.yml",
+    ".github/workflows/publish.yml",
+    ".github/workflows/state.yml",
+    ".github/workflows/target-register.yml",
+)
+STALE_REPO_NAMES = {"harness-core", "harness-work", "harness-console"}
+
 PAIRS = [
     {"pair": "pair11", "baseline": 46, "retrieved": 47},
     {"pair": "pair12", "baseline": 70, "retrieved": 71},
@@ -474,6 +492,57 @@ class TokenSourceFromEnvTest(unittest.TestCase):
             source = ab_batch.token_source_from_env(self.CFG)
         self.assertEqual(source.app_id, "123")
         self.assertEqual(source.repositories, [CORE, WORK, TARGET_REPO])
+
+
+def _workflow_scope_values(node) -> list[str]:
+    """Все значения YAML-ключей repositories/repository в workflow."""
+    values: list[str] = []
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key in {"repositories", "repository"}:
+                if isinstance(value, str):
+                    values.append(value)
+                elif isinstance(value, list):
+                    values.extend(str(item) for item in value)
+            values.extend(_workflow_scope_values(value))
+    elif isinstance(node, list):
+        for value in node:
+            values.extend(_workflow_scope_values(value))
+    return values
+
+
+def _literal_repo_names(scope: str) -> set[str]:
+    """Repo names из scope; GitHub-выражения не считаются литералами."""
+    names: set[str] = set()
+    for part in scope.split(","):
+        part = part.strip()
+        if not part or "${{" in part:
+            continue
+        names.add(part.rsplit("/", 1)[-1])
+    return names
+
+
+class WorkflowTokenScopeRenameTest(unittest.TestCase):
+    """Rename-регрессии для App-token scopes внутри core-258 path-policy."""
+
+    def test_policy_workflows_have_no_stale_repo_scopes(self) -> None:
+        stale: list[str] = []
+        for relative in RENAME_POLICY_WORKFLOWS:
+            data = yaml.safe_load((ROOT / relative).read_text(encoding="utf-8")) or {}
+            for scope in _workflow_scope_values(data):
+                for name in _literal_repo_names(scope):
+                    if name in STALE_REPO_NAMES:
+                        stale.append(f"{relative}: {name}")
+        self.assertEqual(stale, [])
+
+    def test_daily_work_token_targets_fah_work(self) -> None:
+        path = ROOT / ".github" / "workflows" / "daily.yml"
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        names: set[str] = set()
+        for scope in _workflow_scope_values(data):
+            names.update(_literal_repo_names(scope))
+        self.assertIn("fah-work", names)
+        self.assertNotIn("harness-work", names)
 
 
 if __name__ == "__main__":

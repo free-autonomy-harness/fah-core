@@ -72,7 +72,7 @@ jobs:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
-          repositories: harness-work
+          repositories: fah-work
           permission-actions: write
 
       # P4.2: harness-event в fah-connection — ВНЕШНИЙ репо-лист.
