@@ -451,6 +451,29 @@ class GuardTest(unittest.TestCase):
             report["violations"],
         )
 
+    def test_gitattributes_binary_marker_cannot_bypass_max_lines(self) -> None:
+        # git 2.43 игнорирует --text для numstat/stat: `*.txt binary` прятал
+        # 25000 строк от max_lines. Считаем строки по patch-выводу --text.
+        self._commit_file(".gitattributes", "*.txt binary\n")
+        (self.repo / "data.txt").write_text("line\n" * 25000, encoding="utf-8")
+        report = self.run_guard()
+        self.assertFalse(report["ok"])
+        self.assertTrue(
+            any("too many changed lines" in v for v in report["violations"]),
+            report["violations"],
+        )
+
+    def test_gitleaks_stdin_excludes_nul_binary(self) -> None:
+        bindir, stdin_path, _args = self._install_fake_gitleaks()
+        (self.repo / "text.txt").write_text("plain line\n", encoding="utf-8")
+        (self.repo / "blob.bin").write_bytes(b"BINARY\x00DATA")
+        with self._run_with_fake_gitleaks(bindir):
+            report = self.run_guard(use_gitleaks=True)
+        self.assertFalse(report["ok"])  # бинарь блокирует deny_binary
+        stdin_text = stdin_path.read_text(encoding="utf-8")
+        self.assertIn("plain line", stdin_text)
+        self.assertNotIn("BINARY", stdin_text)
+
     def test_non_ascii_path_numstat_not_binary(self) -> None:
         # Без -z git квотит не-ASCII путь, stats промахивался и файл выглядел
         # бинарным (added/deleted None).

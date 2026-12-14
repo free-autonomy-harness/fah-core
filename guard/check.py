@@ -159,52 +159,6 @@ def file_mode(repo: Path, path: str) -> str | None:
     return fields[0].decode("ascii")
 
 
-def numstat(repo: Path) -> tuple[dict[str, tuple[int | None, int | None]], int, bool]:
-    """Map path -> (added, deleted), сумма строк и complete.
-
-    `-z` обязателен: без него git квотит не-ASCII пути и текстовый файл
-    промахивался мимо ключа stats, выглядя бинарным (added/deleted None).
-    `--text` обязателен: .gitattributes из проверяемого дерева не должен
-    прятать строки от лимита max_lines (бинарность решает содержимое blob).
-    """
-    proc = _git_bytes(repo, "diff", "--cached", "--numstat", "-z", "--text")
-    if proc.returncode != 0:
-        return {}, 0, False
-    stats: dict[str, tuple[int | None, int | None]] = {}
-    total = 0
-    complete = True
-    chunks = proc.stdout.split(b"\0")
-    i = 0
-    while i < len(chunks):
-        chunk = chunks[i]
-        i += 1
-        if not chunk:
-            continue
-        parts = chunk.split(b"\t", 2)
-        if len(parts) != 3:
-            complete = False
-            break
-        added, deleted, raw_path = parts
-        if raw_path:
-            paths = [_fsdecode(raw_path)]
-        else:
-            # Rename/copy в -z: пустой path, дальше два NUL-токена old, new.
-            if i + 1 >= len(chunks):
-                complete = False
-                break
-            paths = [_fsdecode(chunks[i]), _fsdecode(chunks[i + 1])]
-            i += 2
-        a = int(added) if added.isdigit() else None
-        d = int(deleted) if deleted.isdigit() else None
-        for path in paths:
-            stats[path] = (a, d)
-        if a is not None:
-            total += a
-        if d is not None:
-            total += d
-    return stats, total, complete
-
-
 def index_entry(repo: Path, path: str) -> tuple[str, str] | None:
     """(mode, blob-sha) ровно одной записи индекса для точного пути."""
     proc = _git_bytes(repo, "ls-files", "-s", "-z", "--", f":(literal){path}")
@@ -276,14 +230,13 @@ def _hunk_counts(match: re.Match[str]) -> tuple[int, int]:
     return old, new
 
 
-def _added_lines_from_diff(diff_text: str) -> list[tuple[str | None, str]]:
-    """Добавленные строки unified diff вместе с путём файла-источника.
+def _walk_diff(diff_text: str):
+    """Генератор строк unified diff: ('added'|'deleted', path, text).
 
     Границы hunk считаются по @@-счётчикам, а не по префиксам строк:
     добавленная строка исходника, начинающаяся с `++ `, даёт diff-строку
     `+++ ` и раньше принималась за заголовок `+++ b/file` и отбрасывалась.
     """
-    result: list[tuple[str | None, str]] = []
     current_path: str | None = None
     in_hunk = False
     old_left = new_left = 0
@@ -305,9 +258,10 @@ def _added_lines_from_diff(diff_text: str) -> list[tuple[str | None, str]]:
             if line.startswith("\\"):  # \ No newline at end of file
                 continue
             if line.startswith("+"):
-                result.append((current_path, line[1:]))
+                yield "added", current_path, line[1:]
                 new_left -= 1
             elif line.startswith("-"):
+                yield "deleted", current_path, line[1:]
                 old_left -= 1
             elif line.startswith(" ") or line == "":
                 old_left -= 1
@@ -322,7 +276,15 @@ def _added_lines_from_diff(diff_text: str) -> list[tuple[str | None, str]]:
             current_path = _diff_target_path(line[4:])
         elif line == "+++/dev/null":
             current_path = None
-    return result
+
+
+def _added_lines_from_diff(diff_text: str) -> list[tuple[str | None, str]]:
+    """Добавленные строки unified diff вместе с путём файла-источника."""
+    return [
+        (path, text)
+        for kind, path, text in _walk_diff(diff_text)
+        if kind == "added"
+    ]
 
 
 def added_lines_with_paths(patch_path: Path | None) -> list[tuple[str | None, str]]:
@@ -339,32 +301,48 @@ def added_lines(patch_path: Path | None) -> list[str]:
     return [line for _, line in added_lines_with_paths(patch_path)]
 
 
-def _staged_added_lines_with_paths(
+def _staged_scan(
     repo: Path,
-) -> list[tuple[str | None, str]] | None:
-    """Added lines staged diff с путями; None, если diff получить не удалось.
+) -> tuple[list[tuple[str | None, str]], int] | None:
+    """(added lines с путями, сумма added+deleted строк) из staged diff.
 
     `--text` принудительно показывает содержимое файлов, которые
     `.gitattributes` из проверяемого дерева объявил бинарными: иначе текст с
     секретом прятался от скана (M6×gitleaks). Строки реально бинарных blob'ов
-    (NUL в индексе) отбрасываются: их и так блокирует deny_binary.
+    (NUL в индексе) отбрасываются из added lines: их и так блокирует
+    deny_binary.
+
+    Сумма строк для max_lines считается по patch-выводу, а не numstat:
+    git 2.43 игнорирует --text для numstat/stat, и атрибут `binary` прятал
+    25000 строк от лимита (B1).
 
     Без `--binary`: base85-literal бинарного патча — не содержимое файла.
     """
     proc = _git_bytes(repo, "diff", "--cached", "--text")
     if proc.returncode != 0:
         return None
-    pairs = _added_lines_from_diff(proc.stdout.decode("utf-8", "replace"))
+    pairs: list[tuple[str | None, str]] = []
+    total = 0
     binary_cache: dict[str, bool] = {}
-    result: list[tuple[str | None, str]] = []
-    for path, line in pairs:
+    for kind, path, content in _walk_diff(proc.stdout.decode("utf-8", "replace")):
+        total += 1
+        if kind != "added":
+            continue
         if path is not None:
             if path not in binary_cache:
                 binary_cache[path] = is_binary_in_index(repo, path)
             if binary_cache[path]:
                 continue
-        result.append((path, line))
-    return result
+        pairs.append((path, content))
+    return pairs, total
+
+
+def _staged_added_lines_with_paths(
+    repo: Path,
+) -> list[tuple[str | None, str]] | None:
+    """Added lines staged diff с путями; None, если diff получить не удалось."""
+    scan = _staged_scan(repo)
+    return None if scan is None else scan[0]
 
 
 def _staged_added_lines(repo: Path) -> list[str] | None:
@@ -504,11 +482,10 @@ def check(
     if not entries_complete:
         violations.append("staged diff could not be parsed completely (fail-closed)")
 
-    stats, total_lines, numstat_complete = numstat(repo)
-    if not numstat_complete:
-        violations.append(
-            "staged numstat could not be parsed completely (fail-closed)"
-        )
+    scan = _staged_scan(repo)
+    total_lines = scan[1] if scan is not None else 0
+    if scan is None:
+        violations.append("cannot compute changed line total (fail-closed)")
 
     is_core = _is_core_repo(target_repo)
     kernel_list = effective_kernel_paths(kernel_paths, rules)
@@ -608,7 +585,7 @@ def check(
     if patterns:
         # Источник — staged diff с --text (не patch: .gitattributes дерева мог
         # спрятать текст от patch-файла). Патч остаётся fallback'ом.
-        source = _staged_added_lines_with_paths(repo)
+        source = scan[0] if scan is not None else None
         if source is None:
             if patch_path is None or not patch_path.exists():
                 # Пустой скан вместо проверки недопустим: источник недоступен.
