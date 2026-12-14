@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       diary_issue:
-        description: "issue-дневник в harness-core (по умолчанию 15)"
+        description: "issue-дневник в fah-core (по умолчанию 15)"
         required: false
         type: string
         default: "15"
@@ -272,7 +272,7 @@ jobs:
                   print(f"skip {project['alias']}: no founding_issue")
                   continue
               gh.dispatch_workflow(
-                  "free-autonomy-harness/harness-work",
+                  "free-autonomy-harness/fah-work",
                   "test-user.yml",
                   "main",
                   {

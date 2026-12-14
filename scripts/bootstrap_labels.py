@@ -2,7 +2,7 @@
 """Bootstrap labels: создать стандартные labels в репозитории.
 
 Пример:
-    GH_TOKEN=... python scripts/bootstrap_labels.py --repo owner/harness-core
+    GH_TOKEN=... python scripts/bootstrap_labels.py --repo owner/fah-core
 """
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ LABELS = {
     "allow-tests": "Разрешить менять tests",
     "allow-deps": "Разрешить менять dependency-файлы",
     "target:fain": "Target: fain",
-    "target:console": "Target: console (harness-console)",
+    "target:console": "Target: console (fah-console)",
     "target:integrations": "Target: integrations (fah-connection)",
     "target:influencer": "Target: influencer",
     "target:core": "Target: core",

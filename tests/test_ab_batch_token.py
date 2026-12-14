@@ -29,8 +29,8 @@ if str(ROOT) not in sys.path:
 from scripts import ab_batch  # noqa: E402
 from scripts.common import GitHubError, HarnessError  # noqa: E402
 
-CORE = "o/harness-core"
-WORK = "o/harness-work"
+CORE = "o/fah-core"
+WORK = "o/fah-work"
 TARGET_REPO = "o/fain"
 PAIRS = [
     {"pair": "pair11", "baseline": 46, "retrieved": 47},
@@ -161,7 +161,7 @@ class AppTokenSourceTest(unittest.TestCase):
         self.assertEqual(len(gets), 1)  # installation закэширован между mint'ами
         self.assertEqual(len(posts), 2)
         self.assertEqual(posts[0][1], "/app/installations/777/access_tokens")
-        self.assertEqual(posts[0][2], {"repositories": ["harness-core", "harness-work", "fain"]})
+        self.assertEqual(posts[0][2], {"repositories": ["fah-core", "fah-work", "fain"]})
         # Аутентификация эндпоинтов — App-JWT (3 сегмента), не installation-токен.
         for instance in FakeAppApi.instances:
             self.assertEqual(len(instance.bearer.split(".")), 3)

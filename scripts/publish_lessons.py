@@ -7,8 +7,8 @@
 - тексты уроков курирует оператор в `memory/draft.json` (в core — trusted repo);
   помогающий материал для кураторства даёт subcommand `facts` — детерминированная
   выжимка из артефакта верифицированного прогона, без авторского текста;
-- пайплайн публикатора: validate (structured_memory из harness-work) → карантин
-  невалидных → дедуп по id → versioned snapshot → PR в harness-work.
+- пайплайн публикатора: validate (structured_memory из fah-work) → карантин
+  невалидных → дедуп по id → versioned snapshot → PR в fah-work.
 
 Политика источников (v1, операторская): в draft попадают только уроки,
 подтверждённые зелёным `external/verify` на merge SHA (или живым post-deploy
@@ -44,11 +44,11 @@ MAX_LESSONS = 1000
 
 
 def load_validator(work_scripts: Path) -> Any:
-    """Валидатор из harness-work: единственный источник схемы урока."""
+    """Валидатор из fah-work: единственный источник схемы урока."""
     if not (work_scripts / "structured_memory.py").exists():
         raise HarnessError(
             f"structured_memory not found in {work_scripts}: "
-            "checkout harness-work рядом (см. workflow lessons.yml)"
+            "checkout fah-work рядом (см. workflow lessons.yml)"
         )
     if str(work_scripts) not in sys.path:
         sys.path.insert(0, str(work_scripts))

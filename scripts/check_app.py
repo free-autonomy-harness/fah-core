@@ -71,7 +71,7 @@ def main() -> int:
     repos = [r.get("full_name") for r in (data.get("repositories") or [])]
     log(f"GET /installation/repositories -> {status}: {repos}")
 
-    status, data = api_get("/repos/free-autonomy-harness/harness-core/actions/variables/HARNESS_PAUSED", token)
+    status, data = api_get("/repos/free-autonomy-harness/fah-core/actions/variables/HARNESS_PAUSED", token)
     if status == 403:
         log("GET variable HARNESS_PAUSED -> 403: у App нет права Variables, либо не подтверждена установка")
     elif status == 404:

@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       issue:
-        description: номер issue в harness-core
+        description: номер issue в fah-core
         required: true
         type: string
       state_json:

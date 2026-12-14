@@ -205,7 +205,7 @@ def migrate(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo", default="free-autonomy-harness/harness-core")
+    parser.add_argument("--repo", default="free-autonomy-harness/fah-core")
     parser.add_argument("--alias", action="append", help="только этот target (можно несколько)")
     parser.add_argument("--apply", action="store_true", help="реальная линковка (иначе dry-run)")
     parser.add_argument("--include-closed", action="store_true", help="и закрытые issues (для полноты дерева)")

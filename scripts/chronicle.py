@@ -14,7 +14,7 @@
 Что попадает в день (P4.6 «Хроника v2» — только факты, без шума):
 
 - секция на каждый репозиторий (target-репо из ``core/targets/*.yml`` +
-  ``harness-core``), внутри — дни;
+  ``fah-core``), внутри — дни;
 - по репозиторию: задачи тест-юзера (создана/взята/PR/merge) и закрытые
   ``harness:done`` с их финальным блоком «Сделано/Проверено/Осталось»
   (пишет ``core/publish/run.py``);
@@ -39,7 +39,7 @@
 
 CLI::
 
-    python scripts/chronicle.py day  --issue-repo o/harness-core --diary-issue 15 \
+    python scripts/chronicle.py day  --issue-repo o/fah-core --diary-issue 15 \
         --date 2026-12-07 --out chronicle
     python scripts/chronicle.py site --out chronicle
     python scripts/chronicle.py sync --out chronicle --repo o/fah-chronicle
@@ -75,7 +75,7 @@ from scripts.common import (  # noqa: E402
 )
 from scripts.daily import TEST_USER_MARKER, parse_test_user_fields  # noqa: E402
 
-DEFAULT_ISSUE_REPO = "free-autonomy-harness/harness-core"
+DEFAULT_ISSUE_REPO = "free-autonomy-harness/fah-core"
 DEFAULT_DIARY_ISSUE = 15
 DEFAULT_CHRONICLE_REPO = "fah-chronicle"
 CHRONICLE_REPO_ENV = "HARNESS_CHRONICLE_REPO"
@@ -911,7 +911,7 @@ def day_repos(entry: dict[str, Any]) -> list[dict[str, Any]]:
     """Секции репозиториев одного дня.
 
     v2-файлы уже сгруппированы по репозиториям. Старые (v1) дни приводим
-    к тому же виду: их факты относятся к harness-core, а фоновые разделы
+    к тому же виду: их факты относятся к fah-core, а фоновые разделы
     (прогоны Actions, «дневной дайджест») не переносятся — владельцу они
     не нужны, и в новых днях их нет.
     """
@@ -1552,9 +1552,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     day = sub.add_parser("day", help="собрать факты дня → YYYY-MM/YYYY-MM-DD.md")
     day.add_argument("--issue-repo", default=_default_issue_repo(),
-                     help="owner/harness-core (источник фактов)")
+                     help="owner/fah-core (источник фактов)")
     day.add_argument("--diary-issue", type=int, default=_default_diary_issue(),
-                     help="issue-дневник в harness-core (по умолчанию 15)")
+                     help="issue-дневник в fah-core (по умолчанию 15)")
     day.add_argument("--date", default="",
                      help="день YYYY-MM-DD (пусто = сегодня, UTC)")
     day.add_argument("--out", type=Path, default=Path("chronicle"),
@@ -1575,7 +1575,7 @@ def build_parser() -> argparse.ArgumentParser:
     sync.add_argument("--repo", default=_default_chronicle_repo(),
                       help="owner/fah-chronicle (env HARNESS_CHRONICLE_REPO)")
     sync.add_argument("--issue-repo", default=_default_issue_repo(),
-                      help="owner/harness-core (владелец по умолчанию для --repo)")
+                      help="owner/fah-core (владелец по умолчанию для --repo)")
     sync.add_argument("--base", default="", help="base-ветка (по умолчанию default branch)")
     sync.add_argument("--branch", default=DEFAULT_SYNC_BRANCH,
                       help="ветка для PR (по умолчанию harness/chronicle)")

@@ -201,7 +201,7 @@ jobs:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           ALIAS: ${{ inputs.alias }}
           ISSUE: ${{ inputs.issue }}
-          TARGET_REPO: free-autonomy-harness/harness-core
+          TARGET_REPO: free-autonomy-harness/fah-core
           VERIFY_REPO: free-autonomy-harness/fah-verify
           MANAGE_REPO: free-autonomy-harness/fah-manage-settings
         run: |

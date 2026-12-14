@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Гигиена ишью harness-core (решение владельца 2026-12-08: «это не проект,
+"""Гигиена ишью fah-core (решение владельца 2026-12-08: «это не проект,
 а свалка»).
 
 Харнес сам закрывает хлам по правилам (каждое закрытие — с комментарием
@@ -286,7 +286,7 @@ def run_cleanup(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo", default="free-autonomy-harness/harness-core")
+    parser.add_argument("--repo", default="free-autonomy-harness/fah-core")
     parser.add_argument("--ab-age-hours", type=float, default=24.0)
     parser.add_argument("--failed-age-days", type=float, default=3.0)
     parser.add_argument("--dry-age-days", type=float, default=3.0)

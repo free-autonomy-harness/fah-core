@@ -13,8 +13,8 @@ not found», а агент не может checkoutнуть base SHA. README.md,
 Contents API, заодно создаёт default-ветку.
 
 Важно: target-репозиторий содержит только код/PR/SPEC, а очередь задач
-живёт в core (`<org>/harness-core`). Поэтому `first_issue` создаётся
-в `issue_repo` (по умолчанию `<org>/harness-core`), а не в новом репо.
+живёт в core (`<org>/fah-core`). Поэтому `first_issue` создаётся
+в `issue_repo` (по умолчанию `<org>/fah-core`), а не в новом репо.
 
 Шаблоны плана:
 - `vite` (по умолчанию) — target-репо под задачу: очередь задач в core,
@@ -475,7 +475,7 @@ def _initial_commit(name: str, alias: str) -> dict[str, str]:
         "path": "README.md",
         "content": (
             f"# {name}\n\n"
-            "Target-репозиторий harness; задачи и надзор — в `harness-core` "
+            "Target-репозиторий harness; задачи и надзор — в `fah-core` "
             f"(target:{alias}).\n"
         ),
         "message": f"bootstrap: initial commit for target {name}",
@@ -486,7 +486,7 @@ def _leaf_plan(name: str, *, org: str, alias: str) -> dict[str, Any]:
     """План служебного листа: create_repo (public, auto_init) + Pages.
 
     Лист — не target: у него нет очереди задач, поэтому в плане НЕТ
-    первого issue (в `harness-core`), НЕТ target-лейблов и Actions
+    первого issue (в `fah-core`), НЕТ target-лейблов и Actions
     variables, НЕТ шага `settings` с task-настройками и НЕТ обязательного
     `initial_commit` (default-ветку с README создаёт сам GitHub при
     `auto_init`). Манифест `core/targets/<alias>.yml` для листа тоже не
@@ -551,11 +551,11 @@ def plan_repo_bootstrap(
       заранее. `initial_commit` обязателен: без него только что созданное
       репо пустое (без default-ветки) — protection и Pages получают 404
       «Branch not found». `issue_repo` — где живёт очередь задач harness;
-      по умолчанию `<org>/harness-core`. Первое issue создаётся там, а не
+      по умолчанию `<org>/fah-core`. Первое issue создаётся там, а не
       в новом target-репо (target-репо — только код/PR/SPEC).
     - `leaf` — служебный лист (хроника, интеграции): create_repo (public,
       auto_init → default-ветка с README) + pages_branch (Pages «Deploy
-      from a branch»: main, /). БЕЗ первого issue в `harness-core`, БЕЗ
+      from a branch»: main, /). БЕЗ первого issue в `fah-core`, БЕЗ
       target-лейблов и variables, БЕЗ манифеста `core/targets/<alias>.yml`:
       у листа нет очереди задач, контент попадает в репо только
       доверенными PR из core. Alias у листа необязателен (пустой → имя
@@ -571,7 +571,7 @@ def plan_repo_bootstrap(
         raise RepoError(f"invalid target alias {alias!r}")
     full_name = f"{org}/{name}" if org else name
     issue_repo = str(issue_repo or "").strip() or (
-        f"{org}/harness-core" if org else "harness-core"
+        f"{org}/fah-core" if org else "fah-core"
     )
     description = REPO_DESCRIPTION.format(alias=alias, template=template)
     labels = [dict(item) for item in LABELS]

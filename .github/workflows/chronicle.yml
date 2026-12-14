@@ -7,7 +7,7 @@ name: core / chronicle
 #   0) restore — вернуть уже опубликованное дерево хроники (иначе сайт
 #      знал бы только сегодняшний день; репозитория может ещё не быть —
 #      шаг необязательный);
-#   1) day  — собрать факты дня из harness-core (закрытые harness:done с их
+#   1) day  — собрать факты дня из fah-core (закрытые harness:done с их
 #      финальным блоком «Сделано/Проверено/Осталось», провалы, вердикты
 #      тест-юзера) → YYYY-MM/YYYY-MM-DD.md;
 #   2) site — собрать единый index.html по дереву месячных md (без внешних
@@ -42,12 +42,12 @@ on:
         type: string
         default: ""
       issue_repo:
-        description: "owner/harness-core (источник фактов)"
+        description: "owner/fah-core (источник фактов)"
         required: false
         type: string
-        default: "free-autonomy-harness/harness-core"
+        default: "free-autonomy-harness/fah-core"
       diary_issue:
-        description: "issue-дневник в harness-core"
+        description: "issue-дневник в fah-core"
         required: false
         type: string
         default: "15"
@@ -96,7 +96,7 @@ jobs:
           echo "name=${CHRONICLE_REPO##*/}" >> "$GITHUB_OUTPUT"
           echo "full=$CHRONICLE_REPO" >> "$GITHUB_OUTPUT"
 
-      # Чтение фактов: дневник и issues harness-core (issues: read).
+      # Чтение фактов: дневник и issues fah-core (issues: read).
       - name: Core read token
         id: core-token
         uses: actions/create-github-app-token@v2
@@ -150,10 +150,10 @@ jobs:
           fi
           rm -rf chronicle-remote
 
-      - name: Collect day (harness-core → YYYY-MM/YYYY-MM-DD.md)
+      - name: Collect day (fah-core → YYYY-MM/YYYY-MM-DD.md)
         env:
           GH_TOKEN: ${{ steps.core-token.outputs.token }}
-          ISSUE_REPO: ${{ github.event.inputs.issue_repo || 'free-autonomy-harness/harness-core' }}
+          ISSUE_REPO: ${{ github.event.inputs.issue_repo || 'free-autonomy-harness/fah-core' }}
           DIARY_ISSUE: ${{ github.event.inputs.diary_issue || '15' }}
           DAY: ${{ github.event.inputs.date || '' }}
           OUT: chronicle

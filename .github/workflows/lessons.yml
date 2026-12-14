@@ -1,6 +1,6 @@
 name: core / lessons
 # P1.1: доверенный offline-процесс structured memory. Агент этот workflow
-# не запускает и в harness-work с ним не пишет: только оператор (dispatch)
+# не запускает и в fah-work с ним не пишет: только оператор (dispatch)
 # и доверенный App-токен (ветка + PR).
 on:
   workflow_dispatch:
@@ -8,7 +8,7 @@ on:
       mode:
         description: >-
           publish — валидация memory/draft.json → карантин → versioned
-          snapshot → PR в harness-work; facts — выжимка артефакта прогона
+          snapshot → PR в fah-work; facts — выжимка артефакта прогона
           для кураторства будущего урока.
         type: choice
         options:
@@ -21,10 +21,10 @@ on:
         type: string
         default: ""
       work_repo:
-        description: "owner/harness-work (куда публикуется snapshot)"
+        description: "owner/fah-work (куда публикуется snapshot)"
         required: true
         type: string
-        default: free-autonomy-harness/harness-work
+        default: free-autonomy-harness/fah-work
 
 permissions:
   contents: read
@@ -72,7 +72,7 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
 
-      - name: Checkout harness-work
+      - name: Checkout fah-work
         uses: actions/checkout@v4
         with:
           repository: ${{ inputs.work_repo }}

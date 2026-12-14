@@ -1,5 +1,5 @@
 name: core / harness-edit
-# P-H2.2/P-H2.5: доверенный мета-редактор harness-work. Этот workflow не
+# P-H2.2/P-H2.5: доверенный мета-редактор fah-work. Этот workflow не
 # запускает агента и не меняет core: он проверяет точечную правку одного
 # allow-list компонента и создаёт PR. Merge выполняет отдельный merger.
 on:
@@ -65,7 +65,7 @@ jobs:
           echo "repo=$WORK_REPO" >> "$GITHUB_OUTPUT"
           echo "name=${WORK_REPO##*/}" >> "$GITHUB_OUTPUT"
 
-      # Доверенный App-токен: только harness-work, только branch/PR/label.
+      # Доверенный App-токен: только fah-work, только branch/PR/label.
       - name: Work write token
         id: work-write
         uses: actions/create-github-app-token@v2
@@ -105,7 +105,7 @@ jobs:
           # repository_dispatch требует Contents: write (одних Actions недостаточно).
           permission-contents: write
 
-      - name: Checkout harness-work
+      - name: Checkout fah-work
         uses: actions/checkout@v4
         with:
           repository: ${{ steps.work.outputs.repo }}

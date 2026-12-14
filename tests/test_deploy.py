@@ -63,7 +63,7 @@ class DeployTest(unittest.TestCase):
                 verify_repo="o/fah-verify",
                 verify_token="token",
                 core=object(),
-                issue_repo="o/harness-core",
+                issue_repo="o/fah-core",
                 issue=10,
             )
         self.assertEqual(result["state"], "done")
@@ -100,7 +100,7 @@ class DeployTest(unittest.TestCase):
                 verify_repo="o/fah-verify",
                 verify_token="token",
                 core=object(),
-                issue_repo="o/harness-core",
+                issue_repo="o/fah-core",
                 issue=16,
             )
         self.assertEqual(verifier.payloads, [])
@@ -125,7 +125,7 @@ class DeployTest(unittest.TestCase):
                 manifest={"alias": "sandbox", "deployment": {"url": "https://o.github.io/harness-sandbox/"}},
                 verify_repo="o/fah-verify",
                 verify_token="token",
-                core=object(), issue_repo="o/harness-core", issue=10,
+                core=object(), issue_repo="o/fah-core", issue=10,
             )
 
 

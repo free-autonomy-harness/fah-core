@@ -2173,7 +2173,7 @@ def triage_issue(
 def main() -> int:
     core_repo = env("GITHUB_REPOSITORY", required=True)
     owner = core_repo.split("/", 1)[0]
-    work_repo = env("WORK_REPO") or f"{owner}/harness-work"
+    work_repo = env("WORK_REPO") or f"{owner}/fah-work"
     api = GitHub()
     # Лейблы создаются сами — чтобы новый механизм не требовал ручного bootstrap.
     api.ensure_label(core_repo, "harness:publish", "0e8a16", "replay publish для открытого PR")

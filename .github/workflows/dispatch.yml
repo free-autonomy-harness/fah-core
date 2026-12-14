@@ -87,12 +87,12 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          WORK_REPO: ${{ vars.HARNESS_WORK_REPO || format('{0}/harness-work', github.repository_owner) }}
+          WORK_REPO: ${{ vars.HARNESS_WORK_REPO || format('{0}/fah-work', github.repository_owner) }}
           # P5.1: число слотов = числу ключей NVIDIA_API_KEY_1..N (та же
-          # variable, что и в harness-work). Пусто/нечисло → 1 (старое поведение).
+          # variable, что и в fah-work). Пусто/нечисло → 1 (старое поведение).
           HARNESS_KEY_SLOTS: ${{ vars.HARNESS_KEY_SLOTS || '1' }}
           # LLM-triage target/лейблов: ключ нужен и здесь, не только в work.
-          # Org secret NVIDIA_API_KEY должен быть доступен harness-core
+          # Org secret NVIDIA_API_KEY должен быть доступен fah-core
           # (selected repositories), иначе triage fail-soft -> clarify.
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
         run: python scripts/dispatch.py

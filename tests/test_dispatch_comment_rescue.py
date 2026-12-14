@@ -332,7 +332,7 @@ class MainRunsRescueTest(unittest.TestCase):
                 mock.patch.object(
                     dispatch,
                     "load_target",
-                    return_value={"repo": "o/harness-core", "branch": "main"},
+                    return_value={"repo": "o/fah-core", "branch": "main"},
                 )
             )
             stack.enter_context(mock.patch.object(dispatch, "upsert_progress"))
