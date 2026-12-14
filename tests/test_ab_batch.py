@@ -1469,6 +1469,66 @@ class ArmFeaturesRunTest(unittest.TestCase):
         self.assertEqual(report["status"], "completed")
         self.assertEqual(self.agent_calls(), [])
 
+    def test_new_pair_template_change_is_mismatch(self):
+        """Смена arm_features шаблона ловится даже при done-паре в отчёте.
+
+        Fingerprint считается из манифеста, а не из сохранённого набора:
+        иначе старый профиль молча переиспользовался бы под новым именем.
+        """
+        stored = {"baseline": [], "retrieved": ["memory_lessons"]}
+        (Path(self.tmp.name) / "ab_batch_report.json").write_text(json.dumps({
+            "version": 1,
+            "pairs": [{
+                "pair": "pair14", "status": "done",
+                "features": stored,
+                "features_fingerprint": ab_batch.features_fingerprint(stored),
+                "baseline": {"status": "success", "run_id": 555},
+                "retrieved": {"status": "success", "run_id": 556},
+            }],
+            "new_pairs": {"pair14": {
+                "pair": "pair14", "target": "fain", "baseline": 60, "retrieved": 61,
+                "features": stored,
+            }},
+        }), encoding="utf-8")
+        spec = {"pair": "pair14", "title": "t", "body": "b", "target": "fain",
+                "arm_features": {"retrieved": ["memory_full"]}}
+        cfg = make_config(self.tmp.name, [], new_pairs=[spec], create_issues=False)
+        report = run_batch(self.fake, cfg)
+        self.assertEqual(report["status"], "feature_mismatch")
+        self.assertEqual(self.agent_calls(), [])
+
+    def test_legacy_partial_without_features_mismatches_new_features(self):
+        batch = ab_batch.Batch(self.fake, make_config(self.tmp.name, []))
+        entry = {"pair": "pair11", "status": "partial",
+                 "baseline": {"status": "success", "run_id": 555}}
+        feats = {"baseline": [], "retrieved": ["memory_full"]}
+        self.assertIsNotNone(
+            batch._features_mismatch(entry, feats, ab_batch.features_fingerprint(feats))
+        )
+        # дефолтный набор совместим с legacy-прогонами (поведение как раньше)
+        default = {mode: ab_batch.default_arm_features(mode) for mode in ab_batch.MODES}
+        self.assertIsNone(
+            batch._features_mismatch(entry, default, ab_batch.features_fingerprint(default))
+        )
+        # свежая запись без прогонов: расхождения нет, features просто запишутся
+        fresh = {"pair": "pair11", "status": "pending", "baseline": None, "retrieved": None}
+        self.assertIsNone(
+            batch._features_mismatch(fresh, feats, ab_batch.features_fingerprint(feats))
+        )
+
+    def test_known_new_pair_prefers_manifest_features(self):
+        batch = ab_batch.Batch(self.fake, make_config(self.tmp.name, []))
+        mapping = {"pair14": {
+            "pair": "pair14", "baseline": 10, "retrieved": 11,
+            "features": {"baseline": [], "retrieved": ["memory_lessons"]},
+        }}
+        spec = {"pair": "pair14", "arm_features": {"retrieved": ["memory_full"]}}
+        pair = batch._known_new_pair(spec, mapping)
+        self.assertEqual(ab_batch.pair_features(pair, "retrieved"), ["memory_full"])
+        # без arm_features в шаблоне сохранённый набор не теряется
+        pair = batch._known_new_pair({"pair": "pair14"}, mapping)
+        self.assertEqual(ab_batch.pair_features(pair, "retrieved"), ["memory_lessons"])
+
 
 if __name__ == "__main__":
     unittest.main()
