@@ -13,6 +13,10 @@ if str(ROOT) not in sys.path:
 
 from scripts.ab_report import (  # noqa: E402
     _bool_unknown,
+    _first,
+    _first_valid,
+    _int_unknown,
+    _str_unknown,
     baseline_prompt_check,
     build_report,
     derive_mode,
@@ -30,6 +34,8 @@ def make_run(
     cost: float = 0.5,
     issue_body: str | None = None,
     prompt: str | None = None,
+    meta_extra: dict | None = None,
+    usage_extra: dict | None = None,
 ) -> Path:
     run = root / name
     run.mkdir(parents=True)
@@ -45,14 +51,19 @@ def make_run(
     }
     if issue_body is not None:
         meta["issue_body"] = issue_body
+    if meta_extra:
+        meta.update(meta_extra)
     (run / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
     if memory is not None:
         (run / "memory.json").write_text(json.dumps(memory), encoding="utf-8")
     if prompt is not None:
         (run / "prompt.txt").write_text(prompt, encoding="utf-8")
+    usage = {"api_calls": 3, "input_tokens": 100, "output_tokens": 50,
+             "estimated_cost": cost}
+    if usage_extra:
+        usage.update(usage_extra)
     (run / "usage.json").write_text(
-        json.dumps({"api_calls": 3, "input_tokens": 100, "output_tokens": 50,
-                    "estimated_cost": cost}),
+        json.dumps(usage),
         encoding="utf-8",
     )
     return run
@@ -274,6 +285,192 @@ class AbReportTest(unittest.TestCase):
             "нет | да |",
             text,
         )
+
+    def test_quality_fields_from_meta_branch_when_outcomes_missing(self) -> None:
+        """Meta-ветка: без outcomes все quality-поля берутся из meta.json."""
+        make_run(
+            self.dir, "pair1-baseline", status="success", memory={},
+            issue_body="same body",
+            meta_extra={
+                "valid_pr": False,
+                "verify_passed": True,
+                "retry_reason": "meta-retry",
+                "patch_size": 0,
+                "merge_sha": "metasha1234567890abcdef",
+            },
+        )
+        report = build_report(self.dir, None)
+        row = report["rows"][0]
+        self.assertIs(row["valid_pr"], False)
+        self.assertIs(row["verify_passed"], True)
+        self.assertEqual(row["retry_reason"], "meta-retry")
+        # patch_size=0 — известное значение, а не unknown.
+        self.assertEqual(row["patch_size"], 0)
+        self.assertIsNotNone(row["patch_size"])
+        self.assertEqual(row["merge_sha"], "metasha1234567890abcdef")
+        text = render_markdown(report)
+        self.assertIn("| meta-retry | 0 | metasha12345 | ok | нет | да |", text)
+
+    def test_quality_priority_is_meta_first_for_all_fields(self) -> None:
+        """Единый приоритет meta/outcomes: валидный meta выигрывает у outcomes."""
+        make_run(
+            self.dir, "run-1", status="success", memory={},
+            meta_extra={
+                "valid_pr": False,
+                "verify_passed": True,
+                "retry_reason": "meta-reason",
+                "patch_size": 12,
+                "merge_sha": "metasha-meta-sha",
+            },
+        )
+        outcomes = {
+            "run-1": {
+                "valid_pr": True,
+                "verify_passed": False,
+                "retry_reason": "outcomes-reason",
+                "patch_size": 999,
+                "merge_sha": "outcomes-sha-value",
+            }
+        }
+        (self.dir.parent / "outcomes.json").write_text(json.dumps(outcomes))
+        row = build_report(self.dir, self.dir.parent / "outcomes.json")["rows"][0]
+        self.assertIs(row["valid_pr"], False)
+        self.assertIs(row["verify_passed"], True)
+        self.assertEqual(row["retry_reason"], "meta-reason")
+        self.assertEqual(row["patch_size"], 12)
+        self.assertEqual(row["merge_sha"], "metasha-meta-sha")
+
+    def test_invalid_meta_does_not_mask_valid_outcomes(self) -> None:
+        """Пустое/мусорное значение в meta не маскирует валидное из outcomes."""
+        make_run(
+            self.dir, "run-1", status="success", memory={},
+            meta_extra={
+                "valid_pr": "junk",
+                "verify_passed": "   ",
+                "retry_reason": "   ",
+                "patch_size": "garbage",
+                "merge_sha": 12345,
+            },
+        )
+        outcomes = {
+            "run-1": {
+                "valid_pr": True,
+                "verify_passed": False,
+                "retry_reason": "outcomes-retry",
+                "patch_size": 0,
+                "merge_sha": "outcomessha1234567890",
+            }
+        }
+        (self.dir.parent / "outcomes.json").write_text(json.dumps(outcomes))
+        row = build_report(self.dir, self.dir.parent / "outcomes.json")["rows"][0]
+        self.assertIs(row["valid_pr"], True)
+        self.assertIs(row["verify_passed"], False)
+        self.assertEqual(row["retry_reason"], "outcomes-retry")
+        # Валидный 0 из второго источника — не None и не маскируется мусором.
+        self.assertEqual(row["patch_size"], 0)
+        self.assertIsNotNone(row["patch_size"])
+        self.assertEqual(row["merge_sha"], "outcomessha1234567890")
+
+    def test_int_str_unknown_and_first_valid_reject_garbage(self) -> None:
+        """_int_unknown/_str_unknown: мусор — None; 0/False — валидны."""
+        self.assertIsNone(_int_unknown(True))
+        self.assertIsNone(_int_unknown(False))
+        self.assertIsNone(_int_unknown("garbage"))
+        self.assertIsNone(_int_unknown("12.5"))
+        self.assertIsNone(_int_unknown(12.5))
+        self.assertIsNone(_int_unknown(None))
+        self.assertIsNone(_int_unknown([]))
+        self.assertIsNone(_int_unknown({}))
+        self.assertEqual(_int_unknown(0), 0)
+        self.assertEqual(_int_unknown("0"), 0)
+        self.assertEqual(_int_unknown("  42 "), 42)
+        self.assertIsNone(_str_unknown(""))
+        self.assertIsNone(_str_unknown("   "))
+        self.assertIsNone(_str_unknown(123))
+        self.assertIsNone(_str_unknown(None))
+        self.assertIsNone(_str_unknown(True))
+        self.assertIsNone(_str_unknown([]))
+        self.assertEqual(_str_unknown("  reason  "), "reason")
+        # _first пропускает None/пустые строки, но не False/0.
+        self.assertEqual(_first("", "x"), "x")
+        self.assertEqual(_first("   ", 0), 0)
+        self.assertIs(_first(None, False), False)
+        self.assertIs(_first(False, True), False)
+        # _first_valid: мусор первого источника не маскирует второй.
+        self.assertEqual(_first_valid(("garbage", 142), _int_unknown), 142)
+        self.assertEqual(_first_valid((0, 99), _int_unknown), 0)
+        self.assertIs(_first_valid((False, True), _bool_unknown), False)
+        self.assertEqual(_first_valid((123, "fallback"), _str_unknown), "fallback")
+        self.assertIsNone(_first_valid(("", None), _str_unknown))
+
+    def test_cost_unknown_marker_renders_unknown_not_zero(self) -> None:
+        """cost_status=unknown / cost_source=none — unknown, а не 0.0."""
+        make_run(self.dir, "pair1-baseline", status="success", memory={},
+                 issue_body="same", usage_extra={"cost_status": "unknown"})
+        make_run(self.dir, "pair1-retrieved", status="success",
+                 memory={"enabled": True}, issue_body="same",
+                 usage_extra={"cost_source": "none"})
+        make_run(self.dir, "pair2-baseline", status="success", memory={},
+                 issue_body="other",
+                 usage_extra={"cost_status": " UNKNOWN ", "cost_source": " None "})
+        make_run(self.dir, "pair2-retrieved", status="success",
+                 memory={"enabled": True}, issue_body="other", cost=0.25)
+        report = build_report(self.dir, None)
+        rows = {r["run"]: r for r in report["rows"]}
+        self.assertIsNone(rows["pair1-baseline"]["cost_usd"])
+        self.assertIsNone(rows["pair1-retrieved"]["cost_usd"])
+        self.assertIsNone(rows["pair2-baseline"]["cost_usd"])
+        self.assertEqual(rows["pair2-retrieved"]["cost_usd"], 0.25)
+        # Итог по режиму: хотя бы один unknown — итог тоже unknown (None).
+        self.assertIsNone(report["by_mode"]["baseline"]["total_cost_usd"])
+        self.assertIsNone(report["by_mode"]["retrieved"]["total_cost_usd"])
+        text = render_markdown(report)
+        self.assertIn(
+            "| pair1 | baseline | pair1-baseline | — | 2 | 91.0 | unknown | — |",
+            text,
+        )
+        self.assertIn(
+            "|  | retrieved | pair1-retrieved | — | 2 | 91.0 | unknown | — |",
+            text,
+        )
+        for run in ("pair1-baseline", "pair1-retrieved", "pair2-baseline"):
+            line = next(ln for ln in text.splitlines() if run in ln)
+            self.assertIn("| unknown |", line)
+            self.assertNotIn("| 0.5 |", line)
+            self.assertNotIn("| 0.0 |", line)
+            self.assertNotIn("| None |", line)
+
+    def test_pair_table_has_14_columns_in_all_branches(self) -> None:
+        """Header/separator/строки (вкл. dup и без режимов) — 14 колонок."""
+        make_run(self.dir, "pair1-baseline", status="success", memory={},
+                 issue_body="same")
+        make_run(self.dir, "pair1-retrieved", status="success",
+                 memory={"enabled": True}, issue_body="same")
+        make_run(self.dir, "pair1-retrieved-retry", status="success",
+                 memory={"enabled": True}, issue_body="same")
+        report = build_report(self.dir, None)
+        # Ветка «пара без распознанных режимов»: через build_report такая
+        # пара не возникает (пары строятся из строк), поэтому подмешиваем
+        # пустую запись напрямую в рендер.
+        report["by_pair"]["pair9"] = {
+            "body_mismatch": False,
+            "body_unverified": True,
+        }
+        text = render_markdown(report)
+        lines = text.splitlines()
+        header_idx = next(
+            i for i, ln in enumerate(lines) if ln.startswith("| пара | режим |")
+        )
+        table_lines = []
+        for ln in lines[header_idx:]:
+            if not ln.startswith("|"):
+                break
+            table_lines.append(ln)
+        # header + separator + baseline + retrieved + retrieved (dup) + pair9.
+        self.assertEqual(len(table_lines), 6)
+        for ln in table_lines:
+            cells = ln.strip().split("|")[1:-1]
+            self.assertEqual(len(cells), 14, ln)
 
 
 class AbPairGroupingTest(unittest.TestCase):

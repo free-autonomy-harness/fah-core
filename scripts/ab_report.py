@@ -37,6 +37,7 @@ import hashlib
 import json
 import re
 import sys
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -77,10 +78,34 @@ def load_json(path: Path) -> dict[str, Any]:
 
 
 def _first(*values: Any) -> Any:
-    """Первое не-None значение (False/0/пустая строка считаются значением)."""
+    """Первое непустое значение (None и пустая/whitespace-строка пропускаются).
+
+    False/0 считаются значениями и возвращаются как есть — это известные
+    данные, а не отсутствие данных. Типовая валидность здесь не проверяется:
+    для quality-полей используйте _first_valid с парсером поля.
+    """
     for value in values:
-        if value is not None:
-            return value
+        if value is None:
+            continue
+        if isinstance(value, str) and not value.strip():
+            continue
+        return value
+    return None
+
+
+def _first_valid(values: Iterable[Any], parser: Callable[[Any], Any | None]) -> Any:
+    """Первое значение, которое парсер поля признал валидным (не None).
+
+    Единый приоритет источников quality-полей (meta/outcomes): meta.json
+    первым, outcomes.json — только fallback. Пустое/whitespace-значение и
+    мусор в первом источнике не маскируют валидное значение из второго:
+    кандидат пропускается, если parser вернул None. Валидные 0/False
+    парсеры возвращают как 0/False (не None) — они побеждают.
+    """
+    for value in values:
+        parsed = parser(value)
+        if parsed is not None:
+            return parsed
     return None
 
 
@@ -118,6 +143,37 @@ def _str_unknown(value: Any) -> str | None:
         v = value.strip()
         return v or None
     return None
+
+
+_UNKNOWN_COST_VALUES = {"unknown", "unavailable", "none"}
+
+
+def _cost_marker_unknown(status: Any, source: Any) -> bool:
+    """Явная пометка неизвестной цены: cost_status=unknown / cost_source=none."""
+    status_norm = str(status or "").strip().lower()
+    source_norm = str(source or "").strip().lower()
+    return status_norm in _UNKNOWN_COST_VALUES or source_norm in _UNKNOWN_COST_VALUES
+
+
+def _cost_unknown(run_dir: Path, meta: dict[str, Any], oc: dict[str, Any]) -> bool:
+    """True, если артефакт прогона явно помечает цену неизвестной.
+
+    Смотрим usage*.json (cost_status/cost_source пишет провайдер/harness),
+    а также meta/outcomes на случай тех же полей там. Маркер побеждает
+    числовое estimated_cost (у неизвестной цены оно обычно 0.0-заглушка):
+    такой прогон — unknown, а не «потратил 0».
+    """
+    if _cost_marker_unknown(meta.get("cost_status"), meta.get("cost_source")):
+        return True
+    if _cost_marker_unknown(oc.get("cost_status"), oc.get("cost_source")):
+        return True
+    for path in sorted(run_dir.rglob("usage*.json")):
+        data = load_json(path)
+        if data and _cost_marker_unknown(
+            data.get("cost_status"), data.get("cost_source")
+        ):
+            return True
+    return False
 
 
 def strip_run_summary(body: str) -> str:
@@ -314,6 +370,8 @@ def summarize_run(run_dir: Path, outcomes: dict[str, Any]) -> dict[str, Any] | N
     oc = outcomes.get(run_dir.name)
     if not isinstance(oc, dict):
         oc = {}
+    # Цена с cost_status=unknown / cost_source=none — unknown (None), не 0.0.
+    cost_unknown = _cost_unknown(run_dir, meta, oc)
     row = {
         "run": run_dir.name,
         "pair": None,
@@ -327,7 +385,7 @@ def summarize_run(run_dir: Path, outcomes: dict[str, Any]) -> dict[str, Any] | N
         ),
         "api_calls": usage["totals"]["api_calls"],
         "tokens": usage["totals"]["input_tokens"] + usage["totals"]["output_tokens"],
-        "cost_usd": usage["totals"]["estimated_cost_usd"],
+        "cost_usd": None if cost_unknown else usage["totals"]["estimated_cost_usd"],
         "lessons_selected": len(memory.get("lesson_ids") or []),
         "lessons_skipped": sum(int(v) for v in skipped.values()),
         "playbook": bool(memory.get("playbook")),
@@ -338,20 +396,26 @@ def summarize_run(run_dir: Path, outcomes: dict[str, Any]) -> dict[str, Any] | N
         "pr_iterations": oc.get("iterations"),
         "memory_error": memory.get("error"),
         # Детерминированные quality-поля: берутся только из артефактов прогона
-        # (meta.json / outcomes.json). Отсутствующие данные — None ("unknown"),
-        # никогда не подменяются ложным True/False/0/«».
-        "valid_pr": _bool_unknown(_first(oc.get("valid_pr"), meta.get("valid_pr"))),
-        "verify_passed": _bool_unknown(
-            _first(oc.get("verify_passed"), meta.get("verify_passed"))
+        # (meta.json / outcomes.json). Единый приоритет источников для всех
+        # полей: meta.json первым, outcomes.json — только fallback, если в
+        # meta нет валидного значения (пустое/мусорное значение в meta не
+        # маскирует валидное из outcomes — см. _first_valid). Отсутствующие
+        # данные — None ("unknown"), никогда не подменяются ложным
+        # True/False/0/«» (но валидные 0/False из любого источника — данные).
+        "valid_pr": _first_valid(
+            (meta.get("valid_pr"), oc.get("valid_pr")), _bool_unknown
         ),
-        "retry_reason": _str_unknown(
-            _first(meta.get("retry_reason"), oc.get("retry_reason"))
+        "verify_passed": _first_valid(
+            (meta.get("verify_passed"), oc.get("verify_passed")), _bool_unknown
         ),
-        "patch_size": _int_unknown(
-            _first(meta.get("patch_size"), oc.get("patch_size"))
+        "retry_reason": _first_valid(
+            (meta.get("retry_reason"), oc.get("retry_reason")), _str_unknown
         ),
-        "merge_sha": _str_unknown(
-            _first(meta.get("merge_sha"), oc.get("merge_sha"))
+        "patch_size": _first_valid(
+            (meta.get("patch_size"), oc.get("patch_size")), _int_unknown
+        ),
+        "merge_sha": _first_valid(
+            (meta.get("merge_sha"), oc.get("merge_sha")), _str_unknown
         ),
     }
     return row
@@ -416,6 +480,14 @@ def build_report(
         values = [number(i.get(field)) for i in items if i.get(field) is not None]
         return round(sum(values) / len(values), 2) if values else None
 
+    def total_cost(items: list[dict[str, Any]]) -> float | None:
+        # Неизвестная цена (cost_usd=None) не превращается в 0: если хотя бы у
+        # одного прогона цена неизвестна (или прогонов нет) — итог None
+        # ("unknown" в markdown); частичная сумма вводила бы в заблуждение.
+        if not items or any(i.get("cost_usd") is None for i in items):
+            return None
+        return round(sum(number(i.get("cost_usd")) for i in items), 4)
+
     summary: dict[str, Any] = {}
     for mode in MODES:
         items = by_mode.get(mode) or []
@@ -425,7 +497,7 @@ def build_report(
             "revert_rate": revert_rate(items),
             "avg_attempts": avg(items, "attempts"),
             "avg_wall_time_s": avg(items, "wall_time_s"),
-            "total_cost_usd": round(sum(number(i.get("cost_usd")) for i in items), 4),
+            "total_cost_usd": total_cost(items),
             "avg_lessons_selected": avg(items, "lessons_selected"),
         }
     by_pair = group_pairs(rows, pairs)
@@ -449,6 +521,11 @@ def _fmt_quality(value: Any) -> str:
     return "unknown"
 
 
+def _fmt_cost_usd(value: Any) -> str:
+    """Известная цена как есть; None (unknown) — «unknown», не 0.0/None."""
+    return "unknown" if value is None else str(value)
+
+
 def render_markdown(report: dict[str, Any]) -> str:
     lines = ["# A/B: память агента (baseline vs shadow vs playbook vs retrieved)", ""]
     lines.append("| режим | прогонов | merge rate | revert rate | avg attempts | avg wall, с | cost, $ | уроков в промпте |")
@@ -463,7 +540,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"| {'—' if reverted is None else f'{reverted:.0%}'} "
             f"| {agg['avg_attempts'] if agg['avg_attempts'] is not None else '—'} "
             f"| {agg['avg_wall_time_s'] if agg['avg_wall_time_s'] is not None else '—'} "
-            f"| {agg['total_cost_usd']} "
+            f"| {_fmt_cost_usd(agg.get('total_cost_usd'))} "
             f"| {'—' if lessons is None else lessons} |"
         )
     lines += [
@@ -480,7 +557,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             "PR iter | retry_reason | patch_size | merge_sha | body | valid_pr | verify_passed |"
         )
         lines.append(
-            "|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+            "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
         )
         for pair_id in sorted(by_pair):
             entry = by_pair[pair_id]
@@ -498,7 +575,7 @@ def render_markdown(report: dict[str, Any]) -> str:
                     f"| {_fmt_merged(row.get('merged'))} "
                     f"| {row.get('attempts')} "
                     f"| {row.get('wall_time_s')} "
-                    f"| {row.get('cost_usd')} "
+                    f"| {_fmt_cost_usd(row.get('cost_usd'))} "
                     f"| {'—' if pr is None else pr} "
                     f"| {row.get('retry_reason') or '—'} "
                     f"| {row.get('patch_size') if row.get('patch_size') is not None else '—'} "
@@ -518,7 +595,7 @@ def render_markdown(report: dict[str, Any]) -> str:
                         f"| {_fmt_merged(dup.get('merged'))} "
                         f"| {dup.get('attempts')} "
                         f"| {dup.get('wall_time_s')} "
-                        f"| {dup.get('cost_usd')} "
+                        f"| {_fmt_cost_usd(dup.get('cost_usd'))} "
                         f"| {'—' if pr is None else pr} "
                         f"| {dup.get('retry_reason') or '—'} "
                         f"| {dup.get('patch_size') if dup.get('patch_size') is not None else '—'} "
