@@ -170,8 +170,15 @@ jobs:
       - name: Build site (index.html по дереву месячных md)
         env:
           OUT: chronicle
+          # Restore упал (сеть/токен/репо) — дерево неполное, index.html не
+          # пересобираем: иначе сайт потеряет историю до следующего прогона.
+          RESTORE_OK: ${{ steps.restore.outcome == 'success' }}
         run: |
-          python scripts/chronicle.py site --out "$OUT"
+          if [ "$RESTORE_OK" = "true" ]; then
+            python scripts/chronicle.py site --out "$OUT"
+          else
+            echo "restore failed: index.html не пересобирается (опубликованный не трогаем)" >&2
+          fi
 
       - name: Publish to chronicle repo (branch + PR)
         if: steps.chronicle-token.outcome == 'success' && github.event.inputs.publish != 'false'

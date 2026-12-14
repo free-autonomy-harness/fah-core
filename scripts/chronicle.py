@@ -54,11 +54,14 @@ from __future__ import annotations
 
 import argparse
 import base64
+import copy
+import hashlib
 import html
 import json
 import os
 import re
 import sys
+import tempfile
 import urllib.parse
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -251,12 +254,27 @@ def summarize_task(task: dict[str, Any]) -> str:
 
 
 # ------------------------------------------------------------------- сбор фактов
-def _safe_comments(gh: Any, repo: str, number: int) -> list[dict[str, Any]]:
-    """Комментарии issue; ошибка API не роняет весь день."""
+class FetchResult(list):
+    """Список, полученный из API, + флаг сбоя (P1-1).
+
+    Ошибка чтения не роняет день, но и не должна выглядеть как «пусто»:
+    вызывающий код видит ``error=True`` и решает, можно ли перезаписывать
+    уже собранный день частичными фактами.
+    """
+
+    error: bool = False
+
+    def __init__(self, items=(), *, error: bool = False) -> None:
+        super().__init__(items)
+        self.error = error
+
+
+def _safe_comments(gh: Any, repo: str, number: int) -> FetchResult:
+    """Комментарии issue; ошибка API не роняет весь день, но видна вызывающему."""
     try:
-        return list(gh.issue_comments(repo, number) or [])
+        return FetchResult(gh.issue_comments(repo, number) or [])
     except HarnessError:
-        return []
+        return FetchResult(error=True)
 
 
 EVENTS_MAX_PAGES = 10
@@ -264,12 +282,13 @@ EVENTS_MAX_PAGES = 10
 
 def _safe_events(
     gh: Any, repo: str, number: int, *, max_pages: int = EVENTS_MAX_PAGES
-) -> list[dict[str, Any]]:
+) -> FetchResult:
     """События issue (label/closed/cross-reference) с датами.
 
     Это источник точной хронологии задачи: когда issue взяли в работу
     (``harness:active``), когда закрыли (``harness:done``) и когда
-    появилась ссылка на PR. Ошибка API не роняет день — событий не будет.
+    появилась ссылка на PR. Ошибка API не роняет день — событий не будет,
+    но ``error=True`` сообщает, что список неполный.
 
     У долгой задачи событий бывает больше одной страницы, поэтому
     страницы докручиваются (``per_page=100``) до неполной/пустой или до
@@ -277,6 +296,7 @@ def _safe_events(
     PR-ссылками и закрытием.
     """
     events: list[dict[str, Any]] = []
+    error = False
     for page in range(1, max_pages + 1):
         try:
             raw = gh.get(
@@ -284,13 +304,14 @@ def _safe_events(
                 f"?per_page=100&page={page}"
             )
         except HarnessError:
+            error = True
             break
         if not isinstance(raw, list) or not raw:
             break
         events.extend(item for item in raw if isinstance(item, dict))
         if len(raw) < 100:
             break
-    return events
+    return FetchResult(events, error=error)
 
 
 def list_issues_by_label(
@@ -302,12 +323,17 @@ def list_issues_by_label(
     state: str = "all",
     limit: int = ISSUE_LIMIT,
     max_pages: int = 10,
+    errors: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Issue с меткой, обновлённые не раньше ``day - 1``.
 
     Граница ``since`` берётся с запасом (начало предыдущих суток): точная
     дата события проверяется по событиям issue, а ``updated_at`` может быть
     позже самого дня (например, PR-ссылка обновила issue на следующий день).
+
+    ``errors`` (необязательный список) пополняется текстом сбоя: вызывающий
+    код отличает «ничего не нашлось» от «API не ответил» и не перезаписывает
+    уже собранный день частичными фактами (P1-1).
 
     Pull request'ы (тот же эндпоинт) отбрасываются.
     """
@@ -328,10 +354,10 @@ def list_issues_by_label(
         except HarnessError as exc:
             # Молчаливый break прятал сбой API: хроника выглядела пустой,
             # а причина не видна ни владельцу, ни в логах прогона.
-            print(
-                f"chronicle: issues by label {label!r} in {repo} not read: {exc}",
-                file=sys.stderr,
-            )
+            message = f"issues by label {label!r} in {repo} not read: {exc}"
+            print(f"chronicle: {message}", file=sys.stderr)
+            if errors is not None:
+                errors.append(message)
             break
         batch = [
             item for item in raw
@@ -409,6 +435,26 @@ def canonical_alias(alias: str, known: Any = None) -> str:
     return canonical
 
 
+def normalize_project(project: str, known: Any = None) -> str:
+    """«Проект» вердикта → известный alias (регистр, дрейф имени).
+
+    Тест-юзер пишет проект руками («Sandbox», «oauth-worker»); без
+    нормализации один проект разъезжался на две секции хроники.
+    """
+    raw = str(project or "").strip()
+    if not raw:
+        return TARGET_CORE_ALIAS
+    known_list = [str(item) for item in (known or ()) if item]
+    for alias in known_list:
+        if raw.lower() == alias.lower():
+            return alias
+    canonical = canonical_alias(raw, known_list)
+    for alias in known_list:
+        if canonical.lower() == alias.lower():
+            return alias
+    return canonical or raw
+
+
 def _issue_group_alias(issue: dict[str, Any]) -> str:
     """Alias проекта, которому принадлежит issue.
 
@@ -475,9 +521,10 @@ def _event_rows(
 
 
 def _task_status(rows: list[dict[str, Any]], issue: dict[str, Any]) -> str:
-    """Итоговый статус задачи по её событиям."""
+    """Итоговый статус задачи по её событиям и state issue."""
     kinds = [str(row.get("kind") or "") for row in rows]
     labels = set(issue_labels(issue))
+    state = str(issue.get("state") or "").strip().lower()
     # При обеих метках (`harness:done` + `harness:failed`) приоритет у
     # `done` — как в дневном дайджесте (scripts/daily.py). Иначе один и тот
     # же issue в хронике был бы провалом, а в дайджесте — успехом
@@ -494,7 +541,24 @@ def _task_status(rows: list[dict[str, Any]], issue: dict[str, Any]) -> str:
         return "в очереди"
     if "создана" in kinds:
         return "создана"
+    # state issue надёжнее пустых событий: закрытый issue без события
+    # закрытия в выдаче — всё равно закрыт, а не «в работе».
+    if state == "closed":
+        return "закрыта"
     return "в работе"
+
+
+def sort_group(group: dict[str, Any]) -> None:
+    """Детерминированный порядок списков группы (одинаково в collect/merge)."""
+    group["tasks"].sort(
+        key=lambda item: (str(item.get("created_at") or ""), int(item.get("number") or 0))
+    )
+    group["failures"].sort(
+        key=lambda item: (str(item.get("closed_at") or ""), int(item.get("number") or 0))
+    )
+    group["verdicts"].sort(
+        key=lambda item: (str(item.get("at") or ""), str(item.get("url") or ""))
+    )
 
 
 def collect_day_facts(
@@ -523,6 +587,10 @@ def collect_day_facts(
     """
     day = validate_day(day)
     manifests = list(targets) if targets is not None else load_target_manifests()
+    # Ошибки чтения за день: пустой список = день собран полностью. С
+    # непустым списком _cmd_day не перезаписывает уже собранный день
+    # частичными фактами (P1-1).
+    errors: list[str] = []
 
     groups: dict[str, dict[str, Any]] = {}
     for manifest in manifests:
@@ -565,18 +633,32 @@ def collect_day_facts(
     ]
     issues: dict[int, dict[str, Any]] = {}
     for label in labels_to_query:
-        for issue in list_issues_by_label(gh, issue_repo, label, day, limit=issue_limit):
+        for issue in list_issues_by_label(
+            gh, issue_repo, label, day, limit=issue_limit, errors=errors
+        ):
             number = _issue_number(issue)
             if number:
                 issues.setdefault(number, issue)
     # Кандидатов может быть много (история issue одного проекта), а на
-    # каждый нужны события. Режем список по времени обновления: свежие
-    # события дня важнее старых.
+    # каждый нужны события. Приоритет — issue, у которых что-то было
+    # именно в этот день (создание/закрытие/обновление), потом свежие:
+    # иначе старый, но дневной issue вытеснялся бы более новым шумом.
     if len(issues) > issue_limit:
-        ordered = sorted(
-            issues.items(),
-            key=lambda item: str(item[1].get("updated_at") or ""),
-            reverse=True,
+        def _candidate_rank(item: tuple[int, dict[str, Any]]) -> tuple[int, str]:
+            issue = item[1]
+            stamps = (
+                str(issue.get("closed_at") or "")[:10],
+                str(issue.get("created_at") or "")[:10],
+                str(issue.get("updated_at") or "")[:10],
+            )
+            relevance = 1 if day in stamps else 0
+            return relevance, str(issue.get("updated_at") or "")
+
+        ordered = sorted(issues.items(), key=_candidate_rank, reverse=True)
+        print(
+            f"chronicle: {len(issues)} candidate issues for {day}, "
+            f"keeping {issue_limit} (day-relevant first); older ones skipped",
+            file=sys.stderr,
         )
         issues = dict(ordered[:issue_limit])
 
@@ -593,7 +675,11 @@ def collect_day_facts(
             "verdicts": [],
         })
         comments = _safe_comments(gh, issue_repo, number)
+        if comments.error:
+            errors.append(f"comments #{number} not read")
         events = _safe_events(gh, issue_repo, number)
+        if events.error:
+            errors.append(f"events #{number} not read")
         rows = _event_rows(issue, events, day)
         labels = set(issue_labels(issue))
 
@@ -656,19 +742,29 @@ def collect_day_facts(
         group["tasks"].append(task)
 
     for group in groups.values():
-        group["tasks"].sort(key=lambda item: (str(item.get("created_at") or ""), item["number"]))
-        group["failures"].sort(key=lambda item: (str(item.get("closed_at") or ""), item["number"]))
+        sort_group(group)
 
     # Вердикты тестирующего юзера — по проекту (поле «Проект»).
     if diary_issue:
-        for comment in _safe_comments(gh, issue_repo, int(diary_issue)):
+        diary_comments = _safe_comments(gh, issue_repo, int(diary_issue))
+        if diary_comments.error:
+            errors.append(f"diary #{int(diary_issue)} comments not read")
+        for comment in diary_comments:
             body = str(comment.get("body") or "")
             created_at = str(comment.get("created_at") or "")
-            if created_at[:10] != day or TEST_USER_MARKER not in body:
+            if TEST_USER_MARKER not in body:
                 continue
             fields = parse_test_user_fields(body)
+            # Вердикт относится ко дню из поля «Дата» (его пишет тест-юзер),
+            # а не ко дню публикации комментария: вердикт за вчерашний день
+            # мог быть опубликован сегодня утром. Без «Даты» — created_at.
+            verdict_day = str(fields.get("date") or "").strip()
+            if not DAY_RE.match(verdict_day):
+                verdict_day = created_at[:10]
+            if verdict_day != day:
+                continue
             project = str(fields.get("project") or "").strip()
-            alias = canonical_alias(project or TARGET_CORE_ALIAS, known_aliases)
+            alias = normalize_project(project, known_aliases)
             group = groups.setdefault(alias, {
                 "alias": alias,
                 "repo": "",
@@ -684,6 +780,7 @@ def collect_day_facts(
                 "summary": ", ".join(
                     f"{key}={value}" for key, value in fields.items() if value
                 ),
+                "project_alias": alias,
             }
             verdict.update(fields)
             # Ссылка на issue, где опубликован вердикт: сначала из самой
@@ -695,7 +792,7 @@ def collect_day_facts(
             )
             group["verdicts"].append(verdict)
     for group in groups.values():
-        group["verdicts"].sort(key=lambda item: str(item.get("at") or ""))
+        sort_group(group)
 
     # Пустые секции в день не попадают: в файле дня остаются только
     # репозитории, где в этот день что-то происходило. Иначе каждый день
@@ -711,10 +808,17 @@ def collect_day_facts(
         "issue_repo": issue_repo,
         "diary_issue": int(diary_issue or 0),
         "repos": sorted(repos, key=lambda group: group["alias"]),
+        "errors": [redact_text(item) for item in errors],
         "audit": audit_facts(
             gh, day=day, issue_repo=issue_repo, diary_issue=int(diary_issue or 0)
         ),
     }
+
+
+def _day_end(day: str) -> datetime:
+    """Конец UTC-дня: детерминированное «сейчас» для аудита дня (P2-4)."""
+    start = datetime.fromisoformat(validate_day(day)).replace(tzinfo=timezone.utc)
+    return start + timedelta(days=1) - timedelta(seconds=1)
 
 
 def audit_facts(
@@ -723,15 +827,21 @@ def audit_facts(
     """A6-аудит — автоматически в хронике, без ручных запусков (P4.6).
 
     Лёгкая версия audit_autonomy: cap-нарушения и kernel-push за 7 дней.
-    Любая ошибка — пустой факт со статусом ``error`` (и ``passed: false``):
-    хроника не падает, но ошибка аудита не маскируется под PASS.
+    Окно считается от конца собираемого UTC-дня, а не от «сейчас»: один и
+    тот же день даёт один и тот же аудит при повторном прогоне (P2-4).
+    Любая ошибка — статус ``error`` и ``passed: false``: хроника не падает,
+    но ошибка аудита не маскируется под PASS (P2-5).
     """
     try:
         from scripts import audit_autonomy  # локальный импорт: тяжёлый модуль
         report = audit_autonomy.audit(
-            gh, days=7, now=datetime.now(timezone.utc), diary_issue=diary_issue,
+            gh, days=7, now=_day_end(day), diary_issue=diary_issue,
             issue_repo=issue_repo,
         )
+        if not isinstance(report, dict):
+            raise HarnessError(f"audit returned {type(report).__name__}, expected dict")
+        if str(report.get("status") or "") == "error" or report.get("error"):
+            raise HarnessError(str(report.get("error") or "audit error"))
         return {
             "status": "ok",
             "cap_violations": report.get("cap_violations") or [],
@@ -753,9 +863,136 @@ def _audit_badge(audit: dict[str, Any]) -> str:
     status = str(audit.get("status") or "")
     if status == "error" or audit.get("error"):
         return "ОШИБКА"
-    if audit.get("passed"):
+    if audit.get("passed") is True:
         return "PASS"
     return "FAIL"
+
+
+def _merge_items(
+    old_items: list[dict[str, Any]],
+    new_items: list[dict[str, Any]],
+    key: Any,
+    merge_item: Any,
+) -> list[dict[str, Any]]:
+    table: dict[Any, dict[str, Any]] = {}
+    order: list[Any] = []
+    for item in old_items:
+        item_key = key(item)
+        if item_key not in table:
+            order.append(item_key)
+        table[item_key] = item
+    for item in new_items:
+        item_key = key(item)
+        if item_key in table:
+            table[item_key] = merge_item(table[item_key], item)
+        else:
+            order.append(item_key)
+            table[item_key] = item
+    return [table[item_key] for item_key in order]
+
+
+def _merge_task(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+    merged = copy.deepcopy(old)
+    for field, value in new.items():
+        if field == "events":
+            merged["events"] = _merge_items(
+                list(old.get("events") or []),
+                list(value or []),
+                lambda event: (
+                    str(event.get("at") or ""),
+                    str(event.get("kind") or ""),
+                    str(event.get("url") or ""),
+                ),
+                lambda _old, event: event,
+            )
+        elif field in ("done", "verified", "remaining"):
+            if value:
+                merged[field] = value
+        elif field == "status":
+            # Статус по неполным событиям (сбой API) не понижает известный.
+            if value and not (
+                value == "в работе"
+                and merged.get("status") in {"закрыта", "провал", "PR"}
+            ):
+                merged[field] = value
+        elif value not in ("", None, [], {}):
+            merged[field] = value
+        elif field not in merged:
+            merged[field] = value
+    return merged
+
+
+def _merge_group(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+    merged = copy.deepcopy(old)
+    merged["alias"] = str(new.get("alias") or old.get("alias") or "")
+    for field in ("repo", "live_url"):
+        if new.get(field):
+            merged[field] = new[field]
+    if new.get("founding_issue"):
+        merged["founding_issue"] = new["founding_issue"]
+    merged["tasks"] = _merge_items(
+        list(old.get("tasks") or []),
+        list(new.get("tasks") or []),
+        lambda item: int(item.get("number") or 0),
+        _merge_task,
+    )
+    merged["failures"] = _merge_items(
+        list(old.get("failures") or []),
+        list(new.get("failures") or []),
+        lambda item: int(item.get("number") or 0),
+        lambda _old, item: item,
+    )
+    merged["verdicts"] = _merge_items(
+        list(old.get("verdicts") or []),
+        list(new.get("verdicts") or []),
+        lambda item: (
+            str(item.get("at") or ""),
+            str(item.get("url") or ""),
+            str(item.get("project") or ""),
+            str(item.get("verdict") or ""),
+        ),
+        lambda _old, item: item,
+    )
+    sort_group(merged)
+    return merged
+
+
+def _merge_audit(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+    if not old:
+        return new
+    if not new:
+        return old
+    if new.get("status") == "error" and old.get("status") != "error":
+        return old
+    return new
+
+
+def merge_facts(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+    """Union двух сборов одного дня: новый не стирает уже собранное.
+
+    Нужен, когда день собран частично (сбой API, P1-1) или когда первый
+    прогон нового UTC-дня пересобирает вчерашний хвост (P1-2): события за
+    уже записанную часть дня не теряются.
+    """
+    if not old or str(old.get("date") or "") != str(new.get("date") or ""):
+        return new
+    merged = copy.deepcopy(new)
+    old_groups = {str(group.get("alias") or ""): group for group in old.get("repos") or []}
+    new_groups = {str(group.get("alias") or ""): group for group in merged.get("repos") or []}
+    repos: list[dict[str, Any]] = []
+    for alias in sorted(set(old_groups) | set(new_groups)):
+        old_group = old_groups.get(alias)
+        new_group = new_groups.get(alias)
+        if old_group and new_group:
+            repos.append(_merge_group(old_group, new_group))
+        else:
+            repos.append(copy.deepcopy(new_group or old_group))
+    merged["repos"] = repos
+    merged["audit"] = _merge_audit(old.get("audit") or {}, merged.get("audit") or {})
+    merged["version"] = max(
+        int(old.get("version") or 0), int(new.get("version") or 0)
+    ) or FACTS_VERSION
+    return merged
 
 
 # --------------------------------------------------------------------- рендер md
@@ -917,12 +1154,55 @@ def day_path(root: Path, day: str) -> Path:
     return Path(root) / day[:7] / f"{day}.md"
 
 
+def redact_facts(value: Any) -> Any:
+    """Рекурсивно отредактить все строки фактов перед записью в файл/артефакт."""
+    if isinstance(value, str):
+        return redact_text(value)
+    if isinstance(value, list):
+        return [redact_facts(item) for item in value]
+    if isinstance(value, dict):
+        return {key: redact_facts(item) for key, item in value.items()}
+    return value
+
+
 def write_day(root: Path, facts: dict[str, Any]) -> Path:
-    """Записать (перезаписать) файл дня. Повторный запуск обновляет файл."""
+    """Записать (перезаписать) файл дня атомарно.
+
+    Файл сначала пишется во временный файл рядом и затем ``os.replace``:
+    упавший по середине прогон не оставит обрезанный день. Факты
+    редактируются перед записью (секреты не попадают в артефакт).
+    """
     path = day_path(root, str(facts.get("date") or ""))
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(render_day_markdown(facts), encoding="utf-8")
+    text = render_day_markdown(redact_facts(facts))
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=path.name + ".", suffix=".tmp", dir=str(path.parent)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return path
+
+
+def read_day_facts(root: Path, day: str) -> dict[str, Any] | None:
+    """Прочитать уже записанные факты дня (None — файла нет или он битый)."""
+    path = day_path(root, day)
+    if not path.is_file():
+        return None
+    try:
+        _day, facts, _raw = parse_day_file(path)
+    except OSError:
+        return None
+    return facts
 
 
 def parse_day_file(path: Path) -> tuple[str, dict[str, Any] | None, str]:
@@ -931,18 +1211,28 @@ def parse_day_file(path: Path) -> tuple[str, dict[str, Any] | None, str]:
     Поддерживаются оба маркера: ``v2`` (текущий формат, факты по
     репозиториям) и ``v1`` (уже опубликованные дни — их история не
     переписывается, а сайт продолжает их показывать).
+
+    Маркер ищется только отдельной строкой (line-anchored), а JSON-блок
+    парсится жадно до последнего ```: внутри JSON-строки может встретиться
+    ``` (текст задачи), и нежадный разбор обрывался бы на нём.
+
+    Факты с чужой датой (не совпадает со stem файла) или из будущего
+    отбрасываются: сайт не должен показывать день не под его именем.
     """
     raw = Path(path).read_text(encoding="utf-8")
     day = Path(path).stem
     marker = ""
+    marker_at = -1
     for candidate in (DAY_MARKER, LEGACY_DAY_MARKER):
-        if candidate in raw:
+        match = re.search(rf"(?m)^{re.escape(candidate)}\s*$", raw)
+        if match:
             marker = candidate
+            marker_at = match.end()
             break
     if not marker:
         return day, None, raw
-    payload = raw.split(marker, 1)[1]
-    match = re.search(r"```json\s*(.*?)\s*```", payload, re.DOTALL)
+    payload = raw[marker_at:]
+    match = re.search(r"```json\s*(.*)\s*```\s*$", payload, re.DOTALL)
     if not match:
         return day, None, raw
     try:
@@ -951,12 +1241,31 @@ def parse_day_file(path: Path) -> tuple[str, dict[str, Any] | None, str]:
         return day, None, raw
     if not isinstance(facts, dict):
         return day, None, raw
+    facts_day = str(facts.get("date") or "")
+    if facts_day and facts_day != day:
+        return day, None, raw
+    if DAY_RE.match(day) and day > datetime.now(timezone.utc).date().isoformat():
+        return day, None, raw
     return day, facts, raw
 
 
 # ------------------------------------------------------------------------ сайт
 def _esc(text: Any) -> str:
-    return html.escape(str(text or ""), quote=True)
+    """HTML-escape + redact: сайт тоже публикуемый артефакт (P2-11)."""
+    return html.escape(redact_text(text), quote=True)
+
+
+def _anchor(*parts: str) -> str:
+    """Стабильный якорь/id: один slugify и для ссылки, и для id (P3-12).
+
+    Раньше alias/дата сначала экранировались для href, а затем экранировались
+    ещё раз внутри ``_link`` — ссылка и id расходились при спецсимволах.
+    """
+    slugs: list[str] = []
+    for part in parts:
+        slug = re.sub(r"[^a-z0-9_.-]+", "-", str(part or "").strip().lower())
+        slugs.append(slug.strip("-") or "x")
+    return "-".join(slugs)
 
 
 def _link(url: str, label: str = "") -> str:
@@ -1094,10 +1403,10 @@ def render_site(days: list[dict[str, Any]]) -> str:
         meta = repo_meta.get(alias) or {}
         entries = repo_days[alias]
         links = " · ".join(
-            _link(f"#d-{_esc(alias)}-{_esc(item['date'])}", item["date"]) for item in entries
+            _link(f"#d-{_anchor(alias, item['date'])}", item["date"]) for item in entries
         )
         nav_items.append(
-            f'<li><a class="repo" href="#r-{_esc(alias)}">{_esc(alias)}</a> '
+            f'<li><a class="repo" href="#r-{_anchor(alias)}">{_esc(alias)}</a> '
             f'<span class="days">{links}</span></li>'
         )
 
@@ -1107,7 +1416,7 @@ def render_site(days: list[dict[str, Any]]) -> str:
     total_failures = 0
     for alias in repo_order:
         meta = repo_meta.get(alias) or {}
-        body.append(f'<section class="repo-block" id="r-{_esc(alias)}">')
+        body.append(f'<section class="repo-block" id="r-{_anchor(alias)}">')
         title = alias
         repo = str(meta.get("repo") or "")
         if repo and repo != alias:
@@ -1217,7 +1526,7 @@ def _render_day_card(
     """
     day = str(item.get("date") or "")
     group = item.get("group") or {}
-    anchor = f"d-{alias}-{day}"
+    anchor = _anchor("d", alias, day)
     tasks = list(group.get("tasks") or [])
     failures = list(group.get("failures") or [])
     verdicts = list(group.get("verdicts") or [])
@@ -1314,8 +1623,18 @@ def collect_days(root: Path) -> list[dict[str, Any]]:
 
 
 def build_site(root: Path, *, index_path: Path | None = None) -> Path:
-    """Собрать ``index.html`` по дереву месячных md. Возвращает путь к файлу."""
+    """Собрать ``index.html`` по дереву месячных md. Возвращает путь к файлу.
+
+    Sanity-check (P2-10): если из дерева не распарсился ни один день
+    (упавший restore, битые файлы), пустой index не пишется и не
+    публикуется — лучше сохранить прошлый сайт, чем стереть историю.
+    """
     days = collect_days(root)
+    parsed = [entry for entry in days if entry.get("facts")]
+    if not parsed:
+        raise HarnessError(
+            f"refusing to build empty site: no parsed days under {root}"
+        )
     target = Path(index_path) if index_path is not None else Path(root) / "index.html"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(render_site(days), encoding="utf-8")
@@ -1382,14 +1701,28 @@ def _git_blob(gh: Any, repo: str, content: str) -> str:
     return sha
 
 
+def _git_blob_sha(content: str) -> str:
+    """Локальный git-blob sha (sha1) для сравнения с удалённым деревом."""
+    data = content.encode("utf-8")
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
 def _remote_tree_paths(gh: Any, repo: str, sha: str) -> dict[str, str]:
-    """Пути→sha файлов удалённого дерева (только blob'ы)."""
-    try:
-        payload = gh.get(f"/repos/{repo}/git/trees/{sha}?recursive=1")
-    except HarnessError:
-        return {}
+    """Пути→sha файлов удалённого дерева (только blob'ы).
+
+    Ошибка API и ``truncated`` пробрасываются (P3-17): молчаливый пустой
+    словарь означал бы «в репозитории ничего нет» — тогда prune удалил бы
+    историю, а unchanged-детект считал бы все файлы новыми.
+    """
+    payload = gh.get(f"/repos/{repo}/git/trees/{sha}?recursive=1") or {}
+    if not isinstance(payload, dict):
+        raise HarnessError(f"unexpected tree payload for {repo}@{sha}")
+    if payload.get("truncated"):
+        raise HarnessError(
+            f"git tree {sha} in {repo} is truncated: refusing to diff against it"
+        )
     out: dict[str, str] = {}
-    for entry in ((payload or {}).get("tree") or []):
+    for entry in payload.get("tree") or []:
         path = str(entry.get("path") or "")
         if path and entry.get("type") == "blob":
             out[path] = str(entry.get("sha") or "")
@@ -1398,8 +1731,9 @@ def _remote_tree_paths(gh: Any, repo: str, sha: str) -> dict[str, str]:
 
 def _existing_pull(gh: Any, repo: str, branch: str) -> dict[str, Any] | None:
     """Открытый PR для ветки (если есть) — чтобы не плодить дубли."""
+    owner = repo.split("/", 1)[0]
     try:
-        pulls = gh.list_pulls(repo, state="open", head=branch)
+        pulls = gh.list_pulls(repo, state="open", head=f"{owner}:{branch}")
     except HarnessError:
         return None
     for pull in pulls or []:
@@ -1470,6 +1804,13 @@ def sync_tree(
         path for path in remote
         if prune and _managed(path) and path not in files
     )
+    # Что реально изменилось: одинаковый blob (sha совпадает с удалённым)
+    # не публикуется, а если не изменилось ничего — не создаём пустой
+    # commit/ветку/PR (P3-16).
+    changed = {
+        path: content for path, content in files.items()
+        if remote.get(path) != _git_blob_sha(content)
+    }
 
     if dry_run:
         return {
@@ -1477,14 +1818,34 @@ def sync_tree(
             "base": base_branch,
             "branch": branch,
             "files": sorted(files),
+            "changed": sorted(changed),
             "removed": removed,
+            "unchanged": not changed and not removed,
             "dry_run": True,
             "pr_number": 0,
             "pr_url": "",
         }
 
+    if not changed and not removed:
+        return {
+            "repo": repo,
+            "base": base_branch,
+            "branch": branch,
+            "files": sorted(files),
+            "removed": removed,
+            "unchanged": True,
+            "commit_sha": "",
+            "ref_created": False,
+            "pr_created": False,
+            "pr_number": 0,
+            "pr_url": "",
+            "dry_run": False,
+        }
+
+    existing = _existing_pull(gh, repo, branch)
+
     tree_entries: list[dict[str, Any]] = []
-    for path, content in sorted(files.items()):
+    for path, content in sorted(changed.items()):
         tree_entries.append({
             "path": path,
             "mode": "100644",
@@ -1502,7 +1863,7 @@ def sync_tree(
     if not tree_sha:
         raise HarnessError(f"tree creation returned no sha for {repo}")
 
-    message = title or "chronicle: обновление хроники"
+    message = redact_text(title or "chronicle: обновление хроники")
     commit_payload = gh.post(
         f"/repos/{repo}/git/commits",
         {"message": message, "tree": tree_sha, "parents": [base_sha]},
@@ -1511,7 +1872,10 @@ def sync_tree(
     if not commit_sha:
         raise HarnessError(f"commit creation returned no sha for {repo}")
 
-    ref_body = {"sha": commit_sha, "force": True}
+    # Ветка: force-update только своей ветки с открытым PR (её сериализует
+    # concurrency workflow). Чужая/осиротевшая ветка не форсится — для
+    # прогона создаётся уникальная ветка (P2-8).
+    ref_branch = branch
     try:
         gh.post(f"/repos/{repo}/git/refs", {"ref": f"refs/heads/{branch}", "sha": commit_sha})
         ref_created = True
@@ -1519,23 +1883,43 @@ def sync_tree(
         status = getattr(exc, "status", 0)
         if status not in (409, 422):
             raise
-        # Ветка уже существует и могла пережить squash-merge предыдущего PR:
-        # её head больше не предок нового коммита, поэтому обновление
-        # обязано быть форсированным (без force GitHub отдаёт 422
-        # "Update is not a fast forward" — живой случай второго прогона
-        # 2026-12-08 после merge PR fah-chronicle#1).
-        gh.patch(f"/repos/{repo}/git/refs/heads/{branch}", ref_body)
-        ref_created = False
+        if existing:
+            # Ветка нашего открытого PR могла пережить squash-merge
+            # предыдущего: без force GitHub отдаёт 422 "not a fast forward".
+            gh.patch(
+                f"/repos/{repo}/git/refs/heads/{branch}",
+                {"sha": commit_sha, "force": True},
+            )
+            ref_created = False
+        else:
+            ref_branch = f"{branch}-{commit_sha[:12]}"
+            try:
+                gh.post(
+                    f"/repos/{repo}/git/refs",
+                    {"ref": f"refs/heads/{ref_branch}", "sha": commit_sha},
+                )
+            except HarnessError as unique_exc:
+                if getattr(unique_exc, "status", 0) not in (409, 422):
+                    raise
+                # Это НЕ общая ветка, а per-run имя: обновляем его своё
+                # (остаток упавшего прогона), общую ветку не трогаем.
+                gh.patch(
+                    f"/repos/{repo}/git/refs/heads/{ref_branch}",
+                    {"sha": commit_sha, "force": True},
+                )
+            ref_created = True
+            # У уникальной ветки мог остаться открытый PR от прошлого прогона.
+            existing = _existing_pull(gh, repo, ref_branch)
 
-    existing = _existing_pull(gh, repo, branch)
     if not body:
         body = build_pr_body({
             "repo": repo,
             "base": base_branch,
-            "branch": branch,
+            "branch": ref_branch,
             "files": sorted(files),
             "removed": removed,
         })
+    body = redact_text(body)
     if existing:
         pull = existing
         created_pull = False
@@ -1544,15 +1928,16 @@ def sync_tree(
         except HarnessError:
             pass
     else:
-        pull = gh.create_pull(repo, message, branch, base_branch, body) or {}
+        pull = gh.create_pull(repo, message, ref_branch, base_branch, body) or {}
         created_pull = True
 
     return {
         "repo": repo,
         "base": base_branch,
-        "branch": branch,
+        "branch": ref_branch,
         "files": sorted(files),
         "removed": removed,
+        "unchanged": False,
         "commit_sha": commit_sha,
         "ref_created": ref_created,
         "pr_created": created_pull,
@@ -1624,19 +2009,72 @@ def _default_chronicle_repo() -> str:
 
 def _cmd_day(args: argparse.Namespace) -> int:
     gh = GitHub()
+    day = validate_day(args.date)
     facts = collect_day_facts(
         gh,
         issue_repo=args.issue_repo,
         diary_issue=args.diary_issue,
-        day=args.date,
+        day=day,
     )
+    target = day_path(args.out, day)
+    first_run = not target.exists()
+    errors = list(facts.get("errors") or [])
+    old = read_day_facts(args.out, day) if errors else None
+    if errors and not facts.get("repos") and not old:
+        # Сбой API и ни одного факта: не пишем пустой/частичный день.
+        print(
+            f"chronicle: day {day} not written: API errors: {'; '.join(errors)}",
+            file=sys.stderr,
+        )
+        return 1
+    if errors and old:
+        # Частичные факты не стирают уже собранный день: union.
+        facts = merge_facts(old, facts)
+        print(
+            f"chronicle: {len(errors)} API error(s) for {day}; "
+            "merged with already collected facts",
+            file=sys.stderr,
+        )
     path = write_day(args.out, facts)
+    printable = redact_facts(facts)
     if args.json:
-        print(json.dumps(facts, ensure_ascii=False, indent=2))
+        print(json.dumps(printable, ensure_ascii=False, indent=2))
     else:
-        print(render_day_markdown(facts), end="")
+        print(render_day_markdown(printable), end="")
     print(f"chronicle day written: {path}", file=sys.stderr)
+    # P1-2: хвост вчерашнего UTC-дня. Прогон в 00:17 собирает новый день, а
+    # события 23:xx могли не попасть в последний прогон вчера. Первый прогон
+    # нового дня (файла сегодня ещё нет) пересобирает вчерашний день union'ом.
+    if not args.date and first_run:
+        yesterday = (date.fromisoformat(day) - timedelta(days=1)).isoformat()
+        _rebuild_day(gh, args, yesterday)
     return 0
+
+
+def _rebuild_day(gh: Any, args: argparse.Namespace, day: str) -> None:
+    """Пересобрать хвост вчерашнего дня и слить с уже записанным файлом."""
+    try:
+        facts = collect_day_facts(
+            gh,
+            issue_repo=args.issue_repo,
+            diary_issue=args.diary_issue,
+            day=day,
+        )
+    except HarnessError as exc:
+        print(f"chronicle: lookback {day} failed: {exc}", file=sys.stderr)
+        return
+    old = read_day_facts(args.out, day)
+    errors = list(facts.get("errors") or [])
+    if old:
+        facts = merge_facts(old, facts)
+    elif errors and not facts.get("repos"):
+        print(
+            f"chronicle: lookback {day} not written: API errors: {'; '.join(errors)}",
+            file=sys.stderr,
+        )
+        return
+    path = write_day(args.out, facts)
+    print(f"chronicle lookback written: {path}", file=sys.stderr)
 
 
 def _cmd_site(args: argparse.Namespace) -> int:
@@ -1659,24 +2097,24 @@ def _cmd_sync(args: argparse.Namespace) -> int:
         dry_run=args.dry_run,
         prune=args.prune,
     )
+    code = 0
     if args.merge and result.get("pr_number"):
         # Автономный режим (решение владельца 2026-12-08: «обновления —
         # задача харнеса»): PR хроники мержится самим прогоном, без ручного
-        # review. Merge только своего PR, только что созданного/обновлённого
-        # sync'ом. Если merge невозможен (например dirty), PR остаётся
-        # открытым — следующий прогон обновит ветку и смержит.
+        # review. Merge только своего PR и только по exact sha коммита
+        # (P2-8): GitHub не смержит ветку, уехавшую вперёд. Неудачный merge —
+        # non-zero, PR остаётся открытым.
         pr_number = int(result["pr_number"])
+        merge_sha = str(result.get("commit_sha") or "")
         try:
-            gh.put(
-                f"/repos/{repo}/pulls/{pr_number}/merge",
-                {"merge_method": "squash"},
-            )
+            gh.merge_pull(repo, pr_number, merge_sha, method="squash")
             result["merged"] = True
         except HarnessError as exc:
             result["merged"] = False
+            code = 1
             print(f"chronicle merge PR #{pr_number} не выполнен: {exc}", file=sys.stderr)
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 0
+    return code
 
 
 def build_parser() -> argparse.ArgumentParser:

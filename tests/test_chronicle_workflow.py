@@ -71,6 +71,14 @@ class ChronicleWorkflowTest(unittest.TestCase):
         self.assertIn("python scripts/chronicle.py site", site["run"])
         self.assertIn('--out "$OUT"', site["run"])
 
+    def test_site_is_not_rebuilt_when_restore_failed(self) -> None:
+        """P2-10: упавший restore → index.html не пересобираем и не публикуем."""
+        step = self._step("Build site (index.html по дереву месячных md)")
+        self.assertEqual(
+            step["env"]["RESTORE_OK"], "${{ steps.restore.outcome == 'success' }}"
+        )
+        self.assertIn('if [ "$RESTORE_OK" = "true" ]', step["run"])
+
     def test_published_tree_is_restored_before_day(self) -> None:
         """Без восстановления опубликованного дерева сайт знал бы один день."""
         restore_at = self.names.index("Restore published chronicle tree")

@@ -18,12 +18,14 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import io
 import json
 import os
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -32,7 +34,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts import chronicle  # noqa: E402
+from scripts import chronicle, common  # noqa: E402
 from scripts.common import GitHubError, HarnessError  # noqa: E402
 
 
@@ -165,6 +167,7 @@ class FakeGitHub:
         self.patches: list[tuple[str, Any]] = []
         self.created_pulls: list[dict[str, Any]] = []
         self.updated_pulls: list[tuple[int, dict[str, Any]]] = []
+        self.merged_pulls: list[tuple[str, int, str, str]] = []
         self.requested_paths: list[str] = []
 
     # ------------------------------------------------------------------ read
@@ -245,6 +248,12 @@ class FakeGitHub:
     def update_pull(self, repo: str, number: int, **fields: Any) -> dict[str, Any]:
         self.updated_pulls.append((int(number), fields))
         return {"number": int(number), **fields}
+
+    def merge_pull(
+        self, repo: str, number: int, sha: str, *, method: str = "squash", **kwargs: Any
+    ) -> dict[str, Any]:
+        self.merged_pulls.append((repo, int(number), str(sha), method))
+        return {"merged": True}
 
 
 def facts_for_day(gh: FakeGitHub, day: str = DAY) -> dict[str, Any]:
@@ -820,14 +829,17 @@ class SyncTest(unittest.TestCase):
         # merge не выполняется
         self.assertNotIn("merge", " ".join(paths))
 
-    def test_sync_force_updates_branch_after_squash_merge(self) -> None:
-        """Живой баг (второй прогон 2026-12-08): после squash-merge PR #1
-        ветка harness/chronicle указывала на старый коммит, и PATCH ref без
-        force отдавал 422 "Update is not a fast forward". Теперь обновление
-        существующей ветки всегда форсированное."""
+    def test_stale_branch_without_open_pr_gets_unique_branch(self) -> None:
+        """P2-8: осиротевшую общую ветку не форсим — уникальная ветка на прогон.
+
+        Живой баг (второй прогон 2026-12-08): после squash-merge PR #1 ветка
+        harness/chronicle указывала на старый коммит, и PATCH ref без force
+        отдавал 422. Теперь force допустим только для ветки нашего
+        открытого PR; без PR создаётся уникальная ветка.
+        """
         class StaleBranchGitHub(FakeGitHub):
             def post(self, path: str, data: Any = None, **kwargs: Any) -> Any:
-                if path.endswith("/git/refs"):
+                if path.endswith("/git/refs") and (data or {}).get("ref") == "refs/heads/harness/chronicle":
                     raise GitHubError(422, "Update is not a fast forward")
                 return super().post(path, data, **kwargs)
 
@@ -838,27 +850,36 @@ class SyncTest(unittest.TestCase):
             result = chronicle.sync_tree(
                 gh, repo="o/chronicle", root=root, base="main", branch="harness/chronicle"
             )
+        self.assertEqual(gh.patches, [])
+        self.assertEqual(result["branch"], "harness/chronicle-new-commit-s")
+        self.assertEqual(gh.created_pulls[0]["head"], result["branch"])
         self.assertEqual(result["pr_number"], 7)
-        ref_patches = [
-            (path, data) for path, data in gh.patches
-            if path.endswith("/git/refs/heads/harness/chronicle")
-        ]
-        self.assertEqual(len(ref_patches), 1)
-        self.assertEqual(ref_patches[0][1]["sha"], "new-commit-sha")
-        self.assertIs(ref_patches[0][1]["force"], True)
 
-    def test_sync_merge_squashes_own_pr(self) -> None:
-        """Автономный режим (2026-12-08): sync --merge мержит свой PR."""
-        class MergeGitHub(FakeGitHub):
-            def __init__(self, **kwargs: Any) -> None:
-                super().__init__(**kwargs)
-                self.puts: list[tuple[str, Any]] = []
+    def test_open_pr_branch_is_force_updated(self) -> None:
+        """Свою ветку открытого PR обновляем force: PR тот же, контент новый."""
+        class StaleBranchGitHub(FakeGitHub):
+            def post(self, path: str, data: Any = None, **kwargs: Any) -> Any:
+                if path.endswith("/git/refs") and (data or {}).get("ref") == "refs/heads/harness/chronicle":
+                    raise GitHubError(422, "Update is not a fast forward")
+                return super().post(path, data, **kwargs)
 
-            def put(self, path: str, data: Any = None, **kwargs: Any) -> Any:
-                self.puts.append((path, data))
-                return {"merged": True}
+        gh = StaleBranchGitHub(pulls=[{"number": 9, "html_url": "https://x/9"}])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._tree(root)
+            result = chronicle.sync_tree(
+                gh, repo="o/chronicle", root=root, base="main", branch="harness/chronicle"
+            )
+        self.assertEqual(len(gh.patches), 1)
+        path, payload = gh.patches[0]
+        self.assertTrue(path.endswith("/git/refs/heads/harness/chronicle"))
+        self.assertEqual(payload, {"sha": "new-commit-sha", "force": True})
+        self.assertEqual(result["pr_number"], 9)
+        self.assertEqual(gh.created_pulls, [])
 
-        gh = MergeGitHub()
+    def test_sync_merge_uses_exact_commit_sha(self) -> None:
+        """P2-8: merge только по exact sha коммита, который мы опубликовали."""
+        gh = FakeGitHub()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self._tree(root)
@@ -867,12 +888,15 @@ class SyncTest(unittest.TestCase):
                     "sync", "--out", str(root), "--repo", "o/chronicle", "--merge",
                 ])
         self.assertEqual(rc, 0)
-        self.assertEqual(gh.puts, [("/repos/o/chronicle/pulls/7/merge", {"merge_method": "squash"})])
+        self.assertEqual(
+            gh.merged_pulls,
+            [("o/chronicle", 7, "new-commit-sha", "squash")],
+        )
 
-    def test_sync_merge_failure_leaves_pr_open(self) -> None:
-        """Merge не прошёл (dirty) — прогон не падает, PR остаётся открытым."""
+    def test_sync_merge_failure_returns_nonzero(self) -> None:
+        """P2-8: неудачный merge — non-zero (PR остаётся открытым)."""
         class DirtyGitHub(FakeGitHub):
-            def put(self, path: str, data: Any = None, **kwargs: Any) -> Any:
+            def merge_pull(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
                 raise GitHubError(405, "Pull Request is not mergeable")
 
         gh = DirtyGitHub()
@@ -883,7 +907,7 @@ class SyncTest(unittest.TestCase):
                 rc = chronicle.main([
                     "sync", "--out", str(root), "--repo", "o/chronicle", "--merge",
                 ])
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, 1)
         self.assertEqual(len(gh.created_pulls), 1)
 
     def test_sync_does_not_publish_unmanaged_files(self) -> None:
@@ -1381,6 +1405,712 @@ class SiteAuditOnceTest(unittest.TestCase):
             chronicle.write_day(root, facts)
             text = chronicle.build_site(root).read_text(encoding="utf-8")
         self.assertEqual(text.count("аудит:"), 1)
+
+
+def minimal_facts(
+    day: str = DAY, *, task_number: int = 1, title: str = "Задача"
+) -> dict[str, Any]:
+    """Минимальные валидные факты дня (одна задача в sandbox)."""
+    return {
+        "version": 2,
+        "date": day,
+        "issue_repo": "o/core",
+        "diary_issue": 15,
+        "repos": [{
+            "alias": "sandbox",
+            "repo": "o/sandbox",
+            "live_url": "",
+            "founding_issue": 0,
+            "tasks": [{
+                "number": task_number,
+                "title": title,
+                "url": f"https://github.com/o/core/issues/{task_number}",
+                "created_at": f"{day}T08:00:00Z",
+                "closed_at": "",
+                "status": "в работе",
+                "events": [],
+                "done": [],
+                "verified": [],
+                "remaining": [],
+                "pr_url": "",
+                "merge_sha": "",
+                "summary": "",
+            }],
+            "failures": [],
+            "verdicts": [],
+        }],
+        "errors": [],
+        "audit": {
+            "status": "ok", "cap_violations": [], "kernel_pushes": [], "passed": True,
+        },
+    }
+
+
+class SafeFetchErrorTest(unittest.TestCase):
+    """P1-1: сбой API помечается флагом, а не выглядит как пустой список."""
+
+    def test_comments_error_flag(self) -> None:
+        class Failing(FakeGitHub):
+            def issue_comments(self, repo: str, number: int, **kwargs: Any) -> list[dict[str, Any]]:
+                raise HarnessError("comments boom")
+
+        result = chronicle._safe_comments(Failing(), "o/core", 24)
+        self.assertEqual(result, [])
+        self.assertTrue(result.error)
+
+    def test_comments_ok_without_flag(self) -> None:
+        gh = FakeGitHub(comments={24: [{"body": "x"}]})
+        result = chronicle._safe_comments(gh, "o/core", 24)
+        self.assertEqual(len(result), 1)
+        self.assertFalse(result.error)
+
+    def test_events_error_flag(self) -> None:
+        class Failing(FakeGitHub):
+            def get(self, path: str, **kwargs: Any) -> Any:
+                if "/events" in path:
+                    raise HarnessError("events boom")
+                return super().get(path, **kwargs)
+
+        result = chronicle._safe_events(Failing(), "o/core", 24)
+        self.assertEqual(result, [])
+        self.assertTrue(result.error)
+
+    def test_events_error_after_first_page_keeps_events(self) -> None:
+        class FailSecondPage(FakeGitHub):
+            def get(self, path: str, **kwargs: Any) -> Any:
+                if "/events" in path and "page=2" in path:
+                    raise HarnessError("events boom")
+                return super().get(path, **kwargs)
+
+        page = [
+            make_event("labeled", "2026-12-07T00:00:00Z", label=f"noise-{index}")
+            for index in range(100)
+        ]
+        gh = FailSecondPage(event_pages={24: [page, []]})
+        result = chronicle._safe_events(gh, "o/core", 24)
+        self.assertEqual(len(result), 100)
+        self.assertTrue(result.error)
+
+    def test_list_issues_error_fills_errors(self) -> None:
+        class Failing(FakeGitHub):
+            def get(self, path: str, **kwargs: Any) -> Any:
+                if "/issues?" in path:
+                    raise HarnessError("boom 500")
+                return super().get(path, **kwargs)
+
+        errors: list[str] = []
+        with contextlib.redirect_stderr(io.StringIO()):
+            issues = chronicle.list_issues_by_label(
+                Failing(), "o/core", "target:sandbox", DAY, errors=errors
+            )
+        self.assertEqual(issues, [])
+        self.assertEqual(len(errors), 1)
+        self.assertIn("target:sandbox", errors[0])
+
+    def test_collect_day_records_errors(self) -> None:
+        class Failing(FakeGitHub):
+            def issue_comments(self, repo: str, number: int, **kwargs: Any) -> list[dict[str, Any]]:
+                raise HarnessError("comments boom")
+
+        gh = Failing(issues=[make_issue(24, "Задача", ["target:sandbox"])])
+        facts = facts_for_day(gh)
+        self.assertIn("comments #24 not read", facts["errors"])
+
+    def test_clean_day_has_no_errors(self) -> None:
+        gh = FakeGitHub(issues=[make_issue(24, "Задача", ["target:sandbox"])])
+        self.assertEqual(facts_for_day(gh)["errors"], [])
+
+
+class DayErrorNoOverwriteTest(unittest.TestCase):
+    """P1-1: сбой API не перезаписывает день частичными фактами."""
+
+    def _failing_gh(self) -> FakeGitHub:
+        class Failing(FakeGitHub):
+            def issue_comments(self, repo: str, number: int, **kwargs: Any) -> list[dict[str, Any]]:
+                raise HarnessError("comments boom")
+
+        # issue без событий дня: новых фактов нет
+        return Failing(issues=[make_issue(24, "Задача", ["target:sandbox"])])
+
+    def _run(self, gh: FakeGitHub, out: Path) -> int:
+        with mock.patch.object(chronicle, "GitHub", return_value=gh), \
+                mock.patch.object(chronicle, "load_target_manifests", return_value=TARGETS), \
+                mock.patch(
+                    "scripts.audit_autonomy.audit",
+                    return_value={"cap_violations": [], "kernel_pushes": [], "passed": True},
+                ), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            return chronicle.main([
+                "day", "--issue-repo", "o/core", "--date", DAY, "--out", str(out),
+            ])
+
+    def test_no_facts_and_error_does_not_write(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "chronicle"
+            self.assertEqual(self._run(self._failing_gh(), out), 1)
+            self.assertFalse((out / "2026-12" / f"{DAY}.md").exists())
+
+    def test_error_unions_with_existing_day(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "chronicle"
+            chronicle.write_day(out, minimal_facts(task_number=99, title="Старый факт"))
+            self.assertEqual(self._run(self._failing_gh(), out), 0)
+            _day, facts, _raw = chronicle.parse_day_file(out / "2026-12" / f"{DAY}.md")
+            self.assertIsNotNone(facts)
+            numbers = [task["number"] for task in repo_of(facts, "sandbox")["tasks"]]
+            self.assertIn(99, numbers)
+
+    def test_error_with_some_facts_writes_partial(self) -> None:
+        class Failing(FakeGitHub):
+            def issue_comments(self, repo: str, number: int, **kwargs: Any) -> list[dict[str, Any]]:
+                raise HarnessError("comments boom")
+
+        gh = Failing(issues=[make_issue(
+            24, "Закрытая сегодня", ["target:sandbox", "harness:done"],
+            closed_at=f"{DAY}T10:00:00Z", state="closed",
+        )])
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "chronicle"
+            self.assertEqual(self._run(gh, out), 0)
+            _day, facts, _raw = chronicle.parse_day_file(out / "2026-12" / f"{DAY}.md")
+            self.assertEqual(
+                [task["number"] for task in repo_of(facts, "sandbox")["tasks"]], [24]
+            )
+
+
+class DayTailLookbackTest(unittest.TestCase):
+    """P1-2: первый прогон нового дня пересобирает хвост вчерашнего."""
+
+    def _run(self, gh: FakeGitHub, out: Path, *extra: str) -> int:
+        with mock.patch.object(chronicle, "GitHub", return_value=gh), \
+                mock.patch.object(chronicle, "load_target_manifests", return_value=TARGETS), \
+                mock.patch(
+                    "scripts.audit_autonomy.audit",
+                    return_value={"cap_violations": [], "kernel_pushes": [], "passed": True},
+                ), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            return chronicle.main([
+                "day", "--issue-repo", "o/core", "--out", str(out), *extra,
+            ])
+
+    def _yesterday(self) -> str:
+        return (datetime.now(timezone.utc).date() - timedelta(days=1)).isoformat()
+
+    def _gh(self, closed_at: str) -> FakeGitHub:
+        return FakeGitHub(issues=[make_issue(
+            24, "Хвост дня", ["target:sandbox", "harness:done"],
+            closed_at=closed_at, state="closed",
+        )])
+
+    def test_first_run_rebuilds_yesterday_tail(self) -> None:
+        yesterday = self._yesterday()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "chronicle"
+            self.assertEqual(self._run(self._gh(f"{yesterday}T23:50:00Z"), out), 0)
+            path = out / yesterday[:7] / f"{yesterday}.md"
+            self.assertTrue(path.is_file())
+            _day, facts, _raw = chronicle.parse_day_file(path)
+            self.assertEqual(
+                [task["number"] for task in repo_of(facts, "sandbox")["tasks"]], [24]
+            )
+
+    def test_existing_today_file_skips_lookback(self) -> None:
+        yesterday = self._yesterday()
+        today = datetime.now(timezone.utc).date().isoformat()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "chronicle"
+            chronicle.write_day(out, minimal_facts(day=today))
+            self.assertEqual(self._run(self._gh(f"{yesterday}T23:50:00Z"), out), 0)
+            self.assertFalse((out / yesterday[:7] / f"{yesterday}.md").exists())
+
+    def test_explicit_date_skips_lookback(self) -> None:
+        day = self._yesterday()
+        day_before = (datetime.fromisoformat(day).date() - timedelta(days=1)).isoformat()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "chronicle"
+            self.assertEqual(self._run(self._gh(f"{day}T10:00:00Z"), out, "--date", day), 0)
+            self.assertFalse((out / day_before[:7] / f"{day_before}.md").exists())
+
+    def test_lookback_unions_existing_yesterday(self) -> None:
+        yesterday = self._yesterday()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "chronicle"
+            chronicle.write_day(out, minimal_facts(day=yesterday, task_number=99))
+            self.assertEqual(self._run(self._gh(f"{yesterday}T23:50:00Z"), out), 0)
+            _day, facts, _raw = chronicle.parse_day_file(
+                out / yesterday[:7] / f"{yesterday}.md"
+            )
+            numbers = [task["number"] for task in repo_of(facts, "sandbox")["tasks"]]
+            self.assertIn(24, numbers)
+            self.assertIn(99, numbers)
+
+
+class MergeFactsTest(unittest.TestCase):
+    """P1-1/P1-2: union не теряет уже собранные факты."""
+
+    def test_union_merges_task_events_and_verdicts(self) -> None:
+        old = minimal_facts()
+        old["repos"][0]["tasks"][0]["events"] = [
+            {"kind": "PR", "at": f"{DAY}T09:00:00Z", "url": "u1"},
+        ]
+        old["repos"][0]["verdicts"] = [
+            {"at": f"{DAY}T08:00:00Z", "verdict": "done", "project": "sandbox"},
+        ]
+        new = minimal_facts()
+        new["repos"][0]["tasks"][0]["events"] = [
+            {"kind": "закрыта", "at": f"{DAY}T10:00:00Z", "url": ""},
+        ]
+        merged = chronicle.merge_facts(old, new)
+        group = repo_of(merged, "sandbox")
+        self.assertEqual(
+            [event["kind"] for event in group["tasks"][0]["events"]],
+            ["PR", "закрыта"],
+        )
+        self.assertEqual([item["verdict"] for item in group["verdicts"]], ["done"])
+
+    def test_audit_error_does_not_replace_ok_audit(self) -> None:
+        old = minimal_facts()
+        new = minimal_facts()
+        new["audit"] = {"status": "error", "error": "boom", "passed": False}
+        merged = chronicle.merge_facts(old, new)
+        self.assertEqual(merged["audit"]["status"], "ok")
+        self.assertTrue(merged["audit"]["passed"])
+
+    def test_other_day_is_not_merged(self) -> None:
+        merged = chronicle.merge_facts(
+            minimal_facts(day=OTHER_DAY), minimal_facts(day=DAY)
+        )
+        self.assertEqual(merged["date"], DAY)
+        self.assertEqual(
+            [task["number"] for task in repo_of(merged, "sandbox")["tasks"]], [1]
+        )
+
+
+class AuditDeterminismTest(unittest.TestCase):
+    """P2-4: аудит дня считается от конца UTC-дня, а не от «сейчас»."""
+
+    def test_audit_now_is_end_of_day_and_stable(self) -> None:
+        captured: list[datetime] = []
+
+        def fake_audit(gh: Any, **kwargs: Any) -> dict[str, Any]:
+            captured.append(kwargs["now"])
+            return {"cap_violations": [], "kernel_pushes": [], "passed": True}
+
+        with mock.patch("scripts.audit_autonomy.audit", side_effect=fake_audit):
+            first = chronicle.audit_facts(
+                FakeGitHub(), day=DAY, issue_repo="o/core", diary_issue=15
+            )
+            second = chronicle.audit_facts(
+                FakeGitHub(), day=DAY, issue_repo="o/core", diary_issue=15
+            )
+        self.assertEqual(captured[0], captured[1])
+        self.assertEqual(
+            captured[0], datetime(2026, 12, 7, 23, 59, 59, tzinfo=timezone.utc)
+        )
+        self.assertEqual(first, second)
+
+
+class AuditErrorNotPassTest(unittest.TestCase):
+    """P2-5: ошибка аудита → passed False / ERROR, никогда не PASS."""
+
+    def test_report_with_error_is_not_pass(self) -> None:
+        with mock.patch(
+            "scripts.audit_autonomy.audit",
+            return_value={"status": "error", "error": "boom", "passed": True},
+        ):
+            facts = facts_for_day(FakeGitHub())
+        self.assertFalse(facts["audit"]["passed"])
+        self.assertEqual(facts["audit"]["status"], "error")
+        self.assertEqual(chronicle._audit_badge(facts["audit"]), "ОШИБКА")
+
+    def test_non_dict_report_is_error(self) -> None:
+        with mock.patch("scripts.audit_autonomy.audit", return_value=[]):
+            facts = facts_for_day(FakeGitHub())
+        self.assertFalse(facts["audit"]["passed"])
+        self.assertEqual(facts["audit"]["status"], "error")
+
+    def test_badge_never_defaults_to_pass(self) -> None:
+        self.assertEqual(chronicle._audit_badge({"status": "ok"}), "FAIL")
+        self.assertEqual(chronicle._audit_badge({"status": "ok", "passed": True}), "PASS")
+        self.assertEqual(
+            chronicle._audit_badge({"status": "error", "passed": True}), "ОШИБКА"
+        )
+
+
+class SecretSlotsRedactTest(unittest.TestCase):
+    """P2-6: слоты `*_API_KEY_1..N` и env-значения в contains_secret_value."""
+
+    SECRET = "slot-secret-value-123"
+
+    def test_slot_env_is_redacted(self) -> None:
+        with mock.patch.dict(os.environ, {"NVIDIA_API_KEY_1": self.SECRET}):
+            text = chronicle.redact_text(f"key={self.SECRET}")
+        self.assertNotIn(self.SECRET, text)
+        self.assertIn("***", text)
+
+    def test_slot_env_is_secret_value(self) -> None:
+        with mock.patch.dict(os.environ, {"NVIDIA_API_KEY_1": self.SECRET}):
+            self.assertTrue(common.contains_secret_value(f"x {self.SECRET} y"))
+
+    def test_non_secret_names_are_ignored(self) -> None:
+        with mock.patch.dict(
+            os.environ, {"MONKEY": self.SECRET, "HARNESS_KEY_SLOTS": self.SECRET}
+        ):
+            self.assertNotIn(self.SECRET, common.secret_env_values())
+            self.assertFalse(common.contains_secret_value(self.SECRET))
+
+    def test_slot_value_redacted_in_day_file(self) -> None:
+        gh = FakeGitHub(issues=[make_issue(
+            24, f"Задача {self.SECRET}", ["target:sandbox", "harness:done"],
+            closed_at=f"{DAY}T10:00:00Z", state="closed",
+        )])
+        with mock.patch.dict(os.environ, {"NVIDIA_API_KEY_1": self.SECRET}):
+            facts = facts_for_day(gh)
+            with tempfile.TemporaryDirectory() as tmp:
+                path = chronicle.write_day(Path(tmp), facts)
+                text = path.read_text(encoding="utf-8")
+        self.assertNotIn(self.SECRET, text)
+
+    def test_sync_refuses_slot_secret(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "2026-12").mkdir()
+            (root / "2026-12" / f"{DAY}.md").write_text(
+                f"key {self.SECRET}\n", encoding="utf-8"
+            )
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY_1": self.SECRET}):
+                with self.assertRaises(HarnessError):
+                    chronicle.sync_tree(FakeGitHub(), repo="o/chronicle", root=root)
+
+
+class DayFileParseRobustnessTest(unittest.TestCase):
+    """P2-7: жадно до последнего ```; маркер только отдельной строкой."""
+
+    def test_fence_inside_json_string_is_parsed(self) -> None:
+        facts = minimal_facts()
+        facts["repos"][0]["tasks"][0]["done"] = ["код ```json внутри ``` и ```"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / f"{DAY}.md"
+            path.write_text(chronicle.render_day_markdown(facts), encoding="utf-8")
+            _day, parsed, _raw = chronicle.parse_day_file(path)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(
+            parsed["repos"][0]["tasks"][0]["done"], ["код ```json внутри ``` и ```"]
+        )
+
+    def test_inline_marker_does_not_count(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / f"{DAY}.md"
+            path.write_text(
+                f"# день\n\nтекст {chronicle.DAY_MARKER} в строке\n\n```json\n"
+                + json.dumps(minimal_facts())
+                + "\n```\n",
+                encoding="utf-8",
+            )
+            _day, parsed, _raw = chronicle.parse_day_file(path)
+        self.assertIsNone(parsed)
+
+
+class BuildSiteSanityTest(unittest.TestCase):
+    """P2-10: пустой/битый сайт не публикуется."""
+
+    def test_empty_tree_fails_without_index(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(HarnessError):
+                chronicle.build_site(root)
+            self.assertFalse((root / "index.html").exists())
+
+    def test_unparseable_day_fails_without_index(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "2026-12").mkdir()
+            (root / "2026-12" / f"{DAY}.md").write_text("# без фактов\n", encoding="utf-8")
+            with self.assertRaises(HarnessError):
+                chronicle.build_site(root)
+            self.assertFalse((root / "index.html").exists())
+
+    def test_valid_day_writes_index(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chronicle.write_day(root, minimal_facts())
+            index = chronicle.build_site(root)
+            self.assertTrue(index.is_file())
+
+
+class VerdictRedactTest(unittest.TestCase):
+    """P2-11: вердикты/факты редактируются до записи файла и сайта."""
+
+    def test_verdict_fields_redacted_in_day_file(self) -> None:
+        secret = "verdict-secret-123456"
+        body = VERDICT_BODY.replace("- Проект: sandbox", f"- Проект: sandbox{secret}")
+        gh = FakeGitHub(comments={15: [{
+            "body": body,
+            "created_at": f"{DAY}T09:00:00Z",
+            "html_url": "https://github.com/o/core/issues/15#c1",
+        }]})
+        with mock.patch.dict(os.environ, {"CHRONICLE_TEST_TOKEN": secret}):
+            facts = facts_for_day(gh)
+            with tempfile.TemporaryDirectory() as tmp:
+                path = chronicle.write_day(Path(tmp), facts)
+                text = path.read_text(encoding="utf-8")
+        self.assertNotIn(secret, text)
+        self.assertIn("***", text)
+
+    def test_site_redacts_legacy_facts(self) -> None:
+        secret = "legacy-secret-123456"
+        legacy = {
+            "version": 1, "date": "2026-12-01", "issue_repo": "o/core",
+            "tasks": [], "failures": [],
+            "verdicts": [{"verdict": f"done {secret}", "project": "sandbox"}],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "2026-12").mkdir()
+            (root / "2026-12" / "2026-12-01.md").write_text(
+                "# Хроника\n\n" + chronicle.LEGACY_DAY_MARKER + "\n\n```json\n"
+                + json.dumps(legacy, ensure_ascii=False) + "\n```\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"CHRONICLE_TEST_TOKEN": secret}):
+                text = chronicle.build_site(root).read_text(encoding="utf-8")
+        self.assertNotIn(secret, text)
+        self.assertIn("***", text)
+
+
+class AnchorTest(unittest.TestCase):
+    """P3-12: якорь один раз slugify, без двойного экранирования."""
+
+    def test_anchor_slugifies(self) -> None:
+        self.assertEqual(chronicle._anchor("d", "lab&x", DAY), "d-lab-x-2026-12-07")
+
+    def test_nav_and_card_share_anchor(self) -> None:
+        facts = minimal_facts()
+        facts["repos"][0]["alias"] = "a&b"
+        text = chronicle.render_site([{"date": DAY, "facts": facts, "raw": ""}])
+        self.assertIn('id="d-a-b-2026-12-07"', text)
+        self.assertIn('href="#d-a-b-2026-12-07"', text)
+        self.assertIn('id="r-a-b"', text)
+        self.assertIn('href="#r-a-b"', text)
+        self.assertNotIn("&amp;amp;", text)
+
+
+class ProjectNormalizationTest(unittest.TestCase):
+    """P3-13: «Проект» вердикта нормализуется к известным alias."""
+
+    def _facts(self, project: str, targets: list[dict[str, Any]] = TARGETS) -> dict[str, Any]:
+        body = VERDICT_BODY.replace("- Проект: sandbox", f"- Проект: {project}")
+        gh = FakeGitHub(comments={15: [{
+            "body": body,
+            "created_at": f"{DAY}T09:00:00Z",
+            "html_url": "u",
+        }]})
+        return chronicle.collect_day_facts(
+            gh, issue_repo="o/core", diary_issue=15, day=DAY, targets=targets
+        )
+
+    def test_case_insensitive_match(self) -> None:
+        facts = self._facts("Sandbox")
+        self.assertEqual(
+            repo_of(facts, "sandbox")["verdicts"][0]["project"], "Sandbox"
+        )
+
+    def test_drift_alias(self) -> None:
+        facts = self._facts("oauth-worker", targets=DRIFT_TARGETS)
+        self.assertIn("oauth-worker-tool", [group["alias"] for group in facts["repos"]])
+
+    def test_unknown_project_kept(self) -> None:
+        facts = self._facts("ghost")
+        self.assertIn("ghost", [group["alias"] for group in facts["repos"]])
+
+
+class TaskStatusStateTest(unittest.TestCase):
+    """P3-15: state issue учитывается в статусе задачи."""
+
+    def test_closed_state_without_events(self) -> None:
+        issue = make_issue(1, "t", [], closed_at=f"{DAY}T10:00:00Z", state="closed")
+        self.assertEqual(chronicle._task_status([], issue), "закрыта")
+
+    def test_open_state_without_events(self) -> None:
+        issue = make_issue(1, "t", [], state="open")
+        self.assertEqual(chronicle._task_status([], issue), "в работе")
+
+    def test_failed_label_wins_over_closed_state(self) -> None:
+        issue = make_issue(1, "t", ["harness:failed"], state="closed")
+        self.assertEqual(chronicle._task_status([], issue), "провал")
+
+
+class SyncUnchangedTest(unittest.TestCase):
+    """P3-16: unchanged не создаёт пустой commit/PR."""
+
+    def test_unchanged_tree_makes_no_writes(self) -> None:
+        gh = FakeGitHub()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chronicle.write_day(root, minimal_facts())
+            content = (root / "2026-12" / f"{DAY}.md").read_text(encoding="utf-8")
+            gh.tree = [{
+                "path": f"2026-12/{DAY}.md",
+                "type": "blob",
+                "sha": chronicle._git_blob_sha(content),
+            }]
+            result = chronicle.sync_tree(gh, repo="o/chronicle", root=root)
+        self.assertTrue(result["unchanged"])
+        self.assertEqual(gh.created_pulls, [])
+        self.assertEqual(
+            [
+                path for path, _ in gh.posts
+                if path.endswith(("/git/blobs", "/git/trees", "/git/commits", "/git/refs"))
+            ],
+            [],
+        )
+
+    def test_only_changed_files_are_published(self) -> None:
+        gh = FakeGitHub()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chronicle.write_day(root, minimal_facts())
+            old_content = (root / "2026-12" / f"{DAY}.md").read_text(encoding="utf-8")
+            (root / "2026-11").mkdir()
+            (root / "2026-11" / "2026-11-30.md").write_text("# old day\n", encoding="utf-8")
+            gh.tree = [{
+                "path": f"2026-12/{DAY}.md",
+                "type": "blob",
+                "sha": chronicle._git_blob_sha(old_content),
+            }]
+            result = chronicle.sync_tree(gh, repo="o/chronicle", root=root)
+        self.assertFalse(result["unchanged"])
+        blob_posts = [data for path, data in gh.posts if path.endswith("/git/blobs")]
+        self.assertEqual(len(blob_posts), 1)
+
+
+class RemoteTreeErrorsTest(unittest.TestCase):
+    """P3-17: ошибка/truncated удалённого дерева не превращаются в «пусто»."""
+
+    def _root(self, tmp: str) -> Path:
+        root = Path(tmp)
+        chronicle.write_day(root, minimal_facts())
+        return root
+
+    def test_truncated_tree_raises(self) -> None:
+        class Truncated(FakeGitHub):
+            def get(self, path: str, **kwargs: Any) -> Any:
+                if "/git/trees/" in path:
+                    return {"tree": [], "truncated": True}
+                return super().get(path, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(HarnessError):
+                chronicle.sync_tree(Truncated(), repo="o/chronicle", root=self._root(tmp))
+
+    def test_tree_api_error_propagates(self) -> None:
+        class Failing(FakeGitHub):
+            def get(self, path: str, **kwargs: Any) -> Any:
+                if "/git/trees/" in path:
+                    raise HarnessError("tree boom")
+                return super().get(path, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(HarnessError):
+                chronicle.sync_tree(Failing(), repo="o/chronicle", root=self._root(tmp))
+
+
+class SyncRedactTest(unittest.TestCase):
+    """P3-18: title/body/commit message редактируются."""
+
+    def test_title_body_message_redacted(self) -> None:
+        secret = "sync-secret-123456"
+        gh = FakeGitHub()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chronicle.write_day(root, minimal_facts())
+            with mock.patch.dict(os.environ, {"CHRONICLE_TEST_TOKEN": secret}):
+                chronicle.sync_tree(
+                    gh, repo="o/chronicle", root=root,
+                    title=f"title {secret}", body=f"body {secret}",
+                )
+        pull = gh.created_pulls[0]
+        self.assertNotIn(secret, pull["title"])
+        self.assertNotIn(secret, pull["body"])
+        commit_payload = next(
+            data for path, data in gh.posts if path.endswith("/git/commits")
+        )
+        self.assertNotIn(secret, commit_payload["message"])
+
+
+class DayFileIdentityTest(unittest.TestCase):
+    """P3-19: json-факты должны совпадать с датой файла; будущее не показываем."""
+
+    def _write_day(self, root: Path, stem: str, facts: dict[str, Any]) -> Path:
+        path = root / stem[:7] / f"{stem}.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(chronicle.render_day_markdown(facts), encoding="utf-8")
+        return path
+
+    def test_mismatched_facts_date_is_discarded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_day(Path(tmp), DAY, minimal_facts(day=OTHER_DAY))
+            _day, parsed, _raw = chronicle.parse_day_file(path)
+        self.assertIsNone(parsed)
+
+    def test_future_day_is_discarded(self) -> None:
+        future = (datetime.now(timezone.utc).date() + timedelta(days=30)).isoformat()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_day(Path(tmp), future, minimal_facts(day=future))
+            _day, parsed, _raw = chronicle.parse_day_file(path)
+        self.assertIsNone(parsed)
+
+
+class AtomicWriteTest(unittest.TestCase):
+    """P3-20: запись дня атомарна, при сбое старый файл цел."""
+
+    def test_failed_replace_keeps_old_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = chronicle.write_day(root, minimal_facts())
+            before = path.read_text(encoding="utf-8")
+            with mock.patch(
+                "scripts.chronicle.os.replace", side_effect=OSError("disk full")
+            ):
+                with self.assertRaises(OSError):
+                    chronicle.write_day(root, minimal_facts(title="Новая задача"))
+            self.assertEqual(path.read_text(encoding="utf-8"), before)
+            self.assertEqual(list(root.rglob("*.tmp")), [])
+
+    def test_success_leaves_no_temp_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chronicle.write_day(root, minimal_facts())
+            self.assertEqual(list(root.rglob("*.tmp")), [])
+            self.assertEqual(len(list(root.rglob("*.md"))), 1)
+
+
+class CandidatePriorityTest(unittest.TestCase):
+    """P3-21: при обрезке кандидатов приоритет у issue с событиями дня."""
+
+    def test_day_relevant_issue_kept_over_newer_noise(self) -> None:
+        relevant = make_issue(
+            1, "Релевантная", ["target:sandbox"],
+            closed_at=f"{DAY}T10:00:00Z", state="closed",
+        )
+        relevant["updated_at"] = f"{DAY}T10:00:00Z"
+        noise = make_issue(
+            2, "Шум", ["harness:task"], created_at="2026-01-01T00:00:00Z",
+        )
+        noise["updated_at"] = "2026-12-08T10:00:00Z"
+        gh = FakeGitHub(issues=[noise, relevant])
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            facts = chronicle.collect_day_facts(
+                gh, issue_repo="o/core", diary_issue=0, day=DAY,
+                targets=TARGETS, issue_limit=1,
+            )
+        self.assertEqual(
+            [task["number"] for task in repo_of(facts, "sandbox")["tasks"]], [1]
+        )
+        self.assertIn("candidate issues", stderr.getvalue())
 
 
 if __name__ == "__main__":

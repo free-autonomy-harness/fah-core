@@ -1252,20 +1252,34 @@ def truthy(value: str | None) -> bool:
     return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+# Имена env-переменных с секретами. Хвост имени, а не отдельный список:
+# `NVIDIA_API_KEY_1` (слот ключа), `GH_TOKEN`, `APP_PRIVATE_KEY`.
+SECRET_ENV_NAME_RE = re.compile(
+    r"(?:^|_)(?:KEY|TOKEN|SECRET|PRIVATE_KEY)(?:_\d+)?$"
+)
+
+
+def secret_env_values() -> list[str]:
+    """Значения секретных env-переменных (слоты `*_API_KEY_1..N` тоже).
+
+    Один слот = одна переменная: `NVIDIA_API_KEY_1`, `NVIDIA_API_KEY_2`, …
+    Старый суффиксный список (`_TOKEN`/`_KEY`/…) такие имена не ловил, и
+    ключ слота утекал в публичный текст.
+    """
+    values: list[str] = []
+    for name, value in os.environ.items():
+        if not SECRET_ENV_NAME_RE.search(name.upper()):
+            continue
+        if not value or len(value) < 8 or value in values:
+            continue
+        values.append(value)
+    return values
+
+
 def redact_secrets(text: str) -> str:
     """Вырезать значения секретов перед публикацией в issue/PR (всё публично)."""
     out = text
-    seen: set[str] = set()
-    for name, value in os.environ.items():
-        upper = name.upper()
-        if not (
-            upper.endswith(("_TOKEN", "_KEY", "_SECRET", "_PRIVATE_KEY"))
-            or upper in {"GH_TOKEN", "GITHUB_TOKEN", "APP_PRIVATE_KEY"}
-        ):
-            continue
-        if not value or len(value) < 8 or value in seen:
-            continue
-        seen.add(value)
+    for value in secret_env_values():
         out = out.replace(value, "***")
     return out
 
@@ -1284,7 +1298,10 @@ SECRET_VALUE_RES = [
 
 
 def contains_secret_value(text: str) -> bool:
-    return any(rx.search(text) for rx in SECRET_VALUE_RES)
+    """Есть ли в тексте секрет: паттерн или значение секретной env-переменной."""
+    if any(rx.search(text) for rx in SECRET_VALUE_RES):
+        return True
+    return any(value in text for value in secret_env_values())
 
 
 def redact_secret_values(text: str) -> str:
