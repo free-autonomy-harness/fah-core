@@ -8,6 +8,8 @@
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import re
 import tempfile
@@ -15,14 +17,18 @@ import unittest
 from pathlib import Path
 
 from scripts.module_manifest import (
+    ALLOWED_REGISTRY_ENTRY_KEYS,
     ALLOWED_TOP_KEYS,
     EVENT_NAME_RE,
     EVENT_SUBSCRIBE_RE,
     KINDS,
     NAME_RE,
+    REGISTRY_VERSIONS,
     REPO_RE,
     REQUIRED_TOP_KEYS,
     SECRET_NAME_RE,
+    SHA_RE,
+    ZERO_SHA,
     ModuleManifestError,
     load_module_manifest,
     main,
@@ -31,6 +37,8 @@ from scripts.module_manifest import (
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_PATH = ROOT / "scripts" / "module_manifest.schema.json"
+GOOD_SHA = "0123456789abcdef0123456789abcdef01234567"
+GOOD_SHA_2 = "fedcba9876543210fedcba9876543210fedcba98"
 
 VALID_CONNECTOR_YAML = """\
 name: fah-connection
@@ -97,6 +105,27 @@ class ModuleManifestTestCase(unittest.TestCase):
         stub = self.tmp / subdir / entrypoint
         stub.parent.mkdir(parents=True, exist_ok=True)
         stub.write_text("# entrypoint stub\n", encoding="utf-8")
+
+    def write_registry(
+        self,
+        entries: list[dict] | None = None,
+        *,
+        payload: dict | None = None,
+        text: str | None = None,
+    ) -> Path:
+        if text is None:
+            if payload is None:
+                payload = {"version": 1, "modules": entries or []}
+            text = json.dumps(payload, indent=2)
+        path = self.tmp / "modules.json"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def assert_registry_error(self, path: Path, needle: str) -> ModuleManifestError:
+        with self.assertRaises(ModuleManifestError) as ctx:
+            validate_modules_registry(path)
+        self.assertIn(needle, str(ctx.exception))
+        return ctx.exception
 
     def assert_manifest_error(self, yaml_text: str, needle: str) -> ModuleManifestError:
         path = self.write_module(yaml_text)
@@ -520,21 +549,6 @@ class HealthcheckTest(ModuleManifestTestCase):
 
 
 class RegistryTest(ModuleManifestTestCase):
-    def write_registry(
-        self,
-        entries: list[dict] | None = None,
-        *,
-        payload: dict | None = None,
-        text: str | None = None,
-    ) -> Path:
-        if text is None:
-            if payload is None:
-                payload = {"version": 1, "modules": entries or []}
-            text = json.dumps(payload, indent=2)
-        path = self.tmp / "modules.json"
-        path.write_text(text, encoding="utf-8")
-        return path
-
     def test_valid_registry_with_disabled_module(self) -> None:
         self.write_side_module("a", VALID_CONNECTOR_YAML)
         self.write_side_module("b", VALID_UI_YAML)
@@ -655,7 +669,7 @@ class RegistryTest(ModuleManifestTestCase):
             ("неизвестные ключи registry", {"modules": [good], "extra": 1}),
             ("нет ключа modules", {}),
             ("modules должен быть списком", {"modules": good}),
-            ("version", {"modules": [good], "version": 2}),
+            ("version", {"modules": [good], "version": 3}),
         )
         for needle, payload in cases:
             with self.subTest(needle=needle):
@@ -698,6 +712,260 @@ class RegistryTest(ModuleManifestTestCase):
     def test_registry_missing_file(self) -> None:
         with self.assertRaises(ModuleManifestError):
             validate_modules_registry(self.tmp / "nope.json")
+
+
+class RegistryV2Test(ModuleManifestTestCase):
+    """Registry version 2: sha, remote-записи и уникальность (repo, manifest)."""
+
+    def registry_v2(self, entries: list[dict], **extra: object) -> Path:
+        payload: dict = {"version": 2, "modules": entries}
+        payload.update(extra)
+        return self.write_registry(payload=payload)
+
+    def test_v2_entry_with_sha_remote(self) -> None:
+        path = self.registry_v2(
+            [
+                {
+                    "name": "fah-connection",
+                    "repo": "free-autonomy-harness/fah-connection",
+                    "sha": GOOD_SHA,
+                }
+            ]
+        )
+        self.assertEqual(
+            validate_modules_registry(path),
+            [
+                {
+                    "name": "fah-connection",
+                    "repo": "free-autonomy-harness/fah-connection",
+                    "manifest": "module.yml",
+                    "sha": GOOD_SHA,
+                    "remote": True,
+                    "enabled": True,
+                    "kind": None,
+                    "manifest_path": None,
+                }
+            ],
+        )
+
+    def test_v2_entry_without_sha_has_sha_none_and_remote(self) -> None:
+        path = self.registry_v2([{"name": "fah-console", "repo": "o/fah-console"}])
+        entry = validate_modules_registry(path)[0]
+        self.assertIn("sha", entry)
+        self.assertIsNone(entry["sha"])
+        self.assertTrue(entry["remote"])
+        self.assertIsNone(entry["kind"])
+        self.assertIsNone(entry["manifest_path"])
+
+    def test_v1_result_has_no_sha_or_remote_keys(self) -> None:
+        # Обратная совместимость v1: форма результата прежняя.
+        self.write_side_module(".", VALID_CONNECTOR_YAML)
+        path = self.write_registry(
+            [{"name": "fah-connection", "repo": "o/fah-connection"}]
+        )
+        entry = validate_modules_registry(path)[0]
+        self.assertNotIn("sha", entry)
+        self.assertNotIn("remote", entry)
+
+    def test_v2_local_manifest_next_to_registry(self) -> None:
+        self.write_side_module(".", VALID_CONNECTOR_YAML)
+        path = self.registry_v2(
+            [{"name": "fah-connection", "repo": "o/fah-connection", "sha": GOOD_SHA}]
+        )
+        entry = validate_modules_registry(path)[0]
+        self.assertFalse(entry["remote"])
+        self.assertEqual(entry["kind"], "connector")
+        self.assertEqual(
+            entry["manifest_path"], str((self.tmp / "module.yml").resolve())
+        )
+        self.assertEqual(entry["sha"], GOOD_SHA)
+
+    def test_v2_module_dirs_checks_checkout(self) -> None:
+        self.write_side_module("checkout", VALID_CONNECTOR_YAML)
+        path = self.registry_v2(
+            [{"name": "fah-connection", "repo": "o/fah-connection"}]
+        )
+        entry = validate_modules_registry(
+            path, module_dirs={"fah-connection": self.tmp / "checkout"}
+        )[0]
+        self.assertFalse(entry["remote"])
+        self.assertEqual(entry["kind"], "connector")
+        self.assertEqual(
+            entry["manifest_path"],
+            str((self.tmp / "checkout" / "module.yml").resolve()),
+        )
+
+    def test_v2_module_dirs_unknown_name_stays_remote(self) -> None:
+        path = self.registry_v2(
+            [{"name": "fah-connection", "repo": "o/fah-connection"}]
+        )
+        entry = validate_modules_registry(
+            path, module_dirs={"other": self.tmp / "checkout"}
+        )[0]
+        self.assertTrue(entry["remote"])
+
+    def test_v2_module_dirs_missing_manifest_is_error(self) -> None:
+        path = self.registry_v2(
+            [{"name": "fah-connection", "repo": "o/fah-connection"}]
+        )
+        with self.assertRaises(ModuleManifestError) as ctx:
+            validate_modules_registry(
+                path, module_dirs={"fah-connection": self.tmp / "nope"}
+            )
+        self.assertIn("не найден", str(ctx.exception))
+
+    def test_v2_manifest_name_must_match(self) -> None:
+        self.write_side_module(
+            "checkout",
+            VALID_CONNECTOR_YAML.replace("name: fah-connection", "name: fah-other"),
+        )
+        path = self.registry_v2(
+            [{"name": "fah-connection", "repo": "o/fah-connection"}]
+        )
+        with self.assertRaises(ModuleManifestError) as ctx:
+            validate_modules_registry(
+                path, module_dirs={"fah-connection": self.tmp / "checkout"}
+            )
+        self.assertIn("не совпадает", str(ctx.exception))
+
+    def test_v2_bad_sha_rejected(self) -> None:
+        for bad in (
+            GOOD_SHA[:-1],
+            GOOD_SHA + "a",
+            GOOD_SHA.upper(),
+            None,
+            123,
+            0.5,
+            ZERO_SHA,
+            "g" * 40,
+            "",
+        ):
+            with self.subTest(sha=bad):
+                path = self.registry_v2(
+                    [
+                        {
+                            "name": "fah-connection",
+                            "repo": "o/fah-connection",
+                            "sha": bad,
+                        }
+                    ]
+                )
+                self.assert_registry_error(path, "sha")
+
+    def test_sha_forbidden_in_v1(self) -> None:
+        path = self.write_registry(
+            [{"name": "fah-connection", "repo": "o/fah-connection", "sha": GOOD_SHA}]
+        )
+        self.assert_registry_error(path, "version 2")
+
+    def test_v2_duplicate_name(self) -> None:
+        path = self.registry_v2(
+            [
+                {"name": "fah-a", "repo": "o/r1"},
+                {"name": "fah-a", "repo": "o/r2"},
+            ]
+        )
+        self.assert_registry_error(path, "дубликат модуля name")
+
+    def test_v2_duplicate_repo_manifest(self) -> None:
+        path = self.registry_v2(
+            [
+                {"name": "fah-a", "repo": "o/r", "manifest": "a/module.yml"},
+                {"name": "fah-b", "repo": "o/r", "manifest": "a/module.yml"},
+            ]
+        )
+        self.assert_registry_error(path, "дубликат модуля repo")
+
+    def test_v2_manifest_default_participates_in_uniqueness(self) -> None:
+        path = self.registry_v2(
+            [
+                {"name": "fah-a", "repo": "o/r"},
+                {"name": "fah-b", "repo": "o/r", "manifest": "module.yml"},
+            ]
+        )
+        self.assert_registry_error(path, "дубликат модуля repo")
+
+    def test_v2_same_repo_different_manifest_ok(self) -> None:
+        path = self.registry_v2(
+            [
+                {"name": "fah-a", "repo": "o/r", "manifest": "a/module.yml"},
+                {
+                    "name": "fah-b",
+                    "repo": "o/r",
+                    "manifest": "b/module.yml",
+                    "sha": GOOD_SHA_2,
+                },
+            ]
+        )
+        modules = validate_modules_registry(path)
+        self.assertEqual(
+            [m["manifest"] for m in modules], ["a/module.yml", "b/module.yml"]
+        )
+        self.assertEqual([m["sha"] for m in modules], [None, GOOD_SHA_2])
+
+    def test_version_must_be_1_or_2(self) -> None:
+        for bad in (3, True, "2", None, 0, 1.5):
+            with self.subTest(version=bad):
+                path = self.write_registry(payload={"version": bad, "modules": []})
+                self.assert_registry_error(path, "version")
+        path = self.write_registry(payload={"version": 2, "modules": []})
+        self.assertEqual(validate_modules_registry(path), [])
+
+    def test_v2_unknown_entry_key(self) -> None:
+        path = self.registry_v2(
+            [{"name": "fah-a", "repo": "o/r", "kind": "connector"}]
+        )
+        self.assert_registry_error(path, "неизвестные ключи записи")
+
+    def test_v2_entry_duplicate_json_key(self) -> None:
+        text = (
+            '{"version": 2, "modules": ['
+            '{"name": "fah-a", "repo": "o/r", "sha": "' + GOOD_SHA + '", '
+            '"sha": "' + GOOD_SHA_2 + '"}]}'
+        )
+        path = self.write_registry(text=text)
+        self.assert_registry_error(path, "дубликат JSON-ключа")
+
+    def test_v2_repo_owner_length_and_segments(self) -> None:
+        for bad in (
+            "a" * 40 + "/r",
+            "o/.",
+            "o/..",
+            "../o/r",
+            ".o/r",
+            "o/r/extra",
+            "o",
+        ):
+            with self.subTest(repo=bad):
+                path = self.registry_v2([{"name": "fah-a", "repo": bad}])
+                self.assert_registry_error(path, "repo")
+        # owner ровно 39 символов валиден.
+        path = self.registry_v2([{"name": "fah-a", "repo": "a" * 39 + "/r"}])
+        self.assertEqual(len(validate_modules_registry(path)), 1)
+
+    def test_v2_manifest_path_rules(self) -> None:
+        for bad in (
+            "../module.yml",
+            "/module.yml",
+            "a\\module.yml",
+            "a/../module.yml",
+            "module.json",
+            "C:/module.yml",
+            "",
+        ):
+            with self.subTest(manifest=bad):
+                path = self.registry_v2(
+                    [{"name": "fah-a", "repo": "o/r", "manifest": bad}]
+                )
+                self.assert_registry_error(path, "manifest")
+
+    def test_v2_enabled_must_be_bool(self) -> None:
+        for bad in ("true", 1, None):
+            with self.subTest(enabled=bad):
+                path = self.registry_v2(
+                    [{"name": "fah-a", "repo": "o/r", "enabled": bad}]
+                )
+                self.assert_registry_error(path, "enabled")
 
 
 class CliAndSchemaTest(ModuleManifestTestCase):
@@ -780,6 +1048,62 @@ class CliAndSchemaTest(ModuleManifestTestCase):
                     not re.search(entrypoint["pattern"], bad)
                     or re.search(not_pattern, bad)
                 )
+
+    def test_schema_registry_v2_consistent_with_validator(self) -> None:
+        schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+        registry = schema["definitions"]["modulesRegistry"]
+        self.assertEqual(
+            registry["properties"]["version"]["enum"], list(REGISTRY_VERSIONS)
+        )
+        entry = schema["definitions"]["registryEntry"]
+        self.assertEqual(set(entry["properties"]), set(ALLOWED_REGISTRY_ENTRY_KEYS[2]))
+        self.assertFalse(entry["additionalProperties"])
+        self.assertEqual(entry["properties"]["sha"]["pattern"], SHA_RE.pattern)
+        self.assertEqual(entry["properties"]["sha"]["not"]["const"], ZERO_SHA)
+        self.assertEqual(entry["properties"]["repo"]["pattern"], REPO_RE.pattern)
+        self.assertIn("sha", entry["properties"]["sha"]["description"].lower())
+        # v1: sha запрещён и схемой (conditional), и кодом.
+        self.assertIn("allOf", registry)
+        for good in (GOOD_SHA, GOOD_SHA_2):
+            self.assertTrue(re.fullmatch(SHA_RE.pattern, good))
+        for bad in (ZERO_SHA[:-1], GOOD_SHA + "a", GOOD_SHA.upper(), "g" * 40):
+            self.assertFalse(re.fullmatch(SHA_RE.pattern, bad))
+
+    def test_cli_registry_v2_remote_warning(self) -> None:
+        registry = self.write_registry(
+            payload={
+                "version": 2,
+                "modules": [
+                    {
+                        "name": "fah-connection",
+                        "repo": "o/fah-connection",
+                        "sha": GOOD_SHA,
+                    }
+                ],
+            }
+        )
+        stderr, stdout = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):
+            self.assertEqual(main([str(registry)]), 0)
+        self.assertIn("warning", stderr.getvalue())
+        self.assertIn("remote", stderr.getvalue())
+        self.assertIn('"remote": true', stdout.getvalue())
+
+    def test_cli_registry_v2_local_no_warning(self) -> None:
+        self.write_side_module(".", VALID_CONNECTOR_YAML)
+        registry = self.write_registry(
+            payload={
+                "version": 2,
+                "modules": [
+                    {"name": "fah-connection", "repo": "o/fah-connection"}
+                ],
+            }
+        )
+        stderr, stdout = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):
+            self.assertEqual(main([str(registry)]), 0)
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertIn('"remote": false', stdout.getvalue())
 
 
 if __name__ == "__main__":

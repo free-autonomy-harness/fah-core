@@ -126,33 +126,63 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["modules"],
-      "description": "Registry modules.json шины fah-connection: список уникальных enabled/disabled модулей; манифест каждой записи обязан существовать рядом с registry, имя — совпадать.",
+      "description": "Registry modules.json шины fah-connection: version 1 (legacy) или 2 (sha точного коммита модуля). Уникальность: name всегда; в v2 — (repo, manifest), в v1 — repo. В v1 манифест каждой записи обязан существовать рядом с registry, имя — совпадать. В v2 манифест проверяется, только если он есть рядом с registry или каталог модуля передан валидатору (module_dirs), иначе запись remote: kind не проверен; sha валидируется всегда.",
       "properties": {
-        "version": { "type": "integer", "const": 1 },
+        "version": {
+          "type": "integer",
+          "enum": [1, 2],
+          "default": 1,
+          "description": "1 — legacy registry (sha запрещён); 2 — registry с опциональным sha и локальной/remote проверкой манифестов."
+        },
         "modules": {
           "type": "array",
           "maxItems": 64,
           "items": { "$ref": "#/definitions/registryEntry" }
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "not": {
+              "properties": { "version": { "const": 2 } },
+              "required": ["version"]
+            }
+          },
+          "then": {
+            "properties": {
+              "modules": {
+                "items": { "not": { "required": ["sha"] } }
+              }
+            }
+          }
+        }
+      ]
     },
     "registryEntry": {
       "type": "object",
       "additionalProperties": false,
       "required": ["name", "repo"],
+      "description": "Запись registry. В version 2 допустимы ровно name/repo/manifest/sha/enabled; sha — полный lowercase hex commit модуля, не all-zero. В version 1 ключ sha запрещён.",
       "properties": {
         "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{1,62}$" },
         "repo": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$",
-          "description": "owner/repo репо-плагина, без '..'."
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,38}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$",
+          "not": { "pattern": "\\.\\.|(?:^|/)\\.(?:/|$)" },
+          "description": "owner/repo репо-плагина: owner 1-39 символов, без '..' и сегментов '.'/'..'."
         },
         "manifest": {
           "type": "string",
           "default": "module.yml",
           "pattern": "^(?:[A-Za-z0-9_.@+-]+/)*module\\.(?:yml|yaml)$",
-          "not": { "pattern": "(?:^|/)\\.\\.(?:/|$)" },
-          "description": "Относительный путь к module.yml ВНУТРИ каталога registry, без '..'; файл обязан существовать."
+          "not": { "pattern": "(?:^|/)\\.\\.(?:/|$)|\\\\" },
+          "description": "Относительный путь к module.yml(yaml) внутри каталога модуля, без '..', абсолютных путей и обратных слэшей."
+        },
+        "sha": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "not": { "const": "0000000000000000000000000000000000000000" },
+          "description": "Только version 2: точный commit SHA модуля (40 lowercase hex, не all-zero). В version 1 запрещён."
         },
         "enabled": { "type": "boolean", "default": true }
       }

@@ -55,18 +55,31 @@ ghp_…/sk-…/xox…/AKIA…/Bearer …; секреты в query URL); traversa
 
 Registry ``modules.json`` (JSON, рядом с ним лежат манифесты):
 
-  version   int, опционален, пока только 1.
+  version   int, опционален, default 1; допустимо ровно 1 или 2 (bool,
+            строка и null отвергаются).
   modules   list, обязателен (может быть пустым); элемент:
-              name      str, как name манифеста; обязан совпадать с именем
-                        в самом module.yml;
-              repo      str ``owner/repo``;
+              name      str, как name манифеста; для локально проверяемого
+                        манифеста обязан совпадать с именем в module.yml;
+              repo      str ``owner/repo``: owner 1-39 символов, сегменты
+                        не ``.``/``..``, подстрока ``..`` запрещена;
               manifest  str, опционален, default ``module.yml`` — безопасный
-                        относительный путь ВНУТРИ каталога registry, файл
-                        обязан существовать и называться module.yml(yaml);
+                        относительный путь к module.yml(yaml) без traversal,
+                        абсолютных путей и ``\\``;
+              sha       str, ТОЛЬКО version 2, опционален: точный commit
+                        ``^[0-9a-f]{40}$``, не all-zero (null/int/короткий/
+                        uppercase не hex отвергаются). В version 1 запрещён;
               enabled   bool, опционален, default ``true`` (disabled-модуль
                         остаётся в registry валидной записью).
-  Дубликаты name/repo, неизвестные ключи, дубликаты JSON-ключей и ссылки на
-  манифесты вне каталога registry — ошибки.
+  Уникальность: name всегда; в version 2 — (repo, manifest), в version 1 —
+  repo (два модуля одного репо с разными manifest в v2 допустимы).
+
+  В version 2 манифест проверяется локально, только если он есть рядом с
+  registry или каталог модуля передан в ``validate_modules_registry(...,
+  module_dirs={name: path})``; иначе запись возвращается с ``remote=true``,
+  ``kind=null`` и warning в CLI (sha при этом всё равно валидируется).
+  Возвращаемые записи version 2 всегда содержат ``sha`` и ``remote``.
+  Неизвестные ключи, дубликаты JSON-ключей и выход манифеста за корень
+  каталога модуля/registry — ошибки.
 
 CLI: ``python3 -m scripts.module_manifest <module.yml | modules.json>`` —
 печатает нормализованный результат, exit 1 при ошибке валидации.
@@ -108,7 +121,15 @@ SECRET_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 EVENT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,126}$")
 # Подписка: то же + хвостовой wildcard-сегмент ``.*`` (telegram.*).
 EVENT_SUBSCRIBE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,126}(\.\*)?$")
-REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
+# owner/repo: owner ограничен 39 символами (лимит GitHub), repo-часть 100.
+REPO_OWNER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,38}$")
+REPO_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
+REPO_RE = re.compile(
+    rf"^{REPO_OWNER_RE.pattern[1:-1]}/{REPO_NAME_RE.pattern[1:-1]}$"
+)
+# Точный commit модуля в registry v2: полный lowercase hex, не all-zero.
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+ZERO_SHA = "0" * 40
 # Имя файла манифеста в registry: фиксировано контрактом, traversal запрещён.
 REGISTRY_MANIFEST_RE = re.compile(
     r"^(?!.*(?:^|/)\.\.(?:/|$))(?:[A-Za-z0-9_.@+-]+/)*module\.(?:yml|yaml)$"
@@ -131,7 +152,11 @@ ALLOWED_TOP_KEYS = frozenset(
 REQUIRED_TOP_KEYS = ("name", "kind", "entrypoint", "healthcheck")
 
 ALLOWED_REGISTRY_KEYS = frozenset({"version", "modules"})
-ALLOWED_REGISTRY_ENTRY_KEYS = frozenset({"name", "repo", "manifest", "enabled"})
+REGISTRY_VERSIONS = (1, 2)
+ALLOWED_REGISTRY_ENTRY_KEYS: dict[int, frozenset[str]] = {
+    1: frozenset({"name", "repo", "manifest", "enabled"}),
+    2: frozenset({"name", "repo", "manifest", "sha", "enabled"}),
+}
 
 MAX_MANIFEST_BYTES = 256 * 1024
 MAX_REGISTRY_BYTES = 1024 * 1024
@@ -583,12 +608,84 @@ def _no_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def validate_modules_registry(path: str | Path) -> list[dict[str, Any]]:
+def _validate_repo(value: Any, where: str) -> str:
+    """``owner/repo``: owner 1-39, сегменты не ``.``/``..``, без ``..``."""
+    hint = (
+        "owner/repo, owner 1-39 символов [A-Za-z0-9_.-], без '..' и "
+        "сегментов '.'/'..'"
+    )
+    if not isinstance(value, str) or not REPO_RE.fullmatch(value):
+        raise ModuleManifestError(f"{where}: repo {value!r} не подходит ({hint})")
+    owner, name = value.split("/")
+    if ".." in value or owner in (".", "..") or name in (".", ".."):
+        raise ModuleManifestError(f"{where}: repo {value!r} не подходит ({hint})")
+    return value
+
+
+def _validate_registry_manifest_rel(value: Any, where: str) -> str:
+    """Относительный путь к module.yml(yaml) внутри каталога модуля."""
+    hint = (
+        "относительный путь к module.yml(yaml) без '..', абсолютных путей "
+        "и обратных слэшей"
+    )
+    if (
+        not isinstance(value, str)
+        or not value
+        or "\\" in value
+        or value.startswith("/")
+        or re.match(r"^[A-Za-z]:", value)
+        or not REGISTRY_MANIFEST_RE.fullmatch(value)
+    ):
+        raise ModuleManifestError(f"{where}: manifest {value!r} не подходит ({hint})")
+    return value
+
+
+def _validate_registry_sha(value: Any, where: str) -> str:
+    """Точный commit SHA для registry v2 (fail-closed)."""
+    if not isinstance(value, str) or not SHA_RE.fullmatch(value):
+        raise ModuleManifestError(
+            f"{where}: sha {value!r} должен быть строкой из 40 lowercase hex "
+            f"({SHA_RE.pattern})"
+        )
+    if value == ZERO_SHA:
+        raise ModuleManifestError(f"{where}: sha не может быть all-zero")
+    return value
+
+
+def _resolve_local_manifest(
+    registry_dir: Path,
+    manifest_rel: str,
+    module_dir: Path | None,
+    where: str,
+) -> Path | None:
+    """Локальный манифест рядом с registry/в каталоге модуля или None (remote)."""
+    base = module_dir if module_dir is not None else registry_dir
+    candidate = (base / manifest_rel).resolve()
+    if candidate != base and base not in candidate.parents:
+        raise ModuleManifestError(
+            f"{where}: манифест {manifest_rel!r} выходит за пределы каталога "
+            f"{base} (traversal/symlink, fail-closed)"
+        )
+    if candidate.is_file():
+        return candidate
+    if module_dir is not None:
+        # Каталог модуля передан явно: отсутствие манифеста там — ошибка.
+        raise ModuleManifestError(f"{where}: манифест не найден: {candidate}")
+    return None
+
+
+def validate_modules_registry(
+    path: str | Path, module_dirs: dict[str, str | Path] | None = None
+) -> list[dict[str, Any]]:
     """Прочитать и провалидировать ``modules.json``; вернуть нормализованный список.
 
-    Каждая запись проверяется на структуру/типы, уникальность name и repo,
-    а её манифест загружается тем же ``load_module_manifest``: имя в манифесте
-    обязано совпадать с именем записи. Fail-closed, без сети и запуска.
+    Каждая запись проверяется на структуру/типы и уникальность (name; в v2 —
+    (repo, manifest), в v1 — repo). В version 1 манифест обязан лежать рядом с
+    registry и загружается тем же ``load_module_manifest``: имя в манифесте
+    обязано совпадать с именем записи. В version 2 манифест проверяется, если
+    он есть рядом с registry или каталог модуля передан в ``module_dirs``;
+    иначе запись возвращается как remote (kind/manifest_path = None), а sha
+    валидируется всегда. Fail-closed, без сети и запуска.
     """
     path = Path(path)
     where = str(path)
@@ -610,8 +707,12 @@ def validate_modules_registry(path: str | Path) -> list[dict[str, Any]]:
             f"{where}: неизвестные ключи registry: {', '.join(unknown)} (fail-closed)"
         )
     version = data.get("version", 1)
-    if isinstance(version, bool) or not isinstance(version, int) or version != 1:
-        raise ModuleManifestError(f"{where}: version должен быть целым 1")
+    if (
+        isinstance(version, bool)
+        or not isinstance(version, int)
+        or version not in REGISTRY_VERSIONS
+    ):
+        raise ModuleManifestError(f"{where}: version должен быть целым 1 или 2")
     modules = data.get("modules")
     if modules is None:
         raise ModuleManifestError(f"{where}: нет ключа modules")
@@ -621,10 +722,15 @@ def validate_modules_registry(path: str | Path) -> list[dict[str, Any]]:
         raise ModuleManifestError(
             f"{where}: modules больше {MAX_LIST_ITEMS} записей (fail-closed)"
         )
+    if module_dirs is not None and not isinstance(module_dirs, dict):
+        raise ModuleManifestError(
+            f"{where}: module_dirs должен быть объектом name -> каталог модуля"
+        )
 
     registry_dir = path.resolve().parent
     seen_names: set[str] = set()
     seen_repos: set[str] = set()
+    seen_repo_manifests: set[tuple[str, str]] = set()
     result: list[dict[str, Any]] = []
     for index, entry in enumerate(modules):
         entry_where = f"{where}: modules[{index}]"
@@ -633,7 +739,11 @@ def validate_modules_registry(path: str | Path) -> list[dict[str, Any]]:
                 f"{entry_where}: запись должна быть объектом, пришёл "
                 f"{type(entry).__name__}"
             )
-        unknown = sorted(set(entry) - ALLOWED_REGISTRY_ENTRY_KEYS)
+        if version == 1 and "sha" in entry:
+            raise ModuleManifestError(
+                f"{entry_where}: sha допустим только в registry version 2"
+            )
+        unknown = sorted(set(entry) - ALLOWED_REGISTRY_ENTRY_KEYS[version])
         if unknown:
             raise ModuleManifestError(
                 f"{entry_where}: неизвестные ключи записи: {', '.join(unknown)}"
@@ -643,63 +753,81 @@ def validate_modules_registry(path: str | Path) -> list[dict[str, Any]]:
             raise ModuleManifestError(
                 f"{entry_where}: name {name!r} не подходит под {NAME_RE.pattern}"
             )
-        repo = entry.get("repo")
-        if (
-            not isinstance(repo, str)
-            or not REPO_RE.fullmatch(repo)
-            or ".." in repo
-        ):
-            raise ModuleManifestError(
-                f"{entry_where}: repo {repo!r} не подходит под owner/repo "
-                f"({REPO_RE.pattern})"
-            )
-        manifest_rel = entry.get("manifest", "module.yml")
-        if not isinstance(manifest_rel, str) or not REGISTRY_MANIFEST_RE.fullmatch(
-            manifest_rel
-        ):
-            raise ModuleManifestError(
-                f"{entry_where}: manifest {manifest_rel!r} должен быть "
-                "относительным путём к module.yml(yaml) внутри каталога registry"
-            )
+        repo = _validate_repo(entry.get("repo"), entry_where)
+        manifest_rel = _validate_registry_manifest_rel(
+            entry.get("manifest", "module.yml"), entry_where
+        )
         enabled = entry.get("enabled", True)
         if not isinstance(enabled, bool):
             raise ModuleManifestError(
                 f"{entry_where}: enabled должен быть bool, пришёл "
                 f"{type(enabled).__name__}"
             )
+        sha = (
+            _validate_registry_sha(entry["sha"], entry_where)
+            if "sha" in entry
+            else None
+        )
         if name in seen_names:
             raise ModuleManifestError(f"{where}: дубликат модуля name={name!r}")
-        if repo in seen_repos:
-            raise ModuleManifestError(f"{where}: дубликат модуля repo={repo!r}")
+        if version == 1:
+            if repo in seen_repos:
+                raise ModuleManifestError(f"{where}: дубликат модуля repo={repo!r}")
+            seen_repos.add(repo)
+        else:
+            key = (repo, manifest_rel)
+            if key in seen_repo_manifests:
+                raise ModuleManifestError(
+                    f"{where}: дубликат модуля repo={repo!r} "
+                    f"manifest={manifest_rel!r}"
+                )
+            seen_repo_manifests.add(key)
         seen_names.add(name)
-        seen_repos.add(repo)
 
-        manifest_path = (registry_dir / manifest_rel).resolve()
-        if registry_dir not in manifest_path.parents:
-            raise ModuleManifestError(
-                f"{entry_where}: манифест {manifest_rel!r} вне каталога "
-                "registry (fail-closed)"
+        module_dir = None
+        if version == 2 and module_dirs is not None and name in module_dirs:
+            module_dir = Path(module_dirs[name])
+        manifest_path = _resolve_local_manifest(
+            registry_dir, manifest_rel, module_dir, entry_where
+        )
+        if manifest_path is None:
+            if version == 1:
+                raise ModuleManifestError(
+                    f"{entry_where}: манифест не найден: "
+                    f"{(registry_dir / manifest_rel).resolve()}"
+                )
+            # v2 remote-запись: манифеста локально нет, kind не проверить.
+            result.append(
+                {
+                    "name": name,
+                    "repo": repo,
+                    "manifest": manifest_rel,
+                    "sha": sha,
+                    "remote": True,
+                    "enabled": enabled,
+                    "kind": None,
+                    "manifest_path": None,
+                }
             )
-        if not manifest_path.is_file():
-            raise ModuleManifestError(
-                f"{entry_where}: манифест не найден: {manifest_path}"
-            )
+            continue
         manifest = load_module_manifest(manifest_path)
         if manifest["name"] != name:
             raise ModuleManifestError(
                 f"{entry_where}: имя в манифесте ({manifest['name']!r}) не "
                 f"совпадает с именем записи registry ({name!r})"
             )
-        result.append(
-            {
-                "name": name,
-                "repo": repo,
-                "manifest": manifest_rel,
-                "enabled": enabled,
-                "kind": manifest["kind"],
-                "manifest_path": str(manifest_path),
-            }
-        )
+        item: dict[str, Any] = {
+            "name": name,
+            "repo": repo,
+            "manifest": manifest_rel,
+            "enabled": enabled,
+            "kind": manifest["kind"],
+            "manifest_path": str(manifest_path),
+        }
+        if version == 2:
+            item["sha"] = sha
+            item["remote"] = False
+        result.append(item)
     return result
 
 
@@ -718,6 +846,14 @@ def main(argv: list[str] | None = None) -> int:
             payload: Any = load_module_manifest(path)
         elif path.suffix == ".json":
             payload = validate_modules_registry(path)
+            for entry in payload:
+                if entry.get("remote"):
+                    print(
+                        f"warning: модуль {entry['name']!r}: манифест "
+                        f"{entry['manifest']!r} недоступен локально (remote) — "
+                        "kind не проверен; передайте module_dirs для проверки",
+                        file=sys.stderr,
+                    )
         else:
             print(
                 f"error: ожидался module.yml (.yml/.yaml) или modules.json "
