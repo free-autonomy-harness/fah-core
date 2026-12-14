@@ -360,6 +360,44 @@ def previous_run_snapshot(progress: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def normalize_progress_transitions(progress: dict[str, Any]) -> None:
+    """Восстановить монотонность ранних этапов после любого heartbeat.
+
+    Dispatch и work/agent обновляют один progress-комментарий независимо.
+    Поэтому поздний queued-heartbeat не должен откатывать уже выполненный
+    dispatch обратно в «ожидает свободный dispatch» (инцидент #180).
+    """
+    dispatch = progress.get("dispatch") or {}
+    agent = progress.get("agent") or {}
+    merge = progress.get("merge") or {}
+    done = progress.get("done") or {}
+    dispatch_done = str(dispatch.get("state") or "") == "done"
+    agent_started = str(agent.get("state") or "") in {
+        "running",
+        "done",
+        "failed",
+        "skipped",
+    }
+    run_finished = (
+        str(merge.get("state") or "") == "done"
+        or str(done.get("state") or "") in {"done", "failed", "skipped", "give-up"}
+    )
+    if not dispatch_done and not agent_started and not run_finished:
+        return
+    queued = progress.setdefault("queued", {})
+    # Чиним только конкретный зависший queued-heartbeat. Явные состояния
+    # dry-run/failed/blocked/retry имеют собственный смысл и не наследуют
+    # dispatch предыдущего прогона.
+    stale_queue = (
+        str(queued.get("state") or "") == "running"
+        and str(queued.get("detail") or "") == "ожидает свободный dispatch"
+    )
+    if not stale_queue:
+        return
+    queued["state"] = "done"
+    queued["detail"] = "dispatch выполнен, issue в работе"
+
+
 def upsert_progress(api: GitHub, repo: str, issue: int, **updates: dict[str, Any]) -> None:
     """Обновить один комментарий-статус в issue (не создавать новый каждый раз)."""
     try:
@@ -394,6 +432,8 @@ def upsert_progress(api: GitHub, repo: str, issue: int, **updates: dict[str, Any
         comments = api.issue_comments(repo, issue)
         progress = load_progress(comments, bot_login)
         progress.update(updates)
+        if "queued" not in updates and ({"dispatch", "agent", "merge", "done"} & set(updates)):
+            normalize_progress_transitions(progress)
         # Любой существенный переход оставляет видимый heartbeat. Health
         # обновляет тот же комментарий, поэтому оператор видит, что harness жив.
         progress["heartbeat_at"] = utcnow()
@@ -1137,6 +1177,28 @@ class GitHub:
             if exc.status == 404:
                 return {}
             raise
+
+    def list_statuses(self, repo: str, ref: str) -> list[dict[str, Any]]:
+        """GET /commits/{ref}/statuses — единственная форма с creator.
+
+        В combined-форме GET /commits/{ref}/status элементы statuses[]
+        creator НЕ содержат (drycheck #233), поэтому creator-гейты по ней
+        работать не могут. Этот endpoint сам привязан к ref (SHA из пути),
+        а каждый статус несёт creator.login.
+        """
+        try:
+            data = self.get(f"/repos/{repo}/commits/{ref}/statuses?per_page=100")
+        except GitHubError as exc:
+            if exc.status == 404:
+                return []
+            raise
+        if isinstance(data, list):
+            return [item for item in data if isinstance(item, dict)]
+        if isinstance(data, dict):
+            items = data.get("statuses") or []
+            if isinstance(items, list):
+                return [item for item in items if isinstance(item, dict)]
+        return []
 
     def check_runs(self, repo: str, ref: str) -> list[dict[str, Any]]:
         try:

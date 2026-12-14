@@ -1,0 +1,1220 @@
+#!/usr/bin/env python3
+"""Trusted producer статуса `harness/verify` для уже существующего PR.
+
+Модель доверия v3 — три отдельных job в `.github/workflows/verify-pr.yml`
+(запускается только с ветки `main`; код, манифест и guard rules —
+всегда из доверенного checkout main, не из проверяемого PR):
+
+1. prepare (trusted): валидация PR по exact pin из 40 lowercase hex
+   (open, не draft, same-repo — fork отклоняется, base — main/default
+   того же репозитория, доверенный author_association; отсутствие поля
+   author_association — fail-closed отказ). Код PR не исполняется:
+   только clone exact head и guard по staged diff доверенным кодом main
+   (git diff/gitleaks читают дерево как данные). Публикует
+   внешний `external/verify=pending`, затем dispatch `verify-ref`.
+   Outputs: guard_pass, head_sha, base_sha, pending_status_id,
+   prepare_started_at (+ plan_json — строгий план без секретов для
+   downstream trusted job; это вывод завершённого prepare, код PR на
+   него повлиять не может).
+2. check (без write-токенов вообще; только read-only GH_TOKEN
+   окружения workflow): clone exact head, `verify_in_copy` на нём —
+   недоверенный код PR исполняется только здесь и только как advisory
+   evidence. Результат — строгая JSON-схема в artifact (per-check
+   name/ok, без логов и произвольных полей). Сам по себе этот
+   результат основанием для success НЕ является.
+3. report (отдельный job, свежий checkout main, токены только в
+   trusted job; запускается при не-cancelled prepare): скачивает
+   artifact, строго валидирует схему (неизвестные/лишние поля →
+   failure), перепроверяет PR и base_sha из plan против текущего
+   base.sha PR, затем требует ВСЁ сразу: guard_pass==true из outputs
+   prepare, advisory pass по валидной схеме и свежий
+   `external/verify=success` на exact SHA от бота
+   `free-autonomy-harness-bot` (id статуса > pending_status_id ИЛИ
+   created_at >= prepare_started_at). Только после всех проверок
+   постится `harness/verify=success`; при любой ошибке — сначала
+   best-effort `harness/verify=failure`, затем exit 1 (fail-closed).
+
+Никаких merge/labels/comments/force: producer только ставит статусы
+и (в prepare) диспатчит внешнюю проверку; merge остаётся за
+независимым reviewer + trusted merger по тому же exact SHA.
+Provenance self-check прежней модели убран: он не доказательство —
+доказательством служат guard из prepare, строгая advisory-схема и
+свежий external-статус от бота, проверенные до поста success.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import tempfile
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from guard.check import check as guard_check  # noqa: E402
+from guard.check import load_rules  # noqa: E402
+from publish.apply import clone_target  # noqa: E402
+from publish.pr import CONTEXT, EXTERNAL_CONTEXT, set_status  # noqa: E402
+from publish.run import verify_in_copy  # noqa: E402
+from scripts.common import (  # noqa: E402
+    GitHub,
+    HarnessError,
+    env,
+    git,
+    load_target,
+    read_json,
+    redact_secret_values,
+    redact_secrets,
+    utcnow,
+    write_json,
+)
+
+TARGET_ALIAS = "core"
+BASE_REF = "main"
+# Pin — строго 40 lowercase hex: верхний регистр/пробелы не нормализуем,
+# а отказываем fail-closed, чтобы pin из inputs был однозначен.
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+PLAN_SCHEMA = "core.verify-pr.plan/v2"
+RESULT_SCHEMA = "core.verify-pr.result/v2"
+# Свежий external/verify=success обязан быть от нашего бота; GitHub
+# отдаёт логин App-бота с суффиксом [bot], допускаем и голое имя.
+EXTERNAL_CREATOR_ALLOWLIST = frozenset(
+    {"free-autonomy-harness-bot[bot]", "free-autonomy-harness-bot"}
+)
+# Тот же список, что ALLOWED_TASK_AUTHORS/TRUSTED_BOT_AUTHORS в dispatch:
+# участники org и явные боты харнеса.
+TRUSTED_AUTHOR_ASSOCIATIONS = frozenset(
+    {"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"}
+)
+TRUSTED_BOT_AUTHORS = frozenset(
+    {"free-autonomy-harness-bot[bot]", "free-autonomy-harness-settings[bot]"}
+)
+PLAN_FIELDS = frozenset(
+    {
+        "schema",
+        "target",
+        "repo",
+        "pr",
+        "head_sha",
+        "base_sha",
+        "base_ref",
+        "head_ref",
+        "labels",
+    }
+)
+RESULT_FIELDS = frozenset({"schema", "repo", "pr", "head_sha", "base_sha", "checks", "ok"})
+CHECK_FIELDS = frozenset({"name", "ok"})
+
+
+class _FailurePosted(HarnessError):
+    """HarnessError после уже опубликованного best-effort failure."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.failure_posted = True
+
+
+@contextmanager
+def _without_env(*names: str) -> Iterator[None]:
+    """Временно убрать имена из окружения (токены не для дочерних процессов)."""
+    saved = {name: os.environ.pop(name) for name in names if name in os.environ}
+    try:
+        yield
+    finally:
+        os.environ.update(saved)
+
+
+def _pin(value: Any) -> str:
+    pin = str(value or "")
+    if not SHA_RE.fullmatch(pin):
+        raise HarnessError(
+            f"head_sha pin must be a 40-char lowercase hex SHA, got {value!r}"
+        )
+    return pin
+
+
+def _norm_sha(value: Any) -> str:
+    return str(value or "").strip().lower()
+
+
+def _repo_full_name(node: Any) -> str:
+    if not isinstance(node, dict):
+        return ""
+    return str(node.get("full_name") or "").strip().lower()
+
+
+def _pr_author_login(pr: dict[str, Any]) -> str:
+    for key in ("user", "author"):
+        node = pr.get(key)
+        if isinstance(node, dict) and node.get("login"):
+            return str(node["login"]).strip().lower()
+        if isinstance(node, str) and node.strip():
+            return node.strip().lower()
+    return ""
+
+
+def _check_author_trusted(pr: dict[str, Any]) -> str:
+    """Доверенный автор; отсутствие author_association — fail-closed."""
+    raw = pr.get("author_association")
+    if raw is None or not str(raw).strip():
+        number = pr.get("number")
+        raise HarnessError(
+            f"PR #{number}: author_association is missing (fail-closed)"
+        )
+    association = str(raw).strip().upper()
+    if association in TRUSTED_AUTHOR_ASSOCIATIONS:
+        return association
+    if _pr_author_login(pr) in TRUSTED_BOT_AUTHORS:
+        return association
+    number = pr.get("number")
+    raise HarnessError(
+        f"PR #{number}: author association {association!r} is not trusted"
+    )
+
+
+def _pr_labels(pr: dict[str, Any]) -> list[str]:
+    labels: set[str] = set()
+    for item in pr.get("labels") or []:
+        if isinstance(item, dict):
+            name = str(item.get("name") or "").strip()
+        else:
+            name = str(item or "").strip()
+        if name:
+            labels.add(name)
+    return sorted(labels)
+
+
+def validate_pr(
+    pr: dict[str, Any],
+    *,
+    expected_repo: str,
+    expected_head_sha: str,
+    default_branch: str = BASE_REF,
+) -> dict[str, str]:
+    """Fail-closed валидация PR против pin.
+
+    Вернуть {head_sha, base_sha, head_ref, base_ref, author_association}.
+    """
+    pin = _pin(expected_head_sha)
+    expected = expected_repo.strip().lower()
+    if "/" not in expected:
+        raise HarnessError(f"expected repo must be owner/name, got {expected_repo!r}")
+    if not isinstance(pr, dict) or not pr:
+        raise HarnessError("pull request payload is empty")
+    number = pr.get("number")
+    if str(pr.get("state") or "").lower() != "open":
+        raise HarnessError(f"PR #{number}: state is {pr.get('state')!r}, expected 'open'")
+    if pr.get("draft"):
+        raise HarnessError(f"PR #{number}: draft PRs are not verified")
+
+    base = pr.get("base") or {}
+    allowed_bases = {BASE_REF, str(default_branch or "").strip()}
+    allowed_bases.discard("")
+    if str(base.get("ref") or "") not in allowed_bases:
+        raise HarnessError(
+            f"PR #{number}: base ref is {base.get('ref')!r}, "
+            f"expected one of {sorted(allowed_bases)!r}"
+        )
+    if _repo_full_name(base.get("repo")) != expected:
+        raise HarnessError(
+            f"PR #{number}: base repo is {_repo_full_name(base.get('repo'))!r}, "
+            f"expected {expected!r}"
+        )
+
+    head = pr.get("head") or {}
+    if _repo_full_name(head.get("repo")) != expected:
+        raise HarnessError(
+            f"PR #{number}: head repo is {_repo_full_name(head.get('repo'))!r}, "
+            f"expected same-repo {expected!r} (fork PRs are refused)"
+        )
+    head_sha = _norm_sha(head.get("sha"))
+    if head_sha != pin:
+        raise HarnessError(
+            f"PR #{number}: head sha {head_sha!r} does not match pinned head_sha {pin!r}"
+        )
+    base_sha = _norm_sha(base.get("sha"))
+    if not SHA_RE.fullmatch(base_sha):
+        raise HarnessError(f"PR #{number}: base sha is missing or malformed: {base.get('sha')!r}")
+    return {
+        "head_sha": head_sha,
+        "base_sha": base_sha,
+        "head_ref": str(head.get("ref") or ""),
+        "base_ref": str(base.get("ref") or ""),
+        "author_association": _check_author_trusted(pr),
+    }
+
+
+def stage_pr_diff(repo_dir: Path, *, base_ref: str = BASE_REF) -> Path:
+    """Застейджить diff `<base_ref>...HEAD` для guard.check; вернуть файл патча.
+
+    `guard.check` читает `--cached` diff (index против HEAD), поэтому после
+    checkout exact head сдвигаем HEAD на merge-base через `reset --soft`:
+    index и рабочее дерево остаются head-деревом, staged diff становится
+    ровно `merge-base..head` == `<base_ref>...head`.
+    """
+    proc = git(repo_dir, "merge-base", f"origin/{base_ref}", "HEAD", check=False)
+    merge_base = proc.stdout.strip()
+    if proc.returncode != 0 or not SHA_RE.fullmatch(merge_base):
+        raise HarnessError(
+            f"cannot find merge-base of origin/{base_ref} and HEAD in clone: "
+            f"{(proc.stderr or '').strip()[:500]}"
+        )
+    diff = git(repo_dir, "diff", "--binary", f"origin/{base_ref}...HEAD")
+    patch_path = repo_dir.parent / "pr-diff.patch"
+    patch_path.write_text(diff.stdout, encoding="utf-8")
+    git(repo_dir, "reset", "--soft", merge_base)
+    return patch_path
+
+
+def _restore_head(repo_dir: Path, head_sha: str) -> None:
+    git(repo_dir, "reset", "--hard", head_sha)
+
+
+def _manifest_for(
+    target: str,
+    manifest: dict[str, Any] | None,
+    *,
+    expected_repo: str = "",
+) -> dict[str, Any]:
+    if target != TARGET_ALIAS:
+        raise HarnessError(
+            f"verify-pr producer supports only target {TARGET_ALIAS!r}, got {target!r}"
+        )
+    data = dict(manifest) if manifest is not None else load_target(target)
+    repo = str(data.get("repo") or "")
+    if "/" not in repo:
+        raise HarnessError(f"target {target}: manifest repo must be owner/name")
+    if expected_repo and repo.strip().lower() != expected_repo.strip().lower():
+        raise HarnessError(
+            f"target {target}: manifest repo is {repo!r}, "
+            f"expected plan repo {expected_repo!r}"
+        )
+    return data
+
+
+def _default_branch(api: Any, repo: str, fallback: str) -> str:
+    """Default branch репозитория по API; без метода/поля — fallback (main)."""
+    get_repo = getattr(api, "get_repo", None)
+    if callable(get_repo):
+        data = get_repo(repo) or {}
+        value = str(data.get("default_branch") or "").strip() if isinstance(data, dict) else ""
+        if value:
+            return value
+        return fallback
+    getter = getattr(api, "default_branch", None)
+    if callable(getter):
+        value = str(getter(repo) or "").strip()
+        if value:
+            return value
+    return fallback
+
+
+def _validate_plan(plan: Any) -> dict[str, Any]:
+    """Строгая валидация plan: точный набор полей, без лишних."""
+    if not isinstance(plan, dict) or not plan:
+        raise HarnessError("verify-pr plan is missing or malformed")
+    extra = set(plan) - PLAN_FIELDS
+    missing = PLAN_FIELDS - set(plan)
+    if extra or missing:
+        raise HarnessError(
+            f"verify-pr plan fields are invalid: extra={sorted(extra)!r} missing={sorted(missing)!r}"
+        )
+    if plan.get("schema") != PLAN_SCHEMA:
+        raise HarnessError(f"verify-pr plan schema is {plan.get('schema')!r}, expected {PLAN_SCHEMA!r}")
+    target = str(plan.get("target") or "")
+    if target != TARGET_ALIAS:
+        raise HarnessError(f"verify-pr plan target is {target!r}, expected {TARGET_ALIAS!r}")
+    repo = str(plan.get("repo") or "").strip()
+    if not REPO_RE.fullmatch(repo):
+        raise HarnessError(f"verify-pr plan repo must be owner/name, got {plan.get('repo')!r}")
+    pr_number = plan.get("pr")
+    if not isinstance(pr_number, int) or isinstance(pr_number, bool) or pr_number <= 0:
+        raise HarnessError(f"verify-pr plan pr must be a positive int, got {pr_number!r}")
+    head_sha = _pin(plan.get("head_sha"))
+    base_sha = _norm_sha(plan.get("base_sha"))
+    if not SHA_RE.fullmatch(base_sha):
+        raise HarnessError(f"verify-pr plan base_sha is malformed: {plan.get('base_sha')!r}")
+    base_ref = str(plan.get("base_ref") or "").strip()
+    if (
+        not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", base_ref)
+        or ".." in base_ref
+        or base_ref.endswith("/")
+    ):
+        raise HarnessError(f"verify-pr plan base_ref is malformed: {plan.get('base_ref')!r}")
+    if not isinstance(plan.get("head_ref"), str):
+        raise HarnessError("verify-pr plan head_ref must be a string")
+    raw_labels = plan.get("labels")
+    if not isinstance(raw_labels, list) or any(not isinstance(x, str) for x in raw_labels):
+        raise HarnessError("verify-pr plan labels must be a list of strings")
+    return {
+        "schema": PLAN_SCHEMA,
+        "target": target,
+        "repo": repo,
+        "pr": pr_number,
+        "head_sha": head_sha,
+        "base_sha": base_sha,
+        "base_ref": base_ref,
+        "head_ref": plan["head_ref"],
+        "labels": sorted({x.strip() for x in raw_labels if x.strip()}),
+    }
+
+
+def _validate_verify_repo(verify_repo: Any) -> str:
+    value = str(verify_repo or "").strip()
+    if not REPO_RE.fullmatch(value):
+        raise HarnessError(
+            f"verify repo (owner/name) is required for external verify, got {verify_repo!r}"
+        )
+    return value
+
+
+def _status_id(status: Any) -> int | None:
+    if not isinstance(status, dict):
+        return None
+    raw = status.get("id")
+    if isinstance(raw, bool):
+        return None
+    try:
+        value = int(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def _parse_ts(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _creator_login(status: Any) -> str:
+    """creator.login из /commits/{sha}/statuses; всё остальное — "".
+
+    Реальная форма combined /commits/{sha}/status creator не содержит,
+    а user/author/creator_login — не creator: гейт обязан требовать
+    именно creator.login, иначе отсутствующий creator молча подменяется.
+    """
+    if not isinstance(status, dict):
+        return ""
+    node = status.get("creator")
+    if isinstance(node, dict) and node.get("login"):
+        return str(node["login"]).strip().lower()
+    return ""
+
+
+def _statuses_for(api: Any, repo: str, sha: str, context: str) -> list[dict[str, Any]]:
+    # Только /commits/{sha}/statuses: endpoint сам привязывает статусы
+    # к exact SHA из пути, а creator.login присутствует в каждом статусе.
+    # Combined /commits/{sha}/status здесь сознательно НЕ используется:
+    # его statuses[] в реальном GitHub API без creator (drycheck #233),
+    # гейт по нему в проде всегда падал бы fail-closed.
+    list_statuses = getattr(api, "list_statuses", None)
+    if not callable(list_statuses):
+        raise HarnessError("status lookup unavailable: api lacks list_statuses (/statuses)")
+    data = list_statuses(repo, sha)
+    if isinstance(data, dict):
+        items = data.get("statuses") or []
+    elif isinstance(data, list):
+        items = data
+    else:
+        items = []
+    if not isinstance(items, list):
+        return []
+    return [
+        item
+        for item in items
+        if isinstance(item, dict) and str(item.get("context") or "") == context
+    ]
+
+
+def _latest_status(api: Any, repo: str, sha: str, context: str) -> dict[str, Any] | None:
+    candidates = _statuses_for(api, repo, sha, context)
+    if not candidates:
+        return None
+
+    def key(item: dict[str, Any]) -> tuple[int, float, str]:
+        parsed = _parse_ts(item.get("updated_at") or item.get("created_at"))
+        return (
+            _status_id(item) or -1,
+            parsed.timestamp() if parsed is not None else 0.0,
+            str(item.get("created_at") or ""),
+        )
+
+    return max(candidates, key=key)
+
+
+def _post_failure_best_effort(
+    api: Any, repo: str, pin: str, description: str, run_url: str
+) -> None:
+    try:
+        set_status(api, repo, pin, "failure", description, run_url or None, context=CONTEXT)
+    except Exception:  # noqa: BLE001 — best-effort: не падаем поверх исходной ошибки
+        pass
+
+
+def _fail_closed(
+    api: Any, repo: str, pin: str, description: str, message: str, run_url: str
+) -> Any:
+    """Сначала best-effort failure, затем _FailurePosted (exit 1 в CLI)."""
+    _post_failure_best_effort(api, repo, pin, description, run_url)
+    raise _FailurePosted(message)
+
+
+# --------------------------------------------------------------------- prepare
+
+
+def _run_guard(
+    plan: dict[str, Any],
+    data: dict[str, Any],
+    *,
+    token: str = "",
+    workdir: Path | None = None,
+    rules: dict[str, Any] | None = None,
+) -> bool:
+    """Guard exact head доверенным кодом main; False при любом сбое.
+
+    Дерево PR читается как данные (clone, staged diff, gitleaks);
+    код PR не исполняется.
+    """
+    if rules is None:
+        rules = load_rules(ROOT / "guard" / "rules.yml")
+    pin = plan["head_sha"]
+    tmp: tempfile.TemporaryDirectory[str] | None = None
+    if workdir is None:
+        tmp = tempfile.TemporaryDirectory(prefix="fah-verify-pr-guard-")
+        root_dir = Path(tmp.name)
+    else:
+        root_dir = Path(workdir)
+        root_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        repo_dir = root_dir / "target"
+        clone_target(plan["repo"], pin, repo_dir, token, depth=0)
+        cloned_head = git(repo_dir, "rev-parse", "HEAD").stdout.strip().lower()
+        if cloned_head != pin:
+            print(
+                f"[verify-pr] guard failed: cloned HEAD {cloned_head!r} "
+                f"!= pinned {pin!r}",
+                file=sys.stderr,
+            )
+            return False
+        patch_path = stage_pr_diff(repo_dir, base_ref=plan["base_ref"])
+        guard_report = guard_check(
+            repo_dir,
+            target=plan["target"],
+            labels=set(plan["labels"]),
+            rules=rules,
+            patch_bytes=patch_path.stat().st_size if patch_path.exists() else 0,
+            kernel_paths=list(data.get("kernel_paths", [])),
+            allow_paths=list(data.get("allow_guard_paths", [])),
+            use_gitleaks=True,
+            patch_path=patch_path,
+        )
+        if isinstance(guard_report, dict) and guard_report.get("ok") is True:
+            return True
+        # Иначе причина guard_pass=false не видна в CI-логе вообще:
+        # violations уже редакчены (gitleaks --redact), дополнительно
+        # прогоняем через redact_* перед stderr.
+        violations = (
+            guard_report.get("violations") if isinstance(guard_report, dict) else None
+        )
+        if violations:
+            for violation in violations:
+                text = redact_secret_values(redact_secrets(str(violation)))
+                print(f"[verify-pr] guard violation: {text[:500]}", file=sys.stderr)
+        else:
+            print("[verify-pr] guard failed: no violations reported", file=sys.stderr)
+        return False
+    except Exception as exc:  # noqa: BLE001 — guard сбой = guard_pass false (fail-closed)
+        print(f"[verify-pr] guard failed: {redact_secrets(str(exc))[:500]}", file=sys.stderr)
+        return False
+    finally:
+        if tmp is not None:
+            tmp.cleanup()
+
+
+def prepare_phase(
+    api: Any,
+    verify_api: Any = None,
+    *,
+    verify_repo: str = "",
+    pr_number: int,
+    head_sha: str,
+    target: str = TARGET_ALIAS,
+    manifest: dict[str, Any] | None = None,
+    run_url: str = "",
+    clone_token: str = "",
+    workdir: Path | None = None,
+    rules: dict[str, Any] | None = None,
+    started_at: str = "",
+) -> dict[str, Any]:
+    """Фаза prepare (trusted): валидация + guard + external pending/dispatch.
+
+    Никакой код из PR здесь не исполняется. Возвращает record:
+    {plan, guard_pass, pending_status_id, prepare_started_at,
+    external_dispatched, verify_repo}. External-конфиг валидируется
+    ДО любых статусов и dispatch; pending external стоит ДО dispatch.
+    При guard_pass=False external не диспатчится (исход уже failure),
+    record всё равно возвращается — report увидит guard_pass=false.
+    """
+    started = started_at or utcnow()
+    if _parse_ts(started) is None:
+        raise HarnessError(f"prepare_started_at is malformed: {started!r}")
+    if not isinstance(pr_number, int) or isinstance(pr_number, bool) or pr_number <= 0:
+        raise HarnessError(f"pr number must be positive, got {pr_number!r}")
+    if api is None:
+        raise HarnessError("target API client is required")
+    pin = _pin(head_sha)
+    verify_repo = _validate_verify_repo(verify_repo)
+    if verify_api is None:
+        raise HarnessError(
+            "verify API client is required for external dispatch "
+            "(VERIFY_TOKEN is not configured)"
+        )
+    data = _manifest_for(target, manifest)
+    repo = str(data.get("repo") or "")
+    default_branch = _default_branch(api, repo, str(data.get("branch") or BASE_REF))
+    branch = str(data.get("branch") or "")
+    if branch not in {BASE_REF, default_branch}:
+        raise HarnessError(
+            f"target {target}: manifest branch is {branch!r}, "
+            f"expected {BASE_REF!r} or default branch {default_branch!r}"
+        )
+
+    pr = api.get_pull(repo, pr_number) or {}
+    info = validate_pr(
+        pr, expected_repo=repo, expected_head_sha=pin, default_branch=default_branch
+    )
+    plan = _validate_plan(
+        {
+            "schema": PLAN_SCHEMA,
+            "target": target,
+            "repo": repo,
+            "pr": pr_number,
+            "head_sha": pin,
+            "base_sha": info["base_sha"],
+            "base_ref": info["base_ref"],
+            "head_ref": info["head_ref"],
+            "labels": _pr_labels(pr),
+        }
+    )
+
+    set_status(
+        api, repo, pin, "pending", "verify-pr pending", run_url or None, context=CONTEXT
+    )
+    with _without_env("TARGET_TOKEN", "VERIFY_TOKEN", "GH_TOKEN"):
+        guard_pass = _run_guard(
+            plan, data, token=clone_token, workdir=workdir, rules=rules
+        )
+    record: dict[str, Any] = {
+        "plan": plan,
+        "guard_pass": guard_pass,
+        "pending_status_id": None,
+        "prepare_started_at": started,
+        "external_dispatched": False,
+        "verify_repo": verify_repo,
+    }
+    if not guard_pass:
+        return record
+
+    pending = set_status(
+        api, repo, pin, "pending", "external verify dispatched",
+        run_url or None, context=EXTERNAL_CONTEXT,
+    )
+    pending_id = _status_id(pending)
+    if pending_id is None:
+        pending_id = _status_id(_latest_status(api, repo, pin, EXTERNAL_CONTEXT))
+    record["pending_status_id"] = pending_id
+    verify_api.post(
+        f"/repos/{verify_repo}/dispatches",
+        {
+            "event_type": "verify-ref",
+            "client_payload": {
+                "mode": "ref",
+                "target": plan["target"],
+                "target_repo": repo,
+                "head_sha": pin,
+            },
+        },
+    )
+    record["external_dispatched"] = True
+    return record
+
+
+# ----------------------------------------------------------------------- check
+
+
+def _empty_checks() -> list[dict[str, Any]]:
+    return []
+
+
+def _sanitize_checks(report: Any) -> list[dict[str, Any]]:
+    """Только name/ok по чекам: command/stdout/stderr в result не попадают."""
+    if not isinstance(report, dict):
+        return []
+    checks: list[dict[str, Any]] = []
+    for item in report.get("checks") or []:
+        if not isinstance(item, dict):
+            # Битый элемент не выбрасываем молча: он обязан ронять aggregate.
+            checks.append({"name": "?", "ok": False})
+            continue
+        checks.append(
+            {
+                "name": str(item.get("name") or "?")[:200],
+                "ok": item.get("ok") is True,
+            }
+        )
+    return checks
+
+
+def _result(plan: dict[str, Any], checks: list[dict[str, Any]]) -> dict[str, Any]:
+    ok = bool(checks) and all(c.get("ok") is True for c in checks)
+    return {
+        "schema": RESULT_SCHEMA,
+        "repo": plan["repo"],
+        "pr": plan["pr"],
+        "head_sha": plan["head_sha"],
+        "base_sha": plan["base_sha"],
+        "checks": checks,
+        "ok": ok,
+    }
+
+
+def check_phase(
+    plan: Any,
+    *,
+    token: str = "",
+    workdir: Path | None = None,
+    manifest: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Фаза check (без write-токенов): только advisory verify_in_copy.
+
+    `token` — read-only GH_TOKEN окружения workflow для clone;
+    вызывающий не должен передавать сюда App-токены. Любые падения
+    clone/verify превращаются в result с ok=False и пустым checks
+    (fail-closed). Результат — advisory evidence для report, не
+    основание для success сам по себе.
+    """
+    clean = _validate_plan(plan)
+    data = _manifest_for(clean["target"], manifest, expected_repo=clean["repo"])
+    pin = clean["head_sha"]
+    checks: list[dict[str, Any]] = []
+    tmp: tempfile.TemporaryDirectory[str] | None = None
+    if workdir is None:
+        tmp = tempfile.TemporaryDirectory(prefix="fah-verify-pr-check-")
+        root_dir = Path(tmp.name)
+    else:
+        root_dir = Path(workdir)
+        root_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        repo_dir = root_dir / "target"
+        clone_target(clean["repo"], pin, repo_dir, token, depth=0)
+        cloned_head = git(repo_dir, "rev-parse", "HEAD").stdout.strip().lower()
+        if cloned_head != pin:
+            return _result(clean, checks)
+        # Недоверенный код PR не должен видеть токены/пути result в env.
+        with _without_env(
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "TARGET_TOKEN",
+            "VERIFY_TOKEN",
+            "PLAN_PATH",
+            "RESULT_PATH",
+        ):
+            verify_report = verify_in_copy(repo_dir, data)
+        checks = _sanitize_checks(verify_report)
+        return _result(clean, checks)
+    except Exception as exc:  # noqa: BLE001 — фаза обязана вернуть fail-closed result
+        print(f"[verify-pr] check failed: {redact_secrets(str(exc))[:500]}", file=sys.stderr)
+        return _result(clean, checks)
+    finally:
+        if tmp is not None:
+            tmp.cleanup()
+
+
+# ---------------------------------------------------------------------- report
+
+
+def _validate_result(result: Any, plan: dict[str, Any]) -> dict[str, Any]:
+    """Строгая схема advisory result: лишние/неизвестные поля — failure."""
+    if not isinstance(result, dict) or not result:
+        raise HarnessError("verify-pr result is missing or malformed")
+    extra = set(result) - RESULT_FIELDS
+    missing = RESULT_FIELDS - set(result)
+    if extra or missing:
+        raise HarnessError(
+            f"verify-pr result fields are invalid: extra={sorted(extra)!r} "
+            f"missing={sorted(missing)!r}"
+        )
+    if result.get("schema") != RESULT_SCHEMA:
+        raise HarnessError(
+            f"verify-pr result schema is {result.get('schema')!r}, expected {RESULT_SCHEMA!r}"
+        )
+    for field in ("repo", "pr", "head_sha", "base_sha"):
+        if result.get(field) != plan[field]:
+            raise HarnessError(
+                f"verify-pr result {field} is {result.get(field)!r}, "
+                f"expected plan value {plan[field]!r}"
+            )
+    checks = result.get("checks")
+    if not isinstance(checks, list) or not checks:
+        raise HarnessError("verify-pr result checks must be a non-empty list")
+    seen: set[str] = set()
+    for item in checks:
+        if not isinstance(item, dict):
+            raise HarnessError("verify-pr result check must be an object")
+        if set(item) != CHECK_FIELDS:
+            raise HarnessError(
+                f"verify-pr result check fields are invalid: {sorted(item)!r}, "
+                f"expected {sorted(CHECK_FIELDS)!r}"
+            )
+        name = item.get("name")
+        if (
+            not isinstance(name, str)
+            or not name
+            or len(name) > 200
+            or any(ch in name for ch in ("\n", "\r", "\0"))
+        ):
+            raise HarnessError(f"verify-pr result check name is malformed: {name!r}")
+        if name in seen:
+            raise HarnessError(f"verify-pr result check name is duplicated: {name!r}")
+        seen.add(name)
+        if type(item.get("ok")) is not bool:
+            raise HarnessError("verify-pr result check ok must be a boolean")
+    if type(result.get("ok")) is not bool:
+        raise HarnessError("verify-pr result ok must be a boolean")
+    expected_ok = all(c["ok"] is True for c in checks)
+    if result["ok"] is not expected_ok:
+        raise HarnessError(
+            f"verify-pr result ok is {result['ok']!r}, expected {expected_ok!r} "
+            "from per-check results"
+        )
+    return result
+
+
+def _advisory_ok(result: dict[str, Any]) -> bool:
+    checks = result.get("checks") or []
+    return bool(
+        result.get("ok") is True
+        and isinstance(checks, list)
+        and bool(checks)
+        and all(isinstance(c, dict) and c.get("ok") is True for c in checks)
+    )
+
+
+def _fresh_external_ok(
+    api: Any,
+    repo: str,
+    pin: str,
+    *,
+    pending_status_id: int | None,
+    prepare_started_at: str,
+) -> tuple[bool, str]:
+    """Свежий external/verify=success от бота: latest по /statuses на SHA.
+
+    Статусы берутся через /commits/{pin}/statuses (привязка к SHA —
+    самим endpoint'ом), creator.login обязателен и должен быть в
+    EXTERNAL_CREATOR_ALLOWLIST; combined-форма без creator не годится.
+    """
+    try:
+        latest = _latest_status(api, repo, pin, EXTERNAL_CONTEXT)
+    except HarnessError as exc:
+        return False, f"external status lookup failed: {exc}"
+    if latest is None:
+        return False, "external/verify status is missing"
+    if str(latest.get("state") or "") != "success":
+        return False, f"external/verify state is {latest.get('state')!r}, expected 'success'"
+    creator = _creator_login(latest)
+    if creator not in EXTERNAL_CREATOR_ALLOWLIST:
+        return False, f"external/verify creator {creator!r} is not the harness bot"
+    status_id = _status_id(latest)
+    id_fresh = (
+        pending_status_id is not None
+        and status_id is not None
+        and status_id > pending_status_id
+    )
+    created = _parse_ts(latest.get("created_at") or latest.get("updated_at"))
+    started = _parse_ts(prepare_started_at)
+    time_fresh = created is not None and started is not None and created >= started
+    if not (id_fresh or time_fresh):
+        return False, "external/verify success is stale (predates prepare pending)"
+    return True, "fresh"
+
+
+def _extract_plan_identity(plan: Any) -> tuple[str, str] | None:
+    """Lenient (repo, pin) из сырого plan для generic failure поста."""
+    if not isinstance(plan, dict):
+        return None
+    repo = str(plan.get("repo") or "").strip()
+    pin = plan.get("head_sha")
+    if REPO_RE.fullmatch(repo) and isinstance(pin, str) and SHA_RE.fullmatch(pin):
+        return repo, pin
+    return None
+
+
+def report_phase(
+    api: Any,
+    *,
+    plan: Any,
+    result: Any,
+    guard_pass: Any,
+    pending_status_id: Any,
+    prepare_started_at: Any,
+    verify_repo: str = "",
+    run_url: str = "",
+) -> dict[str, Any]:
+    """Фаза report (status-токен): финальный вердикт — только при всём сразу.
+
+    External-конфиг и все гейты проверяются ДО поста success. При
+    любой ошибке сначала best-effort `harness/verify=failure`, затем
+    HarnessError (CLI → exit 1). Dispatch здесь нет: его делал prepare.
+    """
+    try:
+        return _report_phase_inner(
+            api,
+            plan=plan,
+            result=result,
+            guard_pass=guard_pass,
+            pending_status_id=pending_status_id,
+            prepare_started_at=prepare_started_at,
+            verify_repo=verify_repo,
+            run_url=run_url,
+        )
+    except _FailurePosted:
+        raise
+    except HarnessError as exc:
+        identity = _extract_plan_identity(plan)
+        if identity is not None and api is not None:
+            repo, pin = identity
+            _post_failure_best_effort(api, repo, pin, "verify-pr failed", run_url)
+            raise _FailurePosted(f"{exc}") from exc
+        raise
+    except Exception as exc:  # noqa: BLE001 — любая ошибка report = failure + exit 1
+        identity = _extract_plan_identity(plan)
+        if identity is not None and api is not None:
+            repo, pin = identity
+            _post_failure_best_effort(api, repo, pin, "verify-pr failed", run_url)
+            raise _FailurePosted(f"verify-pr report failed: {exc}") from exc
+        raise HarnessError(f"verify-pr report failed: {exc}") from exc
+
+
+def _report_phase_inner(
+    api: Any,
+    *,
+    plan: Any,
+    result: Any,
+    guard_pass: Any,
+    pending_status_id: Any,
+    prepare_started_at: Any,
+    verify_repo: str,
+    run_url: str,
+) -> dict[str, Any]:
+    clean = _validate_plan(plan)
+    if api is None:
+        raise HarnessError("target API client is required")
+    repo = clean["repo"]
+    pin = clean["head_sha"]
+    pr_number = clean["pr"]
+
+    # External-конфиг — ДО success (fail-open запрещён). VERIFY_TOKEN
+    # потреблялся в prepare при dispatch; здесь доказательством
+    # конфигурации служат валидный verify_repo плюс маркеры prepare
+    # (pending_status_id / prepare_started_at), которые prepare ставит
+    # только после успешной валидации конфига и dispatch.
+    try:
+        _validate_verify_repo(verify_repo)
+    except HarnessError as exc:
+        _fail_closed(
+            api, repo, pin, "external verify not configured",
+            f"external verify is not configured for PR #{pr_number}: {exc}", run_url,
+        )
+
+    if guard_pass is not True:
+        _fail_closed(
+            api, repo, pin, "guard failed",
+            f"guard did not pass for PR #{pr_number} @ {pin[:12]} "
+            f"(guard_pass={guard_pass!r})",
+            run_url,
+        )
+
+    if (
+        isinstance(pending_status_id, bool)
+        or not isinstance(pending_status_id, int)
+        or pending_status_id <= 0
+    ):
+        _fail_closed(
+            api, repo, pin, "external verify not dispatched",
+            f"external verify was not dispatched by prepare for PR #{pr_number} "
+            f"(pending_status_id={pending_status_id!r})",
+            run_url,
+        )
+    started_dt = _parse_ts(prepare_started_at)
+    if started_dt is None:
+        _fail_closed(
+            api, repo, pin, "external verify not dispatched",
+            f"prepare_started_at is missing or malformed for PR #{pr_number}: "
+            f"{prepare_started_at!r}",
+            run_url,
+        )
+
+    try:
+        default_branch = _default_branch(api, repo, clean["base_ref"])
+        info = validate_pr(
+            api.get_pull(repo, pr_number) or {},
+            expected_repo=repo,
+            expected_head_sha=pin,
+            default_branch=default_branch,
+        )
+    except HarnessError as exc:
+        _fail_closed(
+            api, repo, pin, "PR validation failed",
+            f"PR #{pr_number}: revalidation failed: {exc}", run_url,
+        )
+    if info["base_sha"] != clean["base_sha"]:
+        _fail_closed(
+            api, repo, pin, "base changed",
+            f"PR #{pr_number}: base sha changed since prepare: "
+            f"plan {clean['base_sha']!r} != current {info['base_sha']!r}",
+            run_url,
+        )
+
+    try:
+        checked = _validate_result(result, clean)
+    except HarnessError as exc:
+        _fail_closed(
+            api, repo, pin, "check result invalid",
+            f"verify-pr result invalid for PR #{pr_number}: {exc}", run_url,
+        )
+
+    if not _advisory_ok(checked):
+        _fail_closed(
+            api, repo, pin, "advisory check failed",
+            f"advisory check did not pass for PR #{pr_number} @ {pin[:12]}",
+            run_url,
+        )
+
+    fresh, reason = _fresh_external_ok(
+        api,
+        repo,
+        pin,
+        pending_status_id=pending_status_id,
+        prepare_started_at=str(prepare_started_at),
+    )
+    if not fresh:
+        _fail_closed(
+            api, repo, pin, "external verify not fresh",
+            f"external verify is not fresh for PR #{pr_number} @ {pin[:12]}: {reason}",
+            run_url,
+        )
+
+    # Success — только сейчас, после всех гейтов, и ничего после него.
+    try:
+        set_status(
+            api, repo, pin, "success", "guard + verify passed", run_url or None,
+            context=CONTEXT,
+        )
+    except HarnessError as exc:
+        _fail_closed(
+            api, repo, pin, "verify-pr failed",
+            f"cannot post harness/verify success for PR #{pr_number}: {exc}", run_url,
+        )
+    return {
+        "pr": pr_number,
+        "repo": repo,
+        "head_sha": pin,
+        "base_sha": clean["base_sha"],
+        "harness_status": "success",
+        "external_status": "success",
+        "external_dispatched": False,
+        "guard_pass": True,
+        "advisory_ok": True,
+    }
+
+
+# ------------------------------------------------------------------------- CLI
+
+
+def _write_step_outputs(record: dict[str, Any]) -> None:
+    path = env("GITHUB_OUTPUT")
+    if not path:
+        return
+    plan = record["plan"]
+    pending = record.get("pending_status_id")
+    lines = [
+        f"guard_pass={'true' if record.get('guard_pass') is True else 'false'}",
+        f"head_sha={plan['head_sha']}",
+        f"base_sha={plan['base_sha']}",
+        f"pending_status_id={pending if pending is not None else ''}",
+        f"prepare_started_at={record['prepare_started_at']}",
+        "plan_json=" + json.dumps(plan, separators=(",", ":"), ensure_ascii=False),
+    ]
+    with Path(path).open("a", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+
+
+def _parse_bool_env(value: str) -> bool | None:
+    if value == "true":
+        return True
+    if value == "false":
+        return False
+    return None
+
+
+def _parse_int_env(value: str) -> int | None:
+    text = (value or "").strip()
+    if not text:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
+def _cmd_prepare(args: argparse.Namespace) -> int:
+    target_token = env("TARGET_TOKEN")
+    if not target_token:
+        print("error: TARGET_TOKEN is required", file=sys.stderr)
+        return 1
+    try:
+        verify_token = env("VERIFY_TOKEN")
+        record = prepare_phase(
+            GitHub(target_token),
+            GitHub(verify_token) if verify_token else None,
+            verify_repo=env("VERIFY_REPO"),
+            pr_number=args.pr,
+            head_sha=args.head_sha,
+            run_url=env("VERIFY_PR_RUN_URL"),
+            clone_token=env("GH_TOKEN"),
+        )
+        write_json(args.plan, record["plan"])
+        _write_step_outputs(record)
+    except (HarnessError, OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(record, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_check(args: argparse.Namespace) -> int:
+    try:
+        plan = read_json(args.plan)
+    except (OSError, ValueError) as exc:
+        print(f"error: cannot read plan: {exc}", file=sys.stderr)
+        return 1
+    # Только GH_TOKEN: fallback на GITHUB_TOKEN запрещён — в check job
+    # write-токенов нет, а подмешанный GITHUB_TOKEN не должен молча
+    # подхватываться как read-токен clone.
+    token = env("GH_TOKEN")
+    try:
+        result = check_phase(plan, token=token)
+    except Exception as exc:  # noqa: BLE001 — result-файл нужен в любом случае
+        print(f"error: {exc}", file=sys.stderr)
+        try:
+            clean = _validate_plan(plan)
+        except HarnessError:
+            return 1
+        result = _result(clean, _empty_checks())
+    try:
+        write_json(args.result, result)
+    except OSError as exc:
+        print(f"error: cannot write result: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0 if result.get("ok") else 1
+
+
+def _generic_failure_post(api: Any) -> None:
+    """Best-effort failure по inputs, когда plan недоступен/невалиден."""
+    pin_raw = env("HEAD_SHA_PIN")
+    pr_raw = env("PR_NUMBER")
+    try:
+        pin = _pin(pin_raw)
+        pr_number = int(str(pr_raw or "").strip())
+        repo = str(load_target(TARGET_ALIAS).get("repo") or "")
+    except (HarnessError, ValueError):
+        return
+    if pr_number <= 0 or not REPO_RE.fullmatch(repo):
+        return
+    _post_failure_best_effort(api, repo, pin, "verify-pr failed", env("VERIFY_PR_RUN_URL"))
+
+
+def _cmd_report(args: argparse.Namespace) -> int:
+    target_token = env("TARGET_TOKEN")
+    if not target_token:
+        print("error: TARGET_TOKEN is required", file=sys.stderr)
+        return 1
+    api = GitHub(target_token)
+    try:
+        plan = read_json(args.plan)
+    except (OSError, ValueError) as exc:
+        print(f"error: cannot read plan: {exc}", file=sys.stderr)
+        _generic_failure_post(api)
+        return 1
+    try:
+        result = read_json(args.result)
+    except (OSError, ValueError):
+        result = None
+    try:
+        summary = report_phase(
+            api,
+            plan=plan,
+            result=result,
+            guard_pass=_parse_bool_env(env("GUARD_PASS")),
+            pending_status_id=_parse_int_env(env("PENDING_STATUS_ID")),
+            prepare_started_at=env("PREPARE_STARTED_AT"),
+            verify_repo=env("VERIFY_REPO"),
+            run_url=env("VERIFY_PR_RUN_URL"),
+        )
+    except HarnessError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        if not getattr(exc, "failure_posted", False):
+            # report_phase не смогла определить repo/pin из plan —
+            # generic failure по inputs+manifest (best-effort).
+            _generic_failure_post(api)
+        return 1
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="phase", required=True)
+
+    p_prepare = sub.add_parser("prepare", help="фаза 1: валидация PR + guard + external dispatch")
+    p_prepare.add_argument("--pr", type=int, required=True, help="номер существующего PR")
+    p_prepare.add_argument("--head-sha", required=True, help="pin: exact head SHA PR (40 lowercase hex)")
+    p_prepare.add_argument("--plan", required=True, help="куда записать plan JSON")
+    p_prepare.set_defaults(func=_cmd_prepare)
+
+    p_check = sub.add_parser("check", help="фаза 2: advisory verify без write-токенов")
+    p_check.add_argument("--plan", required=True, help="plan JSON фазы prepare")
+    p_check.add_argument("--result", required=True, help="куда записать result JSON")
+    p_check.set_defaults(func=_cmd_check)
+
+    p_report = sub.add_parser("report", help="фаза 3: финальный статус по всем гейтам")
+    p_report.add_argument("--plan", required=True, help="plan JSON фазы prepare")
+    p_report.add_argument("--result", required=True, help="result JSON фазы check")
+    p_report.set_defaults(func=_cmd_report)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

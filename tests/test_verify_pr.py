@@ -1,0 +1,1396 @@
+"""Трёхjob-ный producer harness/verify v3 (scripts/verify_pr).
+
+prepare (trusted, код PR не исполняется): валидация + guard по staged
+diff + external pending ДО dispatch; outputs guard_pass/pending id.
+check (без write-токенов): только advisory verify_in_copy, строгий
+result JSON в artifact — не основание для success сам по себе.
+report (отдельный job): строгая схема artifact, base recheck,
+guard_pass И advisory И свежий external=success от бота — только
+тогда harness/verify=success; любая ошибка — сначала failure.
+
+Attack-тесты: подделка artifact лишними полями, check pass без
+external, guard fail, stale external, сдвинувшийся base.
+"""
+from __future__ import annotations
+
+import contextlib
+import copy
+import io
+import json
+import os
+import re
+import subprocess
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import yaml
+
+import scripts.verify_pr as vp
+from guard.check import check as real_guard_check, load_rules
+from scripts.common import HarnessError
+
+ROOT = Path(__file__).resolve().parents[1]
+REPO = "o/harness-core"
+HEAD = "a" * 40
+OTHER_SHA = "c" * 40
+BASE_SHA = "b" * 40
+OTHER_BASE_SHA = "d" * 40
+BOT = "free-autonomy-harness-bot[bot]"
+RUN_URL = "https://example/run/1"
+STARTED_AT = "2026-01-01T00:00:00+00:00"
+VERIFY_REPO = "o/fah-verify"
+
+
+def make_pr(
+    *,
+    state: str = "open",
+    draft: bool = False,
+    base_ref: str = "main",
+    base_repo: str = REPO,
+    head_repo: str | None = REPO,
+    head_sha: str = HEAD,
+    base_sha: str = BASE_SHA,
+    association: str | None = "OWNER",
+    user_login: str = "owner",
+    labels: list | None = None,
+) -> dict:
+    pr: dict = {
+        "number": 123,
+        "state": state,
+        "draft": draft,
+        "user": {"login": user_login},
+        "labels": labels if labels is not None else [{"name": "allow-deps"}, {"name": "target:core"}],
+        "base": {
+            "ref": base_ref,
+            "sha": base_sha,
+            "repo": {"full_name": base_repo} if base_repo else None,
+        },
+        "head": {
+            "ref": "harness/issue-1",
+            "sha": head_sha,
+            "repo": {"full_name": head_repo} if head_repo else None,
+        },
+    }
+    if association is not None:
+        pr["author_association"] = association
+    return pr
+
+
+MANIFEST = {
+    "alias": "core",
+    "repo": REPO,
+    "branch": "main",
+    "kernel_paths": ["publish/", ".github/"],
+    "allow_guard_paths": [],
+    "require_external_verify": True,
+    "verify": [{"name": "unit-tests", "run": "python -m unittest discover -s tests"}],
+}
+
+
+class FakeTargetAPI:
+    """GitHub API target-репо: PR, repo meta, статусы с id/creator."""
+
+    def __init__(self) -> None:
+        self.token = "fake-target-token"
+        self.pr = make_pr()
+        self.default_branch_value = "main"
+        self.statuses: list[tuple] = []  # (sha, context, state, description, target_url)
+        self.latest: dict[tuple[str, str], dict] = {}
+        self.merged: list[tuple] = []
+        # combined_error влияет ТОЛЬКО на fake combined_status: гейт
+        # producer'а combined не использует, поэтому его взрыв не должен
+        # ломать report. statuses_error — зеркально для /statuses.
+        self.combined_error: Exception | None = None
+        self.statuses_error: Exception | None = None
+        self.list_statuses_result: list | None = None  # override /statuses
+        self.combined_calls = 0
+        self.list_statuses_calls = 0
+        self._next_status_id = 100
+        self._clock = datetime(2026, 1, 1, 0, 0, 10, tzinfo=timezone.utc)
+
+    def _tick(self) -> str:
+        stamp = self._clock.strftime("%Y-%m-%dT%H:%M:%SZ")
+        self._clock += timedelta(seconds=1)
+        return stamp
+
+    # ------------------------------------------------------------------ reads
+    def get_pull(self, repo: str, number: int) -> dict:
+        assert "/" in repo and number == 123
+        return copy.deepcopy(self.pr)
+
+    def get_repo(self, repo: str) -> dict:
+        assert "/" in repo
+        return {"default_branch": self.default_branch_value}
+
+    def combined_status(self, repo: str, ref: str) -> dict:
+        # Реальная combined-форма GET /commits/{ref}/status: statuses[]
+        # БЕЗ creator (и без per-status sha) — drycheck #233. Именно
+        # поэтому creator-гейт по ней работать не может.
+        assert "/" in repo
+        self.combined_calls += 1
+        if self.combined_error is not None:
+            raise self.combined_error
+        return {
+            "sha": ref,
+            "statuses": [
+                {k: v for k, v in entry.items() if k != "creator"}
+                for (sha, _ctx), entry in self.latest.items()
+                if sha == ref
+            ],
+        }
+
+    def list_statuses(self, repo: str, ref: str) -> list:
+        # Реальная форма GET /commits/{ref}/statuses: массив статусов
+        # ТОЛЬКО этого ref (привязка к SHA — endpoint'ом), каждый с creator.
+        assert "/" in repo
+        self.list_statuses_calls += 1
+        if self.statuses_error is not None:
+            raise self.statuses_error
+        if self.list_statuses_result is not None:
+            return copy.deepcopy(self.list_statuses_result)
+        return [
+            dict(entry) for (sha, _ctx), entry in self.latest.items() if sha == ref
+        ]
+
+    # ----------------------------------------------------------------- writes
+    def create_status(self, repo, sha, context, state, description="", target_url=None):
+        self.statuses.append((sha, context, state, description, target_url))
+        stamp = self._tick()
+        self._next_status_id += 1
+        entry = {
+            "id": self._next_status_id,
+            "context": context,
+            "state": state,
+            "description": description,
+            "created_at": stamp,
+            "updated_at": stamp,
+            "creator": {"login": BOT},
+        }
+        self.latest[(sha, context)] = entry
+        return dict(entry)
+
+    def seed_external(
+        self,
+        *,
+        state: str = "success",
+        creator: str | None = BOT,
+        status_id: int = 9999,
+        created_at: str = "2026-01-01T00:05:00Z",
+    ) -> dict:
+        """External-статус как будто от внешнего verify (не наш POST).
+
+        creator=None — статуса БЕЗ ключа creator (real-shape провал гейта).
+        """
+        entry = {
+            "id": status_id,
+            "context": "external/verify",
+            "state": state,
+            "description": "external",
+            "created_at": created_at,
+            "updated_at": created_at,
+        }
+        if creator is not None:
+            entry["creator"] = {"login": creator}
+        self.latest[(HEAD, "external/verify")] = entry
+        return entry
+
+    def merge_pull(self, *args, **kwargs):  # producer не должен мержить никогда
+        self.merged.append((args, kwargs))
+        return {"merged": True}
+
+
+class FakeVerifyAPI:
+    def __init__(self) -> None:
+        self.posts: list[tuple[str, dict]] = []
+        self.on_dispatch = None
+        self.error: Exception | None = None
+
+    def post(self, path: str, data: dict) -> dict:
+        self.posts.append((path, data))
+        if self.on_dispatch is not None:
+            self.on_dispatch()
+        if self.error is not None:
+            raise self.error
+        return {}
+
+
+class VerifyPrV3Test(unittest.TestCase):
+    def setUp(self) -> None:
+        self.api = FakeTargetAPI()
+        self.verify_api = FakeVerifyAPI()
+        self.clone_calls: list[tuple] = []
+        self.stage_calls: list[tuple] = []
+        self.guard_calls: list[tuple] = []
+        self.verify_calls: list[tuple] = []
+        self.guard_env: dict[str, bool] = {}
+        self.verify_env: dict[str, bool] = {}
+        self.cloned_head = HEAD
+        self.guard_report = {
+            "ok": True,
+            "violations": [],
+            "requires_approval": True,
+            "approval_paths": ["publish/verify_pr.py"],
+            "files": ["publish/verify_pr.py"],
+        }
+        self.verify_report = {
+            "ok": True,
+            "checks": [{
+                "name": "unit-tests", "ok": True, "exit_code": 0,
+                "command": "python -m unittest SECRETLOGTOKEN",
+                "stdout": "SECRETLOGTOKEN stdout", "stderr": "",
+            }],
+        }
+        self.on_verify = None
+        self.on_guard = None
+
+        def fake_clone(repo, sha, dest, token, depth=1):
+            self.clone_calls.append((repo, sha, Path(dest), token, depth))
+            Path(dest).mkdir(parents=True, exist_ok=True)
+            (Path(dest) / "README.md").write_text("head\n", encoding="utf-8")
+            return Path(dest)
+
+        def fake_stage(repo_dir, base_ref="main"):
+            self.stage_calls.append((Path(repo_dir), base_ref))
+            patch = Path(repo_dir).parent / "pr-diff.patch"
+            patch.write_text("diff --git a/x b/x\n+change\n", encoding="utf-8")
+            return patch
+
+        def fake_guard(repo_dir, **kwargs):
+            self.guard_calls.append((Path(repo_dir), kwargs))
+            self.guard_env = {
+                name: name in os.environ
+                for name in ("TARGET_TOKEN", "VERIFY_TOKEN", "GH_TOKEN")
+            }
+            if self.on_guard is not None:
+                self.on_guard()
+            return dict(self.guard_report)
+
+        def fake_verify(repo_dir, manifest):
+            self.verify_calls.append((Path(repo_dir), manifest))
+            self.verify_env = {
+                name: name in os.environ
+                for name in (
+                    "GH_TOKEN", "GITHUB_TOKEN", "TARGET_TOKEN", "VERIFY_TOKEN",
+                    "PLAN_PATH", "RESULT_PATH",
+                )
+            }
+            if self.on_verify is not None:
+                self.on_verify()
+            return copy.deepcopy(self.verify_report)
+
+        def fake_git(repo_dir, *args, **_kwargs):
+            if args[:2] == ("rev-parse", "HEAD"):
+                return SimpleNamespace(stdout=self.cloned_head + "\n", stderr="", returncode=0)
+            return SimpleNamespace(stdout="", stderr="", returncode=0)
+
+        for target, replacement in (
+            ("clone_target", fake_clone),
+            ("stage_pr_diff", fake_stage),
+            ("guard_check", fake_guard),
+            ("verify_in_copy", fake_verify),
+            ("git", fake_git),
+        ):
+            patcher = mock.patch.object(vp, target, replacement)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    # ---------------------------------------------------------------- helpers
+    def _prepare_record(self, **overrides):
+        kwargs = {
+            "pr_number": 123,
+            "head_sha": HEAD,
+            "target": "core",
+            "manifest": dict(MANIFEST),
+            "run_url": RUN_URL,
+            "verify_repo": VERIFY_REPO,
+            "clone_token": "fake-gh-token",
+            "rules": {},
+            "started_at": STARTED_AT,
+        }
+        kwargs.update(overrides)
+        verify_api = kwargs.pop("verify_api", self.verify_api)
+        return vp.prepare_phase(self.api, verify_api, **kwargs)
+
+    def _prepare(self, **overrides):
+        return self._prepare_record(**overrides)["plan"]
+
+    def _check(self, plan=None, **overrides):
+        if plan is None:
+            plan = self._prepare()
+        # Изолируем вызовы именно check-фазы (prepare уже звал guard/clone).
+        self.clone_calls.clear()
+        self.stage_calls.clear()
+        self.guard_calls.clear()
+        self.verify_calls.clear()
+        kwargs = {
+            "token": "fake-gh-token",
+            "manifest": dict(MANIFEST),
+        }
+        kwargs.update(overrides)
+        return vp.check_phase(plan, **kwargs)
+
+    def _report(self, plan, result, record=None, **overrides):
+        kwargs = {
+            "plan": plan,
+            "result": result,
+            "guard_pass": True,
+            "pending_status_id": 101,
+            "prepare_started_at": STARTED_AT,
+            "verify_repo": VERIFY_REPO,
+            "run_url": RUN_URL,
+        }
+        if record is not None:
+            kwargs["guard_pass"] = record["guard_pass"]
+            kwargs["pending_status_id"] = record["pending_status_id"]
+            kwargs["prepare_started_at"] = record["prepare_started_at"]
+        kwargs.update(overrides)
+        return vp.report_phase(self.api, **kwargs)
+
+    def _harness_statuses(self) -> list[tuple]:
+        return [s for s in self.api.statuses if s[1] == "harness/verify"]
+
+    def _seed_fresh_external(self, record) -> None:
+        pending_id = record["pending_status_id"] or 0
+        self.api.seed_external(status_id=pending_id + 100)
+
+    def _full_ok(self):
+        record = self._prepare_record()
+        plan = record["plan"]
+        result = self._check(plan)
+        self.assertTrue(result["ok"], result)
+        self._seed_fresh_external(record)
+        # Dispatch делал prepare; report диспатчить не должен.
+        self.verify_api.posts.clear()
+        return plan, result, record
+
+    # ---------------------------------------------------------------- prepare
+    def test_prepare_validates_guard_pending_before_dispatch_and_outputs(self) -> None:
+        snapshot: list[list[tuple]] = []
+        self.verify_api.on_dispatch = lambda: snapshot.append(list(self.api.statuses))
+
+        record = self._prepare_record()
+        plan = record["plan"]
+
+        self.assertEqual(set(plan), vp.PLAN_FIELDS)
+        self.assertEqual(plan["schema"], vp.PLAN_SCHEMA)
+        self.assertEqual(plan["repo"], REPO)
+        self.assertEqual(plan["pr"], 123)
+        self.assertEqual(plan["head_sha"], HEAD)
+        self.assertEqual(plan["base_sha"], BASE_SHA)
+        self.assertEqual(plan["base_ref"], "main")
+        self.assertEqual(plan["labels"], ["allow-deps", "target:core"])
+        self.assertTrue(record["guard_pass"])
+        self.assertTrue(record["external_dispatched"])
+        self.assertEqual(record["prepare_started_at"], STARTED_AT)
+        external_entry = self.api.latest[(HEAD, "external/verify")]
+        self.assertEqual(record["pending_status_id"], external_entry["id"])
+        self.assertEqual(
+            self.api.statuses,
+            [
+                (HEAD, "harness/verify", "pending", "verify-pr pending", RUN_URL),
+                (HEAD, "external/verify", "pending", "external verify dispatched", RUN_URL),
+            ],
+        )
+        # Pending external стоял ДО dispatch verify-ref.
+        self.assertEqual(len(snapshot), 1)
+        self.assertIn(
+            (HEAD, "external/verify", "pending", "external verify dispatched", RUN_URL),
+            snapshot[0],
+        )
+        self.assertEqual(len(self.verify_api.posts), 1)
+        path, payload = self.verify_api.posts[0]
+        self.assertEqual(path, f"/repos/{VERIFY_REPO}/dispatches")
+        self.assertEqual(payload["event_type"], "verify-ref")
+        self.assertEqual(
+            payload["client_payload"],
+            {"mode": "ref", "target": "core", "target_repo": REPO, "head_sha": HEAD},
+        )
+        # Prepare исполняет только trusted guard, но не verify PR-кода.
+        self.assertEqual(self.verify_calls, [])
+        self.assertEqual(len(self.guard_calls), 1)
+        _repo_dir, gkw = self.guard_calls[0]
+        self.assertEqual(gkw["target"], "core")
+        self.assertEqual(gkw["labels"], {"allow-deps", "target:core"})
+        self.assertEqual(gkw["kernel_paths"], ["publish/", ".github/"])
+        self.assertEqual(gkw["patch_path"].name, "pr-diff.patch")
+        repo_arg, sha_arg, _dest, token_arg, depth_arg = self.clone_calls[0]
+        self.assertEqual((repo_arg, sha_arg, token_arg, depth_arg), (REPO, HEAD, "fake-gh-token", 0))
+        self.assertNotIn("fake-gh-token", json.dumps(plan))
+        self.assertNotIn("fake-target-token", json.dumps(record))
+        self.assertEqual(self.api.merged, [])
+
+    def test_prepare_refusals_post_nothing(self) -> None:
+        cases = {
+            "stale sha": (make_pr(head_sha=OTHER_SHA), "does not match pinned"),
+            "fork head": (make_pr(head_repo="someone/harness-core"), "fork PRs are refused"),
+            "deleted fork head": (make_pr(head_repo=None), "fork PRs are refused"),
+            "wrong base repo": (make_pr(base_repo="someone/harness-core"), "base repo is"),
+            "wrong base ref": (make_pr(base_ref="develop"), "base ref is"),
+            "draft": (make_pr(draft=True), "draft PRs are not verified"),
+            "closed": (make_pr(state="closed"), "expected 'open'"),
+            "untrusted author": (
+                make_pr(association="NONE", user_login="stranger"), "author association",
+            ),
+            "first timer author": (
+                make_pr(association="FIRST_TIMER", user_login="newbie"), "author association",
+            ),
+            "author_association absent fail-closed": (
+                make_pr(association=None), "author_association is missing",
+            ),
+            "author_association empty fail-closed": (
+                make_pr(association=""), "author_association is missing",
+            ),
+        }
+        for name, (pr, message) in cases.items():
+            with self.subTest(case=name):
+                self.api.pr = pr
+                self.api.statuses.clear()
+                self.api.latest.clear()
+                self.clone_calls.clear()
+                self.guard_calls.clear()
+                with self.assertRaisesRegex(HarnessError, message):
+                    self._prepare_record()
+                self.assertEqual(self.clone_calls, [])
+                self.assertEqual(self.guard_calls, [])
+                self.assertEqual(self.api.statuses, [])
+                self.assertEqual([s for s in self.api.statuses if s[1] == "external/verify"], [])
+                self.assertEqual(self.verify_api.posts, [])
+
+    def test_prepare_trusted_bot_author_with_none_association_passes(self) -> None:
+        self.api.pr = make_pr(association="NONE", user_login=BOT)
+        record = self._prepare_record()
+        self.assertEqual(record["plan"]["head_sha"], HEAD)
+        self.assertTrue(record["guard_pass"])
+
+    def test_prepare_allows_repo_default_branch_as_base(self) -> None:
+        self.api.default_branch_value = "develop"
+        self.api.pr = make_pr(base_ref="develop")
+        self.assertEqual(self._prepare()["base_ref"], "develop")
+        self.api.pr = make_pr(base_ref="main")
+        self.assertEqual(self._prepare()["base_ref"], "main")
+
+    def test_prepare_bad_pins_are_refused(self) -> None:
+        for bad in ("A" * 40, "a" * 39, "a" * 41, "not-a-sha", ""):
+            with self.subTest(pin=bad):
+                with self.assertRaisesRegex(HarnessError, "lowercase hex"):
+                    self._prepare_record(head_sha=bad)
+        self.assertEqual(self.api.statuses, [])
+        self.assertEqual(self.clone_calls, [])
+
+    def test_prepare_non_core_target_is_refused(self) -> None:
+        with self.assertRaisesRegex(HarnessError, "only target 'core'"):
+            self._prepare_record(target="sandbox")
+        self.assertEqual(self.api.statuses, [])
+
+    def test_prepare_missing_external_config_fails_before_anything(self) -> None:
+        with self.assertRaisesRegex(HarnessError, "verify repo"):
+            self._prepare_record(verify_repo="")
+        with self.assertRaisesRegex(HarnessError, "VERIFY_TOKEN"):
+            self._prepare_record(verify_api=None)
+        self.assertEqual(self.api.statuses, [])
+        self.assertEqual(self.clone_calls, [])
+        self.assertEqual(self.guard_calls, [])
+        self.assertEqual(self.verify_api.posts, [])
+
+    def test_prepare_guard_fail_outputs_false_without_external_dispatch(self) -> None:
+        self.guard_report = {
+            "ok": False,
+            "violations": ["denied path: .env SECRETLOGTOKEN"],
+            "requires_approval": False,
+            "approval_paths": [],
+            "files": [".env"],
+        }
+        record = self._prepare_record()
+
+        self.assertFalse(record["guard_pass"])
+        self.assertIsNone(record["pending_status_id"])
+        self.assertFalse(record["external_dispatched"])
+        self.assertEqual(
+            self.api.statuses,
+            [(HEAD, "harness/verify", "pending", "verify-pr pending", RUN_URL)],
+        )
+        self.assertEqual(self.verify_api.posts, [])
+        self.assertEqual(self.verify_calls, [])
+        self.assertNotIn("SECRETLOGTOKEN", json.dumps(record))
+
+    def test_prepare_guard_fail_prints_violations_to_stderr(self) -> None:
+        # Причина guard_pass=false обязана быть видна в CI-логе prepare:
+        # _run_guard печатает violations в stderr, но не в record/outputs.
+        self.guard_report = {
+            "ok": False,
+            "violations": [
+                "denied path: .env",
+                "gitleaks: leaks found: 1 REDACTED",
+            ],
+            "requires_approval": False,
+            "approval_paths": [],
+            "files": [".env"],
+        }
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            record = self._prepare_record()
+        self.assertFalse(record["guard_pass"])
+        output = stderr.getvalue()
+        self.assertIn("guard violation: denied path: .env", output)
+        self.assertIn("gitleaks:", output)
+        self.assertNotIn("gitleaks:", json.dumps(record))
+
+    def test_prepare_dispatch_error_after_external_pending_raises(self) -> None:
+        self.verify_api.error = HarnessError("dispatch rejected")
+        with self.assertRaisesRegex(HarnessError, "dispatch rejected"):
+            self._prepare_record()
+        self.assertEqual(self.api.latest[(HEAD, "external/verify")]["state"], "pending")
+        self.assertEqual(len(self.verify_api.posts), 1)
+
+    def test_prepare_guard_runs_without_write_tokens_in_env(self) -> None:
+        env = {
+            "TARGET_TOKEN": "write-target",
+            "VERIFY_TOKEN": "write-verify",
+            "GH_TOKEN": "read-gh",
+        }
+        with mock.patch.dict(os.environ, env):
+            self._prepare_record()
+        self.assertEqual(
+            self.guard_env,
+            {"TARGET_TOKEN": False, "VERIFY_TOKEN": False, "GH_TOKEN": False},
+        )
+        # Clone-токен передаётся параметром, а не через env дочерним git-процессам.
+        self.assertEqual(self.clone_calls[0][3], "fake-gh-token")
+
+    # ------------------------------------------------------------------ check
+    def test_check_success_strict_schema_sanitized_advisory_only(self) -> None:
+        plan = self._prepare()
+        result = self._check(plan)
+
+        self.assertEqual(
+            list(result),
+            ["schema", "repo", "pr", "head_sha", "base_sha", "checks", "ok"],
+        )
+        self.assertEqual(result["schema"], vp.RESULT_SCHEMA)
+        self.assertEqual(result["repo"], REPO)
+        self.assertEqual(result["pr"], 123)
+        self.assertEqual(result["head_sha"], HEAD)
+        self.assertEqual(result["base_sha"], BASE_SHA)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["checks"], [{"name": "unit-tests", "ok": True}])
+
+        dumped = json.dumps(result)
+        self.assertNotIn("SECRETLOGTOKEN", dumped)
+        self.assertNotIn("stdout", dumped)
+        self.assertNotIn("command", dumped)
+        self.assertNotIn("fake-gh-token", dumped)
+        self.assertNotIn("guard", dumped)
+
+        repo_arg, sha_arg, _dest, token_arg, depth_arg = self.clone_calls[0]
+        self.assertEqual((repo_arg, sha_arg, token_arg, depth_arg), (REPO, HEAD, "fake-gh-token", 0))
+        # Check больше не делает guard/stage: guard — только prepare.
+        self.assertEqual(self.guard_calls, [])
+        self.assertEqual(self.stage_calls, [])
+        self.assertEqual(self.verify_calls[0][1]["alias"], "core")
+        # Check ничего не постит и никого не диспатчит.
+        self.assertEqual(self.verify_api.posts[0][1]["event_type"], "verify-ref")  # только prepare
+        self.assertEqual(len(self.verify_api.posts), 1)
+
+    def test_check_verify_fail_and_no_checks_are_not_ok(self) -> None:
+        self.verify_report = {
+            "ok": False,
+            "checks": [{"name": "unit-tests", "ok": False, "exit_code": 1, "stdout": "SECRETLOGTOKEN"}],
+        }
+        result = self._check()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["checks"], [{"name": "unit-tests", "ok": False}])
+        self.assertNotIn("SECRETLOGTOKEN", json.dumps(result))
+
+        self.verify_report = {"ok": True, "checks": []}
+        result = self._check()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["checks"], [])
+
+    def test_check_cloned_head_mismatch_is_not_ok(self) -> None:
+        self.cloned_head = OTHER_SHA
+        result = self._check()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["checks"], [])
+        self.assertEqual(self.verify_calls, [])
+
+    def test_check_malformed_plan_raises_before_clone(self) -> None:
+        plan = self._prepare()
+        for mutate in (
+            lambda p: p.update(schema="bogus"),
+            lambda p: p.update(head_sha="A" * 40),
+            lambda p: p.update(pr=0),
+            lambda p: p.update(repo="no-slash"),
+            lambda p: p.update(evil={"guard_pass": True}),
+            lambda p: p.pop("labels"),
+        ):
+            bad = copy.deepcopy(plan)
+            mutate(bad)
+            with self.assertRaises(HarnessError):
+                self._check(bad)
+        self.assertEqual(self.clone_calls, [])
+
+    def test_check_verify_runs_without_tokens_or_paths_in_env(self) -> None:
+        env = {
+            "GH_TOKEN": "read-gh",
+            "GITHUB_TOKEN": "fallback-gh",
+            "TARGET_TOKEN": "write-target",
+            "VERIFY_TOKEN": "write-verify",
+            "PLAN_PATH": "/tmp/plan.json",
+            "RESULT_PATH": "/tmp/result.json",
+        }
+        with mock.patch.dict(os.environ, env):
+            self._check()
+        self.assertEqual(
+            self.verify_env,
+            {
+                "GH_TOKEN": False,
+                "GITHUB_TOKEN": False,
+                "TARGET_TOKEN": False,
+                "VERIFY_TOKEN": False,
+                "PLAN_PATH": False,
+                "RESULT_PATH": False,
+            },
+        )
+
+    def test_check_cli_uses_only_gh_token_no_github_token_fallback(self) -> None:
+        plan = self._prepare()
+        with tempfile.TemporaryDirectory() as tmp:
+            plan_path = Path(tmp) / "plan.json"
+            result_path = Path(tmp) / "result.json"
+            plan_path.write_text(json.dumps(plan), encoding="utf-8")
+
+            # GITHUB_TOKEN есть, GH_TOKEN нет => clone без токена, не fallback.
+            with mock.patch.object(vp, "load_target", return_value=dict(MANIFEST)), \
+                    mock.patch.dict(os.environ, {"GITHUB_TOKEN": "evil-fallback"}, clear=False):
+                os.environ.pop("GH_TOKEN", None)
+                self.assertEqual(
+                    vp.main(["check", "--plan", str(plan_path), "--result", str(result_path)]), 0
+                )
+                self.assertEqual(self.clone_calls[-1][3], "")
+
+            # GH_TOKEN задан => только он, GITHUB_TOKEN игнорируется.
+            with mock.patch.object(vp, "load_target", return_value=dict(MANIFEST)), \
+                    mock.patch.dict(
+                        os.environ,
+                        {"GH_TOKEN": "real-gh-token", "GITHUB_TOKEN": "evil-fallback"},
+                    ):
+                self.assertEqual(
+                    vp.main(["check", "--plan", str(plan_path), "--result", str(result_path)]), 0
+                )
+                self.assertEqual(self.clone_calls[-1][3], "real-gh-token")
+
+    def test_check_cli_writes_result_file_and_exit_codes(self) -> None:
+        plan = self._prepare()
+        with tempfile.TemporaryDirectory() as tmp:
+            plan_path = Path(tmp) / "plan.json"
+            result_path = Path(tmp) / "result.json"
+            plan_path.write_text(json.dumps(plan), encoding="utf-8")
+            with mock.patch.object(vp, "load_target", return_value=dict(MANIFEST)), \
+                    mock.patch.dict(os.environ, {"GH_TOKEN": "fake-gh-token"}):
+                self.assertEqual(vp.main(["check", "--plan", str(plan_path), "--result", str(result_path)]), 0)
+                written = json.loads(result_path.read_text(encoding="utf-8"))
+                self.assertTrue(written["ok"])
+                self.assertEqual(self.clone_calls[-1][3], "fake-gh-token")
+
+                self.verify_report = {
+                    "ok": False,
+                    "checks": [{"name": "unit-tests", "ok": False, "exit_code": 1}],
+                }
+                self.assertEqual(vp.main(["check", "--plan", str(plan_path), "--result", str(result_path)]), 1)
+                written = json.loads(result_path.read_text(encoding="utf-8"))
+                self.assertFalse(written["ok"])
+
+    # ----------------------------------------------------------------- report
+    def test_report_success_requires_all_gates_and_posts_success_last(self) -> None:
+        plan, result, record = self._full_ok()
+        statuses_before = list(self.api.statuses)
+
+        summary = self._report(plan, result, record=record)
+
+        self.assertEqual(summary["harness_status"], "success")
+        self.assertEqual(summary["external_status"], "success")
+        self.assertFalse(summary["external_dispatched"])  # dispatch был в prepare
+        self.assertTrue(summary["guard_pass"])
+        self.assertTrue(summary["advisory_ok"])
+        self.assertEqual(
+            self.api.statuses[len(statuses_before):],
+            [(HEAD, "harness/verify", "success", "guard + verify passed", RUN_URL)],
+        )
+        self.assertEqual(self.api.statuses[-1][2], "success")
+        self.assertEqual(self.verify_api.posts, [])
+        self.assertEqual(self.api.merged, [])
+
+    def test_report_forged_artifact_extra_fields_fail_closed(self) -> None:
+        plan, result, record = self._full_ok()
+        forged_variants = {}
+        top_extra = copy.deepcopy(result)
+        top_extra["guard"] = {"ok": True}
+        forged_variants["extra top-level guard"] = top_extra
+        top_evil = copy.deepcopy(result)
+        top_evil["evil"] = True
+        forged_variants["extra top-level evil"] = top_evil
+        check_extra = copy.deepcopy(result)
+        check_extra["checks"][0]["stdout"] = "forged"
+        forged_variants["extra check field"] = check_extra
+        missing = copy.deepcopy(result)
+        del missing["base_sha"]
+        forged_variants["missing field"] = missing
+        inconsistent = copy.deepcopy(result)
+        inconsistent["checks"][0]["ok"] = False  # ok=True при упавшем чеке
+        forged_variants["ok inconsistent with checks"] = inconsistent
+        duplicate = copy.deepcopy(result)
+        duplicate["checks"].append({"name": "unit-tests", "ok": True})
+        forged_variants["duplicate check name"] = duplicate
+        wrong_type = copy.deepcopy(result)
+        wrong_type["checks"][0]["ok"] = 1
+        forged_variants["check ok not bool"] = wrong_type
+
+        for name, forged in forged_variants.items():
+            with self.subTest(case=name):
+                self.api.statuses.clear()
+                self._seed_fresh_external(record)
+                with self.assertRaisesRegex(HarnessError, "result invalid"):
+                    self._report(plan, forged, record=record)
+                self.assertEqual(
+                    self._harness_statuses(),
+                    [(HEAD, "harness/verify", "failure", "check result invalid", RUN_URL)],
+                )
+                self.assertNotIn("success", [s[2] for s in self._harness_statuses()])
+                self.assertEqual(self.verify_api.posts, [])
+
+    def test_report_check_pass_without_fresh_external_fails(self) -> None:
+        plan, result, record = self._full_ok()
+        # Никакого свежего external: latest external — pending из prepare
+        # (seed в _full_ok его заменил, возвращаем обратно).
+        self.api.latest[(HEAD, "external/verify")] = {
+            "id": record["pending_status_id"],
+            "context": "external/verify",
+            "state": "pending",
+            "description": "external verify dispatched",
+            "created_at": "2026-01-01T00:00:12Z",
+            "updated_at": "2026-01-01T00:00:12Z",
+            "creator": {"login": BOT},
+        }
+        self.api.statuses.clear()
+
+        with self.assertRaisesRegex(HarnessError, "external verify is not fresh"):
+            self._report(plan, result, record=record)
+
+        self.assertEqual(self._harness_statuses()[-1][2], "failure")
+        self.assertNotIn("success", [s[2] for s in self._harness_statuses()])
+        self.assertEqual(self.verify_api.posts, [])
+
+    def test_report_stale_external_success_fails(self) -> None:
+        plan, result, record = self._full_ok()
+        for name, seed in (
+            (
+                "id before pending and created before prepare",
+                {"status_id": (record["pending_status_id"] or 0) - 1,
+                 "created_at": "2025-12-31T23:59:59Z"},
+            ),
+            (
+                "id equal pending",
+                {"status_id": record["pending_status_id"],
+                 "created_at": "2025-12-31T23:59:59Z"},
+            ),
+        ):
+            with self.subTest(case=name):
+                self.api.seed_external(status_id=seed["status_id"], created_at=seed["created_at"])
+                self.api.statuses.clear()
+                with self.assertRaisesRegex(HarnessError, "stale"):
+                    self._report(plan, result, record=record)
+                self.assertEqual(self._harness_statuses()[-1][2], "failure")
+                self.assertNotIn("success", [s[2] for s in self._harness_statuses()])
+
+    def test_report_fresh_external_by_time_even_with_low_id_passes(self) -> None:
+        # Критерий OR из спецификации: id мал, но created_at >= started.
+        plan, result, record = self._full_ok()
+        self.api.seed_external(status_id=1, created_at="2026-01-01T00:05:00Z")
+        summary = self._report(plan, result, record=record)
+        self.assertEqual(summary["harness_status"], "success")
+
+    def test_report_fresh_external_wrong_creator_fails(self) -> None:
+        plan, result, record = self._full_ok()
+        self.api.seed_external(creator="evil[bot]")
+        self.api.statuses.clear()
+        with self.assertRaisesRegex(HarnessError, "creator"):
+            self._report(plan, result, record=record)
+        self.assertEqual(self._harness_statuses()[-1][2], "failure")
+        self.assertNotIn("success", [s[2] for s in self._harness_statuses()])
+
+    def test_report_fresh_external_missing_creator_fails(self) -> None:
+        # /statuses-статус success, но creator отсутствует — allowlist
+        # creator.login обязателен, такой success не принимается.
+        plan, result, record = self._full_ok()
+        self.api.seed_external(creator=None)
+        self.api.statuses.clear()
+        with self.assertRaisesRegex(HarnessError, "creator"):
+            self._report(plan, result, record=record)
+        self.assertEqual(self._harness_statuses()[-1][2], "failure")
+        self.assertNotIn("success", [s[2] for s in self._harness_statuses()])
+
+    def test_report_uses_statuses_endpoint_not_combined(self) -> None:
+        # drycheck #233: combined /status не содержит creator. Гейт обязан
+        # ходить в /statuses и не зависеть от combined вообще.
+        plan, result, record = self._full_ok()
+        self.api.combined_error = HarnessError("combined status exploded")
+        self.api.combined_calls = 0
+        self.api.list_statuses_calls = 0
+        self.api.statuses.clear()
+        summary = self._report(plan, result, record=record)
+        self.assertEqual(summary["harness_status"], "success")
+        self.assertEqual(self.api.combined_calls, 0)
+        self.assertGreaterEqual(self.api.list_statuses_calls, 1)
+
+    def test_report_combined_only_external_success_does_not_pass(self) -> None:
+        # Combined видит success (без creator), а /statuses пуст —
+        # report обязан упасть: combined-форма для гейта не используется.
+        plan, result, record = self._full_ok()
+        self.api.seed_external(creator=BOT)
+        combined = self.api.combined_status(REPO, HEAD)
+        self.assertTrue(combined["statuses"])
+        self.assertNotIn("creator", combined["statuses"][0])
+        self.api.list_statuses_result = []
+        self.api.combined_calls = 0
+        self.api.statuses.clear()
+        with self.assertRaisesRegex(HarnessError, "external verify is not fresh"):
+            self._report(plan, result, record=record)
+        self.assertEqual(self.api.combined_calls, 0)
+        self.assertEqual(self._harness_statuses()[-1][2], "failure")
+        self.assertNotIn("success", [s[2] for s in self._harness_statuses()])
+
+    def test_creator_login_requires_creator_login_field(self) -> None:
+        # Строго creator.login; user/author/creator_login не подменяют его.
+        self.assertEqual(
+            vp._creator_login({"creator": {"login": BOT}}), BOT.lower()
+        )
+        self.assertEqual(vp._creator_login({"creator": {"login": "  Evil[bot] "}}), "evil[bot]")
+        self.assertEqual(vp._creator_login({"user": {"login": BOT}}), "")
+        self.assertEqual(vp._creator_login({"author": {"login": BOT}}), "")
+        self.assertEqual(vp._creator_login({"creator_login": BOT}), "")
+        self.assertEqual(vp._creator_login({"creator": BOT}), "")
+        self.assertEqual(vp._creator_login({"creator": None}), "")
+        self.assertEqual(vp._creator_login({}), "")
+        self.assertEqual(vp._creator_login(None), "")
+
+    def test_statuses_for_reads_statuses_list_shape(self) -> None:
+        # _statuses_for потребляет массив /statuses (не dict combined) и
+        # фильтрует по context; привязка к SHA — аргумент ref endpoint'а.
+        self.api.seed_external(creator=BOT)
+        found = vp._statuses_for(self.api, REPO, HEAD, "external/verify")
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["creator"], {"login": BOT})
+        self.assertEqual(self.api.combined_calls, 0)
+        self.assertEqual(vp._statuses_for(self.api, REPO, HEAD, "harness/verify"), [])
+        self.assertEqual(vp._statuses_for(self.api, REPO, OTHER_SHA, "external/verify"), [])
+
+    def test_report_guard_fail_fails_even_with_check_and_external(self) -> None:
+        plan, result, record = self._full_ok()
+        for bad_guard in (False, None, "true"):
+            with self.subTest(guard_pass=bad_guard):
+                self.api.statuses.clear()
+                self._seed_fresh_external(record)
+                with self.assertRaisesRegex(HarnessError, "guard did not pass"):
+                    self._report(plan, result, record=record, guard_pass=bad_guard)
+                self.assertEqual(self._harness_statuses()[-1][2], "failure")
+                self.assertNotIn("success", [s[2] for s in self._harness_statuses()])
+                self.assertEqual(self.verify_api.posts, [])
+
+    def test_report_base_shifted_since_prepare_fails(self) -> None:
+        plan, result, record = self._full_ok()
+        self.api.pr = make_pr(base_sha=OTHER_BASE_SHA)
+        self.api.statuses.clear()
+        with self.assertRaisesRegex(HarnessError, "base sha changed"):
+            self._report(plan, result, record=record)
+        self.assertEqual(self._harness_statuses()[-1][2], "failure")
+        self.assertNotIn("success", [s[2] for s in self._harness_statuses()])
+        self.assertEqual(self.verify_api.posts, [])
+
+    def test_report_head_moved_posts_failure(self) -> None:
+        plan, result, record = self._full_ok()
+        self.api.pr = make_pr(head_sha=OTHER_SHA)
+        self.api.statuses.clear()
+        with self.assertRaisesRegex(HarnessError, "revalidation failed.*does not match pinned"):
+            self._report(plan, result, record=record)
+        self.assertEqual(self._harness_statuses()[-1][2], "failure")
+        self.assertNotIn("success", [s[2] for s in self._harness_statuses()])
+
+    def test_report_advisory_fail_fails(self) -> None:
+        plan, _result_ok, record = self._full_ok()
+        bad = copy.deepcopy(_result_ok)
+        bad["checks"][0]["ok"] = False
+        bad["ok"] = False
+        self.api.statuses.clear()
+        with self.assertRaisesRegex(HarnessError, "advisory check did not pass"):
+            self._report(plan, bad, record=record)
+        self.assertEqual(self._harness_statuses()[-1][2], "failure")
+        self.assertNotIn("success", [s[2] for s in self._harness_statuses()])
+
+    def test_report_missing_or_mismatched_result_posts_failure(self) -> None:
+        plan, result, record = self._full_ok()
+        mismatched = copy.deepcopy(result)
+        mismatched["head_sha"] = OTHER_SHA
+        for candidate in (None, mismatched):
+            with self.subTest(candidate="missing" if candidate is None else "mismatch"):
+                self.api.statuses.clear()
+                self._seed_fresh_external(record)
+                with self.assertRaisesRegex(HarnessError, "result invalid"):
+                    self._report(plan, candidate, record=record)
+                self.assertEqual(
+                    self._harness_statuses(),
+                    [(HEAD, "harness/verify", "failure", "check result invalid", RUN_URL)],
+                )
+
+    def test_report_missing_external_config_posts_failure_never_success(self) -> None:
+        # Переписанный v2-кейс «успех без external»: теперь fail-closed —
+        # failure ДО любого success, успеха не было вообще.
+        plan, result, record = self._full_ok()
+        self.api.statuses.clear()
+        with self.assertRaisesRegex(HarnessError, "not configured"):
+            self._report(plan, result, record=record, verify_repo="")
+        self.assertEqual(
+            self._harness_statuses(),
+            [(HEAD, "harness/verify", "failure", "external verify not configured", RUN_URL)],
+        )
+        self.assertNotIn("success", [s[2] for s in self._harness_statuses()])
+
+        self.api.statuses.clear()
+        with self.assertRaisesRegex(HarnessError, "not dispatched"):
+            self._report(plan, result, record=record, pending_status_id=None)
+        self.assertEqual(self._harness_statuses()[-1][2], "failure")
+        self.assertNotIn("success", [s[2] for s in self._harness_statuses()])
+
+    def test_report_external_lookup_error_posts_failure(self) -> None:
+        plan, result, record = self._full_ok()
+        self.api.statuses_error = HarnessError("/statuses exploded")
+        self.api.statuses.clear()
+        with self.assertRaisesRegex(HarnessError, "external verify is not fresh"):
+            self._report(plan, result, record=record)
+        self.assertEqual(self._harness_statuses()[-1][2], "failure")
+        self.assertNotIn("success", [s[2] for s in self._harness_statuses()])
+
+    def test_report_invalid_plan_identity_still_posts_generic_failure(self) -> None:
+        _plan, _result, _record = self._full_ok()
+        bad_plan = copy.deepcopy(_plan)
+        bad_plan["schema"] = "bogus"  # repo/pin извлекаемы lenient-путем
+        self.api.statuses.clear()
+        with self.assertRaises(HarnessError):
+            self._report(bad_plan, _result)
+        self.assertEqual(
+            self._harness_statuses(),
+            [(HEAD, "harness/verify", "failure", "verify-pr failed", RUN_URL)],
+        )
+
+    def test_end_to_end_phases(self) -> None:
+        # PR уехал во время check: report честно постит failure на pin.
+        def move_pr() -> None:
+            self.api.pr = make_pr(head_sha=OTHER_SHA)
+
+        self.on_verify = move_pr
+        record = self._prepare_record()
+        plan = record["plan"]
+        result = self._check(plan)
+        self.assertTrue(result["ok"])
+        self._seed_fresh_external(record)
+        with self.assertRaisesRegex(HarnessError, "revalidation failed"):
+            self._report(plan, result, record=record)
+        self.assertEqual([s[2] for s in self._harness_statuses()], ["pending", "failure"])
+        self.assertEqual(len(self.verify_api.posts), 1)  # только prepare dispatch
+
+    def test_cli_prepare_writes_outputs_and_plan(self) -> None:
+        def fake_github(token=None):
+            if token == "fake-target-token":
+                return self.api
+            return self.verify_api
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "github_output.txt"
+            plan_path = Path(tmp) / "plan.json"
+            env = {
+                "TARGET_TOKEN": "fake-target-token",
+                "VERIFY_TOKEN": "fake-verify-token",
+                "VERIFY_REPO": VERIFY_REPO,
+                "GH_TOKEN": "gh-only-token",
+                "GITHUB_TOKEN": "evil-fallback",
+                "VERIFY_PR_RUN_URL": RUN_URL,
+                "GITHUB_OUTPUT": str(out_path),
+            }
+            with mock.patch.object(vp, "GitHub", side_effect=fake_github), \
+                    mock.patch.object(vp, "load_target", return_value=dict(MANIFEST)), \
+                    mock.patch.dict(os.environ, env):
+                rc = vp.main(
+                    ["prepare", "--pr", "123", "--head-sha", HEAD, "--plan", str(plan_path)]
+                )
+            self.assertEqual(rc, 0)
+            outputs = dict(
+                line.split("=", 1) for line in out_path.read_text(encoding="utf-8").splitlines()
+            )
+            self.assertEqual(
+                {k: outputs[k] for k in (
+                    "guard_pass", "head_sha", "base_sha", "pending_status_id",
+                )},
+                {
+                    "guard_pass": "true",
+                    "head_sha": HEAD,
+                    "base_sha": BASE_SHA,
+                    "pending_status_id": str(self.api.latest[(HEAD, "external/verify")]["id"]),
+                },
+            )
+            self.assertIn("prepare_started_at", outputs)
+            self.assertEqual(json.loads(outputs["plan_json"]), json.loads(plan_path.read_text(encoding="utf-8")))
+            self.assertEqual(json.loads(outputs["plan_json"])["schema"], vp.PLAN_SCHEMA)
+            # Clone только GH_TOKEN, без GITHUB_TOKEN fallback.
+            self.assertEqual(self.clone_calls[-1][3], "gh-only-token")
+
+    def test_cli_report_generic_failure_when_plan_file_invalid(self) -> None:
+        for plan_text in ("not json", "[]"):
+            with self.subTest(plan_text=plan_text), tempfile.TemporaryDirectory() as tmp:
+                self.api.statuses.clear()
+                plan_path = Path(tmp) / "plan.json"
+                result_path = Path(tmp) / "result.json"
+                plan_path.write_text(plan_text, encoding="utf-8")
+                env = {
+                    "TARGET_TOKEN": "fake-target-token",
+                    "PR_NUMBER": "123",
+                    "HEAD_SHA_PIN": HEAD,
+                    "VERIFY_PR_RUN_URL": RUN_URL,
+                    "GUARD_PASS": "",
+                    "PENDING_STATUS_ID": "",
+                    "PREPARE_STARTED_AT": "",
+                    "VERIFY_REPO": VERIFY_REPO,
+                }
+                with mock.patch.object(vp, "GitHub", return_value=self.api), \
+                        mock.patch.object(vp, "load_target", return_value=dict(MANIFEST)), \
+                        mock.patch.dict(os.environ, env):
+                    rc = vp.main(
+                        ["report", "--plan", str(plan_path), "--result", str(result_path)]
+                    )
+                self.assertEqual(rc, 1)
+                self.assertEqual(
+                    self._harness_statuses(),
+                    [(HEAD, "harness/verify", "failure", "verify-pr failed", RUN_URL)],
+                )
+
+    def test_cli_report_success_and_missing_result_failure(self) -> None:
+        plan, result, record = self._full_ok()
+        with tempfile.TemporaryDirectory() as tmp:
+            plan_path = Path(tmp) / "plan.json"
+            result_path = Path(tmp) / "result.json"
+            plan_path.write_text(json.dumps(plan), encoding="utf-8")
+            result_path.write_text(json.dumps(result), encoding="utf-8")
+            env = {
+                "TARGET_TOKEN": "fake-target-token",
+                "VERIFY_REPO": VERIFY_REPO,
+                "GUARD_PASS": "true",
+                "PENDING_STATUS_ID": str(record["pending_status_id"]),
+                "PREPARE_STARTED_AT": record["prepare_started_at"],
+                "PR_NUMBER": "123",
+                "HEAD_SHA_PIN": HEAD,
+                "VERIFY_PR_RUN_URL": RUN_URL,
+            }
+            with mock.patch.object(vp, "GitHub", return_value=self.api), \
+                    mock.patch.dict(os.environ, env):
+                self.assertEqual(
+                    vp.main(["report", "--plan", str(plan_path), "--result", str(result_path)]), 0
+                )
+            self.assertEqual(self._harness_statuses()[-1][2], "success")
+
+            result_path.unlink()
+            self.api.statuses.clear()
+            self._seed_fresh_external(record)
+            with mock.patch.object(vp, "GitHub", return_value=self.api), \
+                    mock.patch.dict(os.environ, env):
+                self.assertEqual(
+                    vp.main(["report", "--plan", str(plan_path), "--result", str(result_path)]), 1
+                )
+            self.assertEqual(self._harness_statuses()[-1][2], "failure")
+            self.assertNotIn("success", [s[2] for s in self._harness_statuses()])
+
+    def test_producer_source_has_no_merge_push_labels_comments_or_force(self) -> None:
+        source = (ROOT / "scripts" / "verify_pr.py").read_text(encoding="utf-8")
+        for banned in ("merge_pull", "push_branch", "--force",
+                       ".add_labels(", ".comment(", "download-artifact",
+                       "upload-artifact"):
+            self.assertNotIn(banned, source)
+        self.assertFalse((ROOT / "publish" / "verify_pr.py").exists())
+
+
+class StagePrDiffIntegrationTest(unittest.TestCase):
+    """stage_pr_diff на настоящем git: staged diff = main...head для guard."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name) / "clone"
+        self.repo.mkdir()
+        self._git("init", "-q")
+        self._git("config", "user.name", "test")
+        self._git("config", "user.email", "test@local")
+        (self.repo / "README.md").write_text("base\n", encoding="utf-8")
+        self._git("add", "-A")
+        self._git("commit", "-qm", "base")
+        base = self._git("rev-parse", "HEAD").stdout.strip()
+        self._git("update-ref", "refs/remotes/origin/main", base)
+        (self.repo / "README.md").write_text("head change\n", encoding="utf-8")
+        pub = self.repo / "publish"
+        pub.mkdir()
+        (pub / "x.py").write_text("x = 1\n", encoding="utf-8")
+        self._git("add", "-A")
+        self._git("commit", "-qm", "head change")
+        self.head = self._git("rev-parse", "HEAD").stdout.strip()
+
+    def _git(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", "-C", str(self.repo), *args],
+            text=True, capture_output=True, check=True,
+        )
+
+    def test_staged_diff_is_main_dotdotdot_head(self) -> None:
+        patch = vp.stage_pr_diff(self.repo)
+
+        self.assertTrue(patch.exists())
+        self.assertIn("head change", patch.read_text(encoding="utf-8"))
+
+        rules = load_rules(ROOT / "guard" / "rules.yml")
+        report = real_guard_check(
+            self.repo,
+            target="core",
+            labels=set(),
+            rules=rules,
+            patch_bytes=patch.stat().st_size,
+            kernel_paths=["publish/"],
+            use_gitleaks=False,
+            patch_path=patch,
+        )
+        self.assertTrue(report["ok"], report["violations"])
+        self.assertEqual(sorted(report["files"]), ["README.md", "publish/x.py"])
+        self.assertIn("publish/x.py", report["approval_paths"])
+
+        vp._restore_head(self.repo, self.head)
+        self.assertEqual(self._git("rev-parse", "HEAD").stdout.strip(), self.head)
+        self.assertEqual(self._git("status", "--porcelain").stdout.strip(), "")
+
+
+class VerifyPrWorkflowTest(unittest.TestCase):
+    """Трёхjobная топология v3: prepare / check (no write tokens) / report."""
+
+    def setUp(self) -> None:
+        self.text = (ROOT / ".github" / "workflows" / "verify-pr.yml").read_text(
+            encoding="utf-8"
+        )
+        self.publish_text = (ROOT / ".github" / "workflows" / "publish.yml").read_text(
+            encoding="utf-8"
+        )
+        self.data = yaml.safe_load(self.text)
+        self.jobs = self.data["jobs"]
+
+    def _steps(self, job: str) -> list[dict]:
+        return self.jobs[job]["steps"]
+
+    def _by_id(self, job: str) -> dict[str, dict]:
+        return {s.get("id"): s for s in self._steps(job) if s.get("id")}
+
+    def _needs(self, job: str) -> list[str]:
+        needs = self.jobs[job].get("needs") or []
+        return [needs] if isinstance(needs, str) else list(needs)
+
+    @staticmethod
+    def _token_permissions(step: dict) -> dict[str, str]:
+        return {
+            key.removeprefix("permission-"): value
+            for key, value in step["with"].items()
+            if key.startswith("permission-")
+        }
+
+    def test_only_workflow_dispatch_trigger_and_exact_inputs(self) -> None:
+        triggers = self.data.get("on", self.data.get(True))
+        self.assertEqual(list(triggers), ["workflow_dispatch"])
+        inputs = triggers["workflow_dispatch"]["inputs"]
+        self.assertEqual(set(inputs), {"pr", "head_sha"})
+        self.assertTrue(inputs["pr"]["required"])
+        self.assertTrue(inputs["head_sha"]["required"])
+
+    def test_three_jobs_topology_outputs_and_gates(self) -> None:
+        self.assertEqual(set(self.jobs), {"prepare", "check", "report"})
+        self.assertEqual(self._needs("prepare"), [])
+        self.assertEqual(self._needs("check"), ["prepare"])
+        self.assertEqual(self._needs("report"), ["prepare", "check"])
+
+        prepare = self.jobs["prepare"]
+        self.assertEqual(prepare["if"], "${{ github.ref == 'refs/heads/main' }}")
+        self.assertEqual(
+            set(prepare["outputs"]),
+            {"guard_pass", "head_sha", "base_sha", "pending_status_id",
+             "prepare_started_at", "plan_json"},
+        )
+        for key in prepare["outputs"]:
+            self.assertEqual(prepare["outputs"][key], f"${{{{ steps.prepare.outputs.{key} }}}}")
+
+        check_if = self.jobs["check"]["if"]
+        self.assertIn("github.ref == 'refs/heads/main'", check_if)
+        self.assertIn("needs.prepare.outputs.guard_pass == 'true'", check_if)
+
+        report_if = self.jobs["report"]["if"]
+        self.assertIn("always()", report_if)
+        self.assertIn("needs.prepare.result != 'cancelled'", report_if)
+        self.assertIn("needs.prepare.result != 'skipped'", report_if)
+        self.assertIn("github.ref == 'refs/heads/main'", report_if)
+        # Report не требует success prepare: упавший prepare тоже даёт
+        # ему работу (generic failure), иначе fail-open.
+        self.assertNotIn("needs.prepare.result == 'success'", report_if)
+
+    def test_top_permissions_concurrency_and_fresh_main_checkouts(self) -> None:
+        self.assertEqual(
+            self.data["permissions"],
+            {"contents": "read", "pull-requests": "read"},
+        )
+        self.assertEqual(
+            self.data["concurrency"],
+            {"group": "core-verify-pr-${{ inputs.pr }}", "cancel-in-progress": False},
+        )
+        for job in ("prepare", "check", "report"):
+            checkout = self._steps(job)[0]
+            self.assertEqual(checkout["uses"], "actions/checkout@v4")
+            self.assertEqual(checkout["with"]["ref"], "main")
+            self.assertEqual(checkout["with"]["persist-credentials"], False)
+
+    def test_prepare_tokens_minimal_and_gitleaks_before_prepare(self) -> None:
+        by_id = self._by_id("prepare")
+        steps = self._steps("prepare")
+        status = by_id["status-token"]
+        self.assertEqual(status["uses"], "actions/create-github-app-token@v2")
+        self.assertEqual(status["with"]["repositories"], "${{ steps.target.outputs.name }}")
+        self.assertEqual(
+            self._token_permissions(status),
+            {"contents": "read", "pull-requests": "read", "statuses": "write"},
+        )
+        verify = by_id["verify-token"]
+        self.assertEqual(verify["with"]["repositories"], "${{ steps.verify.outputs.name }}")
+        self.assertEqual(self._token_permissions(verify), {"contents": "write"})
+        self.assertEqual(verify.get("if"), "${{ vars.HARNESS_VERIFY_REPO != '' }}")
+
+        prepare = by_id["prepare"]
+        self.assertEqual(prepare["env"]["TARGET_TOKEN"], "${{ steps.status-token.outputs.token }}")
+        self.assertEqual(prepare["env"]["VERIFY_TOKEN"], "${{ steps.verify-token.outputs.token }}")
+        self.assertEqual(prepare["env"]["VERIFY_REPO"], "${{ vars.HARNESS_VERIFY_REPO }}")
+        self.assertEqual(prepare["env"]["GH_TOKEN"], "${{ github.token }}")
+        self.assertEqual(prepare["env"]["PR_NUMBER"], "${{ inputs.pr }}")
+        self.assertEqual(prepare["env"]["HEAD_SHA_PIN"], "${{ inputs.head_sha }}")
+        self.assertIn("python scripts/verify_pr.py prepare", prepare["run"])
+
+        gitleaks_step = next(s for s in steps if s.get("name") == "Install gitleaks")
+        self.assertLess(steps.index(gitleaks_step), steps.index(prepare))
+        self.assertLess(steps.index(by_id["verify-token"]), steps.index(prepare))
+        self.assertNotIn("env", gitleaks_step)
+
+    def test_check_job_has_no_write_tokens_anywhere(self) -> None:
+        steps = self._steps("check")
+        for step in steps:
+            self.assertNotEqual(
+                step.get("uses"), "actions/create-github-app-token@v2", step.get("name")
+            )
+            env_text = json.dumps(step.get("env") or {})
+            self.assertNotIn("status-token", env_text, step.get("name"))
+            self.assertNotIn("verify-token", env_text, step.get("name"))
+            self.assertNotIn("TARGET_TOKEN", env_text, step.get("name"))
+            self.assertNotIn("VERIFY_TOKEN", env_text, step.get("name"))
+            self.assertNotIn("secrets.APP", json.dumps(step))
+
+        by_id = self._by_id("check")
+        check = by_id["check"]
+        self.assertTrue(check["continue-on-error"])
+        self.assertEqual(check["timeout-minutes"], 45)
+        self.assertEqual(set(check["env"]), {"GH_TOKEN", "PLAN_PATH", "RESULT_PATH"})
+        self.assertEqual(check["env"]["GH_TOKEN"], "${{ github.token }}")
+        self.assertIn("python scripts/verify_pr.py check", check["run"])
+        self.assertIn('--plan "$PLAN_PATH"', check["run"])
+        self.assertIn('--result "$RESULT_PATH"', check["run"])
+
+        # Plan — из outputs prepare, до check-шага.
+        write_plan = next(
+            s for s in steps if s.get("name") == "Write plan from prepare outputs"
+        )
+        self.assertEqual(
+            write_plan["env"]["PLAN_JSON"], "${{ needs.prepare.outputs.plan_json }}"
+        )
+
+        # Advisory result уходит в artifact того же run.
+        upload = by_id.get("upload-result") or next(
+            s for s in steps if s.get("uses") == "actions/upload-artifact@v4"
+        )
+        self.assertLess(steps.index(check), steps.index(upload))
+        self.assertEqual(upload["with"]["name"], "verify-pr-result")
+        self.assertIn("verify-pr-result.json", upload["with"]["path"])
+        self.assertIn("always()", upload.get("if", ""))
+
+    def test_report_job_downloads_strict_artifact_and_uses_prepare_outputs(self) -> None:
+        steps = self._steps("report")
+        by_id = self._by_id("report")
+
+        download = next(
+            s for s in steps if s.get("uses") == "actions/download-artifact@v4"
+        )
+        self.assertEqual(download["with"]["name"], "verify-pr-result")
+        self.assertTrue(download.get("continue-on-error"))
+
+        status = by_id["status-token"]
+        self.assertEqual(
+            self._token_permissions(status),
+            {"contents": "read", "pull-requests": "read", "statuses": "write"},
+        )
+        # Dispatch в report нет: verify-токен не минтится и не передаётся.
+        self.assertNotIn("verify-token", by_id)
+        for step in steps:
+            if step.get("uses") == "actions/create-github-app-token@v2":
+                self.assertEqual(self._token_permissions(step).get("statuses"), "write")
+
+        report = by_id["report"]
+        self.assertNotIn("continue-on-error", report)
+        env = report["env"]
+        self.assertEqual(env["TARGET_TOKEN"], "${{ steps.status-token.outputs.token }}")
+        self.assertEqual(env["VERIFY_REPO"], "${{ vars.HARNESS_VERIFY_REPO }}")
+        self.assertEqual(env["GUARD_PASS"], "${{ needs.prepare.outputs.guard_pass }}")
+        self.assertEqual(
+            env["PENDING_STATUS_ID"], "${{ needs.prepare.outputs.pending_status_id }}"
+        )
+        self.assertEqual(
+            env["PREPARE_STARTED_AT"], "${{ needs.prepare.outputs.prepare_started_at }}"
+        )
+        self.assertEqual(env["PR_NUMBER"], "${{ inputs.pr }}")
+        self.assertEqual(env["HEAD_SHA_PIN"], "${{ inputs.head_sha }}")
+        self.assertNotIn("VERIFY_TOKEN", env)
+        self.assertIn("python scripts/verify_pr.py report", report["run"])
+        # Порядок: download ДО report-шага.
+        self.assertLess(steps.index(download), steps.index(report))
+
+    def test_gitleaks_pinned_same_version_as_publish(self) -> None:
+        pattern = re.compile(r"gitleaks/releases/download/(v[\d.]+)/gitleaks_([\d.]+)_linux_x64\.tar\.gz")
+        mine = pattern.search(self.text)
+        published = pattern.search(self.publish_text)
+        self.assertIsNotNone(mine)
+        self.assertIsNotNone(published)
+        self.assertEqual(mine.groups(), published.groups())
+
+    def test_inputs_only_through_env(self) -> None:
+        bad = re.compile(r"\$\{\{\s*(inputs\.|github\.event\.inputs\.)")
+        for job in ("prepare", "check", "report"):
+            for step in self._steps(job):
+                run = step.get("run")
+                if isinstance(run, str):
+                    self.assertIsNone(bad.search(run), f"{job}:{step.get('name')}")
+
+    def test_workflow_has_no_merge_labels_comments_force_or_issue_mutations(self) -> None:
+        for banned in ("merge_pull", "force_merge", "--force", "add_labels",
+                       "remove_label", "issues/", ".comment("):
+            self.assertNotIn(banned, self.text)
+        # Artifact — разрешённый канал advisory result между job одного run.
+        self.assertIn("actions/upload-artifact@v4", self.text)
+        self.assertIn("actions/download-artifact@v4", self.text)
+
+
+if __name__ == "__main__":
+    unittest.main()

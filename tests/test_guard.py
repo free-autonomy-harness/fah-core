@@ -1,16 +1,21 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from guard.check import check, load_rules
 from scripts.common import load_target
 
 ROOT = Path(__file__).resolve().parents[1]
 RULES = load_rules(ROOT / "guard" / "rules.yml")
+# Сконструирован конкатенацией, чтобы сам файл теста не содержал
+# непрерывного токеноподобного значения.
+FAKE_SECRET = "ghp_" + "A1b2C3d4E5" * 4
 
 
 def git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -50,6 +55,7 @@ class GuardTest(unittest.TestCase):
         target: str = "sandbox",
         labels: set[str] | None = None,
         allow_paths: list[str] | None = None,
+        use_gitleaks: bool = False,
     ):
         patch, size = self.stage()
         return check(
@@ -60,8 +66,37 @@ class GuardTest(unittest.TestCase):
             patch_bytes=size,
             kernel_paths=["guard/", "verify/", ".github/"],
             allow_paths=allow_paths or [],
-            use_gitleaks=False,
+            use_gitleaks=use_gitleaks,
             patch_path=patch,
+        )
+
+    def _install_fake_gitleaks(self) -> tuple[Path, Path, Path]:
+        """Подложить фейковый `gitleaks` в PATH: stdin/args -> файлы, exit 1
+        только если во входе есть FAKE_SECRET. Работает без настоящего
+        бинаря (CI unit-тестов его не ставит)."""
+        bindir = Path(self.tmp.name) / "fakebin"
+        bindir.mkdir(exist_ok=True)
+        stdin_path = Path(self.tmp.name) / "gitleaks-stdin.txt"
+        args_path = Path(self.tmp.name) / "gitleaks-args.txt"
+        script = bindir / "gitleaks"
+        script.write_text(
+            "#!/bin/sh\n"
+            f'printf "%s " "$@" > "{args_path}"\n'
+            f'cat > "{stdin_path}"\n'
+            f"if grep -qF '{FAKE_SECRET}' \"{stdin_path}\"; then\n"
+            '  echo "leaks found: 1 REDACTED" >&2\n'
+            "  exit 1\n"
+            "fi\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        return bindir, stdin_path, args_path
+
+    def _run_with_fake_gitleaks(self, bindir: Path):
+        return mock.patch.dict(
+            os.environ,
+            {"PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}"},
         )
 
     def test_rules_have_no_verify_or_manage_settings_paths(self) -> None:
@@ -299,6 +334,69 @@ class GuardTest(unittest.TestCase):
         git(self.repo, "mv", "README.md", "README2.md")
         report = self.run_guard()
         self.assertTrue(report["ok"], report["violations"])
+
+    def test_gitleaks_ignores_preexisting_secret_in_unchanged_file(self) -> None:
+        # Регрессия producer smoke #238: фейк-секрет в неизменённом файле
+        # базы не должен валить guard, если PR его не добавлял.
+        (self.repo / "fixtures.txt").write_text(
+            f"token = {FAKE_SECRET}\n", encoding="utf-8"
+        )
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "base fixture")
+        bindir, stdin_path, args_path = self._install_fake_gitleaks()
+        (self.repo / "README.md").write_text("hello\n", encoding="utf-8")
+        with self._run_with_fake_gitleaks(bindir):
+            report = self.run_guard(use_gitleaks=True)
+        self.assertTrue(report["ok"], report["violations"])
+        stdin_text = stdin_path.read_text(encoding="utf-8")
+        self.assertNotIn(FAKE_SECRET, stdin_text)
+        self.assertIn("hello", stdin_text)
+        args = args_path.read_text(encoding="utf-8")
+        self.assertIn("--pipe", args)
+        self.assertNotIn("--source", args)
+
+    def test_gitleaks_flags_secret_in_added_line(self) -> None:
+        bindir, stdin_path, _args_path = self._install_fake_gitleaks()
+        (self.repo / "README.md").write_text(
+            f"token = {FAKE_SECRET}\n", encoding="utf-8"
+        )
+        with self._run_with_fake_gitleaks(bindir):
+            report = self.run_guard(use_gitleaks=True)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("gitleaks" in v for v in report["violations"]))
+        self.assertIn(FAKE_SECRET, stdin_path.read_text(encoding="utf-8"))
+
+    def test_gitleaks_added_binary_is_denied_not_text_scanned(self) -> None:
+        # У бинаря нет текстовых added lines: в --pipe он не подаётся,
+        # а добавление блокируется deny_binary (fail-closed).
+        bindir, stdin_path, _args_path = self._install_fake_gitleaks()
+        (self.repo / "blob.bin").write_bytes(b"\x00\x01\x02")
+        with self._run_with_fake_gitleaks(bindir):
+            report = self.run_guard(use_gitleaks=True)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("binary" in v for v in report["violations"]))
+        self.assertFalse(stdin_path.exists())
+
+    @unittest.skipUnless(shutil.which("gitleaks"), "gitleaks binary is not installed")
+    def test_gitleaks_real_binary_scans_only_added_lines(self) -> None:
+        (self.repo / "fixtures.txt").write_text(
+            f"token = {FAKE_SECRET}\n", encoding="utf-8"
+        )
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "base fixture")
+        (self.repo / "README.md").write_text("hello\n", encoding="utf-8")
+        report = self.run_guard(use_gitleaks=True)
+        self.assertTrue(report["ok"], report["violations"])
+
+        (self.repo / "README.md").write_text(
+            f"hello\ntoken = {FAKE_SECRET}\n", encoding="utf-8"
+        )
+        report = self.run_guard(use_gitleaks=True)
+        self.assertFalse(report["ok"])
+        joined = "\n".join(report["violations"])
+        self.assertIn("gitleaks", joined)
+        # --redact: сырое значение секрета в violations не попадает.
+        self.assertNotIn(FAKE_SECRET, joined)
 
 
 if __name__ == "__main__":
