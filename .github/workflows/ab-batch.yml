@@ -70,10 +70,11 @@ on:
         required: true
         type: string
 
+# GITHUB_TOKEN нужен только на checkout: ожидание слота выпускает собственный
+# App-токен из секретов (HARNESS_SLOT_LEASE — repository variable, которую
+# GITHUB_TOKEN прочитать не может), а батч работает на App-токене.
 permissions:
   contents: read
-  actions: read  # шаг ожидания слота читает variable HARNESS_SLOT_LEASE (repo variable API)
-  issues: read  # для шага ожидания слота: список harness:active через GITHUB_TOKEN (без App-токена)
 
 concurrency:
   group: core-ab-batch
@@ -122,11 +123,20 @@ jobs:
           print("name=" + repo.split("/", 1)[1])
           PY
 
-      # Ожидание свободного слота — в отдельном шаге БЕЗ App-токена:
-      # GITHUB_TOKEN живёт всё время job'а, а App-токен — всего 1 час.
-      # Раньше ожидание шло внутри батча, и час ожидания съедал TTL токена:
+      - name: Resolve work repo
+        id: work
+        env:
+          WORK_REPO: ${{ vars.HARNESS_WORK_REPO || format('{0}/harness-work', github.repository_owner) }}
+        run: |
+          echo "full=$WORK_REPO" >> "$GITHUB_OUTPUT"
+          echo "name=${WORK_REPO##*/}" >> "$GITHUB_OUTPUT"
+
+      # Ожидание свободного слота — отдельным шагом со своим короткоживущим
+      # App-токеном (только чтение lease/списка issue): App-токен батча
+      # выпускается ПОСЛЕ ожидания, поэтому долгое ожидание не съедает его TTL
+      # (1 час). Раньше ожидание шло внутри батча, и час ожидания съедал TTL:
       # preflight/poll и restore падали с 401 (run 48832128829).
-      - name: Wait for free slot (github.token, без App-токена)
+      - name: Wait for free slot (own App token for lease)
         id: slot-wait
         env:
           GH_TOKEN: ${{ github.token }}
@@ -168,7 +178,7 @@ jobs:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.repository.name }},harness-work,${{ steps.target.outputs.name }}
+          repositories: ${{ github.event.repository.name }},${{ steps.work.outputs.name }},${{ steps.target.outputs.name }}
 
       - name: Run ab-batch
         id: batch
@@ -182,6 +192,8 @@ jobs:
           # без App-токена и эти секреты ему не нужны.
           APP_ID: ${{ secrets.APP_ID }}
           APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+          # Та же работа-репозитория, что покрыта токеном выше.
+          WORK_REPO: ${{ steps.work.outputs.full }}
           PAIRS_FILE: ${{ inputs.pairs_file }}
           PAIRS: ${{ inputs.pairs }}
           MODEL_ROUTE: ${{ inputs.model_route }}

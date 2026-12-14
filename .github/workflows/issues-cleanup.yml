@@ -27,9 +27,9 @@ on:
     # Ежедневно после дневного цикла (daily в 06:00 UTC).
     - cron: "23 6 * * *"
 
+# Ишью пишет App-токен; GITHUB_TOKEN нужен только для checkout.
 permissions:
   contents: read
-  issues: write
 
 concurrency:
   group: core-issues-cleanup

@@ -81,6 +81,30 @@ VALID_WORKFLOW = (
 )
 
 
+class WorkflowRunTriggerTest(unittest.TestCase):
+    """workflow_run не принимает inputs и должен ждать именно completed.
+
+    Живой факт: в chronicle.yml inputs лежали под workflow_run (GitHub их
+    игнорирует/отклоняет), а health без types просыпался на любом событии.
+    """
+
+    def test_workflow_run_triggers_are_valid(self) -> None:
+        import yaml
+
+        checked = 0
+        for path in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+            doc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            triggers = doc.get("on", doc.get(True)) or {}
+            workflow_run = triggers.get("workflow_run")
+            if workflow_run is None:
+                continue
+            checked += 1
+            with self.subTest(workflow=path.name):
+                self.assertNotIn("inputs", workflow_run, "workflow_run не принимает inputs")
+                self.assertIn("completed", workflow_run.get("types") or [], "нужен types: [completed]")
+        self.assertGreater(checked, 0, "ни одного workflow_run не найдено")
+
+
 class CheckWorkflowsDirTest(unittest.TestCase):
     """Строгая проверка каталога workflow (core + соседние репозитории)."""
 

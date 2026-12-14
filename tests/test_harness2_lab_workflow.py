@@ -37,7 +37,13 @@ class Harness2LabWorkflowTest(unittest.TestCase):
         self.assertNotIn('bash scripts/harness2_lab.sh "${{ inputs.mode }}"', self.text)
 
     def test_nvidia_secrets_only_env(self) -> None:
-        self.assertIn("NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}", self.text)
+        # Ключ передаётся только реальному прогону (run): setup/check не
+        # делают модельных вызовов.
+        self.assertIn(
+            "NVIDIA_API_KEY: ${{ inputs.mode == 'run' && secrets.NVIDIA_API_KEY || '' }}",
+            self.text,
+        )
+        self.assertNotIn("NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}", self.text)
         self.assertNotIn("HARNESS2_JUDGE_API_KEY: ${{ secrets", self.text)
         self.assertIn("HARNESS2_JUDGE_BASE_URL: https://integrate.api.nvidia.com/v1", self.text)
 

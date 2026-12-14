@@ -47,7 +47,23 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Раньше запуск не с main тихо завершался зелёным no-op: prepare/check/
+  # report просто skippались по if. Guard делает это явным падением.
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require main
+        env:
+          GITHUB_REF_VALUE: ${{ github.ref }}
+        run: |
+          if [ "$GITHUB_REF_VALUE" != "refs/heads/main" ]; then
+            echo "::error::core / verify-pr запускается только с main (получено: $GITHUB_REF_VALUE)"
+            exit 1
+          fi
+
   prepare:
+    needs: [guard]
     if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20

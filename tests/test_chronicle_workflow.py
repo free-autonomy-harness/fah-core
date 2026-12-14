@@ -18,7 +18,8 @@ BAD_INTERPOLATION = re.compile(r"\$\{\{\s*(inputs\.|github\.event\.inputs\.)")
 
 class ChronicleWorkflowTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.data = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+        self.text = WORKFLOW.read_text(encoding="utf-8")
+        self.data = yaml.safe_load(self.text)
         self.steps = self.data["jobs"]["chronicle"]["steps"]
         self.names = [step.get("name") for step in self.steps]
 
@@ -30,6 +31,18 @@ class ChronicleWorkflowTest(unittest.TestCase):
         self.assertIn("workflow_dispatch", triggers)
         self.assertIn("schedule", triggers)
         self.assertTrue(triggers["schedule"][0]["cron"])
+
+    def test_inputs_live_on_workflow_dispatch_not_workflow_run(self) -> None:
+        """workflow_run не принимает inputs: они принадлежат только dispatch."""
+        triggers = self.data.get("on", self.data.get(True))
+        self.assertNotIn("inputs", triggers["workflow_run"])
+        inputs = triggers["workflow_dispatch"]["inputs"]
+        self.assertEqual(
+            set(inputs),
+            {"date", "issue_repo", "diary_issue", "chronicle_repo", "base_branch", "publish"},
+        )
+        self.assertEqual(inputs["publish"]["type"], "boolean")
+        self.assertIs(inputs["publish"]["default"], True)
 
     def test_inputs_are_not_interpolated_in_run_blocks(self) -> None:
         problems = []
@@ -82,6 +95,8 @@ class ChronicleWorkflowTest(unittest.TestCase):
         self.assertLess(day_at, site_at)
         restore = self._step("Restore published chronicle tree")
         self.assertEqual(restore["continue-on-error"], True)
+        # Без выпущенного токена checkout нечего авторизовать.
+        self.assertEqual(restore["if"], "steps.chronicle-token.outcome == 'success'")
         self.assertEqual(restore["with"]["path"], "chronicle-remote")
         merge = self._step("Merge restored tree into local chronicle")
         self.assertIn("chronicle-remote/[0-9][0-9][0-9][0-9]-[0-9][0-9]", merge["run"])
@@ -96,6 +111,8 @@ class ChronicleWorkflowTest(unittest.TestCase):
         self.assertIn('--base "$BASE_BRANCH"', step["run"])
         self.assertIn("--merge", step["run"])
         self.assertIn("GH_TOKEN", step["env"])
+        # Комментарий не должен противоречить факту: sync мержит свой PR сам.
+        self.assertNotIn("Merge не делается", self.text)
 
     def test_app_tokens_have_least_privilege(self) -> None:
         core = self._step("Core read token")

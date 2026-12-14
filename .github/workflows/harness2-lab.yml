@@ -81,7 +81,9 @@ jobs:
       - name: Harness² lab
         env:
           MODE: ${{ inputs.mode }}
-          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          # Секрет нужен только реальному прогону (run): setup/check не
+          # делают модельных вызовов и не получают ключ.
+          NVIDIA_API_KEY: ${{ inputs.mode == 'run' && secrets.NVIDIA_API_KEY || '' }}
           HARNESS2_SOLVER_MODEL: ${{ inputs.solver_model }}
           HARNESS2_IMPROVER_MODEL: ${{ inputs.solver_model }}
           HARNESS2_JUDGE_MODEL: ${{ inputs.judge_model }}

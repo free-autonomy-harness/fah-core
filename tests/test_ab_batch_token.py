@@ -6,8 +6,9 @@ HERMES_DISABLED_ROUTES упал с 401). Фикс: скрипт перевыпу
 installation-токен сам (JWT RS256 через openssl → POST
 /app/installations/{id}/access_tokens) — проактивно на границах пар и перед
 restore, реактивно по 401 (ровно один повтор; 401 не скрывается). Ожидание
-слота остаётся в отдельном шаге без App-токена и TTL не расходует
-(workflow-покрытие — в test_ab_batch_workflow).
+слота остаётся в отдельном шаге со своим короткоживущим App-токеном (только
+чтение lease), поэтому TTL батч-токена не расходует (workflow-покрытие —
+в test_ab_batch_workflow).
 """
 from __future__ import annotations
 

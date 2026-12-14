@@ -93,8 +93,9 @@ jobs:
         id: manage
         env:
           MANAGE_REPO: ${{ vars.HARNESS_MANAGE_REPO }}
+          REPO_OWNER: ${{ github.repository_owner }}
         run: |
-          repo="${MANAGE_REPO:-${{ github.repository_owner }}/fah-manage-settings}"
+          repo="${MANAGE_REPO:-${REPO_OWNER}/fah-manage-settings}"
           case "$repo" in
             */*) ;;
             *) echo "HARNESS_MANAGE_REPO must be owner/name, got $repo" >&2; exit 1 ;;

@@ -81,7 +81,7 @@ class AbBatchWorkflowTest(unittest.TestCase):
         self.assertEqual(env["MAX_PAIRS"], "${{ inputs.max_pairs }}")
         self.assertEqual(env["DRY_RUN"], "${{ inputs.dry_run }}")
         self.assertEqual(env["CREATE_ISSUES"], "${{ inputs.create_issues }}")
-        # Ожидание уже выполнено отдельным шагом без App-токена — здесь не ждём.
+        # Ожидание уже выполнено отдельным шагом (со своим App-токеном) — не ждём.
         self.assertEqual(env["SLOT_WAIT_SECONDS"], "0")
         run = step["run"]
         self.assertIn("python scripts/ab_batch.py", run)
@@ -144,16 +144,32 @@ class AbBatchWorkflowTest(unittest.TestCase):
         self.assertIn("SLOT_WAIT_SECONDS", wait_step["run"])
         self.assertIn("2700", wait_step["run"])  # warning-порог 45 минут
 
-    def test_wait_step_gets_issues_read_permission(self) -> None:
-        permissions = self.data.get("permissions") or {}
-        self.assertEqual(permissions.get("issues"), "read")
+    def test_github_token_has_only_contents_read(self) -> None:
+        # Лишние actions/issues права не нужны: ожидание слота выпускает
+        # собственный App-токен из секретов (variables API).
+        self.assertEqual(self.data.get("permissions"), {"contents": "read"})
 
     def test_app_token_covers_core_work_target(self) -> None:
         step = next(s for s in self.steps if "app-token" in (s.get("id") or ""))
         repos = step["with"]["repositories"]
         self.assertIn("github.event.repository.name", repos)  # core
-        self.assertIn("harness-work", repos)
+        self.assertIn("steps.work.outputs.name", repos)
         self.assertIn("steps.target.outputs.name", repos)  # target
+        self.assertNotIn("harness-work", repos)
+
+    def test_work_repo_comes_from_variable(self) -> None:
+        step = next(s for s in self.steps if s.get("id") == "work")
+        self.assertEqual(
+            step["env"]["WORK_REPO"],
+            "${{ vars.HARNESS_WORK_REPO || format('{0}/harness-work', github.repository_owner) }}",
+        )
+        self.assertIn("full=$WORK_REPO", step["run"])
+        self.assertIn("name=${WORK_REPO##*/}", step["run"])
+
+    def test_run_step_passes_resolved_work_repo(self) -> None:
+        # Токен покрывает resolved-репо, и скрипт ходит в тот же репозиторий.
+        step = next(s for s in self.steps if s.get("name") == "Run ab-batch")
+        self.assertEqual(step["env"]["WORK_REPO"], "${{ steps.work.outputs.full }}")
 
     def test_run_step_gets_app_secrets_for_token_refresh(self) -> None:
         # Автопродление App-токена: скрипт перевыпускает installation-токен

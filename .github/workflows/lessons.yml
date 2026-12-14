@@ -129,7 +129,10 @@ jobs:
           if [ -f memory/published.json ]; then git add memory/published.json; fi
           git add memory/EXPERIENCE.md
           git commit -m "memory: publish lessons snapshot + EXPERIENCE.md ($(date -u +%Y-%m-%d))" --no-verify
-          git push "https://x-access-token:${GH_TOKEN}@github.com/${WORK_REPO}.git" "$BRANCH"
+          # Токен не встраивается в URL (он попадает в process list и логи):
+          # авторизация одноразовым http.extraheader.
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $auth" push origin "$BRANCH"
           cd ..
           VERSION=$(python -c "import json;print(json.load(open('report.json'))['version_after'])")
           QUARANTINED=$(python -c "import json;print(len(json.load(open('report.json'))['quarantined']))")

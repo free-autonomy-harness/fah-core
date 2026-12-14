@@ -12,10 +12,12 @@ on:
         type: boolean
         default: false
       merge:
+        # Безопасный default: merge PR scaffold'а — осознанное действие
+        # оператора (--no-merge в deploy/scaffold.py при false).
         description: смержить PR после зелёных проверок
         required: false
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: read
@@ -74,7 +76,6 @@ jobs:
         id: verify
         env:
           VERIFY_REPO: ${{ vars.HARNESS_VERIFY_REPO }}
-          VERIFY_TOKEN: ${{ steps.verify-token.outputs.token }}
         run: |
           if [ -n "$VERIFY_REPO" ]; then echo "name=${VERIFY_REPO#*/}" >> "$GITHUB_OUTPUT"; fi
 
@@ -92,6 +93,7 @@ jobs:
           permission-actions: write
 
       - name: Scaffold
+        id: scaffold
         env:
           GH_TOKEN: ${{ steps.target-token.outputs.token }}
           TARGET_ALIAS: ${{ inputs.target }}

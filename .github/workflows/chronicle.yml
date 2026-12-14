@@ -29,12 +29,6 @@ on:
     # без ручных диспетчей и без застоя дневных фактов; PR мержится сам.
     - cron: "17 * * * *"
   workflow_dispatch:
-  # Плюс самообновление после daily и publish — без ожидания ненадёжного
-  # GitHub cron (решение владельца 2026-12-09: данные не должны обновляться
-  # только вручную).
-  workflow_run:
-    workflows: ["core / daily", "core / publish"]
-    types: [completed]
     inputs:
       date:
         description: "День в формате YYYY-MM-DD (пусто = сегодня, UTC)"
@@ -66,6 +60,13 @@ on:
         required: false
         type: boolean
         default: true
+  # Плюс самообновление после daily и publish — без ожидания ненадёжного
+  # GitHub cron (решение владельца 2026-12-09: данные не должны обновляться
+  # только вручную). inputs у workflow_run не бывает: параметры выше
+  # принадлежат только workflow_dispatch.
+  workflow_run:
+    workflows: ["core / daily", "core / publish"]
+    types: [completed]
 
 permissions:
   contents: read
@@ -111,7 +112,8 @@ jobs:
           permission-issues: read
 
       # Запись в репозиторий-хронику: ветка + PR (contents: write,
-      # pull_requests: write). Merge не делается — это делает оператор.
+      # pull_requests: write). Свой PR sync мержит сам (--merge,
+      # автономный режим с 2026-12-08), оператор merge не делает.
       - name: Chronicle write token
         id: chronicle-token
         continue-on-error: true
@@ -130,6 +132,9 @@ jobs:
       # необязательный, тогда дерево собирается с нуля.
       - name: Restore published chronicle tree
         id: restore
+        # Токен выпускается с continue-on-error: без него checkout нечего
+        # авторизовать, а шаг восстановления необязательный.
+        if: steps.chronicle-token.outcome == 'success'
         continue-on-error: true
         uses: actions/checkout@v4
         with:

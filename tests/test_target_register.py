@@ -61,11 +61,22 @@ class TargetRegisterWorkflowTest(unittest.TestCase):
             self.assertIn(name, inputs)
         self.assertEqual(inputs["branch"]["default"], "main")
 
-    def test_permissions_allow_manifest_pr_and_issue_comment(self) -> None:
-        permissions = self.data["permissions"]
-        self.assertEqual(permissions["contents"], "write")
-        self.assertEqual(permissions["pull-requests"], "write")
-        self.assertEqual(permissions["issues"], "write")
+    def test_github_token_is_read_only(self) -> None:
+        # Ветку/PR/ишью пишет App-токен; GITHUB_TOKEN нужен только на чтение.
+        self.assertEqual(self.data["permissions"], {"contents": "read"})
+
+    def test_checkout_does_not_persist_token_and_push_is_explicit(self) -> None:
+        checkout = next(s for s in self.data["jobs"]["register"]["steps"] if s.get("uses", "").startswith("actions/checkout"))
+        self.assertIs(checkout["with"]["persist-credentials"], False)
+        self.assertEqual(checkout["with"]["token"], "${{ steps.app.outputs.token }}")
+        # Токен не встраивается в URL: push авторизуется http.extraheader.
+        self.assertNotIn("https://x-access-token:", self.text)
+        self.assertIn('http.https://github.com/.extraheader="AUTHORIZATION: basic $auth"', self.text)
+        self.assertIn('printf \'x-access-token:%s\' "$GH_TOKEN"', self.text)
+
+    def test_dispatch_payload_uses_current_repository(self) -> None:
+        self.assertIn('TARGET_REPO: ${{ github.repository }}', self.text)
+        self.assertNotIn("TARGET_REPO: free-autonomy-harness/harness-core", self.text)
 
     def test_writes_manifest_branch_and_variable_bridge(self) -> None:
         self.assertIn("targets/$ALIAS.yml", self.text)

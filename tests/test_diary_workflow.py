@@ -61,6 +61,19 @@ class DiaryWorkflowTest(unittest.TestCase):
         self.assertIn('labels="harness:backlog"', step["run"])
         self.assertNotIn('labels=["harness:backlog"]', step["run"])
 
+    def test_work_repo_comes_from_variable(self) -> None:
+        """harness-work не хардкодится: HARNESS_WORK_REPO с fallback на owner."""
+        resolve = next(s for s in self.steps if s.get("id") == "work")
+        self.assertEqual(
+            resolve["env"]["WORK_REPO"],
+            "${{ vars.HARNESS_WORK_REPO || format('{0}/harness-work', github.repository_owner) }}",
+        )
+        token = next(s for s in self.steps if s.get("id") == "work-token")
+        self.assertEqual(token["with"]["repositories"], "${{ steps.work.outputs.name }}")
+        dispatch = next(s for s in self.steps if s.get("name") == "Dispatch test-user per live project")
+        self.assertEqual(dispatch["env"]["WORK_REPO"], "${{ steps.work.outputs.full }}")
+        self.assertNotIn("free-autonomy-harness/harness-work", dispatch["run"])
+
     def test_test_user_dispatch_passes_spec_branch_from_manifest(self) -> None:
         """SPEC.md читается и пишется в базовой ветке проекта из манифеста.
 

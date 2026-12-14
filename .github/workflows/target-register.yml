@@ -27,10 +27,9 @@ on:
         type: string
         default: ""
 
+# GITHUB_TOKEN нужен только на чтение: ветку/PR/ишью пишет App-токен.
 permissions:
-  contents: write
-  pull-requests: write
-  issues: write
+  contents: read
 
 concurrency:
   group: core-target-register-${{ inputs.alias }}
@@ -81,6 +80,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           token: ${{ steps.app.outputs.token }}
+          # Токен не остаётся в git config: push авторизуется явно
+          # (http.extraheader) в шаге записи манифеста.
+          persist-credentials: false
 
       - name: Write manifest and branch
         id: manifest
@@ -89,6 +91,7 @@ jobs:
           TARGET_REPO: ${{ inputs.repo }}
           BRANCH: ${{ inputs.branch }}
           RUNNER_TMP: ${{ runner.temp }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
         run: |
           python3 - "$RUNNER_TMP/target.json" <<'PY'
           import json
@@ -132,7 +135,11 @@ jobs:
             echo "changed=false" >> "$GITHUB_OUTPUT"
           else
             git commit -m "targets: register $ALIAS"
-            git push -f origin "harness/target-register/$ALIAS"
+            # Явная авторизация push: токен в http.extraheader, не в URL
+            # (URL с токеном попадает в process list и логи).
+            auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $auth" \
+              push -f origin "harness/target-register/$ALIAS"
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -201,7 +208,7 @@ jobs:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           ALIAS: ${{ inputs.alias }}
           ISSUE: ${{ inputs.issue }}
-          TARGET_REPO: free-autonomy-harness/harness-core
+          TARGET_REPO: ${{ github.repository }}
           VERIFY_REPO: free-autonomy-harness/fah-verify
           MANAGE_REPO: free-autonomy-harness/fah-manage-settings
         run: |

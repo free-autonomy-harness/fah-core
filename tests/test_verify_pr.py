@@ -1214,9 +1214,18 @@ class VerifyPrWorkflowTest(unittest.TestCase):
         self.assertTrue(inputs["pr"]["required"])
         self.assertTrue(inputs["head_sha"]["required"])
 
+    def test_guard_job_fails_off_main(self) -> None:
+        """Не-main запуск раньше был зелёным no-op; guard делает его падением."""
+        guard = self.jobs["guard"]
+        self.assertNotIn("if", guard)
+        step = guard["steps"][0]
+        self.assertEqual(step["env"]["GITHUB_REF_VALUE"], "${{ github.ref }}")
+        self.assertIn('"$GITHUB_REF_VALUE" != "refs/heads/main"', step["run"])
+        self.assertIn("exit 1", step["run"])
+
     def test_three_jobs_topology_outputs_and_gates(self) -> None:
-        self.assertEqual(set(self.jobs), {"prepare", "check", "report"})
-        self.assertEqual(self._needs("prepare"), [])
+        self.assertEqual(set(self.jobs), {"guard", "prepare", "check", "report"})
+        self.assertEqual(self._needs("prepare"), ["guard"])
         self.assertEqual(self._needs("check"), ["prepare"])
         self.assertEqual(self._needs("report"), ["prepare", "check"])
 

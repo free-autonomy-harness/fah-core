@@ -64,6 +64,14 @@ jobs:
           permission-issues: write
           permission-actions: write
 
+      - name: Resolve work repo
+        id: work
+        env:
+          WORK_REPO: ${{ vars.HARNESS_WORK_REPO || format('{0}/harness-work', github.repository_owner) }}
+        run: |
+          echo "full=$WORK_REPO" >> "$GITHUB_OUTPUT"
+          echo "name=${WORK_REPO##*/}" >> "$GITHUB_OUTPUT"
+
       - name: Work token (dispatch test-user)
         id: work-token
         if: github.event.inputs.dispatch_test_user != 'false'
@@ -72,7 +80,7 @@ jobs:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
-          repositories: harness-work
+          repositories: ${{ steps.work.outputs.name }}
           permission-actions: write
 
       # P4.2: harness-event в fah-connection — ВНЕШНИЙ репо-лист.
@@ -256,6 +264,7 @@ jobs:
           GH_TOKEN: ${{ steps.work-token.outputs.token }}
           ISSUE_REPO: ${{ github.repository }}
           DIARY_ISSUE: ${{ github.event.inputs.diary_issue || '15' }}
+          WORK_REPO: ${{ steps.work.outputs.full }}
         run: |
           python - <<'PY'
           import os, sys
@@ -272,7 +281,7 @@ jobs:
                   print(f"skip {project['alias']}: no founding_issue")
                   continue
               gh.dispatch_workflow(
-                  "free-autonomy-harness/harness-work",
+                  os.environ["WORK_REPO"],
                   "test-user.yml",
                   "main",
                   {

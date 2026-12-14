@@ -7,6 +7,12 @@ on:
 permissions:
   contents: read
 
+# Новый прогон на той же ветке/PR отменяет устаревший: полный suite
+# длинный, а результат старого SHA всё равно не нужен.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
