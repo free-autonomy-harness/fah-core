@@ -1,9 +1,24 @@
 name: core / verify-pr
 # Trusted producer статуса harness/verify для УЖЕ существующего PR по exact
-# SHA (pin). Только workflow_dispatch; код, манифест и guard rules берутся из
-# checkout ветки main (ref: main ниже), а не из проверяемого PR. Никакого
-# agent artifact, FORCE и merge в этом workflow нет: merge остаётся за
-# независимым reviewer + trusted merger по тому же exact SHA.
+# SHA (pin). Только workflow_dispatch и только с ветки main: код, манифест
+# и guard rules берутся из checkout ветки main (ref: main ниже), а не из
+# проверяемого PR.
+#
+# Трёхфазная модель:
+#   prepare — status-токен (только statuses:write на harness-core):
+#     валидация PR по pin, pending harness/verify, plan JSON без секретов.
+#   check — continue-on-error, env только GH_TOKEN (read-only GITHUB_TOKEN
+#     из top permissions; ни одного App-токена): pinned gitleaks, clone
+#     exact head, guard + verify на head, result JSON без логов/секретов.
+#     Код PR здесь недоверенный, поэтому write-токенов
+#     на этом шаге нет принципиально.
+#   report — always() при успешном prepare, status/verify-токены:
+#     перепроверка PR (head не уехал), финальный harness/verify
+#     success/failure коротко, provenance self-check (creator свежего
+#     статуса — только наш бот), при успехе pending external/verify ДО
+#     dispatch verify-ref.
+# Merge/labels/comments/force/artifact producer не делает никогда: статус —
+# только вход для независимого reviewer + trusted merger по тому же SHA.
 #
 # Security: inputs идут только через env: (в run-скриптах нет интерполяции
 # ${{ inputs.* }}).
@@ -14,30 +29,22 @@ on:
         description: номер существующего PR в harness-core
         required: true
         type: string
-      target:
-        description: target alias (поддерживается только core)
-        required: true
-        type: string
-        default: "core"
       head_sha:
-        description: pin — exact head SHA PR (40 hex символов)
+        description: pin — exact head SHA PR (40 lowercase hex)
         required: true
         type: string
-      issue:
-        description: номер issue для labels guard (необязательно)
-        required: false
-        type: string
-        default: ""
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
-  group: core-verify-pr
+  group: core-verify-pr-${{ inputs.pr }}
   cancel-in-progress: false
 
 jobs:
   verify-pr:
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -53,22 +60,12 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Install gitleaks
-        run: |
-          mkdir -p "$HOME/.local/bin"
-          curl -sSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz \
-            | tar -xz -C "$HOME/.local/bin" gitleaks
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-
       - name: Resolve target
         id: target
-        env:
-          TARGET_ALIAS: ${{ inputs.target }}
         run: |
           python - <<'PY' >> "$GITHUB_OUTPUT"
-          import os
           from scripts.common import load_target
-          manifest = load_target(os.environ["TARGET_ALIAS"])
+          manifest = load_target("core")
           print("repo=" + manifest["repo"])
           print("name=" + manifest["repo"].split("/", 1)[1])
           PY
@@ -80,10 +77,10 @@ jobs:
         run: |
           if [ -n "$VERIFY_REPO" ]; then echo "name=${VERIFY_REPO#*/}" >> "$GITHUB_OUTPUT"; fi
 
-      # Bot App token на проверяемый репозиторий: PR/issues только чтение,
-      # статусы — запись. Merge-права этому токену не выдаются.
-      - name: Target token (statuses write)
-        id: target-token
+      # Status-токен: только statuses:write (+ read PR/contents) и только
+      # на harness-core. Нужен фазам prepare и report; в check не передаётся.
+      - name: Status token (statuses write, harness-core only)
+        id: status-token
         uses: actions/create-github-app-token@v2
         with:
           app-id: ${{ secrets.APP_ID }}
@@ -92,12 +89,54 @@ jobs:
           repositories: ${{ steps.target.outputs.name }}
           permission-contents: read
           permission-pull-requests: read
-          permission-issues: read
           permission-statuses: write
 
-      # Отдельный токен на fah-verify: только dispatch external verify-ref
-      # (repository_dispatch требует Contents: write).
-      - name: Verify token (dispatch external check)
+      - name: Prepare (validate PR, pending harness/verify)
+        id: prepare
+        env:
+          PR_NUMBER: ${{ inputs.pr }}
+          HEAD_SHA_PIN: ${{ inputs.head_sha }}
+          TARGET_TOKEN: ${{ steps.status-token.outputs.token }}
+          PLAN_PATH: ${{ runner.temp }}/verify-pr-plan.json
+          VERIFY_PR_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python scripts/verify_pr.py prepare \
+            --pr "$PR_NUMBER" \
+            --head-sha "$HEAD_SHA_PIN" \
+            --plan "$PLAN_PATH"
+
+      # Та же pinned версия gitleaks, что в publish.yml (v8.30.1).
+      - name: Install gitleaks
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -sSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz \
+            | tar -xz -C "$HOME/.local/bin" gitleaks
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      # Фаза check исполняет код проверяемого PR (verify из манифеста на
+      # head-дереве): env — только read-only GH_TOKEN, App-токенов нет.
+      # Код PR здесь недоверенный, write-доступ ему не выдаётся.
+      # Падение шага не роняет job (continue-on-error): вердикт выносит
+      # фаза report по result JSON.
+      - name: Check PR (guard + verify, no write tokens)
+        id: check
+        continue-on-error: true
+        timeout-minutes: 45
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN_PATH: ${{ runner.temp }}/verify-pr-plan.json
+          RESULT_PATH: ${{ runner.temp }}/verify-pr-result.json
+        run: |
+          set -euo pipefail
+          python scripts/verify_pr.py check \
+            --plan "$PLAN_PATH" \
+            --result "$RESULT_PATH"
+
+      # Отдельный токен на репозиторий внешнего verify: только dispatch
+      # repository_dispatch (verify-ref требует Contents: write) и только
+      # на fah-verify. Создаётся после check, чтобы не висеть лишним.
+      - name: Verify token (dispatch external check, fah-verify only)
         id: verify-token
         if: ${{ vars.HARNESS_VERIFY_REPO != '' }}
         uses: actions/create-github-app-token@v2
@@ -108,41 +147,36 @@ jobs:
           repositories: ${{ steps.verify.outputs.name }}
           permission-contents: write
 
-      - name: Verify PR
-        id: verify-pr
+      - name: Report (final harness/verify status, external dispatch)
+        id: report
+        if: ${{ always() && steps.prepare.outcome == 'success' }}
         env:
-          PR_NUMBER: ${{ inputs.pr }}
-          TARGET_ALIAS: ${{ inputs.target }}
-          HEAD_SHA_PIN: ${{ inputs.head_sha }}
-          ISSUE_NUMBER: ${{ inputs.issue }}
-          TARGET_TOKEN: ${{ steps.target-token.outputs.token }}
+          TARGET_TOKEN: ${{ steps.status-token.outputs.token }}
           VERIFY_TOKEN: ${{ steps.verify-token.outputs.token }}
           VERIFY_REPO: ${{ vars.HARNESS_VERIFY_REPO }}
+          PLAN_PATH: ${{ runner.temp }}/verify-pr-plan.json
+          RESULT_PATH: ${{ runner.temp }}/verify-pr-result.json
           VERIFY_PR_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          ARGS=(
-            --pr "$PR_NUMBER"
-            --target "$TARGET_ALIAS"
-            --head-sha "$HEAD_SHA_PIN"
-            --timeout 1800
-            --poll 15
-          )
-          if [ -n "${ISSUE_NUMBER:-}" ]; then ARGS+=(--issue "$ISSUE_NUMBER"); fi
-          python publish/verify_pr.py "${ARGS[@]}"
+          python scripts/verify_pr.py report \
+            --plan "$PLAN_PATH" \
+            --result "$RESULT_PATH"
 
       - name: Job summary
         if: always()
         env:
           PR_NUMBER: ${{ inputs.pr }}
-          TARGET_ALIAS: ${{ inputs.target }}
           HEAD_SHA_PIN: ${{ inputs.head_sha }}
-          OUTCOME: ${{ steps.verify-pr.outcome }}
+          PREPARE_OUTCOME: ${{ steps.prepare.outcome }}
+          CHECK_OUTCOME: ${{ steps.check.outcome }}
+          REPORT_OUTCOME: ${{ steps.report.outcome }}
         run: |
           {
             echo "## core / verify-pr"
             echo "- pr: #$PR_NUMBER"
-            echo "- target: \`$TARGET_ALIAS\`"
             echo "- head_sha: \`$HEAD_SHA_PIN\`"
-            echo "- outcome: $OUTCOME"
+            echo "- prepare: $PREPARE_OUTCOME"
+            echo "- check: $CHECK_OUTCOME"
+            echo "- report: $REPORT_OUTCOME"
           } >> "$GITHUB_STEP_SUMMARY"
