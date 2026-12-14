@@ -1138,6 +1138,28 @@ class GitHub:
                 return {}
             raise
 
+    def list_statuses(self, repo: str, ref: str) -> list[dict[str, Any]]:
+        """GET /commits/{ref}/statuses — единственная форма с creator.
+
+        В combined-форме GET /commits/{ref}/status элементы statuses[]
+        creator НЕ содержат (drycheck #233), поэтому creator-гейты по ней
+        работать не могут. Этот endpoint сам привязан к ref (SHA из пути),
+        а каждый статус несёт creator.login.
+        """
+        try:
+            data = self.get(f"/repos/{repo}/commits/{ref}/statuses?per_page=100")
+        except GitHubError as exc:
+            if exc.status == 404:
+                return []
+            raise
+        if isinstance(data, list):
+            return [item for item in data if isinstance(item, dict)]
+        if isinstance(data, dict):
+            items = data.get("statuses") or []
+            if isinstance(items, list):
+                return [item for item in items if isinstance(item, dict)]
+        return []
+
     def check_runs(self, repo: str, ref: str) -> list[dict[str, Any]]:
         try:
             data = self.get(f"/repos/{repo}/commits/{ref}/check-runs?per_page=100")

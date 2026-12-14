@@ -404,24 +404,41 @@ def _parse_ts(value: Any) -> datetime | None:
 
 
 def _creator_login(status: Any) -> str:
+    """creator.login из /commits/{sha}/statuses; всё остальное — "".
+
+    Реальная форма combined /commits/{sha}/status creator не содержит,
+    а user/author/creator_login — не creator: гейт обязан требовать
+    именно creator.login, иначе отсутствующий creator молча подменяется.
+    """
     if not isinstance(status, dict):
         return ""
-    for key in ("creator", "user", "author"):
-        node = status.get(key)
-        if isinstance(node, dict) and node.get("login"):
-            return str(node["login"]).strip().lower()
-        if isinstance(node, str) and node.strip():
-            return node.strip().lower()
-    return str(status.get("creator_login") or "").strip().lower()
+    node = status.get("creator")
+    if isinstance(node, dict) and node.get("login"):
+        return str(node["login"]).strip().lower()
+    return ""
 
 
 def _statuses_for(api: Any, repo: str, sha: str, context: str) -> list[dict[str, Any]]:
-    data = api.combined_status(repo, sha) or {}
-    if not isinstance(data, dict):
+    # Только /commits/{sha}/statuses: endpoint сам привязывает статусы
+    # к exact SHA из пути, а creator.login присутствует в каждом статусе.
+    # Combined /commits/{sha}/status здесь сознательно НЕ используется:
+    # его statuses[] в реальном GitHub API без creator (drycheck #233),
+    # гейт по нему в проде всегда падал бы fail-closed.
+    list_statuses = getattr(api, "list_statuses", None)
+    if not callable(list_statuses):
+        raise HarnessError("status lookup unavailable: api lacks list_statuses (/statuses)")
+    data = list_statuses(repo, sha)
+    if isinstance(data, dict):
+        items = data.get("statuses") or []
+    elif isinstance(data, list):
+        items = data
+    else:
+        items = []
+    if not isinstance(items, list):
         return []
     return [
         item
-        for item in (data.get("statuses") or [])
+        for item in items
         if isinstance(item, dict) and str(item.get("context") or "") == context
     ]
 
@@ -789,7 +806,12 @@ def _fresh_external_ok(
     pending_status_id: int | None,
     prepare_started_at: str,
 ) -> tuple[bool, str]:
-    """Свежий external/verify=success от бота: latest статус по SHA."""
+    """Свежий external/verify=success от бота: latest по /statuses на SHA.
+
+    Статусы берутся через /commits/{pin}/statuses (привязка к SHA —
+    самим endpoint'ом), creator.login обязателен и должен быть в
+    EXTERNAL_CREATOR_ALLOWLIST; combined-форма без creator не годится.
+    """
     try:
         latest = _latest_status(api, repo, pin, EXTERNAL_CONTEXT)
     except HarnessError as exc:

@@ -99,7 +99,14 @@ class FakeTargetAPI:
         self.statuses: list[tuple] = []  # (sha, context, state, description, target_url)
         self.latest: dict[tuple[str, str], dict] = {}
         self.merged: list[tuple] = []
+        # combined_error влияет ТОЛЬКО на fake combined_status: гейт
+        # producer'а combined не использует, поэтому его взрыв не должен
+        # ломать report. statuses_error — зеркально для /statuses.
         self.combined_error: Exception | None = None
+        self.statuses_error: Exception | None = None
+        self.list_statuses_result: list | None = None  # override /statuses
+        self.combined_calls = 0
+        self.list_statuses_calls = 0
         self._next_status_id = 100
         self._clock = datetime(2026, 1, 1, 0, 0, 10, tzinfo=timezone.utc)
 
@@ -118,14 +125,34 @@ class FakeTargetAPI:
         return {"default_branch": self.default_branch_value}
 
     def combined_status(self, repo: str, ref: str) -> dict:
+        # Реальная combined-форма GET /commits/{ref}/status: statuses[]
+        # БЕЗ creator (и без per-status sha) — drycheck #233. Именно
+        # поэтому creator-гейт по ней работать не может.
         assert "/" in repo
+        self.combined_calls += 1
         if self.combined_error is not None:
             raise self.combined_error
         return {
+            "sha": ref,
             "statuses": [
-                dict(entry) for (sha, _ctx), entry in self.latest.items() if sha == ref
-            ]
+                {k: v for k, v in entry.items() if k != "creator"}
+                for (sha, _ctx), entry in self.latest.items()
+                if sha == ref
+            ],
         }
+
+    def list_statuses(self, repo: str, ref: str) -> list:
+        # Реальная форма GET /commits/{ref}/statuses: массив статусов
+        # ТОЛЬКО этого ref (привязка к SHA — endpoint'ом), каждый с creator.
+        assert "/" in repo
+        self.list_statuses_calls += 1
+        if self.statuses_error is not None:
+            raise self.statuses_error
+        if self.list_statuses_result is not None:
+            return copy.deepcopy(self.list_statuses_result)
+        return [
+            dict(entry) for (sha, _ctx), entry in self.latest.items() if sha == ref
+        ]
 
     # ----------------------------------------------------------------- writes
     def create_status(self, repo, sha, context, state, description="", target_url=None):
@@ -148,11 +175,14 @@ class FakeTargetAPI:
         self,
         *,
         state: str = "success",
-        creator: str = BOT,
+        creator: str | None = BOT,
         status_id: int = 9999,
         created_at: str = "2026-01-01T00:05:00Z",
     ) -> dict:
-        """External-статус как будто от внешнего verify (не наш POST)."""
+        """External-статус как будто от внешнего verify (не наш POST).
+
+        creator=None — статуса БЕЗ ключа creator (real-shape провал гейта).
+        """
         entry = {
             "id": status_id,
             "context": "external/verify",
@@ -160,8 +190,9 @@ class FakeTargetAPI:
             "description": "external",
             "created_at": created_at,
             "updated_at": created_at,
-            "creator": {"login": creator},
         }
+        if creator is not None:
+            entry["creator"] = {"login": creator}
         self.latest[(HEAD, "external/verify")] = entry
         return entry
 
@@ -767,6 +798,72 @@ class VerifyPrV3Test(unittest.TestCase):
         self.assertEqual(self._harness_statuses()[-1][2], "failure")
         self.assertNotIn("success", [s[2] for s in self._harness_statuses()])
 
+    def test_report_fresh_external_missing_creator_fails(self) -> None:
+        # /statuses-статус success, но creator отсутствует — allowlist
+        # creator.login обязателен, такой success не принимается.
+        plan, result, record = self._full_ok()
+        self.api.seed_external(creator=None)
+        self.api.statuses.clear()
+        with self.assertRaisesRegex(HarnessError, "creator"):
+            self._report(plan, result, record=record)
+        self.assertEqual(self._harness_statuses()[-1][2], "failure")
+        self.assertNotIn("success", [s[2] for s in self._harness_statuses()])
+
+    def test_report_uses_statuses_endpoint_not_combined(self) -> None:
+        # drycheck #233: combined /status не содержит creator. Гейт обязан
+        # ходить в /statuses и не зависеть от combined вообще.
+        plan, result, record = self._full_ok()
+        self.api.combined_error = HarnessError("combined status exploded")
+        self.api.combined_calls = 0
+        self.api.list_statuses_calls = 0
+        self.api.statuses.clear()
+        summary = self._report(plan, result, record=record)
+        self.assertEqual(summary["harness_status"], "success")
+        self.assertEqual(self.api.combined_calls, 0)
+        self.assertGreaterEqual(self.api.list_statuses_calls, 1)
+
+    def test_report_combined_only_external_success_does_not_pass(self) -> None:
+        # Combined видит success (без creator), а /statuses пуст —
+        # report обязан упасть: combined-форма для гейта не используется.
+        plan, result, record = self._full_ok()
+        self.api.seed_external(creator=BOT)
+        combined = self.api.combined_status(REPO, HEAD)
+        self.assertTrue(combined["statuses"])
+        self.assertNotIn("creator", combined["statuses"][0])
+        self.api.list_statuses_result = []
+        self.api.combined_calls = 0
+        self.api.statuses.clear()
+        with self.assertRaisesRegex(HarnessError, "external verify is not fresh"):
+            self._report(plan, result, record=record)
+        self.assertEqual(self.api.combined_calls, 0)
+        self.assertEqual(self._harness_statuses()[-1][2], "failure")
+        self.assertNotIn("success", [s[2] for s in self._harness_statuses()])
+
+    def test_creator_login_requires_creator_login_field(self) -> None:
+        # Строго creator.login; user/author/creator_login не подменяют его.
+        self.assertEqual(
+            vp._creator_login({"creator": {"login": BOT}}), BOT.lower()
+        )
+        self.assertEqual(vp._creator_login({"creator": {"login": "  Evil[bot] "}}), "evil[bot]")
+        self.assertEqual(vp._creator_login({"user": {"login": BOT}}), "")
+        self.assertEqual(vp._creator_login({"author": {"login": BOT}}), "")
+        self.assertEqual(vp._creator_login({"creator_login": BOT}), "")
+        self.assertEqual(vp._creator_login({"creator": BOT}), "")
+        self.assertEqual(vp._creator_login({"creator": None}), "")
+        self.assertEqual(vp._creator_login({}), "")
+        self.assertEqual(vp._creator_login(None), "")
+
+    def test_statuses_for_reads_statuses_list_shape(self) -> None:
+        # _statuses_for потребляет массив /statuses (не dict combined) и
+        # фильтрует по context; привязка к SHA — аргумент ref endpoint'а.
+        self.api.seed_external(creator=BOT)
+        found = vp._statuses_for(self.api, REPO, HEAD, "external/verify")
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["creator"], {"login": BOT})
+        self.assertEqual(self.api.combined_calls, 0)
+        self.assertEqual(vp._statuses_for(self.api, REPO, HEAD, "harness/verify"), [])
+        self.assertEqual(vp._statuses_for(self.api, REPO, OTHER_SHA, "external/verify"), [])
+
     def test_report_guard_fail_fails_even_with_check_and_external(self) -> None:
         plan, result, record = self._full_ok()
         for bad_guard in (False, None, "true"):
@@ -845,7 +942,7 @@ class VerifyPrV3Test(unittest.TestCase):
 
     def test_report_external_lookup_error_posts_failure(self) -> None:
         plan, result, record = self._full_ok()
-        self.api.combined_error = HarnessError("combined status exploded")
+        self.api.statuses_error = HarnessError("/statuses exploded")
         self.api.statuses.clear()
         with self.assertRaisesRegex(HarnessError, "external verify is not fresh"):
             self._report(plan, result, record=record)
