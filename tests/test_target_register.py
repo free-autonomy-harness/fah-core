@@ -527,6 +527,9 @@ class TriageRegistersTargetTest(unittest.TestCase):
             dispatch.AUTO_CREATE_SWITCH: "1",
             dispatch.AUTO_CREATE_DAILY: "2",
         }.get(name)
+        # Регистрации ещё нет: ни PR, ни ветки target-register.
+        self.api.list_pulls.return_value = []
+        self.api.branch_sha.side_effect = GitHubError(404, "Not Found", "u")
         self.decision = {
             "action": "create_repo",
             "target": "",
@@ -554,17 +557,21 @@ class TriageRegistersTargetTest(unittest.TestCase):
         self.env.start()
         self.addCleanup(self.env.stop)
 
-    def test_dispatch_variable_label_no_clarify(self) -> None:
-        alias = dispatch._triage_create_repo(
+    def _create(self):
+        return dispatch._triage_create_repo(
             self.api, "o/core", 7, self.decision, "LLM",
             issue_body="template: vite\nЗадача.",
         )
+
+    def test_dispatch_variable_label_no_clarify(self) -> None:
+        # Репо уже существует: target регистрируется, issue в очередь.
+        self.api.get_repo.return_value = {"default_branch": "main"}
+        alias = self._create()
         self.assertEqual(alias, "harness-notes")
 
         workflows = {
             call.args[1]: call for call in self.api.dispatch_workflow.call_args_list
         }
-        self.assertIn("repo-new.yml", workflows)
         self.assertIn(dispatch.TARGET_REGISTER_WORKFLOW, workflows)
         register = workflows[dispatch.TARGET_REGISTER_WORKFLOW]
         self.assertEqual(register.args[0], "o/core")
@@ -585,16 +592,38 @@ class TriageRegistersTargetTest(unittest.TestCase):
         bodies = [call.args[2] for call in self.api.comment.call_args_list]
         self.assertFalse(any("triage — нужен оператор" in body for body in bodies))
 
+    def test_repeat_dispatch_even_if_variable_exists(self) -> None:
+        # Variable-мост сам по себе не признак регистрации: dispatch должен
+        # повториться, пока нет PR/ветки.
+        self.api.get_repo.return_value = {"default_branch": "main"}
+        self.api.get_variable.side_effect = lambda repo, name: {
+            dispatch.AUTO_CREATE_SWITCH: "1",
+            dispatch.AUTO_CREATE_DAILY: "2",
+            "HARNESS_TARGET_HARNESS_NOTES": json.dumps({"repo": "o/harness-notes"}),
+        }.get(name)
+        self._create()
+        workflows = [call.args[1] for call in self.api.dispatch_workflow.call_args_list]
+        self.assertIn(dispatch.TARGET_REGISTER_WORKFLOW, workflows)
+
+    def test_existing_registration_pr_skips_redispatch(self) -> None:
+        self.api.get_repo.return_value = {"default_branch": "main"}
+        self.api.list_pulls.return_value = [{"number": 12, "state": "open"}]
+        self._create()
+        workflows = [call.args[1] for call in self.api.dispatch_workflow.call_args_list]
+        self.assertNotIn(dispatch.TARGET_REGISTER_WORKFLOW, workflows)
+
+    def test_missing_repo_dispatches_repo_new_and_defers(self) -> None:
+        self.api.get_repo.side_effect = GitHubError(404, "Not Found", "u")
+        result = self._create()
+        self.assertIs(result, dispatch.TRIAGE_DEFERRED)
+        workflows = [call.args[1] for call in self.api.dispatch_workflow.call_args_list]
+        self.assertEqual(workflows, [dispatch.REPO_NEW_WORKFLOW])
+
     def test_register_failure_does_not_clarify(self) -> None:
         # Workflow мог не запуститься — variable-мост всё равно едет.
-        self.api.dispatch_workflow.side_effect = [
-            None,
-            HarnessError("no permission"),
-        ]
-        alias = dispatch._triage_create_repo(
-            self.api, "o/core", 7, self.decision, "LLM",
-            issue_body="template: vite\nЗадача.",
-        )
+        self.api.get_repo.return_value = {"default_branch": "main"}
+        self.api.dispatch_workflow.side_effect = HarnessError("no permission")
+        alias = self._create()
         self.assertEqual(alias, "harness-notes")
         self.api.set_variable.assert_called_once()
         bodies = [call.args[2] for call in self.api.comment.call_args_list]

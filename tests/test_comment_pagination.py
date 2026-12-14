@@ -99,8 +99,8 @@ class RepoIssueCommentsPaginationTest(unittest.TestCase):
         self.assertIn("safety cap", stderr.getvalue())
         self.assertIn("watermark", stderr.getvalue())
 
-    def test_no_watermark_keeps_legacy_three_page_cap(self) -> None:
-        """Bootstrap без watermark: прежний cap 3 страницы, без truncated."""
+    def test_no_watermark_three_page_cap_reports_truncation(self) -> None:
+        """Bootstrap без watermark: cap 3 страницы; полная последняя = truncated."""
         comments = [comment(comment_id) for comment_id in range(1, 501)]
         api, calls = paged_github(comments)
 
@@ -108,7 +108,9 @@ class RepoIssueCommentsPaginationTest(unittest.TestCase):
 
         self.assertEqual(len(calls), 3)
         self.assertEqual(len(page), 300)
-        self.assertFalse(page.truncated)
+        # За cap'ом могли остаться свежие команды: rescue не должен считать
+        # окно прочитанным целиком (иначе потеряет их без следа).
+        self.assertTrue(page.truncated)
 
     def test_no_watermark_short_history_stops_early(self) -> None:
         comments = [comment(comment_id) for comment_id in range(1, 41)]
@@ -160,9 +162,10 @@ class RescueWithPaginationTest(unittest.TestCase):
 
         applied = dispatch.rescue_comment_commands(api, "o/r")
 
-        # Прочитанные (id > 1000) команды применяются…
-        self.assertEqual(applied, 1)
-        # …но watermark не двигается: разрыв 1000..1000 ниже cap не прочитан.
+        # Усечённый скан не применяем: ниже разрыва есть непрочитанные команды,
+        # а повторный прогон не должен переигрывать уже применённое.
+        self.assertEqual(applied, 0)
+        # watermark не двигается: разрыв 1000..1000 ниже cap не прочитан.
         api.set_variable.assert_not_called()
         self.assertEqual(len(calls), 20)
 

@@ -947,6 +947,7 @@ class GitHub:
         """
         out: "CommentPage" = CommentPage()
         if stop_at_id is None or int(stop_at_id) <= 0:
+            complete = False
             for page in range(1, max(1, max_pages) + 1):
                 batch = self.get(
                     f"/repos/{repo}/issues/comments"
@@ -954,8 +955,20 @@ class GitHub:
                 ) or []
                 out.extend(item for item in batch if isinstance(item, dict))
                 if len(batch) < 100:
+                    complete = True
                     break
             out.oldest_id = _oldest_comment_id(out)
+            # Упёрлись в max_pages на полной странице: за ней могли остаться
+            # свежие команды. Bootstrap-скан (без watermark) не должен молча
+            # считать окно прочитанным целиком.
+            out.truncated = not complete
+            if out.truncated:
+                print(
+                    "warning: repo_issue_comments упёрся в max_pages "
+                    f"{max(1, max_pages)} (bootstrap, без watermark) — "
+                    "окно прочитано не полностью",
+                    file=sys.stderr,
+                )
             return out
 
         stop = int(stop_at_id)

@@ -108,6 +108,10 @@ jobs:
           RUNNER_TMP: ${{ runner.temp }}
           GH_TOKEN: ${{ steps.app.outputs.token }}
         run: |
+          if [ -f "targets/$ALIAS.yml" ]; then
+            echo "targets/$ALIAS.yml уже существует в $(git rev-parse --abbrev-ref HEAD) — не перезаписываю" >&2
+            exit 1
+          fi
           # Манифест и JSON для variable-моста строит общий модуль
           # (scripts/target_register.py): режим/профиль детектятся по
           # содержимому репо, существующий targets/<alias>.yml не перезаписывается.
