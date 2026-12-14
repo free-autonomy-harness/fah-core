@@ -1070,6 +1070,158 @@ class TargetManifestTest(unittest.TestCase):
         self.assertEqual(sandbox["founding_issue"], 13)
         self.assertIn("harness-sandbox", sandbox["live_url"])
 
+    def test_missing_pyyaml_raises_loud(self) -> None:
+        """S1: нет PyYAML → HarnessError, а не молчаливый пустой список."""
+        with mock.patch.object(
+            chronicle,
+            "load_target",
+            side_effect=HarnessError("PyYAML is required (pip install -r requirements.txt)"),
+        ):
+            with self.assertRaises(HarnessError):
+                chronicle.load_target_manifests()
+
+    def test_broken_manifest_skipped(self) -> None:
+        """S1: битый отдельный манифест пропускается, остальные читаются."""
+        def fake_load(alias: str) -> dict[str, Any]:
+            if alias == "sandbox":
+                raise HarnessError(f"target {alias}: missing repo")
+            return {"alias": alias, "repo": f"o/{alias}"}
+
+        with mock.patch.object(chronicle, "load_target", side_effect=fake_load):
+            manifests = chronicle.load_target_manifests()
+        aliases = {item["alias"] for item in manifests}
+        self.assertNotIn("sandbox", aliases)
+        self.assertIn("core", aliases)
+
+    def test_day_facts_carry_manifest_metadata(self) -> None:
+        """S1(b): факты дня содержат repo/live_url/founding_issue из манифеста."""
+        gh = FakeGitHub(
+            issues=[make_issue(24, "Починить favicon", ["target:sandbox", "harness:done"],
+                               closed_at="2026-12-07T10:00:00Z", state="closed")],
+            comments={24: [{"body": MERGE_BODY, "created_at": "2026-12-07T10:01:00Z"}]},
+        )
+        facts = facts_for_day(gh)
+        sandbox = repo_of(facts, "sandbox")
+        manifest = next(item for item in TARGETS if item["alias"] == "sandbox")
+        self.assertEqual(sandbox["repo"], manifest["repo"])
+        self.assertEqual(sandbox["live_url"], manifest["live_url"])
+        self.assertEqual(sandbox["founding_issue"], manifest["founding_issue"])
+
+
+class AuditFactsTest(unittest.TestCase):
+    """S2: аудит получает реальный diary issue; ошибка аудита ≠ PASS."""
+
+    def setUp(self) -> None:
+        self.gh = FakeGitHub(
+            issues=[make_issue(24, "Починить favicon", ["target:sandbox", "harness:done"],
+                               closed_at="2026-12-07T10:00:00Z", state="closed")],
+        )
+
+    def test_audit_receives_real_diary_issue(self) -> None:
+        captured: dict[str, Any] = {}
+
+        def fake_audit(gh: Any, **kwargs: Any) -> dict[str, Any]:
+            captured.update(kwargs)
+            return {"cap_violations": [], "kernel_pushes": [], "passed": True}
+
+        with mock.patch("scripts.audit_autonomy.audit", side_effect=fake_audit):
+            facts = facts_for_day(self.gh)
+        self.assertEqual(captured.get("diary_issue"), 15)
+        self.assertEqual(facts["audit"]["status"], "ok")
+        self.assertTrue(facts["audit"]["passed"])
+
+    def test_audit_error_is_not_pass(self) -> None:
+        with mock.patch(
+            "scripts.audit_autonomy.audit", side_effect=RuntimeError("boom")
+        ):
+            facts = facts_for_day(self.gh)
+        audit = facts["audit"]
+        self.assertFalse(audit["passed"])
+        self.assertEqual(audit["status"], "error")
+        self.assertIn("boom", audit["error"])
+        text = chronicle.render_day_markdown(facts)
+        self.assertIn("ОШИБКА", text)
+        self.assertNotIn("**PASS**", text)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chronicle.write_day(root, facts)
+            card = chronicle.build_site(root).read_text(encoding="utf-8")
+        self.assertIn("ОШИБКА", card)
+
+
+class DayReposV1Test(unittest.TestCase):
+    """S3: v1-дни — задачи/провалы в core, вердикты по verdict['project']."""
+
+    V1_FACTS = {
+        "version": 1,
+        "date": "2026-12-01",
+        "issue_repo": "o/core",
+        "diary_issue": 15,
+        "tasks": [{"number": 5, "title": "Старая задача", "url": "u", "summary": "PR"}],
+        "failures": [{"number": 6, "title": "Старый провал", "url": "u", "error": "boom"}],
+        "verdicts": [
+            {"verdict": "done ✅", "project": "sandbox", "at": "2026-12-01T09:00:00Z"},
+            {"verdict": "fail ❌", "project": "lab", "at": "2026-12-01T10:00:00Z"},
+            {"verdict": "done ✅", "project": "", "at": "2026-12-01T11:00:00Z"},
+        ],
+    }
+
+    def test_v1_verdicts_split_by_project(self) -> None:
+        entry = {"date": "2026-12-01", "facts": self.V1_FACTS, "raw": ""}
+        repos = chronicle.day_repos(entry)
+        aliases = [group["alias"] for group in repos]
+        self.assertEqual(aliases, sorted(aliases))
+        by_alias = {group["alias"]: group for group in repos}
+        # задачи и провалы остались в core; туда же — вердикт без проекта
+        self.assertEqual([t["number"] for t in by_alias["core"]["tasks"]], [5])
+        self.assertEqual([f["number"] for f in by_alias["core"]["failures"]], [6])
+        self.assertEqual([v["project"] for v in by_alias["core"]["verdicts"]], [""])
+        # вердикты разложены по проектам; пустые группы отсутствуют
+        self.assertEqual([v["project"] for v in by_alias["sandbox"]["verdicts"]], ["sandbox"])
+        self.assertEqual(by_alias["sandbox"]["tasks"], [])
+        self.assertEqual([v["project"] for v in by_alias["lab"]["verdicts"]], ["lab"])
+        for group in repos:
+            self.assertTrue(group["tasks"] or group["failures"] or group["verdicts"])
+
+    def test_v1_empty_groups_are_dropped(self) -> None:
+        facts = dict(self.V1_FACTS)
+        facts["tasks"] = []
+        facts["failures"] = []
+        facts["verdicts"] = [
+            {"verdict": "done ✅", "project": "sandbox", "at": "2026-12-01T09:00:00Z"},
+        ]
+        repos = chronicle.day_repos({"date": "2026-12-01", "facts": facts, "raw": ""})
+        self.assertEqual([group["alias"] for group in repos], ["sandbox"])
+
+    def test_v1_no_content_returns_empty(self) -> None:
+        facts = {"version": 1, "date": "2026-12-01", "issue_repo": "o/core"}
+        self.assertEqual(chronicle.day_repos({"date": "2026-12-01", "facts": facts}), [])
+
+
+class SiteAuditOnceTest(unittest.TestCase):
+    """S3: аудит на сайте показывается один раз в день, не на каждый репозиторий."""
+
+    def test_site_renders_audit_once_per_day(self) -> None:
+        gh = FakeGitHub(
+            issues=[
+                make_issue(24, "Починить favicon", ["target:sandbox", "harness:done"],
+                           closed_at="2026-12-07T10:00:00Z", state="closed"),
+                make_issue(31, "Задача lab", ["target:lab", "harness:done"],
+                           closed_at="2026-12-07T09:00:00Z", state="closed"),
+            ],
+            comments={24: [{"body": MERGE_BODY, "created_at": "2026-12-07T10:01:00Z"}]},
+        )
+        with mock.patch(
+            "scripts.audit_autonomy.audit",
+            return_value={"cap_violations": [], "kernel_pushes": [], "passed": True},
+        ):
+            facts = facts_for_day(gh)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chronicle.write_day(root, facts)
+            text = chronicle.build_site(root).read_text(encoding="utf-8")
+        self.assertEqual(text.count("аудит:"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
