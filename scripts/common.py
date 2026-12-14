@@ -365,8 +365,14 @@ def previous_run_snapshot(progress: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def upsert_progress(api: GitHub, repo: str, issue: int, **updates: dict[str, Any]) -> None:
-    """Обновить один комментарий-статус в issue (не создавать новый каждый раз)."""
+def upsert_progress(api: GitHub, repo: str, issue: int, **updates: dict[str, Any]) -> bool:
+    """Обновить один комментарий-статус в issue (не создавать новый каждый раз).
+
+    Возвращает ``True`` при успешной записи и ``False`` при ошибке API.  Большинство
+    вызывающих путей намеренно fail-soft и игнорирует результат, но терминальные
+    переходы (например ``harness:give-up``) обязаны отличать успешно записанную
+    причину от молча проглоченной ошибки.
+    """
     try:
         # Installation token не имеет права GET /user (403). Логин бота фиксирован.
         bot_login = env("HARNESS_BOT_LOGIN") or "free-autonomy-harness-bot[bot]"
@@ -411,8 +417,10 @@ def upsert_progress(api: GitHub, repo: str, issue: int, **updates: dict[str, Any
             api.update_comment(repo, int(existing["id"]), body)
         else:
             api.comment(repo, issue, body)
+        return True
     except HarnessError as exc:
         print(f"[progress] cannot update issue: {exc}", file=sys.stderr)
+        return False
 
 
 SUMMARY_START = "<!-- harness-summary v1 -->"
@@ -1250,6 +1258,23 @@ def redact_obj(obj: Any) -> Any:
 
 def issue_labels(issue: dict[str, Any]) -> list[str]:
     return [x["name"] if isinstance(x, dict) else str(x) for x in issue.get("labels", [])]
+
+
+def live_issue_labels(api: Any, repo: str, issue: int) -> set[str]:
+    """Прочитать **живые** лейблы issue или выбросить ``HarnessError``.
+
+    Снимок очереди может устареть: пока dispatch разбирает issue, оператор или
+    safe-exit может поставить терминальный лейбл.  Все guard'ы перед lease,
+    active-label и workflow-dispatch обязаны использовать этот fresh-read.
+    Невалидный ответ API считается ошибкой, а не «лейблов нет».
+    """
+    data = api.get_issue(repo, int(issue))
+    if not isinstance(data, dict):
+        raise HarnessError(f"invalid issue response for {repo}#{issue}")
+    try:
+        return set(issue_labels(data))
+    except (KeyError, TypeError) as exc:
+        raise HarnessError(f"invalid issue labels for {repo}#{issue}: {exc}") from exc
 
 
 def target_alias(labels: Iterable[str]) -> str | None:

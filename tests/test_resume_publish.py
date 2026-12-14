@@ -55,6 +55,7 @@ def make_pr(number: int, branch: str, created: str) -> dict:
 def run_resume(pulls, comments):
     api = mock.Mock()
     api.list_issues.return_value = [make_issue()]
+    api.get_issue.return_value = make_issue()
     api.list_pulls.return_value = pulls
     api.issue_comments.return_value = comments
     api.default_branch.return_value = "main"

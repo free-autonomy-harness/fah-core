@@ -153,7 +153,8 @@ class StagnationTest(unittest.TestCase):
             has_changes=False,
         )
 
-        self.assertEqual(rc, 1)
+        # Штатный give-up — управляемая остановка, не красный run.
+        self.assertEqual(rc, 0)
         # Issue не закрыт и не помечен failed: внешний пункт решает оператор.
         core.close_issue.assert_not_called()
         core.add_labels.assert_any_call(ISSUE_REPO, 9, ["harness:give-up"])

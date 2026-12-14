@@ -13,8 +13,9 @@
 1. done-утверждение (лейбл ``harness:done``, ``"finished": true`` в state,
    строка «Завершено: да») при этапе «Pull request»/«Merge» в состоянии
    ``pending``;
-2. все этапы progress-блока ``done``/``skipped`` при лейбле
-   ``harness:failed``;
+2. все этапы progress-блока ``done``/``skipped``/``give-up`` при лейбле
+   ``harness:failed`` (``give-up`` — допустимое терминальное состояние:
+   done-этап ``queued=done`` + ``done=give-up`` противоречит только failed);
 3. ``"finished": true`` в state при этапе в состоянии ``failed``;
 4. ``summary`` заявляет «всё готово», а ``next`` указывает следующий шаг
    (правило оркестратора: «либо доделай, либо оставь finished: false»).
@@ -56,7 +57,7 @@ CONTRADICTION_MARKER = "<!-- harness-progress-check v1 -->"
 STAGE_LABEL_RU: dict[str, str] = {key: label for key, label in PROGRESS_STAGES}
 STAGE_LABEL_BY_RU: dict[str, str] = {label.lower(): key for key, label in PROGRESS_STAGES}
 
-_STAGE_STATES = {"pending", "running", "done", "failed", "skipped"}
+_STAGE_STATES = {"pending", "running", "done", "failed", "skipped", "give-up"}
 
 # done-утверждения в тексте комментария.
 DONE_LABEL = "harness:done"
@@ -68,7 +69,7 @@ FAILED_LABEL = "harness:failed"
 
 # markdown-строка этапа: «- ⏳ **[Pull request](url)**: pending» либо
 # «- ✅ **Итог**: done». Достаточно двух форм: с ссылкой и без.
-_MARKDOWN_STATE_RE = r"(?:\]\([^)]*\))?\s*\*\*\s*:\s*([a-z]+)"
+_MARKDOWN_STATE_RE = r"(?:\]\([^)]*\))?\s*\*\*\s*:\s*([a-z-]+)"
 
 # Фразы «всё готово» в summary state-комментария (правило оркестратора).
 SUMMARY_DONE_PHRASES = (
@@ -199,7 +200,9 @@ def find_contradictions(text: str) -> list[str]:
         )
 
     failed_stages = sorted(key for key, st in stages.items() if st == "failed")
-    done_or_skipped = [key for key, st in stages.items() if st in {"done", "skipped"}]
+    done_or_skipped = [
+        key for key, st in stages.items() if st in {"done", "skipped", "give-up"}
+    ]
     failed_claim = FAILED_LABEL in norm
     if (
         failed_claim
@@ -208,7 +211,8 @@ def find_contradictions(text: str) -> list[str]:
         and not failed_stages
     ):
         contradictions.append(
-            f"все этапы progress-блока завершены (done/skipped), но задача помечена `{FAILED_LABEL}`"
+            f"все этапы progress-блока завершены (done/skipped/give-up), "
+            f"но задача помечена `{FAILED_LABEL}`"
         )
 
     if (state or {}).get("finished") is True and failed_stages:

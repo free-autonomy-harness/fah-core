@@ -133,6 +133,10 @@ class PublishTest(unittest.TestCase):
             if labels == "harness:failed"
             else []
         )
+        api.get_issue.return_value = {
+            "number": 9,
+            "labels": [{"name": "harness:failed"}],
+        }
         api.issue_comments.return_value = [
             {
                 "user": {"login": "free-autonomy-harness-bot[bot]"},
@@ -361,6 +365,7 @@ class PublishTest(unittest.TestCase):
 
     def test_post_state_upserts_and_shows_plan(self) -> None:
         core = mock.Mock()
+        core.get_issue.return_value = {"number": 3, "labels": []}
         core.issue_comments.return_value = []
         state = {"iteration": 1, "finished": True, "plan": ["a", "b"], "pr": "old"}
         post_state(core, "org/harness-core", 3, state, 2, pr_url="new")
@@ -439,6 +444,9 @@ class DryRunLabelsTest(unittest.TestCase):
         calls: list[tuple[str, int, str]] = []
 
         class FakeCore:
+            def get_issue(self, repo: str, number: int) -> dict:
+                return {"number": number, "labels": []}
+
             def add_labels(self, repo: str, number: int, names: list[str]) -> None:
                 for name in names:
                     calls.append(("add", number, name))

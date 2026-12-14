@@ -26,6 +26,7 @@ from scripts.common import (  # noqa: E402
     HarnessError,
     env,
     issue_labels,
+    live_issue_labels,
     parse_state_comment,
     truthy,
     upsert_progress,
@@ -44,6 +45,21 @@ def latest_bot_state(api: GitHub, repo: str, issue: int) -> dict | None:
         if parsed:
             return parsed
     return None
+
+
+def _resume_blocked_by_give_up(
+    api: GitHub, repo: str, number: int, context: str
+) -> bool:
+    """Terminal guard для resume; ошибка live-read также запрещает requeue."""
+    try:
+        live = live_issue_labels(api, repo, number)
+    except Exception as exc:  # noqa: BLE001 — stale snapshot не разрешает requeue
+        print(
+            f"[resume] #{number}: cannot verify give-up state ({context}): {exc}; skip",
+            file=sys.stderr,
+        )
+        return True
+    return GIVE_UP_LABEL in live
 
 
 def main() -> int:
@@ -79,6 +95,11 @@ def main() -> int:
             # (или новый task/continue) возвращает задачу в очередь.
             print(f"[resume] #{number}: give-up, skip")
             continue
+        # list_issues — stale snapshot. До мутаций перечитываем live-labels:
+        # give-up мог появиться после построения очереди resume.
+        if _resume_blocked_by_give_up(api, repo, number, "before state"):
+            print(f"[resume] #{number}: give-up or unknown state, skip")
+            continue
         state = latest_bot_state(api, repo, number)
         try:
             iteration = int(state.get("iteration") or 1) if state else 0
@@ -87,6 +108,11 @@ def main() -> int:
         if iteration > MAX_ITERATIONS:
             # Иначе Resume каждый раз будет возвращать ту же задачу и снова
             # упираться в лимит. accumulated-код остаётся в -continue ветке.
+            # Give-up мог появиться во время чтения state — поверх terminal
+            # лимит-комментарий/progress не записываем.
+            if _resume_blocked_by_give_up(api, repo, number, "before iteration limit"):
+                print(f"[resume] #{number}: give-up or unknown state, skip")
+                continue
             api.comment(
                 repo,
                 number,
@@ -107,6 +133,11 @@ def main() -> int:
             if state and not truthy(str(state.get("finished")))
             else "harness:task"
         )
+        # Последний live-guard непосредственно перед снятием terminal-лейблов
+        # и возвратом task/continue: give-up мог появиться во время чтения state.
+        if _resume_blocked_by_give_up(api, repo, number, "before requeue"):
+            print(f"[resume] #{number}: give-up or unknown state, skip")
+            continue
         # Resume тоже атомарно завершает старое состояние до queue-label.
         # harness:dry-run снимается вместе с failed: иначе задача вернётся
         # в очередь с лейблом эксперимента и dispatch её снова пропустит.

@@ -314,6 +314,9 @@ class MainRunsRescueTest(unittest.TestCase):
         }.get(labels, [])
         api.default_branch.return_value = "main"
         api.branch_sha.return_value = "a" * 40
+        api.get_issue.return_value = make_issue(
+            48, ["harness:task", "target:core"]
+        )
         # Прогон очереди читает комментарии issue (state/progress-апсертки).
         api.issue_comments.return_value = []
         return api
