@@ -17,6 +17,8 @@
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import sys
@@ -151,10 +153,12 @@ class FakeGitHub:
         events: dict[int, list[dict[str, Any]]] | None = None,
         pulls: list[dict[str, Any]] | None = None,
         tree: list[dict[str, Any]] | None = None,
+        event_pages: dict[int, list[list[dict[str, Any]]]] | None = None,
     ) -> None:
         self.issues = issues or []
         self.comments = comments or {}
         self.events = events or {}
+        self.event_pages = event_pages or {}
         self.pulls = pulls or []
         self.tree = tree or []
         self.posts: list[tuple[str, Any]] = []
@@ -177,6 +181,17 @@ class FakeGitHub:
             ]
         if "/issues/" in path and "/events" in path:
             number = int(path.split("/issues/", 1)[1].split("/", 1)[0])
+            if number in self.event_pages:
+                page = 1
+                query = path.split("?", 1)[1] if "?" in path else ""
+                for part in query.split("&"):
+                    if part.startswith("page="):
+                        try:
+                            page = int(part.split("=", 1)[1])
+                        except ValueError:
+                            page = 1
+                pages = self.event_pages[number]
+                return list(pages[page - 1]) if 0 < page <= len(pages) else []
             return list(self.events.get(number, []))
         if "/git/trees/" in path:
             return {"tree": self.tree, "truncated": False}
@@ -365,6 +380,151 @@ class GroupingByRepoTest(unittest.TestCase):
         self.assertEqual([task["number"] for task in repo_of(facts, "sandbox")["tasks"]], [41])
         # пустая секция `core` в файл дня не попадает
         self.assertNotIn("core", [group["alias"] for group in facts["repos"]])
+
+
+class SafeEventsPaginationTest(unittest.TestCase):
+    """G6: события issue читаются постранично, а не только первой страницей."""
+
+    def _page(self, count: int) -> list[dict[str, Any]]:
+        return [
+            make_event("labeled", "2026-12-07T00:00:00Z", label=f"noise-{index}")
+            for index in range(count)
+        ]
+
+    def test_second_page_is_read(self) -> None:
+        pull = {
+            "html_url": "https://github.com/o/sandbox/pull/9",
+            "title": "PR",
+            "pull_request": {"url": "https://api.github.com/pulls/9"},
+        }
+        gh = FakeGitHub(event_pages={24: [
+            self._page(100),
+            [make_event("cross-referenced", "2026-12-07T10:00:00Z", pull=pull)],
+        ]})
+        events = chronicle._safe_events(gh, "o/core", 24)
+        self.assertEqual(len(events), 101)
+        self.assertEqual(events[-1]["event"], "cross-referenced")
+        paths = [path for path in gh.requested_paths if "/events" in path]
+        self.assertTrue(any("page=1" in path for path in paths))
+        self.assertTrue(any("page=2" in path for path in paths))
+
+    def test_short_page_stops_pagination(self) -> None:
+        gh = FakeGitHub(event_pages={24: [self._page(3), self._page(100)]})
+        events = chronicle._safe_events(gh, "o/core", 24)
+        self.assertEqual(len(events), 3)
+        self.assertEqual(len([p for p in gh.requested_paths if "/events" in p]), 1)
+
+    def test_max_pages_caps_requests(self) -> None:
+        page = self._page(100)
+        gh = FakeGitHub(event_pages={24: [page, page, page, page]})
+        events = chronicle._safe_events(gh, "o/core", 24, max_pages=3)
+        self.assertEqual(len(events), 300)
+        self.assertEqual(len([p for p in gh.requested_paths if "/events" in p]), 3)
+
+    def test_api_error_keeps_collected_pages(self) -> None:
+        class FailSecondPage(FakeGitHub):
+            def get(self, path: str, **kwargs: Any) -> Any:
+                if "/events" in path and "page=2" in path:
+                    raise HarnessError("events boom")
+                return super().get(path, **kwargs)
+
+        gh = FailSecondPage(event_pages={24: [self._page(100), self._page(1)]})
+        events = chronicle._safe_events(gh, "o/core", 24)
+        self.assertEqual(len(events), 100)
+
+
+class ListIssuesByLabelErrorTest(unittest.TestCase):
+    """G7: ошибка API списка issue логируется в stderr, а не глотается."""
+
+    def test_api_error_is_logged(self) -> None:
+        class Failing(FakeGitHub):
+            def get(self, path: str, **kwargs: Any) -> Any:
+                if "/issues?" in path and "labels=target%3Asandbox" in path:
+                    raise HarnessError("boom 500")
+                return super().get(path, **kwargs)
+
+        gh = Failing(issues=[make_issue(24, "Задача", ["target:sandbox"])])
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            issues = chronicle.list_issues_by_label(gh, "o/core", "target:sandbox", DAY)
+        self.assertEqual(issues, [])
+        text = stderr.getvalue()
+        self.assertIn("chronicle:", text)
+        self.assertIn("target:sandbox", text)
+        self.assertIn("boom 500", text)
+
+
+DRIFT_TARGETS = TARGETS + [{
+    "alias": "oauth-worker-tool",
+    "repo": "o/oauth-worker-tool",
+    "live_url": "",
+    "founding_issue": 0,
+}]
+
+
+class AliasDriftTest(unittest.TestCase):
+    """G8: `oauth-worker` и `oauth-worker-tool` — один проект, не две секции."""
+
+    def _facts(
+        self,
+        issues: list[dict[str, Any]],
+        comments: dict[int, list[dict[str, Any]]] | None = None,
+    ) -> dict[str, Any]:
+        gh = FakeGitHub(issues=issues, comments=comments or {})
+        return chronicle.collect_day_facts(
+            gh, issue_repo="o/core", diary_issue=15, day=DAY, targets=DRIFT_TARGETS,
+        )
+
+    def test_canonical_alias_map(self) -> None:
+        known = {"oauth-worker-tool", "sandbox"}
+        self.assertEqual(
+            chronicle.canonical_alias("oauth-worker", known), "oauth-worker-tool"
+        )
+        self.assertEqual(
+            chronicle.canonical_alias("oauth-worker-tool", known), "oauth-worker-tool"
+        )
+        # Канона нет в манифестах — старый alias не теряется.
+        self.assertEqual(
+            chronicle.canonical_alias("oauth-worker", {"sandbox"}), "oauth-worker"
+        )
+        self.assertEqual(chronicle.canonical_alias("", known), "")
+
+    def test_legacy_label_and_new_label_land_in_one_section(self) -> None:
+        facts = self._facts([
+            # Только старый лейбл (до переименования репо) и никаких
+            # служебных меток: issue всё равно должен найтись.
+            make_issue(50, "Старое имя", ["target:oauth-worker"],
+                       closed_at="2026-12-07T10:00:00Z", state="closed"),
+            make_issue(51, "Новое имя", ["target:oauth-worker-tool", "harness:task"],
+                       created_at="2026-12-07T08:00:00Z"),
+        ])
+        aliases = [group["alias"] for group in facts["repos"]]
+        self.assertNotIn("oauth-worker", aliases)
+        group = repo_of(facts, "oauth-worker-tool")
+        self.assertEqual(sorted(task["number"] for task in group["tasks"]), [50, 51])
+        self.assertEqual(group["repo"], "o/oauth-worker-tool")
+
+    def test_legacy_title_prefix_is_canonicalized(self) -> None:
+        facts = self._facts([
+            make_issue(52, "[oauth-worker] Задача", ["harness:done"],
+                       closed_at="2026-12-07T10:00:00Z", state="closed"),
+        ])
+        self.assertEqual(
+            [task["number"] for task in repo_of(facts, "oauth-worker-tool")["tasks"]],
+            [52],
+        )
+
+    def test_verdict_project_is_canonicalized(self) -> None:
+        body = VERDICT_BODY.replace("- Проект: sandbox", "- Проект: oauth-worker")
+        facts = self._facts([], comments={15: [{
+            "body": body,
+            "created_at": "2026-12-07T09:00:00Z",
+            "html_url": "https://github.com/o/core/issues/15#c1",
+        }]})
+        self.assertNotIn("oauth-worker", [group["alias"] for group in facts["repos"]])
+        verdicts = repo_of(facts, "oauth-worker-tool")["verdicts"]
+        self.assertEqual(len(verdicts), 1)
+        self.assertEqual(verdicts[0]["project"], "oauth-worker")
 
 
 class NoiseTest(unittest.TestCase):

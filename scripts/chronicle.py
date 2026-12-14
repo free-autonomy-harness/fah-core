@@ -90,6 +90,13 @@ FAILED_LABEL = "harness:failed"
 # к target-репо, попадает в его секцию.
 TARGET_CORE_ALIAS = "core"
 
+# Дрейф alias'ов: issue и вердикты тест-юзера могли пережить переименование
+# репозитория. `oauth-worker` — первое имя будущего `oauth-worker-tool`
+# (#166); без канонизации один проект разъезжается на две секции хроники.
+ALIAS_DRIFT = {
+    "oauth-worker": "oauth-worker-tool",
+}
+
 # Маркер машинного блока в файле дня: сайт собирается из фактов, а не из
 # разбора markdown (парсер markdown ломался бы на первой же правке формата).
 #
@@ -246,20 +253,38 @@ def _safe_comments(gh: Any, repo: str, number: int) -> list[dict[str, Any]]:
         return []
 
 
-def _safe_events(gh: Any, repo: str, number: int) -> list[dict[str, Any]]:
+EVENTS_MAX_PAGES = 10
+
+
+def _safe_events(
+    gh: Any, repo: str, number: int, *, max_pages: int = EVENTS_MAX_PAGES
+) -> list[dict[str, Any]]:
     """События issue (label/closed/cross-reference) с датами.
 
     Это источник точной хронологии задачи: когда issue взяли в работу
     (``harness:active``), когда закрыли (``harness:done``) и когда
     появилась ссылка на PR. Ошибка API не роняет день — событий не будет.
+
+    У долгой задачи событий бывает больше одной страницы, поэтому
+    страницы докручиваются (``per_page=100``) до неполной/пустой или до
+    ``max_pages``: иначе события после первой сотни терялись бы вместе с
+    PR-ссылками и закрытием.
     """
-    try:
-        raw = gh.get(f"/repos/{repo}/issues/{int(number)}/events?per_page=100")
-    except HarnessError:
-        return []
-    if not isinstance(raw, list):
-        return []
-    return [item for item in raw if isinstance(item, dict)]
+    events: list[dict[str, Any]] = []
+    for page in range(1, max_pages + 1):
+        try:
+            raw = gh.get(
+                f"/repos/{repo}/issues/{int(number)}/events"
+                f"?per_page=100&page={page}"
+            )
+        except HarnessError:
+            break
+        if not isinstance(raw, list) or not raw:
+            break
+        events.extend(item for item in raw if isinstance(item, dict))
+        if len(raw) < 100:
+            break
+    return events
 
 
 def list_issues_by_label(
@@ -294,7 +319,13 @@ def list_issues_by_label(
         })
         try:
             raw = gh.get(f"/repos/{repo}/issues?{query}") or []
-        except HarnessError:
+        except HarnessError as exc:
+            # Молчаливый break прятал сбой API: хроника выглядела пустой,
+            # а причина не видна ни владельцу, ни в логах прогона.
+            print(
+                f"chronicle: issues by label {label!r} in {repo} not read: {exc}",
+                file=sys.stderr,
+            )
             break
         batch = [
             item for item in raw
@@ -336,6 +367,25 @@ def load_target_manifests() -> list[dict[str, Any]]:
             "founding_issue": founding_issue,
         })
     return manifests
+
+
+def canonical_alias(alias: str, known: Any = None) -> str:
+    """Каноническое имя alias'а: дрейф после переименования → имя проекта.
+
+    ``known`` — известные alias'ы (target-манифесты + ``core``). Канон из
+    ``ALIAS_DRIFT`` применяется только если он есть в ``known``: иначе
+    старый alias остаётся как есть, чтобы проект не пропал из хроники.
+    """
+    alias = str(alias or "").strip()
+    if not alias:
+        return ""
+    canonical = ALIAS_DRIFT.get(alias, alias)
+    if canonical == alias:
+        return alias
+    known_set = {str(item) for item in (known or ()) if item}
+    if known_set and canonical not in known_set:
+        return alias
+    return canonical
 
 
 def _issue_group_alias(issue: dict[str, Any]) -> str:
@@ -477,9 +527,17 @@ def collect_day_facts(
             "failures": [],
             "verdicts": [],
         }
+    # Канонические имена проектов для склейки дрейфа alias'ов.
+    known_aliases = set(groups)
 
     # Кандидаты: issue по меткам проектов и по служебным меткам харнеса.
     labels_to_query: list[str] = [f"target:{alias}" for alias in sorted(groups)]
+    # Старые имена проектов тоже запрашиваем: issue с `target:oauth-worker`
+    # должны попасть в каноническую секцию, а не потеряться.
+    labels_to_query += [
+        f"target:{legacy}" for legacy, canonical in sorted(ALIAS_DRIFT.items())
+        if canonical in groups
+    ]
     labels_to_query += [
         DONE_LABEL, FAILED_LABEL, "harness:task", "harness:active",
         "harness:backlog", "harness:continue",
@@ -503,7 +561,7 @@ def collect_day_facts(
 
     for number in sorted(issues):
         issue = issues[number]
-        alias = _issue_group_alias(issue)
+        alias = canonical_alias(_issue_group_alias(issue), known_aliases)
         group = groups.setdefault(alias, {
             "alias": alias,
             "repo": "",
@@ -589,7 +647,7 @@ def collect_day_facts(
                 continue
             fields = parse_test_user_fields(body)
             project = str(fields.get("project") or "").strip()
-            alias = project or TARGET_CORE_ALIAS
+            alias = canonical_alias(project or TARGET_CORE_ALIAS, known_aliases)
             group = groups.setdefault(alias, {
                 "alias": alias,
                 "repo": "",
