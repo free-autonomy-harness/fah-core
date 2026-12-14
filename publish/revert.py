@@ -15,7 +15,12 @@ if str(ROOT) not in sys.path:
 
 from publish.apply import clone_target, head_sha, push_branch  # noqa: E402
 from publish.merge import merge_pr  # noqa: E402
-from publish.pr import EXTERNAL_CONTEXT, set_status, wait_for_checks  # noqa: E402
+from publish.pr import (  # noqa: E402
+    EXTERNAL_CONTEXT,
+    set_status,
+    status_marker,
+    wait_for_checks,
+)
 from scripts.common import GitHub, HarnessError, env, git, truthy  # noqa: E402
 from scripts.premerge_gate import (  # noqa: E402
     REVIEW_MODE_MANUAL_CHANNEL,
@@ -185,20 +190,24 @@ def revert_merge(
         external_since = None
         if external_enabled:
             # Revert не имеет artifact: проверяем уже запушенный коммит.
-            pending = set_status(
-                api,
-                repo,
-                sha,
-                "pending",
-                "external verify dispatched",
-                run_url,
-                context=EXTERNAL_CONTEXT,
-            )
-            external_since = (
-                str(pending.get("created_at") or "")
-                if isinstance(pending, dict)
-                else ""
-            ) or None
+            # Метка снята ДО dispatch: wait_for_checks засчитает только
+            # external/verify с created_at строго больше неё.
+            try:
+                pending = set_status(
+                    api,
+                    repo,
+                    sha,
+                    "pending",
+                    "external verify dispatched",
+                    run_url,
+                    context=EXTERNAL_CONTEXT,
+                )
+            except HarnessError as exc:
+                raise HarnessError(
+                    f"cannot set {EXTERNAL_CONTEXT}=pending before dispatch: {exc}; "
+                    "merge is not allowed without a fresh external check"
+                ) from exc
+            external_since = status_marker(pending)
             GitHub(verify_token).post(
                 f"/repos/{verify_repo}/dispatches",
                 {
@@ -242,6 +251,8 @@ def revert_merge(
             require_native_ci=bool(manifest.get("require_native_ci", True)),
             require_external=external_enabled,
             external_since=external_since,
+            allow_skipped=truthy(env("HARNESS_ALLOW_SKIPPED", "1")),
+            pr_number=int(pr["number"]),
             timeout=int(env("REVERT_WAIT_SECONDS", "600")),
         )
         if not ok:
@@ -272,6 +283,8 @@ def revert_merge(
                 new_head,
                 require_native_ci=bool(manifest.get("require_native_ci", True)),
                 require_external=external_enabled,
+                allow_skipped=truthy(env("HARNESS_ALLOW_SKIPPED", "1")),
+                pr_number=int(pr["number"]),
                 timeout=int(env("REVERT_WAIT_SECONDS", "600")),
             )
 

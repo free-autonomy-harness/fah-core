@@ -357,6 +357,7 @@ class FreshMetaReviewTest(unittest.TestCase):
                             "state": "success",
                             "sha": HEAD,
                             "creator": {"login": "free-autonomy-harness-bot[bot]"},
+                            "created_at": "2026-12-05T12:01:37Z",
                         },
                     ]
                 }
@@ -382,6 +383,7 @@ class FreshMetaReviewTest(unittest.TestCase):
             HEAD,
             require_native_ci=True,
             require_external=True,
+            external_since="2026-12-05T12:00:58Z",
             timeout=0.01,
         )
         self.assertTrue(ok, reason)
