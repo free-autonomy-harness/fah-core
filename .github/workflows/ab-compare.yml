@@ -2,6 +2,10 @@ name: core / ab-compare
 
 # P1.4: сводный A/B-отчёт по всем артефактам `ab-batch-report`.
 # Read-only: скачивает артефакты, ничего не запускает и не меняет в target.
+# Consumer-switch: offline-анализ (ab_compare) живёт в fah-shell, этот
+# workflow остаётся в core. Граница: скачивание core-артефактов
+# (ab_download_reports + actions:read на core) — core, сравнение файлов —
+# leaf. Switch оживает после merge ab_compare в fah-shell@main.
 
 on:
   workflow_dispatch:
@@ -33,10 +37,38 @@ jobs:
         with:
           persist-credentials: false
 
+      # fah-shell — приватный leaf; GITHUB_TOKEN на другой репозиторий не
+      # распространяется, поэтому checkout идёт по App-токену только с
+      # contents:read на fah-shell (паттерн harness2-switch). Токен без
+      # actions:read: артефакты core читает отдельный core-only токен ниже.
+      - name: GitHub App token (fah-shell read)
+        id: fah-shell-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: fah-shell
+          permission-contents: read
+
+      # Явный ref main и подкаталог fah-shell/: core checkout в корне нужен
+      # downloader-у (scripts/ab_download_reports.py, scripts/common), он
+      # не должен перекрываться листом.
+      - name: Checkout fah-shell (ab_compare)
+        uses: actions/checkout@v4
+        with:
+          repository: free-autonomy-harness/fah-shell
+          ref: main
+          token: ${{ steps.fah-shell-token.outputs.token }}
+          path: fah-shell
+          persist-credentials: false
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
+      # requirements.txt в корне workspace — core: он нужен downloader-у,
+      # который остаётся в core (см. шапку). Leaf-checkout его не перекрывает.
       - name: Install dependencies
         run: pip install -r requirements.txt
 
@@ -76,8 +108,8 @@ jobs:
             echo "::warning::ab_batch_report.json не найден — сравнивать нечего"
             exit 0
           fi
-          python scripts/ab_compare.py .harness-state/ab-reports --format json --min-pairs "$MIN_PAIRS" --out ab_compare.json
-          python scripts/ab_compare.py .harness-state/ab-reports --format md --min-pairs "$MIN_PAIRS" --out ab_compare.md
+          python fah-shell/scripts/ab_compare.py .harness-state/ab-reports --format json --min-pairs "$MIN_PAIRS" --out ab_compare.json
+          python fah-shell/scripts/ab_compare.py .harness-state/ab-reports --format md --min-pairs "$MIN_PAIRS" --out ab_compare.md
 
       - name: Job summary
         if: always()
