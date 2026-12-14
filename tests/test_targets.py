@@ -100,6 +100,38 @@ class TargetsTest(unittest.TestCase):
         self.assertIn("target:influencer", bootstrap_labels.LABELS)
         self.assertIn("influencer", bootstrap_labels.LABELS["target:influencer"])
 
+    def test_oauth_worker_tool_manifest(self) -> None:
+        # Cloudflare Worker, не Vite node-app: без mode/profile проверки
+        # задаются явно листом (node --check / wrangler.toml / npm test),
+        # иначе node_app_checks потребует vite/lockfile/build fail-closed.
+        manifest = load_target("oauth-worker-tool")
+        self.assertEqual(manifest["alias"], "oauth-worker-tool")
+        self.assertEqual(manifest["repo"], "free-autonomy-harness/oauth-worker-tool")
+        self.assertEqual(manifest["branch"], "main")
+        self.assertEqual(manifest["mode"], "")
+        self.assertEqual(manifest["profile"], "")
+        self.assertEqual(manifest["profiles"], [])
+        self.assertNotIn("deployment", manifest)
+        self.assertTrue(manifest["require_native_ci"])
+        self.assertTrue(manifest["require_external_verify"])
+        # Зависимостей/lockfile у воркера нет (npm test = node --test):
+        # allow-deps не нужен, как у fah-docs/fah-shell — только allow-tests.
+        self.assertEqual(manifest["auto_labels"], ["allow-tests"])
+        self.assertNotIn("allow-deps", manifest["auto_labels"])
+        # require_native_ci задан явно в файле (load_target дефолтит его),
+        # а mode: app в манифесте больше нет.
+        raw = (ROOT / "targets" / "oauth-worker-tool.yml").read_text(encoding="utf-8")
+        self.assertIn("require_native_ci: true", raw)
+        self.assertNotIn("mode:", raw)
+        verify = {check["name"]: check for check in manifest["verify"]}
+        self.assertEqual(list(verify), ["worker-syntax", "wrangler-config", "unit-tests"])
+        self.assertEqual(verify["worker-syntax"]["run"], "node --check worker.js")
+        self.assertEqual(verify["wrangler-config"]["run"], "test -s wrangler.toml")
+        self.assertEqual(verify["unit-tests"]["run"], "npm test")
+        for check in manifest["verify"]:
+            self.assertGreaterEqual(check["timeout_seconds"], 60)
+            self.assertTrue(check["run"].strip())
+
     def test_core_kernel_paths(self) -> None:
         manifest = load_target("core")
         self.assertIn("guard/", manifest["kernel_paths"])
