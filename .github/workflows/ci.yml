@@ -22,6 +22,25 @@ jobs:
         run: pip install -r requirements.txt
       - name: Unit tests
         run: python -m unittest discover -s tests -v
+      # Shadow до cutover: check_docs из fah-docs ждёт
+      # guides/CAPABILITIES.md и строгую сортировку CVxx, а в core —
+      # docs/CAPABILITIES.md и реестр не отсортирован. Авторитетный
+      # гейт пока — локальный scripts/check_docs.py ниже; шаг ниже
+      # только прогоняет чужой скрипт и показывает расхождения.
+      - name: Checkout fah-docs (docs check, shadow)
+        uses: actions/checkout@v4
+        with:
+          repository: free-autonomy-harness/fah-docs
+          # Pinned на exact head fah-docs PR #17 (a39a75c): пока PR не
+          # смержен в main fah-docs, дерево будущего main после squash
+          # то же. После merge docs#17 пин обновить на main squash SHA
+          # отдельным follow-up коммитом.
+          ref: a39a75c65e7699928d2b7f8bd6055dfa4d9282d1
+          path: fah-docs-checkout
+          persist-credentials: false
+      - name: Docs check (fah-docs, shadow)
+        continue-on-error: true
+        run: python fah-docs-checkout/scripts/check_docs.py --root .
       - name: Docs check
         run: python scripts/check_docs.py
       - name: Config check
