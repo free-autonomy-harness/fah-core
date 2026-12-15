@@ -132,11 +132,11 @@ class ExtractCreateRepoNameTest(unittest.TestCase):
         )
 
     def test_known_alias_or_repo_discarded(self) -> None:
-        # fain/core/console/harness-core уже существуют: не пересоздаём.
+        # fain/core/console/fah-core уже существуют: не пересоздаём.
         for text in (
             "создай репо `fain`",
             "создай репо fain",
-            "создай репо harness-core",
+            "создай репо fah-core",
             "создать репозиторий core",
         ):
             with self.subTest(text=text):

@@ -592,7 +592,7 @@ class ResumePublishBridgeTest(unittest.TestCase):
             return json.loads(calls[-1])
 
         with mock.patch.object(dispatch, "load_target", side_effect=fake_load_target):
-            resumed = dispatch.resume_publish(api, "o/core", "o/harness-work")
+            resumed = dispatch.resume_publish(api, "o/core", "o/fah-work")
         self.assertEqual(resumed, 1)
         self.assertEqual(
             api.dispatch_workflow.call_args.args[3]["run_id"], "777"
