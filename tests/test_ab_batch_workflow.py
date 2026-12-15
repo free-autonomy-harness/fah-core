@@ -153,6 +153,7 @@ class AbBatchWorkflowTest(unittest.TestCase):
         repos = step["with"]["repositories"]
         self.assertIn("github.event.repository.name", repos)  # core
         self.assertIn("fah-work", repos)
+        self.assertNotIn("harness-work", repos)
         self.assertIn("steps.target.outputs.name", repos)  # target
 
     def test_run_step_gets_app_secrets_for_token_refresh(self) -> None:

@@ -138,6 +138,39 @@ class LastVerdictTest(unittest.TestCase):
         self.assertEqual(verdict["at"], "2026-12-05T06:51:29Z")
         self.assertIn("✅", verdict["excerpt"])
 
+    def test_newer_warning_verdict_wins(self) -> None:
+        gh = FakeGitHub(founding_comments=[
+            {"created_at": "2026-12-03T19:48:02Z", "html_url": "u1",
+             "body": "## ✅ Тестовый пользователь: результат соответствует изначальному ишью\n"
+                     "- Соответствие изначальному ишью: **да**"},
+            {"created_at": "2026-12-05T06:51:29Z", "html_url": "u2",
+             "body": "## ⚠️ Тестовый пользователь: у изначального ишью остались пробелы\n"
+                     "- что-то"},
+        ])
+        verdict = collect_last_verdict(gh, "o/core", 13)
+        self.assertIsNotNone(verdict)
+        self.assertFalse(verdict["ok"])
+        self.assertEqual(verdict["at"], "2026-12-05T06:51:29Z")
+        self.assertIn("⚠️", verdict["excerpt"])
+
+    def test_comments_without_verdict_are_skipped(self) -> None:
+        gh = FakeGitHub(founding_comments=[
+            {"created_at": "2026-12-03T19:48:02Z", "html_url": "u1",
+             "body": "## ✅ Тестовый пользователь: результат соответствует изначальному ишью\n"
+                     "- Соответствие изначальному ишью: **да**"},
+            {"created_at": "2026-12-05T06:51:29Z", "html_url": "u2",
+             "body": "обычный комментарий без вердикта"},
+        ])
+        verdict = collect_last_verdict(gh, "o/core", 13)
+        self.assertIsNotNone(verdict)
+        self.assertTrue(verdict["ok"])
+        self.assertEqual(verdict["at"], "2026-12-03T19:48:02Z")
+        plain_only = FakeGitHub(founding_comments=[
+            {"created_at": "2026-12-05T06:51:29Z", "html_url": "u2",
+             "body": "обычный комментарий без вердикта"},
+        ])
+        self.assertIsNone(collect_last_verdict(plain_only, "o/core", 13))
+
     def test_no_founding_issue(self) -> None:
         self.assertIsNone(collect_last_verdict(FakeGitHub(), "o/core", 0))
 

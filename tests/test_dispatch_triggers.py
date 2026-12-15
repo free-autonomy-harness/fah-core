@@ -56,6 +56,16 @@ class DispatchTriggersTest(unittest.TestCase):
         self.assertIn("labeled", self.on["issues"]["types"])
         self.assertIn("startsWith(github.event.label.name, 'target:')", self.job_if)
 
+    def test_dispatch_work_repo_fallback_is_fah_work(self) -> None:
+        step = next(
+            s for s in self.doc["jobs"]["dispatch"]["steps"]
+            if s.get("name") == "Dispatch oldest task"
+        )
+        self.assertEqual(
+            step["env"]["WORK_REPO"],
+            "${{ vars.HARNESS_WORK_REPO || format('{0}/fah-work', github.repository_owner) }}",
+        )
+
     def test_triage_has_nvidia_key(self) -> None:
         # LLM-triage живёт в core/dispatch: без env ключа он всегда fail-soft.
         step = next(
