@@ -22,12 +22,13 @@ if str(ROOT) not in sys.path:
 
 from publish.merge import (  # noqa: E402
     MergeConflictError,
+    _merge_json_lists,
     merge_json_three_way,
     merge_pr,
     rebase_pr_branch,
 )
 from publish.pr import ensure_up_to_date_branch  # noqa: E402
-from scripts.common import GitHubError  # noqa: E402
+from scripts.common import GitHubError, HarnessError  # noqa: E402
 
 
 def pull(number: int, sha: str, state: str) -> dict:
@@ -48,10 +49,12 @@ class FakeApi:
         pulls: list[dict],
         *,
         put_error: Exception | None = None,
+        put_errors: list[Exception | None] | None = None,
         merge_results: list[object] | None = None,
     ):
         self.pulls = list(pulls)
         self.put_error = put_error
+        self.put_errors = list(put_errors) if put_errors is not None else None
         self.merge_results = list(merge_results or [])
         self.put_calls: list[tuple[str, dict]] = []
         self.merge_calls: list[str] = []
@@ -65,7 +68,11 @@ class FakeApi:
     def put(self, path, data=None):
         self.put_calls.append((path, data or {}))
         self.events.append(("put", path))
-        if self.put_error is not None:
+        if self.put_errors is not None:
+            error = self.put_errors.pop(0) if self.put_errors else None
+            if error is not None:
+                raise error
+        elif self.put_error is not None:
             raise self.put_error
         return {"message": "Updating pull request branch."}
 
@@ -79,22 +86,44 @@ class FakeApi:
 
 
 class UpdateBeforeMergeTest(unittest.TestCase):
+    def _wait_recorder(self):
+        seen: list[str] = []
+
+        def wait(sha: str) -> tuple[bool, str]:
+            seen.append(sha)
+            return True, "ok"
+
+        return seen, wait
+
     def test_base_advanced_update_branch_called_before_merge(self) -> None:
         api = FakeApi([
             pull(7, "a" * 40, "behind"),
             pull(7, "b" * 40, "clean"),
         ])
+        seen, wait = self._wait_recorder()
         with mock.patch("publish.pr.time.sleep"), mock.patch("publish.merge.time.sleep"):
-            result = merge_pr(api, "o/target", 7, "a" * 40)
+            result = merge_pr(api, "o/target", 7, "a" * 40, wait_checks=wait)
 
         self.assertTrue(result.get("merged"))
         self.assertEqual(api.put_calls, [
             ("/repos/o/target/pulls/7/update-branch", {"expected_head_sha": "a" * 40})
         ])
+        # checks перепройдены на новом head ДО merge.
+        self.assertEqual(seen, ["b" * 40])
         self.assertEqual(api.merge_calls, ["b" * 40])
         put_index = api.events.index(("put", "/repos/o/target/pulls/7/update-branch"))
         merge_index = next(i for i, event in enumerate(api.events) if event[0] == "merge")
         self.assertLess(put_index, merge_index)
+
+    def test_head_change_without_checks_callback_is_refused(self) -> None:
+        api = FakeApi([
+            pull(7, "a" * 40, "behind"),
+            pull(7, "b" * 40, "clean"),
+        ])
+        with mock.patch("publish.pr.time.sleep"), mock.patch("publish.merge.time.sleep"):
+            with self.assertRaises(HarnessError):
+                merge_pr(api, "o/target", 7, "a" * 40)
+        self.assertEqual(api.merge_calls, [])
 
     def test_update_branch_422_already_up_to_date_is_not_conflict(self) -> None:
         api = FakeApi(
@@ -124,6 +153,7 @@ class UpdateBeforeMergeTest(unittest.TestCase):
         api = FakeApi(
             [
                 pull(7, "a" * 40, "behind"), pull(7, "b" * 40, "clean"),  # попытка 1
+                pull(7, "b" * 40, "clean"),  # merged-check после 405
                 pull(7, "b" * 40, "clean"), pull(7, "c" * 40, "clean"),  # попытка 2
             ],
             merge_results=[
@@ -131,17 +161,51 @@ class UpdateBeforeMergeTest(unittest.TestCase):
                 {"merged": True, "sha": "d" * 40},
             ],
         )
+        seen, wait = self._wait_recorder()
         with mock.patch("publish.pr.time.sleep"), mock.patch("publish.merge.time.sleep"):
-            result = merge_pr(api, "o/target", 7, "a" * 40)
+            result = merge_pr(api, "o/target", 7, "a" * 40, wait_checks=wait)
         self.assertEqual(result.get("sha"), "d" * 40)
+        self.assertEqual(seen, ["b" * 40, "c" * 40])
         self.assertEqual(api.merge_calls, ["b" * 40, "c" * 40])
+
+    def test_head_change_inside_retry_does_not_raise_false_conflict(self) -> None:
+        # Попытка 1 обновила head a→b; merge b ответил 405 (checks ещё бежали).
+        # Попытка 2: update-branch «already up to date» (head не менялся) —
+        # это не конфликт: merge b повторяется и проходит.
+        api = FakeApi(
+            [
+                pull(7, "a" * 40, "behind"), pull(7, "b" * 40, "clean"),  # попытка 1
+                pull(7, "b" * 40, "clean"),  # merged-check после 405
+                pull(7, "b" * 40, "clean"),  # попытка 2: ensure
+                pull(7, "b" * 40, "clean"),  # 422 already-up-to-date: fresh
+            ],
+            put_errors=[
+                None,
+                GitHubError(422, '{"message":"branch is already up to date"}', "url"),
+            ],
+            merge_results=[
+                GitHubError(405, "not mergeable", "url"),
+                {"merged": True, "sha": "d" * 40},
+            ],
+        )
+        seen, wait = self._wait_recorder()
+        with mock.patch("publish.pr.time.sleep"), mock.patch("publish.merge.time.sleep"):
+            result = merge_pr(api, "o/target", 7, "a" * 40, wait_checks=wait)
+        self.assertEqual(result.get("sha"), "d" * 40)
+        # checks ровно один раз на b: повторный merge того же head не требует
+        # повторного gate, а второй update head не менял.
+        self.assertEqual(seen, ["b" * 40])
+        self.assertEqual(api.merge_calls, ["b" * 40, "b" * 40])
 
     def test_attempt_limit_stops_after_n_updates(self) -> None:
         api = FakeApi(
             [
                 pull(7, "a" * 40, "dirty"), pull(7, "b" * 40, "clean"),
+                pull(7, "b" * 40, "clean"),  # merged-check после 405
                 pull(7, "b" * 40, "clean"), pull(7, "c" * 40, "clean"),
+                pull(7, "c" * 40, "clean"),  # merged-check после 405
                 pull(7, "c" * 40, "clean"), pull(7, "d" * 40, "clean"),
+                pull(7, "d" * 40, "clean"),  # merged-check после 405
             ],
             merge_results=[
                 GitHubError(405, "not mergeable", "url"),
@@ -149,11 +213,47 @@ class UpdateBeforeMergeTest(unittest.TestCase):
                 GitHubError(405, "not mergeable", "url"),
             ],
         )
+        seen, wait = self._wait_recorder()
         with mock.patch("publish.pr.time.sleep"), mock.patch("publish.merge.time.sleep"):
             with self.assertRaises(MergeConflictError):
-                merge_pr(api, "o/target", 7, "a" * 40, retries=3)
+                merge_pr(api, "o/target", 7, "a" * 40, retries=3, wait_checks=wait)
         self.assertEqual(len(api.merge_calls), 3)
         self.assertEqual(api.merge_calls, ["b" * 40, "c" * 40, "d" * 40])
+        self.assertEqual(seen, ["b" * 40, "c" * 40, "d" * 40])
+
+    def test_already_merged_on_405_returns_success(self) -> None:
+        merged = {
+            **pull(7, "b" * 40, "unknown"),
+            "merged": True,
+            "state": "closed",
+            "merge_commit_sha": "m" * 40,
+        }
+        api = FakeApi(
+            [pull(7, "a" * 40, "clean"), merged],
+            merge_results=[GitHubError(405, "Pull Request is not mergeable", "url")],
+        )
+        with mock.patch("publish.pr.time.sleep"), mock.patch("publish.merge.time.sleep"):
+            result = merge_pr(api, "o/target", 7, "a" * 40)
+        self.assertTrue(result.get("merged"))
+        self.assertEqual(result.get("sha"), "m" * 40)
+
+    def test_already_merged_on_update_conflict_returns_success(self) -> None:
+        merged = {
+            **pull(7, "b" * 40, "unknown"),
+            "merged": True,
+            "state": "closed",
+            "merge_commit_sha": "m" * 40,
+        }
+        api = FakeApi(
+            [pull(7, "a" * 40, "dirty"), merged],
+            put_error=GitHubError(
+                422, '{"message":"merge conflict between base and head"}', "url"
+            ),
+        )
+        with mock.patch("publish.pr.time.sleep"), mock.patch("publish.merge.time.sleep"):
+            result = merge_pr(api, "o/target", 7, "a" * 40)
+        self.assertTrue(result.get("merged"))
+        self.assertEqual(result.get("sha"), "m" * 40)
 
 
 class JsonRegenerationTest(unittest.TestCase):
@@ -178,6 +278,23 @@ class JsonRegenerationTest(unittest.TestCase):
             {"title": "base"}, {"title": "main"}, {"title": "pr"}
         )
         self.assertTrue(conflicts)
+
+    def test_unhashable_identity_is_conflict_not_type_error(self) -> None:
+        # id-список в identity раньше ронял merge в TypeError (unhashable
+        # type: 'list'), из-за чего publish закрывал PR вместо конфликта.
+        base = {"items": [{"id": ["x"], "v": 1}]}
+        main = {"items": [{"id": ["x"], "v": 2}]}
+        pr = {"items": [{"id": ["x"], "v": 3}]}
+        merged, conflicts = merge_json_three_way(base, main, pr)
+        self.assertTrue(conflicts)
+        self.assertEqual(merged, pr)
+
+    def test_merge_json_lists_with_unhashable_key_is_conflict(self) -> None:
+        merged, conflicts = _merge_json_lists(
+            [{"id": ["x"]}], [{"id": ["x"]}], [{"id": ["x"]}], "id"
+        )
+        self.assertTrue(conflicts)
+        self.assertEqual(merged, [{"id": ["x"]}])
 
 
 def git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:

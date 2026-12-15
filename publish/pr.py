@@ -158,7 +158,10 @@ def ensure_up_to_date_branch(
     current = api.get_pull(repo, number) or {}
     state = str(current.get("mergeable_state") or "").lower()
     if state not in ("behind", "dirty") and not force:
-        return head, pr
+        # Возвращаем фактический head PR: он мог измениться внешним push'ем,
+        # и merge обязан идти только по проверенному HEAD. Сам dict PR
+        # оставляем исходным: в нём html_url/number для вызывающего кода.
+        return pull_head_sha(current, head), pr
     head_sha = pull_head_sha(current, head)
     print(
         f"[pr] PR #{number} mergeable_state={state or 'unknown'}; "

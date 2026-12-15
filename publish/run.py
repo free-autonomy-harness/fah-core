@@ -104,6 +104,51 @@ def external_verify_enabled(manifest: dict[str, Any]) -> bool:
     )
 
 
+def dispatch_external_verify(
+    api: GitHub,
+    repo: str,
+    head: str,
+    *,
+    target: str,
+    run_id: str,
+    issue: int,
+    verify_repo: str = "",
+    verify_token: str = "",
+    publish_url: str | None = None,
+) -> str | None:
+    """Поставить external/verify=pending и задиспатчить проверку для head.
+
+    Возвращает ``created_at`` pending-статуса: по нему wait_for_checks
+    отсекает stale-статусы прошлых прогонов на том же SHA. Вызывается и при
+    первом merge, и повторно, если head сдвинулся после update-branch/rebase.
+    """
+    since = None
+    try:
+        pending = set_status(
+            api, repo, head, "pending", "external verify dispatched",
+            publish_url, context=EXTERNAL_CONTEXT,
+        )
+        since = str((pending or {}).get("created_at") or "") or None
+    except HarnessError as exc:
+        log(f"cannot reset external verify status: {exc}")
+    GitHub(verify_token).post(
+        f"/repos/{verify_repo}/dispatches",
+        {
+            "event_type": "verify-patch",
+            "client_payload": {
+                "target": target,
+                "target_repo": repo,
+                "work_repo": env("WORK_REPO") or "",
+                "run_id": run_id,
+                "head_sha": head,
+                "issue": issue,
+            },
+        },
+    )
+    log(f"external verify dispatched: {verify_repo} @ {head[:12]}")
+    return since
+
+
 def record_failure(
     core: GitHub,
     issue_repo: str,
@@ -1715,34 +1760,17 @@ def publish(args: argparse.Namespace) -> int:
             # прогона (retry publish того же коммита). Сбрасываем в pending до
             # dispatch, иначе wait_for_checks увидит stale failure и упадёт
             # мгновенно, не дождавшись новой проверки.
-            try:
-                pending = set_status(
-                    target_api,
-                    target_repo,
-                    head,
-                    "pending",
-                    "external verify dispatched",
-                    publish_url,
-                    context=EXTERNAL_CONTEXT,
-                )
-                external_since = str((pending or {}).get("created_at") or "") or None
-            except HarnessError as exc:
-                log(f"cannot reset external verify status: {exc}")
-            GitHub(env("VERIFY_TOKEN") or "").post(
-                f"/repos/{verify_repo}/dispatches",
-                {
-                    "event_type": "verify-patch",
-                    "client_payload": {
-                        "target": args.target,
-                        "target_repo": target_repo,
-                        "work_repo": env("WORK_REPO") or "",
-                        "run_id": args.run_id,
-                        "head_sha": head,
-                        "issue": args.issue,
-                    },
-                },
+            external_since = dispatch_external_verify(
+                target_api,
+                target_repo,
+                head,
+                target=args.target,
+                run_id=str(args.run_id),
+                issue=args.issue,
+                verify_repo=verify_repo,
+                verify_token=env("VERIFY_TOKEN") or "",
+                publish_url=publish_url,
             )
-            log(f"external verify dispatched: {verify_repo} @ {head[:12]}")
 
         if partial and not reuse_pr_only:
             # Частичный результат: PR создан, но автоматический merge запрещён
@@ -1880,6 +1908,41 @@ def publish(args: argparse.Namespace) -> int:
         if not ok:
             raise HarnessError(f"checks failed: {message_checks}")
 
+        def recheck_after_head_change(new_head: str) -> tuple[bool, str]:
+            """Повторный gate, если merge_pr сдвинул HEAD (update/rebase).
+
+            Патч PR не менялся, но дерево теперь включает свежий base:
+            harness/verify относится к патчу и переопубликовывается на новый
+            SHA, external/verify передиспатчивается, нативный CI GitHub
+            перезапускает сам. Merge без этого gate запрещён.
+            """
+            set_status(
+                target_api, target_repo, new_head, "success",
+                "guard + verify passed (base updated)", publish_url,
+            )
+            since = external_since
+            if external_enabled:
+                since = dispatch_external_verify(
+                    target_api,
+                    target_repo,
+                    new_head,
+                    target=args.target,
+                    run_id=str(args.run_id),
+                    issue=args.issue,
+                    verify_repo=verify_repo,
+                    verify_token=env("VERIFY_TOKEN") or "",
+                    publish_url=publish_url,
+                )
+            return wait_for_checks(
+                target_api,
+                target_repo,
+                new_head,
+                require_native_ci=bool(manifest.get("require_native_ci", True)),
+                require_external=external_enabled,
+                external_since=since,
+                timeout=int(env("VERIFY_WAIT_SECONDS", "600")),
+            )
+
         merge_result = merge_pr(
             target_api,
             target_repo,
@@ -1891,7 +1954,9 @@ def publish(args: argparse.Namespace) -> int:
             base=branch_name,
             repo_dir=target_dir,
             token=target_token,
+            wait_checks=recheck_after_head_change,
         )
+        head = str(merge_result.get("head") or head)
         merge_sha = str(merge_result.get("sha") or "")
         # GitHub отдаёт merge API раньше, чем обновляет git-ref. Verify должен
         # читать именно замерженное дерево, а не прежний tip ветки.

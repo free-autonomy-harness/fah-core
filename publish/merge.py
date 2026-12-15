@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import urllib.parse
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -88,17 +89,29 @@ def is_regenerable_json(
 
 def _json_identity_key(items: list[Any]) -> str | None:
     for key in ("id", "key", "slug", "name"):
-        if items and all(isinstance(item, dict) and key in item for item in items):
-            return key
+        if not (items and all(isinstance(item, dict) and key in item for item in items)):
+            continue
+        try:
+            # identity должна быть hashable: list/dict в id уронили бы
+            # _merge_json_lists в TypeError вместо конфликта.
+            {item[key] for item in items}
+        except TypeError:
+            continue
+        return key
     return None
 
 
 def _merge_json_lists(
     base: list[Any], main: list[Any], pr: list[Any], key: str
 ) -> tuple[list[Any], list[str]]:
-    base_by = {item.get(key): item for item in base if isinstance(item, dict)}
-    main_by = {item.get(key): item for item in main if isinstance(item, dict)}
-    pr_by = {item.get(key): item for item in pr if isinstance(item, dict)}
+    try:
+        base_by = {item.get(key): item for item in base if isinstance(item, dict)}
+        main_by = {item.get(key): item for item in main if isinstance(item, dict)}
+        pr_by = {item.get(key): item for item in pr if isinstance(item, dict)}
+    except TypeError:
+        # Нехешируемая identity (list/dict) — это конфликт, а не падение:
+        # вызывающий код обязан оставить PR оператору.
+        return pr, [f"unhashable identity {key!r} in list"]
     order: list[Any] = []
     for item in main + pr:
         if isinstance(item, dict) and item.get(key) not in order:
@@ -312,6 +325,33 @@ def rebase_pr_branch(
             git(repo_dir, "checkout", "--detach", original, check=False)
 
 
+def _merged_pull(api: GitHub, repo: str, number: int) -> dict[str, Any] | None:
+    """PR уже смержен (в т.ч. параллельным прогоном)? Вернуть merge-результат.
+
+    GitHub отвечает 405/409 и на уже смерженный PR, а update-branch для него
+    может вернуть 422-конфликт. Без этой проверки publish записал бы
+    harness:failed на успешно смерженную задачу.
+    """
+    try:
+        current = api.get_pull(repo, number) or {}
+    except HarnessError as exc:
+        # Перечитать PR не удалось (транзиентная ошибка API): не превращаем
+        # это в harness:failed — пусть решает retry-цикл merge.
+        print(f"[merge] cannot re-read PR #{number}: {exc}", file=sys.stderr)
+        return None
+    merge_sha = str(current.get("merge_commit_sha") or "")
+    state = str(current.get("state") or "").lower()
+    if merge_sha and (current.get("merged") or state == "closed"):
+        return {
+            "merged": True,
+            "sha": merge_sha,
+            "already_merged": True,
+            "head": str((current.get("head") or {}).get("sha") or ""),
+            "message": "Pull Request already merged",
+        }
+    return None
+
+
 def merge_pr(
     api: GitHub,
     repo: str,
@@ -325,43 +365,66 @@ def merge_pr(
     base: str | None = None,
     repo_dir: Path | None = None,
     token: str = "",
+    wait_checks: Callable[[str], tuple[bool, str]] | None = None,
 ) -> dict[str, Any]:
-    """Squash merge с обновлением base перед каждой повторной попыткой.
+    """Squash merge с обновлением base между попытками.
 
-    Попытка 1: если PR behind/dirty — update-branch (или локальный rebase).
-    Merge 405/409 (base ушёл вперёд / конфликт) → обновляем base и повторяем.
-    Повторный merge без фактического обновления head запрещён: если
-    update-branch отвечает «already up to date», причина не в base, и мы
-    останавливаемся с диагностикой. PR при этом не закрывается.
+    Инвариант: checks и merge всегда относятся к одному HEAD. Если
+    update-branch или локальный rebase сдвинул head уже после
+    ``wait_for_checks``, перед merge заново вызывается ``wait_checks(new_head)``
+    (callback также переопубликовывает статусы на новый SHA). Без callback'а
+    merge изменившегося head запрещён.
+
+    Merge 405/409 (base ушёл вперёд / конфликт / PR уже смержен) → обновляем
+    base и повторяем. На 405/409 PR перечитывается: если он уже merged/closed
+    с merge_commit_sha, возвращается успех, а не MergeConflictError. PR при
+    конфликте не закрывается.
     """
     last_error: Exception | None = None
     head = sha
     pr: dict[str, Any] = {"number": number, "head": {"sha": sha}}
     for attempt in range(1, retries + 1):
         before = head
-        head, pr = ensure_base_updated(
-            api, repo, pr,
-            head=head, branch=branch, base=base, repo_dir=repo_dir,
-            token=token, force=attempt > 1,
-        )
-        if attempt > 1 and head == before:
-            raise MergeConflictError(
-                f"PR #{number}: base уже актуален, но merge не проходит: "
-                f"{last_error}. Причина не в отставании base; PR оставлен "
-                "открытым для оператора.",
-                head=head,
+        try:
+            head, pr = ensure_base_updated(
+                api, repo, pr,
+                head=head, branch=branch, base=base, repo_dir=repo_dir,
+                token=token, force=attempt > 1,
             )
+        except MergeConflictError:
+            merged = _merged_pull(api, repo, number)
+            if merged:
+                return merged
+            raise
+        if head != before:
+            # Head сдвинулся после первичных checks: merge разрешён только
+            # после повторной проверки нового HEAD.
+            if wait_checks is None:
+                raise HarnessError(
+                    f"PR #{number}: head changed {before[:12]} → {head[:12]} "
+                    "after base update, but no checks callback is wired; "
+                    "refusing to merge an unverified head."
+                )
+            ok, reason = wait_checks(head)
+            if not ok:
+                raise HarnessError(
+                    f"PR #{number}: checks failed on updated head "
+                    f"{head[:12]}: {reason}"
+                )
         try:
             result = api.merge_pull(
                 repo, number, head, method="squash", title=title, message=message
             )
             if result.get("merged"):
-                return result
+                return {**result, "head": head}
             last_error = HarnessError(f"merge not completed: {result}")
         except GitHubError as exc:
             last_error = exc
             if exc.status not in (405, 409):
                 raise
+            merged = _merged_pull(api, repo, number)
+            if merged:
+                return merged
         time.sleep(min(5 * attempt, 15))
     raise MergeConflictError(
         f"PR #{number}: merge не удался после {retries} попыток: {last_error}. "
