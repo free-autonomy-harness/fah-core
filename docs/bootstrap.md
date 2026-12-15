@@ -7,10 +7,13 @@
 
 Создайте репозитории (private или public):
 
-- `harness-core` — диспетчер, проверки, publish;
-- `harness-work` — worker и model chain;
-- `harness-verify` — отдельный внешний проверяющий `external / verify`;
-- `manage-settings` — доверенные workflow'ы управления репо и правами.
+- `fah-core` — диспетчер, проверки, publish;
+- `fah-work` — worker и model chain;
+- `fah-verify` — отдельный внешний проверяющий `external / verify`;
+- `fah-manage-settings` — доверенные workflow'ы управления репо и правами.
+
+(Это имена после rename: прежние `harness-core`/`harness-work`/`harness-verify`/
+`manage-settings` на GitHub редиректят на `fah-*`.)
 
 Target-репозитории (например, `fain`) не создаются вручную: их
 создаёт `manage / repo-new` (`mode=create`) по задаче, манифест —
@@ -20,7 +23,7 @@ Target-репозитории (например, `fain`) не создаются
 
 Settings -> Developer settings -> GitHub Apps -> New GitHub App.
 
-- Homepage URL: любой (например, `https://github.com/OWNER/harness-core`).
+- Homepage URL: любой (например, `https://github.com/OWNER/fah-core`).
 - Webhook: выключен.
 - Repository permissions:
   - Contents: Read and write
@@ -37,12 +40,12 @@ Settings -> Developer settings -> GitHub Apps -> New GitHub App.
   - Metadata: Read-only
 - Install App на все репозитории организации (2026-12-08 — App установлен на
   все репо, включая новые `fain` (тогда ещё `harness-fain`),
-  `harness-chronicle`).
+  `fah-chronicle` — тогда `harness-chronicle`).
 
 Сгенерируйте private key. `APP_ID` и `APP_PRIVATE_KEY` удобнее сделать
 организационными secrets с видимостью **All repositories** — тогда их видят
-все репозитории организации, включая `harness-verify`. Если secrets локальные,
-добавьте их минимум в `harness-core`, `harness-work` и `harness-verify`:
+все репозитории организации, включая `fah-verify`. Если secrets локальные,
+добавьте их минимум в `fah-core`, `fah-work` и `fah-verify`:
 
 - `APP_ID`
 - `APP_PRIVATE_KEY` (содержимое `.pem`, полный PEM с реальными переносами строк; задать через `gh secret set APP_PRIVATE_KEY < key.pem`)
@@ -61,14 +64,14 @@ Settings -> Developer settings -> GitHub Apps -> New GitHub App.
 
 ```bash
 openssl pkey -in key.pem -noout -check
-gh secret set APP_PRIVATE_KEY < key.pem --repo OWNER/harness-core
-gh secret set APP_PRIVATE_KEY < key.pem --repo OWNER/harness-work
-gh secret set APP_PRIVATE_KEY < key.pem --repo OWNER/harness-verify
+gh secret set APP_PRIVATE_KEY < key.pem --repo OWNER/fah-core
+gh secret set APP_PRIVATE_KEY < key.pem --repo OWNER/fah-work
+gh secret set APP_PRIVATE_KEY < key.pem --repo OWNER/fah-verify
 ```
 
 ## 3. Secrets и variables
 
-В `harness-work` -> Settings -> Secrets and variables -> Actions:
+В `fah-work` -> Settings -> Secrets and variables -> Actions:
 
 Secrets:
 
@@ -83,13 +86,13 @@ Variables (опционально):
   (по умолчанию 300 сек). Не влияет на рабочие таймауты маршрутов.
 - `HERMES_DISABLED_ROUTES` — создаётся автоматически гейтом `check-models`
   (упавшие маршруты, которые `work / agent` пропустит в этом прогоне).
-- `HARNESS_CORE_REPO` — `OWNER/harness-core` (для `work/notify`).
-- `HARNESS_WORK_REPO` — `OWNER/harness-work` (для `core/dispatch`).
+- `HARNESS_CORE_REPO` — `OWNER/fah-core` (для `work/notify`).
+- `HARNESS_WORK_REPO` — `OWNER/fah-work` (для `core/dispatch`).
 
-В `harness-core` variables:
+В `fah-core` variables:
 
-- `HARNESS_WORK_REPO` — `OWNER/harness-work`.
-- `HARNESS_VERIFY_REPO` — `OWNER/harness-verify`; без него внешняя проверка не
+- `HARNESS_WORK_REPO` — `OWNER/fah-work`.
+- `HARNESS_VERIFY_REPO` — `OWNER/fah-verify`; без него внешняя проверка не
   dispatch'ится и не требуется перед merge.
 - `HARNESS_DRY_RUN` — `true` для phase 0, потом `false`; `core/publish` с
   `force_merge=true` обходит её по запросу оператора.
@@ -99,10 +102,10 @@ Variables (опционально):
 
 ## 4. Labels
 
-В `harness-core`:
+В `fah-core`:
 
 ```bash
-GH_TOKEN=<token> python scripts/bootstrap_labels.py --repo OWNER/harness-core
+GH_TOKEN=<token> python scripts/bootstrap_labels.py --repo OWNER/fah-core
 ```
 
 Или создайте вручную:
@@ -123,18 +126,18 @@ GH_TOKEN=<token> python scripts/bootstrap_labels.py --repo OWNER/harness-core
 | `allow-deps` | разрешить менять зависимости |
 | `allow-assets` | разрешить бинарные ассеты в `assets/` (≤ 1 МБ) |
 | `target:fain` | target fain (`fain`) |
-| `target:console` | target console (`harness-console`) |
+| `target:console` | target console (`fah-console`) |
 | `target:core` | target core |
 
 ## 5. Branch protection
 
-Для `harness-core` и target-репо (например, `fain`):
+Для `fah-core` и target-репо (например, `fain`):
 
 - Require a pull request before merging.
 - Require status checks:
   - `harness/verify` (commit status от `core/publish`);
-  - `external/verify` (commit status от `harness-verify`);
-  - для `harness-core` ещё `test` — это **имя job** в `.github/workflows/ci.yml`,
+  - `external/verify` (commit status от `fah-verify`);
+  - для `fah-core` ещё `test` — это **имя job** в `.github/workflows/ci.yml`,
     а не имя workflow `ci`.
 - «Require branches to be up to date» можно не включать: harness не делает update-branch.
 - Allow squash merging; merge commit и rebase можно выключить.
@@ -142,12 +145,12 @@ GH_TOKEN=<token> python scripts/bootstrap_labels.py --repo OWNER/harness-core
 - Не требовать approvals: PR создаёт bot, approve будет только для kernel.
 - Не включать «Require signed commits»: bot-коммиты не подписаны.
 
-Для `harness-work`: PR + `test`, direct push запрещён. Для `harness-verify`:
+Для `fah-work`: PR + `test`, direct push запрещён. Для `fah-verify`:
 PR + `verify` (имя job в `verify.yml`).
 
-Важно: branch protection не должна требовать `harness/verify` на `harness-work`.
+Важно: branch protection не должна требовать `harness/verify` на `fah-work`.
 
-Настройки применяет `manage / settings` из `manage-settings/settings.yml` — там
+Настройки применяет `manage / settings` из `fah-manage-settings/settings.yml` — там
 же находятся актуальные списки required checks. `enforce_admins: false` означает,
 что администраторы GitHub всё же могут обойти protection: это осознанный компромисс,
 не «полный запрет direct push».
@@ -156,13 +159,13 @@ PR + `verify` (имя job в `verify.yml`).
 
 ```bash
 cd core && git init -b main && git add -A && git commit -m "core: phase 0-2 skeleton"
-git remote add origin git@github.com:free-autonomy-harness/harness-core.git && git push -u origin main
+git remote add origin git@github.com:free-autonomy-harness/fah-core.git && git push -u origin main
 
 cd ../work && git init -b main && git add -A && git commit -m "work: hermes model chain"
-git remote add origin git@github.com:free-autonomy-harness/harness-work.git && git push -u origin main
+git remote add origin git@github.com:free-autonomy-harness/fah-work.git && git push -u origin main
 
 cd ../verify && git init -b main && git add -A && git commit -m "verify: external verifier"
-git remote add origin git@github.com:free-autonomy-harness/harness-verify.git && git push -u origin main
+git remote add origin git@github.com:free-autonomy-harness/fah-verify.git && git push -u origin main
 ```
 
 Сначала запушьте `verify` и создайте target-репо: `core/dispatch` читает
@@ -170,7 +173,7 @@ base SHA из target, а `external/verify` — из verify.
 
 ## 7. Smoke моделей
 
-В `harness-work` запустите `work / check-models` (workflow_dispatch). Должны
+В `fah-work` запустите `work / check-models` (workflow_dispatch). Должны
 пройти шесть маршрутов в порядке `model_chain.json` (chain v2, 2026-12-07):
 Kimi K3.1 Pro, GLM 5.3 Flash, MiniMax M3.1 Flash, Inkling 2 Small,
 Mistral Large 4, Nemotron Super VL 120B A12B. У каждого
@@ -179,7 +182,7 @@ watchdog описан в `docs/architecture.md`.
 
 ## 8. Phase 0: dry-run
 
-1. `HARNESS_DRY_RUN=true` в `harness-core`.
+1. `HARNESS_DRY_RUN=true` в `fah-core`.
 2. Создайте issue (target можно не задавать — авто-triage определит его по
    тексту задачи, CV144; `[<alias>]` в title или лейбл `target:<alias>` —
    явный override):
