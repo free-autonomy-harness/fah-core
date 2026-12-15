@@ -31,11 +31,9 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: free-autonomy-harness/fah-docs
-          # Pinned на exact head fah-docs PR #17 (a39a75c): пока PR не
-          # смержен в main fah-docs, дерево будущего main после squash
-          # то же. После merge docs#17 пин обновить на main squash SHA
-          # отдельным follow-up коммитом.
-          ref: a39a75c65e7699928d2b7f8bd6055dfa4d9282d1
+          # Pinned на main squash SHA fah-docs после merge PR #17
+          # (cb19173a): дерево того же PR #17 в main после squash.
+          ref: cb19173a852cf5f2d3a354456b7554f5237535ae
           path: fah-docs-checkout
           persist-credentials: false
       - name: Docs check (fah-docs, shadow)

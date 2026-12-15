@@ -7,10 +7,9 @@ scripts/check_docs.py, который пока не удалён. Cutover (пу�
 guides/CAPABILITIES.md + сортировка CVxx в реестре core) — отдельное
 изменение; здесь фиксируем только текущую staged-конфигурацию.
 
-Пин FAH_DOCS_REF — exact head fah-docs PR #17, пока PR не смержен в
-main fah-docs (дерево будущего main после squash то же). После merge
-docs#17 пин обновить на main squash SHA отдельным follow-up коммитом
-вместе с этой константой и ref в .github/workflows/ci.yml.
+Пин FAH_DOCS_REF — main squash SHA fah-docs после merge PR #17
+(cb19173a; дерево того же PR #17 в main после squash), синхронно с
+ref в .github/workflows/ci.yml.
 """
 from __future__ import annotations
 
@@ -22,7 +21,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
-FAH_DOCS_REF = "a39a75c65e7699928d2b7f8bd6055dfa4d9282d1"
+FAH_DOCS_REF = "cb19173a852cf5f2d3a354456b7554f5237535ae"
 BAD_INTERPOLATION = re.compile(r"\$\{\{\s*(inputs\.|github\.event\.inputs\.)")
 
 
