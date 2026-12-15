@@ -417,11 +417,11 @@ class ReconcileFirstIssueTest(unittest.TestCase):
         gh.create_issue.return_value = {"number": 10}
         _reconcile_first_issue(gh, self.plan_issue())
         gh.ensure_label.assert_any_call(
-            "acme/harness-core", "harness:task", "1D76DB"
+            "acme/fah-core", "harness:task", "1D76DB"
         )
         # target:* получает единый цвет, а не дефолтный EDEDED.
         gh.ensure_label.assert_any_call(
-            "acme/harness-core", "target:vite-app", "BFD4F2"
+            "acme/fah-core", "target:vite-app", "BFD4F2"
         )
         self.assertEqual(gh.ensure_label.call_count, 2)
 
