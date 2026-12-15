@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""publish/merge: squash merge и post-merge verify."""
+"""publish/merge: squash merge, обновление base и post-merge verify."""
 from __future__ import annotations
 
+import json
 import shutil
 import sys
 import tempfile
@@ -15,8 +16,300 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from publish.apply import clone_target  # noqa: E402
-from scripts.common import GitHub, GitHubError, HarnessError  # noqa: E402
+from publish.pr import MergeConflictError, ensure_up_to_date_branch  # noqa: E402
+from scripts.common import GitHub, GitHubError, HarnessError, git  # noqa: E402
 from verify.run import verify  # noqa: E402
+
+# JSON-файлы, которые генерируются автоматикой target'а и которые можно
+# пересобрать из main + дельты PR вместо ручного разрешения конфликта
+# (data/news.json, data/tg_state.json и подобные).
+REGENERABLE_JSON_PREFIXES: tuple[str, ...] = ("data/",)
+# Глубина истории для локального rebase: shallow clone publish не содержит
+# merge-base, а тянуть всю историю target'а незачем.
+REBASE_FETCH_DEPTH = 200
+# Сколько раз пробуем merge, обновляя base между попытками.
+MERGE_ATTEMPTS = 3
+
+_MISSING = object()
+
+
+def ensure_base_updated(
+    api: GitHub,
+    repo: str,
+    pr: dict[str, Any],
+    *,
+    head: str,
+    branch: str | None = None,
+    base: str | None = None,
+    repo_dir: Path | None = None,
+    token: str = "",
+    force: bool = False,
+    timeout: int = 120,
+    poll: int = 5,
+) -> tuple[str, dict[str, Any]]:
+    """Обновить ветку PR из base; при конфликте попробовать локальный rebase.
+
+    Сначала штатный GitHub update-branch (merge-upstream). Если GitHub
+    отвечает 422 «конфликт», а под рукой есть clone target'а, переписываем
+    только ветку PR: rebase на актуальный base + регенерация конфликтных
+    генерируемых JSON. Base-ветка (main) не переписывается никогда.
+    """
+    number = int(pr["number"])
+    try:
+        return ensure_up_to_date_branch(
+            api, repo, pr, head=head, timeout=timeout, poll=poll, force=force
+        )
+    except MergeConflictError as exc:
+        if not (repo_dir and branch and base):
+            raise
+        new_head = rebase_pr_branch(Path(repo_dir), branch, base, token)
+        if not new_head:
+            raise MergeConflictError(
+                f"{exc} Локальный rebase на {base} тоже не разрешил конфликт; "
+                "PR оставлен открытым для оператора.",
+                head=head,
+            ) from exc
+        fresh = api.get_pull(repo, number) or pr
+        print(f"[merge] PR #{number} locally rebased onto {base}: {new_head[:12]}",
+              file=sys.stderr)
+        return new_head, fresh
+
+
+def is_regenerable_json(
+    path: str, prefixes: tuple[str, ...] = REGENERABLE_JSON_PREFIXES
+) -> bool:
+    normalized = str(path).replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized.endswith(".json") and any(
+        normalized.startswith(prefix) for prefix in prefixes
+    )
+
+
+def _json_identity_key(items: list[Any]) -> str | None:
+    for key in ("id", "key", "slug", "name"):
+        if items and all(isinstance(item, dict) and key in item for item in items):
+            return key
+    return None
+
+
+def _merge_json_lists(
+    base: list[Any], main: list[Any], pr: list[Any], key: str
+) -> tuple[list[Any], list[str]]:
+    base_by = {item.get(key): item for item in base if isinstance(item, dict)}
+    main_by = {item.get(key): item for item in main if isinstance(item, dict)}
+    pr_by = {item.get(key): item for item in pr if isinstance(item, dict)}
+    order: list[Any] = []
+    for item in main + pr:
+        if isinstance(item, dict) and item.get(key) not in order:
+            order.append(item.get(key))
+    merged: list[Any] = []
+    conflicts: list[str] = []
+    for identity in order:
+        value, errors = merge_json_three_way(
+            base_by.get(identity, _MISSING),
+            main_by.get(identity, _MISSING),
+            pr_by.get(identity, _MISSING),
+        )
+        conflicts.extend(errors)
+        if value is not _MISSING:
+            merged.append(value)
+    return merged, conflicts
+
+
+def merge_json_three_way(
+    base: Any, main: Any, pr: Any
+) -> tuple[Any, list[str]]:
+    """Трёхсторонний merge JSON: main + дельта PR относительно base.
+
+    Возвращает (значение, конфликты). Пустой список конфликтов означает,
+    что файл можно безопасно перегенерировать. При конфликте возвращается
+    версия PR (для диагностики), но вызывающий код обязан её не применять.
+    """
+    if main == pr:
+        return main, []
+    if main == base:
+        return pr, []
+    if pr == base:
+        return main, []
+    if isinstance(base, dict) and isinstance(main, dict) and isinstance(pr, dict):
+        merged: dict[str, Any] = {}
+        conflicts: list[str] = []
+        for key in sorted(set(base) | set(main) | set(pr)):
+            value, errors = merge_json_three_way(
+                base.get(key, _MISSING),
+                main.get(key, _MISSING),
+                pr.get(key, _MISSING),
+            )
+            conflicts.extend(f"{key}: {error}" for error in errors)
+            if value is not _MISSING:
+                merged[key] = value
+        return merged, conflicts
+    if isinstance(base, list) and isinstance(main, list) and isinstance(pr, list):
+        key = _json_identity_key(base + main + pr)
+        if key:
+            return _merge_json_lists(base, main, pr, key)
+        return pr, ["list changed on both sides"]
+    return pr, ["both sides changed the same value"]
+
+
+def _show_blob(repo_dir: Path, rev: str, path: str) -> str | None:
+    proc = git(repo_dir, "show", f"{rev}:{path}", check=False)
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def _rev(repo_dir: Path, ref: str) -> str:
+    proc = git(repo_dir, "rev-parse", ref, check=False)
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def resolve_generated_conflicts(
+    repo_dir: Path,
+    merge_base: str,
+    base_head: str,
+    pr_head: str,
+    prefixes: tuple[str, ...] = REGENERABLE_JSON_PREFIXES,
+) -> bool:
+    """Разрешить конфликты rebase только для генерируемых JSON.
+
+    Для каждого conflicted-файла берём три версии (merge-base, актуальный
+    base, PR) и собираем main + дельту PR. Любой неразрешимый файл или
+    оставшийся конфликт → False (rebase будет отменён).
+    """
+    proc = git(repo_dir, "diff", "--name-only", "--diff-filter=U", check=False)
+    conflicted = [line for line in proc.stdout.splitlines() if line.strip()]
+    if not conflicted:
+        return False
+    for path in conflicted:
+        if not is_regenerable_json(path, prefixes):
+            return False
+        base_text = _show_blob(repo_dir, merge_base, path)
+        main_text = _show_blob(repo_dir, base_head, path)
+        pr_text = _show_blob(repo_dir, pr_head, path)
+        if main_text is None:
+            return False
+        try:
+            base_value = json.loads(base_text) if base_text is not None else _MISSING
+            main_value = json.loads(main_text)
+            pr_value = json.loads(pr_text) if pr_text is not None else _MISSING
+        except (json.JSONDecodeError, TypeError):
+            return False
+        merged, conflicts = merge_json_three_way(base_value, main_value, pr_value)
+        if conflicts or merged is _MISSING:
+            return False
+        target = repo_dir / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            json.dumps(merged, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        git(repo_dir, "add", "--", path, check=False)
+    remaining = git(
+        repo_dir, "diff", "--name-only", "--diff-filter=U", check=False
+    ).stdout.strip()
+    return not remaining
+
+
+def rebase_pr_branch(
+    repo_dir: Path,
+    branch: str,
+    base: str,
+    token: str = "",
+    *,
+    regenerable_prefixes: tuple[str, ...] = REGENERABLE_JSON_PREFIXES,
+    depth: int = REBASE_FETCH_DEPTH,
+    timeout: int = 300,
+) -> str | None:
+    """Переписать только ветку PR: rebase на актуальный base.
+
+    Возвращает новый head SHA после push или None, если конфликт не удалось
+    разрешить. Ветка base (main/master/…) не пушится и не переписывается;
+    force-with-lease ограничен harness-веткой PR.
+    """
+    repo_dir = Path(repo_dir)
+    if not branch.startswith("harness/") or branch == base:
+        return None
+    fetch = git(
+        repo_dir, "fetch", "--no-tags", f"--depth={depth}", "origin",
+        f"+refs/heads/{base}:refs/remotes/origin/{base}",
+        f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
+        token=token or None, check=False, timeout=timeout,
+    )
+    if fetch.returncode != 0:
+        print(f"[merge] cannot fetch {base}/{branch} for rebase: {fetch.stderr[-600:]}",
+              file=sys.stderr)
+        return None
+    base_head = _rev(repo_dir, f"refs/remotes/origin/{base}")
+    pr_head = _rev(repo_dir, f"refs/remotes/origin/{branch}")
+    if not base_head or not pr_head:
+        return None
+    merge_base_proc = git(repo_dir, "merge-base", base_head, pr_head, check=False)
+    merge_base = (
+        merge_base_proc.stdout.strip() if merge_base_proc.returncode == 0 else ""
+    )
+    if not merge_base:
+        # Shallow-клон не дотянулся до общего предка: один раз углубляем.
+        git(repo_dir, "fetch", "--deepen", str(depth), "origin",
+            token=token or None, check=False, timeout=timeout)
+        proc = git(repo_dir, "merge-base", base_head, pr_head, check=False)
+        merge_base = proc.stdout.strip() if proc.returncode == 0 else ""
+    if not merge_base:
+        return None
+    if merge_base == base_head:
+        return pr_head  # PR уже стоит на актуальном base
+    original = _rev(repo_dir, "HEAD")
+    temp_branch = "_publish_merge_rebase"
+    git(repo_dir, "checkout", "-B", temp_branch, pr_head, check=False)
+    try:
+        rebase = git(
+            repo_dir, "-c", "core.editor=true", "rebase", base_head,
+            check=False, timeout=timeout,
+        )
+        # Продолжаем rebase, пока конфликтуют только генерируемые JSON.
+        # Пустые после разрешения коммиты (main уже содержал ту же новость)
+        # пропускаем: иначе rebase навсегда встанет на «nothing to commit».
+        for _ in range(10):
+            if rebase.returncode == 0:
+                break
+            unmerged = git(
+                repo_dir, "diff", "--name-only", "--diff-filter=U", check=False
+            ).stdout.strip()
+            if unmerged:
+                if not resolve_generated_conflicts(
+                    repo_dir, merge_base, base_head, pr_head, regenerable_prefixes
+                ):
+                    return None
+                rebase = git(
+                    repo_dir, "-c", "core.editor=true", "rebase", "--continue",
+                    check=False, timeout=timeout,
+                )
+                continue
+            output = (rebase.stdout + rebase.stderr).lower()
+            if "nothing to commit" in output or "now empty" in output:
+                rebase = git(
+                    repo_dir, "-c", "core.editor=true", "rebase", "--skip",
+                    check=False, timeout=timeout,
+                )
+                continue
+            return None
+        if rebase.returncode != 0:
+            return None
+        new_head = _rev(repo_dir, "HEAD")
+        if not new_head:
+            return None
+        push = git(
+            repo_dir, "push", "origin", f"HEAD:refs/heads/{branch}",
+            f"--force-with-lease=refs/heads/{branch}:{pr_head}",
+            token=token or None, check=False, timeout=timeout,
+        )
+        if push.returncode != 0:
+            print(f"[merge] cannot push rebased {branch}: {push.stderr[-600:]}",
+                  file=sys.stderr)
+            return None
+        return new_head
+    finally:
+        git(repo_dir, "rebase", "--abort", check=False)
+        if original:
+            git(repo_dir, "checkout", "--detach", original, check=False)
 
 
 def merge_pr(
@@ -27,19 +320,54 @@ def merge_pr(
     *,
     title: str | None = None,
     message: str | None = None,
-    retries: int = 3,
+    retries: int = MERGE_ATTEMPTS,
+    branch: str | None = None,
+    base: str | None = None,
+    repo_dir: Path | None = None,
+    token: str = "",
 ) -> dict[str, Any]:
+    """Squash merge с обновлением base перед каждой повторной попыткой.
+
+    Попытка 1: если PR behind/dirty — update-branch (или локальный rebase).
+    Merge 405/409 (base ушёл вперёд / конфликт) → обновляем base и повторяем.
+    Повторный merge без фактического обновления head запрещён: если
+    update-branch отвечает «already up to date», причина не в base, и мы
+    останавливаемся с диагностикой. PR при этом не закрывается.
+    """
     last_error: Exception | None = None
+    head = sha
+    pr: dict[str, Any] = {"number": number, "head": {"sha": sha}}
     for attempt in range(1, retries + 1):
+        before = head
+        head, pr = ensure_base_updated(
+            api, repo, pr,
+            head=head, branch=branch, base=base, repo_dir=repo_dir,
+            token=token, force=attempt > 1,
+        )
+        if attempt > 1 and head == before:
+            raise MergeConflictError(
+                f"PR #{number}: base уже актуален, но merge не проходит: "
+                f"{last_error}. Причина не в отставании base; PR оставлен "
+                "открытым для оператора.",
+                head=head,
+            )
         try:
-            result = api.merge_pull(repo, number, sha, method="squash", title=title, message=message)
+            result = api.merge_pull(
+                repo, number, head, method="squash", title=title, message=message
+            )
             if result.get("merged"):
                 return result
             last_error = HarnessError(f"merge not completed: {result}")
-        except HarnessError as exc:
+        except GitHubError as exc:
             last_error = exc
-        time.sleep(5 * attempt)
-    raise HarnessError(f"merge failed after {retries} attempts: {last_error}")
+            if exc.status not in (405, 409):
+                raise
+        time.sleep(min(5 * attempt, 15))
+    raise MergeConflictError(
+        f"PR #{number}: merge не удался после {retries} попыток: {last_error}. "
+        "PR оставлен открытым для оператора.",
+        head=head,
+    )
 
 
 def wait_for_ref(

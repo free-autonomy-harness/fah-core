@@ -18,6 +18,18 @@ EXTERNAL_CONTEXT = "external/verify"
 FAIL_CONCLUSIONS = {"failure", "cancelled", "timed_out", "action_required", "stale"}
 
 
+class MergeConflictError(HarnessError):
+    """PR не удалось привести к mergeable: конфликт base/head.
+
+    Publish оставляет такой PR открытым: закрытие потеряло бы ветку и
+    диагностику, а оператор ещё может разрешить конфликт вручную.
+    """
+
+    def __init__(self, message: str, *, head: str = "") -> None:
+        super().__init__(message)
+        self.head = head
+
+
 def attempts_count(meta: dict[str, Any]) -> int:
     """Число реальных попыток маршрутов (preflight не считается)."""
     return sum(
@@ -106,6 +118,10 @@ def find_open_pr(api: GitHub, repo: str, *, head: str, base: str) -> dict[str, A
     return None
 
 
+def pull_head_sha(pr: dict[str, Any], default: str = "") -> str:
+    return str((pr.get("head") or {}).get("sha") or default)
+
+
 def ensure_up_to_date_branch(
     api: GitHub,
     repo: str,
@@ -114,28 +130,39 @@ def ensure_up_to_date_branch(
     head: str,
     timeout: int = 120,
     poll: int = 5,
+    force: bool = False,
 ) -> tuple[str, dict[str, Any]]:
-    """Подтянуть base в ветку PR, если PR конфликтует с base.
+    """Подтянуть base в ветку PR, если PR отстал или конфликтует с base.
 
-    GitHub ``mergeable_state == "dirty"`` означает, что main ушёл вперёд и
-    PR сам по себе не смержится (живой случай: PR#7 harness-sandbox — main
-    уехал через чужие PR с пересечениями). Через ``PUT .../update-branch``
-    (merge-upstream) GitHub мержит base в ветку PR; endpoint асинхронный
-    (202), поэтому ждём смены head sha и снятия dirty.
+    GitHub ``mergeable_state``:
+    - ``behind`` — ветка отстала от base без конфликтов;
+    - ``dirty``  — main ушёл вперёд с пересечениями (живой случай: PR#7
+      harness-sandbox).
 
-    Возвращает (head_sha, pr): при up-to-date PR возвращает входные значения.
-    Если update-branch отклонён (403/422/…) или ветка не стала mergeable за
-    ``timeout`` — HarnessError с внятной причиной для оператора: автоматика
-    не может развязать конфликт, нужен ручной merge/rebase и перезапуск publish.
+    Через ``PUT .../update-branch`` (merge-upstream) GitHub мержит base в
+    ветку PR; endpoint асинхронный (202), поэтому ждём смены head sha и
+    снятия dirty. ``force=True`` пробует update-branch и при ``clean``:
+    нужен после merge-405, когда mergeability устарела.
+
+    Ответы update-branch:
+    - 202 — обновление принято, ждём новый head;
+    - 422 «already up to date» — обновлять нечего, возвращаем текущий head;
+    - 422 «merge conflict» — MergeConflictError: вызывающий код может
+      попробовать локальный rebase или оставить PR оператору.
+
+    Возвращает (head_sha, pr). Ветку PR переписывает только update-branch
+    (merge-upstream) или явный локальный rebase вызывающего кода; base-ветка
+    не трогается никогда.
     """
     number = int(pr["number"])
     current = api.get_pull(repo, number) or {}
     state = str(current.get("mergeable_state") or "").lower()
-    if state != "dirty":
+    if state not in ("behind", "dirty") and not force:
         return head, pr
-    head_sha = str((current.get("head") or {}).get("sha") or head)
+    head_sha = pull_head_sha(current, head)
     print(
-        f"[pr] PR #{number} is dirty vs base; requesting update-branch (merge-upstream)",
+        f"[pr] PR #{number} mergeable_state={state or 'unknown'}; "
+        "requesting update-branch (merge-upstream)",
         file=sys.stderr,
     )
     try:
@@ -144,28 +171,49 @@ def ensure_up_to_date_branch(
             {"expected_head_sha": head_sha},
         )
     except GitHubError as exc:
+        body = str(exc.body or "").lower()
+        already = "up to date" in body or "up-to-date" in body
+        if exc.status == 422 and already:
+            fresh = api.get_pull(repo, number) or current
+            print(f"[pr] PR #{number}: update-branch says already up to date",
+                  file=sys.stderr)
+            return pull_head_sha(fresh, head_sha), fresh
+        if exc.status == 422:
+            raise MergeConflictError(
+                f"PR #{number}: ветка конфликтует с base, update-branch отклонён "
+                f"(HTTP 422): {exc.body[:300]}. PR остаётся открытым: нужен "
+                "ручной разбор конфликта или локальный rebase.",
+                head=head_sha,
+            ) from exc
         raise HarnessError(
-            f"PR #{number}: mergeable_state=dirty, но GitHub отклонил update-branch "
-            f"(HTTP {exc.status}): {exc.body[:300]}. Автоматическое обновление ветки "
-            "недоступно — обновите ветку вручную (merge/rebase main) и перезапустите "
-            "publish (`/harness publish`)."
+            f"PR #{number}: mergeable_state={state or 'unknown'}, но GitHub отклонил "
+            f"update-branch (HTTP {exc.status}): {exc.body[:300]}. Автоматическое "
+            "обновление ветки недоступно — обновите ветку вручную (merge/rebase main) "
+            "и перезапустите publish (`/harness publish`)."
         ) from exc
     deadline = time.monotonic() + timeout
     fresh = current
     while time.monotonic() < deadline:
         time.sleep(poll)
         fresh = api.get_pull(repo, number) or {}
-        new_head = str((fresh.get("head") or {}).get("sha") or "")
+        new_head = pull_head_sha(fresh)
         new_state = str(fresh.get("mergeable_state") or "").lower()
         if new_head and new_head != head_sha and new_state != "dirty":
             print(f"[pr] PR #{number} updated to {new_head[:12]} (state={new_state or '?'})",
                   file=sys.stderr)
             return new_head, fresh
     final_state = str((fresh or {}).get("mergeable_state") or "unknown")
-    raise HarnessError(
+    reason = (
         f"PR #{number}: update-branch запрошен, но за {timeout}s ветка не стала "
-        f"mergeable (mergeable_state={final_state}). Конфликты с base нужно "
-        "развязать вручную, затем перезапустите publish (`/harness publish`)."
+        f"mergeable (mergeable_state={final_state})."
+    )
+    if final_state == "dirty":
+        raise MergeConflictError(
+            reason + " Конфликты с base остаются; PR оставлен открытым.",
+            head=head_sha,
+        )
+    raise HarnessError(
+        reason + " Перезапустите publish (`/harness publish`) после проверки PR."
     )
 
 

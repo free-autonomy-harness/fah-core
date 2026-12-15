@@ -1,0 +1,401 @@
+"""Устойчивый merge publish: base ушёл вперёд, конфликт, лимит попыток.
+
+Инцидент 2026-12-15 (#247): PR fain#20 был создан от старого base, main уехал
+(data/news.json, data/tg_state.json), merge три раза вернул 405 conflict,
+а publish закрыл PR. Здесь проверяем: update-branch перед merge, обработку
+202/422, регенерацию конфликтных data/*.json из main + дельты PR, лимит
+попыток и сохранение PR открытым при конфликте.
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from publish.merge import (  # noqa: E402
+    MergeConflictError,
+    merge_json_three_way,
+    merge_pr,
+    rebase_pr_branch,
+)
+from publish.pr import ensure_up_to_date_branch  # noqa: E402
+from scripts.common import GitHubError  # noqa: E402
+
+
+def pull(number: int, sha: str, state: str) -> dict:
+    return {
+        "number": number,
+        "head": {"sha": sha, "ref": "harness/issue-1-777"},
+        "base": {"ref": "main"},
+        "mergeable_state": state,
+        "html_url": f"https://github.com/o/target/pull/{number}",
+    }
+
+
+class FakeApi:
+    """Мини-стаб GitHub API: очередь состояний PR + запись вызовов."""
+
+    def __init__(
+        self,
+        pulls: list[dict],
+        *,
+        put_error: Exception | None = None,
+        merge_results: list[object] | None = None,
+    ):
+        self.pulls = list(pulls)
+        self.put_error = put_error
+        self.merge_results = list(merge_results or [])
+        self.put_calls: list[tuple[str, dict]] = []
+        self.merge_calls: list[str] = []
+        self.events: list[tuple[str, str]] = []
+
+    def get_pull(self, repo, number):
+        pr = self.pulls.pop(0) if len(self.pulls) > 1 else self.pulls[0]
+        self.events.append(("get_pull", str((pr.get("head") or {}).get("sha") or "")))
+        return pr
+
+    def put(self, path, data=None):
+        self.put_calls.append((path, data or {}))
+        self.events.append(("put", path))
+        if self.put_error is not None:
+            raise self.put_error
+        return {"message": "Updating pull request branch."}
+
+    def merge_pull(self, repo, number, sha, **kwargs):
+        self.merge_calls.append(sha)
+        self.events.append(("merge", sha))
+        result = self.merge_results.pop(0) if self.merge_results else {"merged": True}
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+class UpdateBeforeMergeTest(unittest.TestCase):
+    def test_base_advanced_update_branch_called_before_merge(self) -> None:
+        api = FakeApi([
+            pull(7, "a" * 40, "behind"),
+            pull(7, "b" * 40, "clean"),
+        ])
+        with mock.patch("publish.pr.time.sleep"), mock.patch("publish.merge.time.sleep"):
+            result = merge_pr(api, "o/target", 7, "a" * 40)
+
+        self.assertTrue(result.get("merged"))
+        self.assertEqual(api.put_calls, [
+            ("/repos/o/target/pulls/7/update-branch", {"expected_head_sha": "a" * 40})
+        ])
+        self.assertEqual(api.merge_calls, ["b" * 40])
+        put_index = api.events.index(("put", "/repos/o/target/pulls/7/update-branch"))
+        merge_index = next(i for i, event in enumerate(api.events) if event[0] == "merge")
+        self.assertLess(put_index, merge_index)
+
+    def test_update_branch_422_already_up_to_date_is_not_conflict(self) -> None:
+        api = FakeApi(
+            [pull(7, "a" * 40, "dirty")],
+            put_error=GitHubError(
+                422,
+                '{"message":"Update branch failed: branch is already up to date"}',
+                "url",
+            ),
+        )
+        with mock.patch("publish.pr.time.sleep"):
+            head, _ = ensure_up_to_date_branch(
+                api, "o/target", pull(7, "a" * 40, "dirty"), head="a" * 40
+            )
+        self.assertEqual(head, "a" * 40)
+        # merge после «already up to date» всё равно пробуется на текущем head
+        api2 = FakeApi(
+            [pull(7, "a" * 40, "dirty")],
+            put_error=GitHubError(422, '{"message":"branch is already up to date"}', "url"),
+        )
+        with mock.patch("publish.pr.time.sleep"), mock.patch("publish.merge.time.sleep"):
+            result = merge_pr(api2, "o/target", 7, "a" * 40)
+        self.assertTrue(result.get("merged"))
+        self.assertEqual(api2.merge_calls, ["a" * 40])
+
+    def test_merge_succeeds_after_update_on_retry(self) -> None:
+        api = FakeApi(
+            [
+                pull(7, "a" * 40, "behind"), pull(7, "b" * 40, "clean"),  # попытка 1
+                pull(7, "b" * 40, "clean"), pull(7, "c" * 40, "clean"),  # попытка 2
+            ],
+            merge_results=[
+                GitHubError(405, "Pull Request is not mergeable", "url"),
+                {"merged": True, "sha": "d" * 40},
+            ],
+        )
+        with mock.patch("publish.pr.time.sleep"), mock.patch("publish.merge.time.sleep"):
+            result = merge_pr(api, "o/target", 7, "a" * 40)
+        self.assertEqual(result.get("sha"), "d" * 40)
+        self.assertEqual(api.merge_calls, ["b" * 40, "c" * 40])
+
+    def test_attempt_limit_stops_after_n_updates(self) -> None:
+        api = FakeApi(
+            [
+                pull(7, "a" * 40, "dirty"), pull(7, "b" * 40, "clean"),
+                pull(7, "b" * 40, "clean"), pull(7, "c" * 40, "clean"),
+                pull(7, "c" * 40, "clean"), pull(7, "d" * 40, "clean"),
+            ],
+            merge_results=[
+                GitHubError(405, "not mergeable", "url"),
+                GitHubError(405, "not mergeable", "url"),
+                GitHubError(405, "not mergeable", "url"),
+            ],
+        )
+        with mock.patch("publish.pr.time.sleep"), mock.patch("publish.merge.time.sleep"):
+            with self.assertRaises(MergeConflictError):
+                merge_pr(api, "o/target", 7, "a" * 40, retries=3)
+        self.assertEqual(len(api.merge_calls), 3)
+        self.assertEqual(api.merge_calls, ["b" * 40, "c" * 40, "d" * 40])
+
+
+class JsonRegenerationTest(unittest.TestCase):
+    def test_news_json_merges_main_and_pr_delta(self) -> None:
+        base = {"items": [{"id": 1, "title": "old"}]}
+        main = {"items": [{"id": 1, "title": "old"}, {"id": 2, "title": "main"}]}
+        pr = {"items": [{"id": 1, "title": "old"}, {"id": 3, "title": "pr"}]}
+        merged, conflicts = merge_json_three_way(base, main, pr)
+        self.assertEqual(conflicts, [])
+        self.assertEqual([item["id"] for item in merged["items"]], [1, 2, 3])
+
+    def test_tg_state_merges_independent_keys(self) -> None:
+        base = {"last_id": 10, "offset": 5}
+        main = {"last_id": 11, "offset": 5}
+        pr = {"last_id": 10, "offset": 9}
+        merged, conflicts = merge_json_three_way(base, main, pr)
+        self.assertEqual(conflicts, [])
+        self.assertEqual(merged, {"last_id": 11, "offset": 9})
+
+    def test_same_scalar_changed_on_both_sides_is_conflict(self) -> None:
+        _, conflicts = merge_json_three_way(
+            {"title": "base"}, {"title": "main"}, {"title": "pr"}
+        )
+        self.assertTrue(conflicts)
+
+
+def git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args], text=True, capture_output=True, check=True
+    )
+
+
+class LocalRebaseTest(unittest.TestCase):
+    """Настоящий git: конфликт data/news.json разрешается из main + дельты PR."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.origin = self.root / "origin.git"
+        subprocess.run(["git", "init", "--quiet", "--bare", str(self.origin)], check=True)
+        self.seed = self.root / "seed"
+        subprocess.run(["git", "clone", "--quiet", str(self.origin), str(self.seed)], check=True)
+        git(self.seed, "config", "user.name", "test")
+        git(self.seed, "config", "user.email", "test@local")
+        git(self.seed, "checkout", "-q", "-b", "main")
+        (self.seed / "data").mkdir()
+        self._write_news([{"id": 1, "title": "one"}])
+        (self.seed / "app.js").write_text("console.log(1)\n", encoding="utf-8")
+        git(self.seed, "add", "-A")
+        git(self.seed, "commit", "-qm", "base")
+        git(self.seed, "push", "-q", "origin", "main")
+
+        self.branch = "harness/issue-1-777"
+        git(self.seed, "checkout", "-q", "-b", self.branch)
+        self._write_news([{"id": 1, "title": "one"}, {"id": 3, "title": "pr"}])
+        git(self.seed, "add", "-A")
+        git(self.seed, "commit", "-qm", "pr news")
+        git(self.seed, "push", "-q", "origin", self.branch)
+
+        git(self.seed, "checkout", "-q", "main")
+        self._write_news([{"id": 1, "title": "one"}, {"id": 2, "title": "main"}])
+        git(self.seed, "add", "-A")
+        git(self.seed, "commit", "-qm", "main news")
+        git(self.seed, "push", "-q", "origin", "main")
+        self.main_sha = git(self.seed, "rev-parse", "main").stdout.strip()
+
+        self.work = self.root / "work"
+        subprocess.run(
+            ["git", "clone", "--quiet", "--depth=1", str(self.origin), str(self.work)],
+            check=True,
+        )
+        git(self.work, "config", "user.name", "test")
+        git(self.work, "config", "user.email", "test@local")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _write_news(self, items: list[dict]) -> None:
+        (self.seed / "data" / "news.json").write_text(
+            json.dumps({"items": items}, indent=2) + "\n", encoding="utf-8"
+        )
+
+    def _branch_news(self) -> dict:
+        proc = subprocess.run(
+            ["git", "-C", str(self.origin), "show", f"{self.branch}:data/news.json"],
+            text=True, capture_output=True, check=True,
+        )
+        return json.loads(proc.stdout)
+
+    def test_conflicting_generated_json_is_regenerated_and_pushed(self) -> None:
+        new_head = rebase_pr_branch(self.work, self.branch, "main", "")
+        self.assertIsNotNone(new_head)
+        self.assertEqual(len(new_head or ""), 40)
+        self.assertEqual(
+            [item["id"] for item in self._branch_news()["items"]], [1, 2, 3]
+        )
+        # main не переписан: в нём нет PR-элемента.
+        main_news = json.loads(subprocess.run(
+            ["git", "-C", str(self.origin), "show", "main:data/news.json"],
+            text=True, capture_output=True, check=True,
+        ).stdout)
+        self.assertEqual([item["id"] for item in main_news["items"]], [1, 2])
+        self.assertEqual(
+            git(self.seed, "rev-parse", "main").stdout.strip(), self.main_sha
+        )
+
+    def test_unresolvable_conflict_returns_none_and_keeps_branch(self) -> None:
+        # Скалярный конфликт: обе стороны поменяли одно и то же значение.
+        (self.seed / "data" / "tg_state.json").write_text(
+            json.dumps({"cursor": "base"}) + "\n", encoding="utf-8"
+        )
+        git(self.seed, "add", "-A")
+        git(self.seed, "commit", "-qm", "state base")
+        git(self.seed, "push", "-q", "origin", "main")
+        git(self.seed, "checkout", "-q", self.branch)
+        (self.seed / "data" / "tg_state.json").write_text(
+            json.dumps({"cursor": "pr"}) + "\n", encoding="utf-8"
+        )
+        git(self.seed, "add", "-A")
+        git(self.seed, "commit", "-qm", "pr state")
+        git(self.seed, "push", "-q", "origin", self.branch)
+        branch_before = git(
+            self.seed, "rev-parse", self.branch
+        ).stdout.strip()
+        git(self.seed, "checkout", "-q", "main")
+        (self.seed / "data" / "tg_state.json").write_text(
+            json.dumps({"cursor": "main"}) + "\n", encoding="utf-8"
+        )
+        git(self.seed, "add", "-A")
+        git(self.seed, "commit", "-qm", "main state")
+        git(self.seed, "push", "-q", "origin", "main")
+
+        self.assertIsNone(rebase_pr_branch(self.work, self.branch, "main", ""))
+        self.assertEqual(
+            git(self.seed, "rev-parse", self.branch).stdout.strip(), branch_before
+        )
+
+
+class KeepPrOnConflictTest(unittest.TestCase):
+    def test_record_failure_keep_pr_does_not_close_or_delete(self) -> None:
+        from publish.run import record_failure
+
+        core = mock.Mock()
+        core.get_variable.return_value = "0"
+        target = mock.Mock()
+        with (
+            mock.patch("publish.run.increment_failure", return_value=1),
+            mock.patch("publish.run.upsert_progress"),
+            mock.patch("publish.run.set_status"),
+            mock.patch("publish.run.close_pr") as close,
+            mock.patch("publish.run.log"),
+        ):
+            code = record_failure(
+                core,
+                "o/core",
+                5,
+                "MergeConflictError: PR #7 конфликт",
+                target_api=target,
+                target_repo="o/target",
+                head="a" * 40,
+                pr={"number": 7},
+                branch="harness/issue-5-1",
+                keep_pr=True,
+            )
+        self.assertEqual(code, 1)
+        close.assert_not_called()
+        target.delete_branch.assert_not_called()
+        target.post.assert_called_once()
+        self.assertIn("/issues/7/comments", target.post.call_args.args[0])
+
+    def test_publish_passes_keep_pr_for_merge_conflict(self) -> None:
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+
+        from publish import run as publish_run
+
+        core = mock.Mock()
+        target = mock.Mock()
+        core.get_issue.return_value = {
+            "number": 9,
+            "title": "[fain] task",
+            "labels": [{"name": "harness:task"}, {"name": "target:fain"}],
+        }
+        pr = pull(7, "a" * 40, "clean")
+        target.get_pull.return_value = pr
+        args = SimpleNamespace(
+            artifact_dir="artifact", target="sandbox", issue=9, run_id="777"
+        )
+        env = {
+            "ISSUE_REPO": "o/core",
+            "TARGET_REPO": "free-autonomy-harness/harness-sandbox",
+            "TARGET_TOKEN": "target-token",
+            "CORE_TOKEN": "core-token",
+        }
+        failure_reason = MergeConflictError("PR #7: конфликт data/news.json", head="a" * 40)
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(__import__("os").environ, env, clear=True))
+            stack.enter_context(
+                mock.patch.object(publish_run, "GitHub", side_effect=[core, target])
+            )
+            stack.enter_context(mock.patch.object(
+                publish_run, "load_meta",
+                return_value={"base_sha": "a" * 40, "route": "test"},
+            ))
+            stack.enter_context(mock.patch.object(publish_run, "validate_meta"))
+            stack.enter_context(mock.patch.object(
+                publish_run, "load_patch", return_value=Path("patch.diff")
+            ))
+            stack.enter_context(mock.patch.object(publish_run, "clone_target"))
+            stack.enter_context(mock.patch.object(publish_run, "apply_patch"))
+            stack.enter_context(mock.patch.object(
+                publish_run, "take_state",
+                return_value={"iteration": 2, "finished": True, "plan": []},
+            ))
+            stack.enter_context(mock.patch.object(
+                publish_run, "has_staged_changes", return_value=False
+            ))
+            stack.enter_context(mock.patch.object(
+                publish_run, "verify_in_copy",
+                return_value={"ok": True, "checks": [{"name": "t", "ok": True}]},
+            ))
+            stack.enter_context(mock.patch.object(
+                publish_run, "find_open_pr", return_value=dict(pr)
+            ))
+            stack.enter_context(mock.patch.object(publish_run, "checkout_ref", return_value="a" * 40))
+            stack.enter_context(mock.patch.object(
+                publish_run, "wait_for_checks", return_value=(True, "ok")
+            ))
+            stack.enter_context(mock.patch.object(
+                publish_run, "merge_pr", side_effect=failure_reason
+            ))
+            stack.enter_context(mock.patch.object(
+                publish_run, "changed_files", return_value=["x.py"]
+            ))
+            stack.enter_context(mock.patch.object(publish_run, "post_state"))
+            stack.enter_context(mock.patch.object(publish_run, "upsert_progress"))
+            failure = stack.enter_context(mock.patch.object(
+                publish_run, "record_failure", return_value=1
+            ))
+            self.assertEqual(publish_run.publish(args), 1)
+        self.assertIs(failure.call_args.kwargs["keep_pr"], True)
+
+
+if __name__ == "__main__":
+    unittest.main()

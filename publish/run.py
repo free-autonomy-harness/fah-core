@@ -35,13 +35,18 @@ from publish.apply import (  # noqa: E402
     take_state,
 )
 from publish.deploy import run_deployment_gate  # noqa: E402
-from publish.merge import merge_pr, post_merge_verify, wait_for_ref  # noqa: E402
+from publish.merge import (  # noqa: E402
+    MergeConflictError,
+    ensure_base_updated,
+    merge_pr,
+    post_merge_verify,
+    wait_for_ref,
+)
 from publish.pr import (  # noqa: E402
     EXTERNAL_CONTEXT,
     attempts_count,
     close_pr,
     create_pr,
-    ensure_up_to_date_branch,
     find_open_pr,
     pr_body,
     refresh_pr_body,
@@ -111,19 +116,42 @@ def record_failure(
     head: str | None = None,
     pr: dict[str, Any] | None = None,
     branch: str | None = None,
+    keep_pr: bool = False,
 ) -> int:
     if target_api and target_repo and head:
         try:
             set_status(target_api, target_repo, head, "failure", "harness publish failed", run_url)
         except HarnessError as exc:
             log(f"cannot set failure status: {exc}")
-    if target_api and target_repo and pr:
+    if target_api and target_repo and pr and not keep_pr:
         try:
             close_pr(target_api, target_repo, int(pr["number"]))
         except HarnessError as exc:
             log(f"cannot close PR: {exc}")
+    if target_api and target_repo and pr and keep_pr:
+        # Merge-конфликт: PR оставляем открытым для оператора/повторного
+        # прогона, но диагностика должна быть видна в самом PR, а не только
+        # в issue.
+        try:
+            target_api.post(
+                f"/repos/{target_repo}/issues/{int(pr['number'])}/comments",
+                {
+                    "body": redact_secrets(
+                        "## Harness: merge остановлен\n\n"
+                        "PR не закрыт: publish не смог привести ветку к mergeable.\n\n"
+                        f"```\n{truncate(reason, 3000)}\n```"
+                    )
+                },
+            )
+        except HarnessError as exc:
+            log(f"cannot comment on PR: {exc}")
     # Ветку многошаговой задачи сохраняем: в ней лежит накопленный патч.
-    if target_api and target_repo and branch and not branch.endswith("-continue"):
+    # При merge-конфликте ветка тоже нужна: в ней диагностика и ручное
+    # разрешение оператором.
+    if (
+        target_api and target_repo and branch
+        and not keep_pr and not branch.endswith("-continue")
+    ):
         try:
             target_api.delete_branch(target_repo, branch)
         except HarnessError as exc:
@@ -1599,9 +1627,18 @@ def publish(args: argparse.Namespace) -> int:
                 )
         # PR мог стать dirty, пока шла проверка: base ушла вперёд (например,
         # смержены чужие PR с пересечениями). Перед статусами/checks/merge
-        # подтягиваем base в ветку (merge-upstream), чтобы все последующие
-        # проверки и сам merge относились к финальному HEAD.
-        head, pr = ensure_up_to_date_branch(target_api, target_repo, pr, head=head)
+        # подтягиваем base в ветку (merge-upstream или локальный rebase), чтобы
+        # все последующие проверки и сам merge относились к финальному HEAD.
+        head, pr = ensure_base_updated(
+            target_api,
+            target_repo,
+            pr,
+            head=head,
+            branch=branch,
+            base=branch_name,
+            repo_dir=target_dir,
+            token=target_token,
+        )
         if pr.get("html_url"):
             os.environ["PR_URL"] = str(pr["html_url"])
         set_status(target_api, target_repo, head, "success", "guard + verify passed", publish_url)
@@ -1850,6 +1887,10 @@ def publish(args: argparse.Namespace) -> int:
             head,
             title=message,
             message=f"Harness issue #{args.issue}, route {route or 'unknown'}",
+            branch=branch,
+            base=branch_name,
+            repo_dir=target_dir,
+            token=target_token,
         )
         merge_sha = str(merge_result.get("sha") or "")
         # GitHub отдаёт merge API раньше, чем обновляет git-ref. Verify должен
@@ -1930,6 +1971,9 @@ def publish(args: argparse.Namespace) -> int:
         return 0
     except Exception as exc:  # noqa: BLE001
         traceback.print_exc()
+        keep_pr = isinstance(exc, MergeConflictError)
+        if keep_pr and getattr(exc, "head", ""):
+            head = exc.head
         return record_failure(
             core,
             issue_repo,
@@ -1941,6 +1985,7 @@ def publish(args: argparse.Namespace) -> int:
             head=head,
             pr=pr,
             branch=branch,
+            keep_pr=keep_pr,
         )
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
