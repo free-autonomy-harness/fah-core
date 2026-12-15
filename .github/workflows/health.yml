@@ -50,6 +50,24 @@ jobs:
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
 
+      # Fail-safe reconcile застрявших active/lease (инцидент #245): work/agent
+      # run завершился, но issue остался harness:active, progress продолжал
+      # показывать «running», а HARNESS_SLOT_LEASE ссылался на завершённый
+      # dispatch-run. Health идёт по cron независимо от HARNESS_PAUSED
+      # (dispatch-watchdog при паузе не работает), поэтому reconcile живёт
+      # здесь. Скрипт по умолчанию dry-run; --apply включает минимальные
+      # мутации: label/comment issue и очистку мёртвого lease (issues:write).
+      # continue-on-error: сбой reconcile не должен отменять обычный отчёт и
+      # self-kick цепочку health.
+      - name: Reconcile stale active / slot lease
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          HARNESS_BOT_LOGIN: free-autonomy-harness-bot[bot]
+          HARNESS_RECONCILE_QUIET_MINUTES: ${{ vars.HARNESS_RECONCILE_QUIET_MINUTES }}
+        run: python scripts/reconcile_active.py --apply
+
       - name: Report
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
