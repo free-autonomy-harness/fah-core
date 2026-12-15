@@ -56,11 +56,16 @@ jobs:
       # dispatch-run. Health идёт по cron независимо от HARNESS_PAUSED
       # (dispatch-watchdog при паузе не работает), поэтому reconcile живёт
       # здесь. Скрипт по умолчанию dry-run; --apply включает минимальные
-      # мутации: label/comment issue и очистку мёртвого lease (issues:write).
+      # мутации: label/comment issue и очистку мёртвого lease.
+      # Права даёт installation-токен GitHub App: они выданы на всю установку
+      # App (issues: write для label/comment, actions: variables: write для
+      # HARNESS_SLOT_LEASE), а не на отдельный workflow; permissions самого
+      # job остаются contents: read.
       # continue-on-error: сбой reconcile не должен отменять обычный отчёт и
-      # self-kick цепочку health.
+      # self-kick цепочку health. timeout короче job-таймаута (5 мин).
       - name: Reconcile stale active / slot lease
         continue-on-error: true
+        timeout-minutes: 3
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}

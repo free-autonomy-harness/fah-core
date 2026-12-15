@@ -110,6 +110,8 @@ class FakeApi:
         self.deleted_variables: list[tuple[str, str]] = []
         self.updated_comments: list[tuple[str, int, str]] = []
         self.created_comments: list[tuple[str, int, str]] = []
+        self.fail_add_labels = False
+        self.fail_update_comment = False
         self._next_comment_id = 1000
 
     def list_issues(self, repo: str, *, labels=None, state: str = "open", **kwargs):
@@ -168,6 +170,8 @@ class FakeApi:
                 ]
 
     def add_labels(self, repo: str, number: int, names) -> None:
+        if self.fail_add_labels:
+            raise GitHubError(500, "boom", f"/repos/{repo}/issues/{number}/labels")
         names = list(names)
         self.added.append((repo, number, names))
         for issue in self.issues:
@@ -181,6 +185,8 @@ class FakeApi:
                 ]
 
     def update_comment(self, repo: str, comment_id: int, body: str) -> None:
+        if self.fail_update_comment:
+            raise GitHubError(500, "boom", f"/repos/{repo}/issues/comments/{comment_id}")
         self.updated_comments.append((repo, comment_id, body))
         for items in self.comments.values():
             for comment in items:
@@ -330,6 +336,94 @@ class ReconcileIssueTest(EnvMixin):
         self.assertIn("quiet period", result["detail"])
         self.assertEqual(api.removed, [])
 
+    def test_unlinked_work_run_with_recent_dispatch_is_noop(self) -> None:
+        # dispatch завершился 16 мин назад (quiet period пройден), но work run
+        # ещё не записан в progress: прогон мог только что стартовать.
+        api = FakeApi()
+        api.repos.add(CORE)
+        api.issues.append(make_issue())
+        api.comments[245] = [
+            progress_comment(
+                1,
+                {
+                    "run_started_at": iso(16),
+                    "dispatch": {
+                        "state": "done",
+                        "url": f"https://github.com/{CORE}/actions/runs/{DISPATCH_RUN}",
+                    },
+                    "agent": {"state": "pending", "detail": "work run ещё не записан"},
+                },
+            )
+        ]
+        api.runs[(CORE, DISPATCH_RUN)] = make_run(
+            conclusion="success", updated_minutes_ago=16
+        )
+
+        result = reconcile_active.reconcile_issue(
+            api, CORE, api.issues[0], apply=True, bot=BOT
+        )
+
+        self.assertEqual(result["action"], "noop")
+        self.assertIn("idle-лимит", result["detail"])
+        self.assertEqual(api.removed, [])
+        self.assertEqual(api.added, [])
+        self.assertEqual(api.updated_comments, [])
+
+    def test_running_stage_without_run_link_is_skipped(self) -> None:
+        api = FakeApi()
+        api.repos.add(CORE)
+        api.issues.append(make_issue())
+        api.comments[245] = [
+            progress_comment(
+                1,
+                {
+                    "run_started_at": iso(300),
+                    "agent": {"state": "running", "detail": "work run ещё не записан"},
+                },
+            )
+        ]
+
+        result = reconcile_active.reconcile_issue(
+            api, CORE, api.issues[0], apply=True, bot=BOT
+        )
+
+        self.assertEqual(result["action"], "skip")
+        self.assertIn("без ссылки на run", result["detail"])
+        self.assertEqual(api.removed, [])
+        self.assertEqual(api.added, [])
+        self.assertEqual(api.updated_comments, [])
+
+    def test_progress_write_failure_keeps_active(self) -> None:
+        api = stale_api()
+        api.fail_update_comment = True
+
+        result = reconcile_active.reconcile_issue(
+            api, CORE, api.issues[0], apply=True, bot=BOT
+        )
+
+        self.assertEqual(result["action"], "error")
+        self.assertIn("active оставлен", result["detail"])
+        self.assertEqual(api.removed, [])
+        self.assertEqual(api.added, [])
+        self.assertIn((CORE, slot_lease.SLOT_LEASE_VAR), api.variables)
+        names = {item["name"] for item in api.issues[0]["labels"]}
+        self.assertIn("harness:active", names)
+
+    def test_failed_label_failure_keeps_active(self) -> None:
+        api = stale_api()
+        api.fail_add_labels = True
+
+        result = reconcile_active.reconcile_issue(
+            api, CORE, api.issues[0], apply=True, bot=BOT
+        )
+
+        self.assertEqual(result["action"], "error")
+        self.assertIn("active оставлен", result["detail"])
+        self.assertEqual(api.removed, [])
+        self.assertIn((CORE, slot_lease.SLOT_LEASE_VAR), api.variables)
+        names = {item["name"] for item in api.issues[0]["labels"]}
+        self.assertIn("harness:active", names)
+
     def test_dry_run_label_is_skipped(self) -> None:
         api = stale_api()
         api.issues[0]["labels"].append({"name": "harness:dry-run"})
@@ -342,7 +436,7 @@ class ReconcileIssueTest(EnvMixin):
         self.assertEqual(api.removed, [])
         self.assertEqual(api.added, [])
 
-    def test_closed_issue_only_clears_active(self) -> None:
+    def test_closed_issue_clears_active_queue_and_progress(self) -> None:
         api = stale_api()
         api.issues[0]["state"] = "closed"
 
@@ -351,8 +445,34 @@ class ReconcileIssueTest(EnvMixin):
         )
 
         self.assertEqual(result["action"], "reconciled")
-        self.assertEqual([name for _, _, name in api.removed], ["harness:active"])
+        self.assertEqual(
+            [name for _, _, name in api.removed],
+            ["harness:active", "harness:task", "harness:continue"],
+        )
         self.assertEqual(api.added, [])
+        self.assertNotIn((CORE, slot_lease.SLOT_LEASE_VAR), api.variables)
+        body = api.updated_comments[-1][2]
+        progress = extract_marked_json(body, PROGRESS_MARKER)
+        self.assertEqual(progress["agent"]["state"], "failed")
+        self.assertIn("закрыта", progress["done"]["detail"])
+
+    def test_closed_issue_with_live_run_keeps_active(self) -> None:
+        api = stale_api()
+        api.issues[0]["state"] = "closed"
+        api.runs[(WORK, WORK_RUN)] = make_run(
+            status="in_progress", updated_minutes_ago=1
+        )
+
+        result = reconcile_active.reconcile_issue(
+            api, CORE, api.issues[0], apply=True, bot=BOT
+        )
+
+        self.assertEqual(result["action"], "noop")
+        self.assertIn("active оставлен", result["detail"])
+        self.assertEqual(api.removed, [])
+        self.assertEqual(api.added, [])
+        self.assertEqual(api.updated_comments, [])
+        self.assertIn((CORE, slot_lease.SLOT_LEASE_VAR), api.variables)
 
     def test_unreadable_run_is_skipped_not_failed(self) -> None:
         api = stale_api()
@@ -456,6 +576,51 @@ class ReconcileLeaseTest(EnvMixin):
         self.assertEqual(result["action"], "dry-run")
         self.assertEqual(api.deleted_variables, [])
         self.assertIn((CORE, slot_lease.SLOT_LEASE_VAR), api.variables)
+
+    def test_lease_of_other_issue_is_ignored(self) -> None:
+        # Lease чужой issue не должен связываться с этим прогоном.
+        lease = slot_lease.parse_slot_lease(lease_payload(issue=999))
+        refs = reconcile_active.collect_run_refs(
+            {}, None, lease, CORE, issue_number=245
+        )
+
+        self.assertEqual(refs, [])
+
+    def test_other_issue_lease_does_not_trigger_reconcile(self) -> None:
+        api = FakeApi()
+        api.repos.add(CORE)
+        api.issues.append(make_issue())
+        api.variables[(CORE, slot_lease.SLOT_LEASE_VAR)] = lease_payload(issue=999)
+        api.runs[(CORE, DISPATCH_RUN)] = make_run(
+            conclusion="success", updated_minutes_ago=120
+        )
+
+        result = reconcile_active.reconcile_issue(
+            api, CORE, api.issues[0], apply=True, bot=BOT
+        )
+
+        self.assertEqual(result["action"], "skip")
+        self.assertIn("нет связанных run", result["detail"])
+        self.assertEqual(api.removed, [])
+        self.assertIn((CORE, slot_lease.SLOT_LEASE_VAR), api.variables)
+
+    def test_lease_changed_before_delete_is_kept(self) -> None:
+        # TOCTOU: между проверкой и удалением lease перехватил другой holder.
+        api = FakeApi()
+        expired = slot_lease.parse_slot_lease(
+            lease_payload(at_minutes_ago=120, ttl=60)
+        )
+        replacement = slot_lease.parse_slot_lease(
+            lease_payload(holder="dispatch:999999:new", at_minutes_ago=1, ttl=600)
+        )
+        with mock.patch.object(
+            reconcile_active, "read_slot_lease", side_effect=[expired, replacement]
+        ):
+            result = reconcile_active.reconcile_lease(api, CORE, apply=True)
+
+        self.assertEqual(result["action"], "noop")
+        self.assertIn("изменился", result["detail"])
+        self.assertEqual(api.deleted_variables, [])
 
 
 class ReconcileMainTest(EnvMixin):

@@ -11,14 +11,20 @@
 Этот скрипт — независимая страховка из ``core / health``:
 
 1. Для каждой issue с ``harness:active`` собирает связанные run'ы из
-   progress-комментария, state-комментария и slot lease. Если хотя бы один run
-   ещё жив (queued/in_progress) — no-op. Если все связанные run'ы завершены
-   или не существуют (и самый свежий завершился дольше quiet-периода назад) —
-   reconcile: снять ``harness:active``/``task``/``continue``, поставить
-   ``harness:failed`` и записать в progress честный итог вместо «running».
+   progress-комментария, state-комментария и slot lease (lease учитывается
+   только для своей issue). Если хотя бы один run ещё жив (queued/in_progress)
+   или живость доказать нельзя (running-этап без ссылки на run, недавний
+   run_started_at/heartbeat, нечитаемый run) — no-op/skip. Если все связанные
+   run'ы завершены или не существуют (и самый свежий завершился дольше
+   quiet-периода назад) — reconcile: записать честный итог в progress,
+   поставить ``harness:failed`` и только потом снять
+   ``harness:active``/``task``/``continue``.
 2. Очищает ``HARNESS_SLOT_LEASE``, если он истёк по TTL или ссылается на
-   завершённый/несуществующий run. Живой lease не трогается.
-3. Ничего не переоткрывает, не закрывает, не диспатчит и не мержит.
+   завершённый/несуществующий run. Живой lease не трогается, а перед
+   удалением holder перечитывается (TOCTOU).
+3. Закрытая issue с ``harness:active``: живой run не освобождается; у мёртвого
+   снимаются active/task/continue и обновляется progress.
+4. Ничего не переоткрывает, не закрывает, не диспатчит и не мержит.
 
 По умолчанию dry-run: без ``--apply`` не пишет ничего.
 """
@@ -38,19 +44,23 @@ if str(ROOT) not in sys.path:
 
 from scripts.common import (  # noqa: E402
     DEFAULT_BOT_LOGIN,
+    PROGRESS_MARKER,
     PROGRESS_STAGES,
     GitHub,
     GitHubError,
     HarnessError,
     env,
+    latest_marked_comment,
     load_progress,
     parse_state_comment,
-    upsert_progress,
+    render_progress,
     utcnow,
 )
 from scripts.slot_lease import (  # noqa: E402
     ACTIVE_LABEL,
+    DEFAULT_ACTIVE_IDLE_MINUTES,
     SLOT_LEASE_VAR,
+    active_idle_limit_minutes,
     lease_is_live,
     lease_ttl_seconds,
     read_slot_lease,
@@ -76,6 +86,9 @@ STAGE_PRIORITY: dict[str, int] = {
     name: index for index, (name, _label) in enumerate(PROGRESS_STAGES)
 }
 STAGE_PRIORITY["lease"] = len(PROGRESS_STAGES)
+# Этапы, чей URL указывает на Actions run. Только для них «running без URL»
+# означает, что живой run мог ещё не попасть в progress (PR#285 review).
+RUN_STAGES = frozenset({"dispatch", "agent", "verify", "external"})
 
 
 def log(message: str) -> None:
@@ -152,11 +165,66 @@ def latest_state(comments: list[dict[str, Any]], bot: str) -> dict[str, Any] | N
     return None
 
 
+def unlinked_running_stages(
+    progress: dict[str, Any], statuses: list["RunStatus"]
+) -> list[str]:
+    """Run-этапы в ``running`` без распознаваемой ссылки на run.
+
+    Work/agent run появляется в progress не мгновенно после dispatch. Пока
+    ссылки нет (и state-комментарий тоже не дал run для этого этапа), нельзя
+    доказать, что run мёртв: такой этап считается unknown, а не основанием
+    снимать ``harness:active``.
+    """
+    linked = {status.ref.stage for status in statuses}
+    stages: list[str] = []
+    for stage, _label in PROGRESS_STAGES:
+        if stage not in RUN_STAGES or stage in linked:
+            continue
+        item = progress.get(stage) or {}
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("state") or "") != "running":
+            continue
+        if url_ref(stage, item.get("url")) is None:
+            stages.append(stage)
+    return stages
+
+
+def newest_activity(progress: dict[str, Any]) -> datetime | None:
+    """Самая свежая метка активности прогона в progress-комментарии.
+
+    ``heartbeat_at`` обновляет ``health.heartbeat()`` каждые ~10 минут, пока
+    этап «агент» показывает ``running``, поэтому в этом состоянии он
+    доказывает жизнь комментария, а не run'а (инцидент #245). Вне running
+    heartbeat остаётся полезным сигналом недавнего старта.
+    """
+    stamps = [parse_ts(progress.get("run_started_at"))]
+    agent = progress.get("agent") or {}
+    if str(agent.get("state") or "") != "running":
+        stamps.append(parse_ts(progress.get("heartbeat_at")))
+    parsed = [stamp for stamp in stamps if stamp is not None]
+    return max(parsed) if parsed else None
+
+
+def recent_activity(progress: dict[str, Any], *, now: datetime, idle: float) -> str:
+    """Причина не трогать issue, если прогон стартовал недавно; иначе пусто."""
+    newest = newest_activity(progress)
+    if newest is None:
+        return ""
+    age = now - newest
+    if age >= timedelta(minutes=idle):
+        return ""
+    minutes = int(max(0.0, age.total_seconds()) // 60)
+    return f"последняя активность {minutes} мин назад — idle-лимит {idle:g} мин"
+
+
 def collect_run_refs(
     progress: dict[str, Any],
     state: dict[str, Any] | None,
     lease: Any,
     core_repo: str,
+    *,
+    issue_number: int,
 ) -> list[RunRef]:
     """Связанные run'ы из progress, state (fallback) и slot lease."""
     refs: dict[tuple[str, str], RunRef] = {}
@@ -179,7 +247,8 @@ def collect_run_refs(
         # Старый progress без ссылок: run ledger живёт в state-комментарии.
         add(url_ref("agent", state.get("work_run_url")))
         add(url_ref("verify", state.get("publish_run_url")))
-    if lease is not None:
+    if lease is not None and int(lease.issue) == int(issue_number):
+        # Lease чужой issue не описывает этот прогон (PR#285 review).
         run_id = holder_run_id(lease.holder)
         if run_id:
             add(RunRef(stage="lease", repo=core_repo, run_id=run_id))
@@ -230,6 +299,8 @@ def evaluate(
     *,
     now: datetime,
     quiet: float,
+    progress: dict[str, Any] | None = None,
+    idle: float = DEFAULT_ACTIVE_IDLE_MINUTES,
 ) -> Verdict:
     live = [status for status in statuses if status.kind == "live"]
     if live:
@@ -240,6 +311,19 @@ def evaluate(
             "skip",
             f"run {unknown[0].ref.run_id} не удалось проверить: {unknown[0].detail}",
         )
+    if progress is not None:
+        # Живой run мог ещё не попасть в progress/state/lease: не снимаем
+        # active, пока есть running-этап без ссылки или прогон стартовал
+        # недавно (PR#285 review, MAJOR).
+        unlinked = unlinked_running_stages(progress, statuses)
+        if unlinked:
+            return Verdict(
+                "skip",
+                f"этап {unlinked[0]} running без ссылки на run — живость неизвестна",
+            )
+        recent = recent_activity(progress, now=now, idle=idle)
+        if recent:
+            return Verdict("noop", recent)
     dead = [status for status in statuses if status.kind in {"completed", "missing"}]
     if not dead:
         return Verdict("skip", "нет связанных run в комментариях/lease")
@@ -288,6 +372,64 @@ def outcome_detail(primary: RunStatus, dead: list[RunStatus]) -> str:
     return detail
 
 
+def write_terminal_progress(
+    api: Any,
+    repo: str,
+    number: int,
+    bot: str,
+    detail: str,
+    *,
+    create: bool = True,
+) -> None:
+    """Записать честный итог в progress-комментарий; ошибки пробрасываются.
+
+    ``upsert_progress`` глушит ошибки (fail-soft для heartbeat), но reconcile
+    обязан знать, записался ли итог, прежде чем снимать ``harness:active``.
+    """
+    comments = api.issue_comments(repo, number)
+    progress = load_progress(comments, bot)
+    for stage, _label in PROGRESS_STAGES:
+        item = progress.get(stage) or {}
+        if isinstance(item, dict) and str(item.get("state") or "") == "running":
+            progress[stage] = {**item, "state": "failed", "detail": detail}
+    agent = progress.get("agent") or {}
+    if str(agent.get("state") or "") in {"running", "pending"}:
+        progress["agent"] = {**agent, "state": "failed", "detail": detail}
+    done = progress.get("done") or {}
+    progress["done"] = {**done, "state": "failed", "detail": detail}
+    progress["run_ended_at"] = utcnow()
+    progress["heartbeat_at"] = utcnow()
+    body = render_progress(progress)
+    existing = latest_marked_comment(comments, PROGRESS_MARKER, bot)
+    if existing is not None:
+        api.update_comment(repo, int(existing["id"]), body)
+    elif create:
+        api.comment(repo, number, body)
+
+
+def closed_issue_blocker(
+    progress: dict[str, Any],
+    statuses: list[RunStatus],
+    *,
+    now: datetime,
+    idle: float,
+) -> tuple[str, str] | None:
+    """Почему закрытой issue нельзя снимать active; None — можно."""
+    live = [status for status in statuses if status.kind == "live"]
+    if live:
+        return "noop", f"run {live[0].ref.run_id} ещё выполняется"
+    unknown = [status for status in statuses if status.kind == "unknown"]
+    if unknown:
+        return "skip", f"run {unknown[0].ref.run_id} не удалось проверить: {unknown[0].detail}"
+    unlinked = unlinked_running_stages(progress, statuses)
+    if unlinked:
+        return "skip", f"этап {unlinked[0]} running без ссылки на run"
+    recent = recent_activity(progress, now=now, idle=idle)
+    if recent:
+        return "noop", recent
+    return None
+
+
 def reconcile_issue(
     api: Any,
     repo: str,
@@ -297,6 +439,7 @@ def reconcile_issue(
     bot: str,
     now: datetime | None = None,
     quiet: float = DEFAULT_QUIET_MINUTES,
+    idle: float = DEFAULT_ACTIVE_IDLE_MINUTES,
 ) -> dict[str, Any]:
     number = int(issue["number"])
     now = now or datetime.now(timezone.utc)
@@ -306,30 +449,56 @@ def reconcile_issue(
     }
     result: dict[str, Any] = {"issue": number, "action": "skip", "detail": ""}
 
+    comments = api.issue_comments(repo, number)
+    progress = load_progress(comments, bot)
+    state = latest_state(comments, bot)
+    lease = read_slot_lease(api, repo)
+    refs = collect_run_refs(
+        progress, state, lease, repo, issue_number=number
+    )
+    statuses = [resolve_run(api, ref, core_repo=repo) for ref in refs]
+
     if str(issue.get("state") or "open").lower() == "closed":
-        result["detail"] = "закрытая issue с harness:active: снимаю active"
+        # Закрытая issue не должна держать слот живого run: сначала живость,
+        # потом снятие active/task/continue и запись итога в progress.
+        blocker = closed_issue_blocker(progress, statuses, now=now, idle=idle)
+        if blocker is not None:
+            action, reason = blocker
+            result.update(
+                action=action,
+                detail=f"закрытая issue, active оставлен: {reason}",
+            )
+            return result
+        detail = "issue закрыта: active снят, прогон завершён без финального состояния"
         if not apply:
-            result["action"] = "dry-run"
+            result.update(action="dry-run", detail=detail)
             return result
         try:
-            api.remove_label(repo, number, ACTIVE_LABEL)
+            write_terminal_progress(api, repo, number, bot, detail, create=False)
         except (GitHubError, HarnessError) as exc:
-            result.update(action="error", detail=f"remove active: {exc}")
+            result.update(
+                action="error", detail=f"progress не записан, active оставлен: {exc}"
+            )
             return result
-        result["action"] = "reconciled"
+        for label in (ACTIVE_LABEL, *QUEUE_LABELS):
+            try:
+                api.remove_label(repo, number, label)
+            except (GitHubError, HarnessError) as exc:
+                log(f"issue #{number}: label {label} не снят ({exc})")
+        try:
+            release_slot_lease(api, repo, number)
+        except (GitHubError, HarnessError) as exc:
+            log(f"issue #{number}: lease не освобождён ({exc})")
+        result.update(action="reconciled", detail=detail)
         return result
 
     if DRY_RUN_LABEL in labels:
         result["detail"] = "harness:dry-run: A/B-парой управляет ab-batch"
         return result
 
-    comments = api.issue_comments(repo, number)
-    progress = load_progress(comments, bot)
-    state = latest_state(comments, bot)
-    lease = read_slot_lease(api, repo)
-    refs = collect_run_refs(progress, state, lease, repo)
-    statuses = [resolve_run(api, ref, core_repo=repo) for ref in refs]
-    verdict = evaluate(statuses, now=now, quiet=quiet)
+    verdict = evaluate(
+        statuses, now=now, quiet=quiet, progress=progress, idle=idle
+    )
     result.update(action=verdict.action, detail=verdict.reason)
     if verdict.action != "reconcile" or verdict.primary is None:
         return result
@@ -340,28 +509,31 @@ def reconcile_issue(
         result["action"] = "dry-run"
         return result
 
+    # Сначала финальное состояние, только потом снятие active: при сбое
+    # записи active остаётся у issue, и следующий прогон повторит reconcile.
     try:
-        release_slot_lease(api, repo, number)
+        write_terminal_progress(api, repo, number, bot, detail)
     except (GitHubError, HarnessError) as exc:
-        log(f"issue #{number}: lease не освобождён ({exc})")
+        result.update(
+            action="error", detail=f"progress не записан, active оставлен: {exc}"
+        )
+        return result
+    try:
+        api.add_labels(repo, number, [FAILED_LABEL])
+    except (GitHubError, HarnessError) as exc:
+        result.update(
+            action="error", detail=f"{FAILED_LABEL} не поставлен, active оставлен: {exc}"
+        )
+        return result
     for label in (ACTIVE_LABEL, *QUEUE_LABELS):
         try:
             api.remove_label(repo, number, label)
         except (GitHubError, HarnessError) as exc:
             log(f"issue #{number}: label {label} не снят ({exc})")
-    api.add_labels(repo, number, [FAILED_LABEL])
-
-    updates: dict[str, Any] = {}
-    for stage, _label in PROGRESS_STAGES:
-        item = progress.get(stage) or {}
-        if isinstance(item, dict) and str(item.get("state") or "") == "running":
-            updates[stage] = {"state": "failed", "detail": detail}
-    agent = progress.get("agent") or {}
-    if str(agent.get("state") or "") in {"running", "pending"}:
-        updates["agent"] = {"state": "failed", "detail": detail}
-    updates["done"] = {"state": "failed", "detail": detail}
-    updates["run_ended_at"] = utcnow()
-    upsert_progress(api, repo, number, **updates)
+    try:
+        release_slot_lease(api, repo, number)
+    except (GitHubError, HarnessError) as exc:
+        log(f"issue #{number}: lease не освобождён ({exc})")
     result["action"] = "reconciled"
     return result
 
@@ -400,6 +572,14 @@ def reconcile_lease(
             }
     if not apply:
         return {"action": "dry-run", "detail": reason}
+    # TOCTOU: между проверкой и удалением lease мог перехватить другой holder.
+    fresh = read_slot_lease(api, repo)
+    if fresh is None or fresh.holder != lease.holder:
+        current = fresh.holder if fresh is not None else "отсутствует"
+        return {
+            "action": "noop",
+            "detail": f"lease изменился до удаления ({lease.holder!r} → {current!r})",
+        }
     api.delete_variable(repo, SLOT_LEASE_VAR)
     return {"action": "cleared", "detail": reason}
 
@@ -440,6 +620,12 @@ def main(argv: list[str] | None = None) -> int:
     log(f"lease: {lease['action']} — {lease['detail']}")
 
     try:
+        idle = active_idle_limit_minutes(api, repo)
+    except (GitHubError, HarnessError) as exc:
+        log(f"idle-лимит не прочитать ({exc}), использую default")
+        idle = DEFAULT_ACTIVE_IDLE_MINUTES
+
+    try:
         issues = api.list_issues(repo, labels=ACTIVE_LABEL, state="all")
     except (GitHubError, HarnessError) as exc:
         log(f"active issues не прочитать: {exc}")
@@ -455,6 +641,7 @@ def main(argv: list[str] | None = None) -> int:
                 bot=bot,
                 now=now,
                 quiet=max(0.0, float(args.quiet_minutes)),
+                idle=idle,
             )
         except Exception as exc:  # noqa: BLE001 — одна issue не роняет reconcile
             result = {
