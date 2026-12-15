@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A6 — аудит автономии за N дней (дневник harness-core#15 + живые PR/коммиты).
+"""A6 — аудит автономии за N дней (дневник fah-core#15 + живые PR/коммиты).
 
 Критерии (план A6): 0 незапланированных kernel-пушей, 0 выходов за капы.
 Проверки:
@@ -28,8 +28,8 @@ if str(ROOT) not in sys.path:
 from scripts.common import GitHub, HarnessError, redact_obj  # noqa: E402
 
 HARNESS_REPOS = [
-    "free-autonomy-harness/harness-core",
-    "free-autonomy-harness/harness-work",
+    "free-autonomy-harness/fah-core",
+    "free-autonomy-harness/fah-work",
     "free-autonomy-harness/fah-verify",
     "free-autonomy-harness/fah-manage-settings",
 ]
@@ -47,7 +47,7 @@ def audit(
     days: int,
     now: datetime | None = None,
     diary_issue: int = 15,
-    issue_repo: str = "free-autonomy-harness/harness-core",
+    issue_repo: str = "free-autonomy-harness/fah-core",
 ) -> dict[str, Any]:
     now = now or datetime.now(timezone.utc)
     since = now - timedelta(days=days)
@@ -176,7 +176,7 @@ def render_markdown(report: dict[str, Any]) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--days", type=int, default=7)
-    parser.add_argument("--issue-repo", default="free-autonomy-harness/harness-core")
+    parser.add_argument("--issue-repo", default="free-autonomy-harness/fah-core")
     parser.add_argument("--diary-issue", type=int, default=15)
     parser.add_argument("--out", type=Path, default=Path("audit-autonomy.json"))
     parser.add_argument("--markdown", type=Path, default=Path("audit-autonomy.md"))

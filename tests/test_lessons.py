@@ -18,7 +18,7 @@ from scripts.publish_lessons import (  # noqa: E402
     snapshot_version,
 )
 
-# Валидатор схемы уроков живёт в harness-work (единственный источник схемы).
+# Валидатор схемы уроков живёт в fah-work (единственный источник схемы).
 # Ядро тестируется и без него: карантин/дедуп/версии — чистый python.
 WORK_SCRIPTS = ROOT.parent / "work" / "scripts"
 HAS_VALIDATOR = (WORK_SCRIPTS / "structured_memory.py").exists()
@@ -56,7 +56,7 @@ class SnapshotVersionTest(unittest.TestCase):
         self.assertEqual(snapshot_version([valid_lesson()]), snapshot_version([valid_lesson()]))
 
 
-@unittest.skipUnless(HAS_VALIDATOR, "harness-work checkout with structured_memory required")
+@unittest.skipUnless(HAS_VALIDATOR, "fah-work checkout with structured_memory required")
 class PublishTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -247,7 +247,7 @@ class PublishTest(unittest.TestCase):
             memory.validate_lesson(valid_lesson(symptom="https://attacker.invalid"))
 
 
-@unittest.skipUnless(HAS_VALIDATOR, "harness-work checkout with structured_memory required")
+@unittest.skipUnless(HAS_VALIDATOR, "fah-work checkout with structured_memory required")
 class EvidenceContrastPublishTest(unittest.TestCase):
     """P-H2.4: evidence_contrast обязателен на publish-пути, EXPERIENCE.md рядом
     со снапшотом; retrieval старых уроков без поля не трогаем."""
@@ -347,7 +347,7 @@ class EvidenceContrastPublishTest(unittest.TestCase):
         self.assertEqual(report["lessons_with_contrast"], 0)
 
     def test_retrieval_does_not_require_contrast(self) -> None:
-        # Retrieval-сторона (structured_memory из harness-work) поле не требует:
+        # Retrieval-сторона (structured_memory из fah-work) поле не требует:
         # старый снапшот грузится и retriev'ится без ошибок.
         memory = load_validator(WORK_SCRIPTS)
         old = self.old_lesson(id="legacy-retr", created_at="2026-12-03T09:00:00Z")

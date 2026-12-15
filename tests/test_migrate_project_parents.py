@@ -25,7 +25,7 @@ from scripts.common import (  # noqa: E402
     GitHubError,
 )
 
-CORE_REPO = "o/harness-core"
+CORE_REPO = "o/fah-core"
 
 
 def issue(number: int, *, body: str = "Сделать фичу", labels=("target:fain",),
@@ -97,7 +97,7 @@ class ApplyTest(unittest.TestCase):
         # Маркер в body — дописан к существующему тексту.
         api.patch.assert_any_call(
             f"/repos/{CORE_REPO}/issues/63",
-            {"body": "Сделать фичу\n\nРодитель: o/harness-core#25\n"},
+            {"body": "Сделать фичу\n\nРодитель: o/fah-core#25\n"},
         )
         # Лейбл umbrella на родителе.
         api.ensure_label.assert_any_call(
@@ -164,7 +164,7 @@ class SkipsTest(unittest.TestCase):
 class IdempotencyTest(unittest.TestCase):
     def test_second_run_is_noop(self) -> None:
         # После первого прогона: маркер в body + запись в sub_issues родителя.
-        api = make_api([issue(63, body=f"Сделать фичу\n\n{PARENT_MARK}o/harness-core#25\n", id_=5063)])
+        api = make_api([issue(63, body=f"Сделать фичу\n\n{PARENT_MARK}o/fah-core#25\n", id_=5063)])
         sub = make_sub(children=[{"number": 63, "state": "open", "id": 5063}])
         with mock.patch.object(mig, "project_parents", return_value={"fain": 25}):
             report = mig.migrate(api, sub, CORE_REPO, apply=True)
@@ -175,7 +175,7 @@ class IdempotencyTest(unittest.TestCase):
 
     def test_partial_failure_is_repaired(self) -> None:
         """Маркер стоит, а native-связь потерялась (сбой прошлого прогона)."""
-        api = make_api([issue(63, body=f"Сделать фичу\n\n{PARENT_MARK}o/harness-core#25\n", id_=5063)])
+        api = make_api([issue(63, body=f"Сделать фичу\n\n{PARENT_MARK}o/fah-core#25\n", id_=5063)])
         sub = make_sub()  # list_sub_issues пуст — связи нет
         with mock.patch.object(mig, "project_parents", return_value={"fain": 25}):
             report = mig.migrate(api, sub, CORE_REPO, apply=True)
@@ -184,7 +184,7 @@ class IdempotencyTest(unittest.TestCase):
         api.patch.assert_not_called()  # маркер не переписывается
 
     def test_partial_failure_dry_run_shows_plan(self) -> None:
-        api = make_api([issue(63, body=f"Сделать фичу\n\n{PARENT_MARK}o/harness-core#25\n", id_=5063)])
+        api = make_api([issue(63, body=f"Сделать фичу\n\n{PARENT_MARK}o/fah-core#25\n", id_=5063)])
         sub = make_sub()
         with mock.patch.object(mig, "project_parents", return_value={"fain": 25}):
             report = mig.migrate(api, sub, CORE_REPO, apply=False)

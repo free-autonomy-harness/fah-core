@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""P-H2.2/P-H2.5: доверенный мета-редактор harness-work.
+"""P-H2.2/P-H2.5: доверенный мета-редактор fah-work.
 
 Процесс принимает урок из versioned snapshot ``memory/published.json`` и
 unified diff, проверяет жёсткий allow-list компонентов и открывает PR в
-``harness-work``. Агент доступа к процессу не имеет; merge этим скриптом
+``fah-work``. Агент доступа к процессу не имеет; merge этим скриптом
 не выполняется — merge живёт в отдельном доверенном merger'е после отдельного
 ревью.
 
@@ -36,7 +36,7 @@ if str(ROOT) not in sys.path:
 from scripts.common import GitHub, HarnessError  # noqa: E402
 
 # P-H2.5: карта адресуемых мета-редактору компонентов. Пути записаны от
-# корня workspace; checkout harness-work содержит их без префикса ``work/``.
+# корня workspace; checkout fah-work содержит их без префикса ``work/``.
 COMPONENT_FILES = {
     "prompt": "work/scripts/prompt.md",
     "playbook": "work/memory/playbook.md",
@@ -49,7 +49,7 @@ _BRANCH_RE = re.compile(r"[A-Za-z0-9._/-]+")
 
 
 def _work_relative(component: str) -> str:
-    """Канонический путь компонента внутри checkout harness-work."""
+    """Канонический путь компонента внутри checkout fah-work."""
     if component not in COMPONENT_FILES:
         allowed = ", ".join(sorted(COMPONENT_FILES))
         raise HarnessError(f"unknown component {component!r}; expected one of: {allowed}")
@@ -277,7 +277,7 @@ def _apply_and_verify(
 
 
 def load_lesson(work_checkout: Path, lesson_id: str) -> dict[str, str]:
-    """Найти урок-источник в versioned published snapshot harness-work."""
+    """Найти урок-источник в versioned published snapshot fah-work."""
     snapshot_path = work_checkout / "memory" / "published.json"
     if not snapshot_path.exists():
         raise HarnessError(f"published snapshot not found: {snapshot_path}")
@@ -413,7 +413,7 @@ def run_edit(
     verify_repo: str = "",
     verify_token: str = "",
 ) -> dict[str, Any]:
-    """Проверить правку, применить к harness-work, открыть PR (без merge)."""
+    """Проверить правку, применить к fah-work, открыть PR (без merge)."""
     _validate_repo(work_repo)
     base = _validate_ref("base", base)
     if len(patch.encode("utf-8")) > MAX_PATCH_BYTES:
@@ -538,7 +538,7 @@ def _resolve_patch_file(path: Path, work_checkout: Path) -> Path:
         raise HarnessError(f"patch file not found: {path}")
     allowed_roots = [ROOT.resolve(), work_checkout.resolve()]
     if not any(resolved.is_relative_to(root) for root in allowed_roots):
-        raise HarnessError("patch file must be inside the core or harness-work checkout")
+        raise HarnessError("patch file must be inside the core or fah-work checkout")
     return resolved
 
 
@@ -573,7 +573,7 @@ def _write_report(path: Path, report: dict[str, Any]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--work-repo", required=True, help="owner/harness-work")
+    parser.add_argument("--work-repo", required=True, help="owner/fah-work")
     parser.add_argument("--work-checkout", required=True, type=Path)
     parser.add_argument("--lesson-id", required=True)
     parser.add_argument("--component", required=True, choices=sorted(COMPONENT_FILES))

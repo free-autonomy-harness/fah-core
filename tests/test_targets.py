@@ -139,11 +139,11 @@ class TargetsTest(unittest.TestCase):
         self.assertTrue(manifest["require_native_ci"])
 
     def test_work_manifest(self) -> None:
-        # fah-work (harness-work): python-воркер AI-цепочки. Манифест живёт
-        # в core: консоль читает target-манифесты из harness-core.
+        # fah-work: python-воркер AI-цепочки. Манифест живёт
+        # в core: консоль читает target-манифесты из fah-core.
         manifest = load_target("work")
         self.assertEqual(manifest["alias"], "work")
-        self.assertEqual(manifest["repo"], "free-autonomy-harness/harness-work")
+        self.assertEqual(manifest["repo"], "free-autonomy-harness/fah-work")
         self.assertEqual(manifest["branch"], "main")
         self.assertEqual(manifest["mode"], "python")
         self.assertTrue(manifest["require_native_ci"])

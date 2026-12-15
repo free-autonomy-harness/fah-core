@@ -12,7 +12,7 @@
 Бюджет — максимум проб на пакет A/B (не на issue):
 - `--budget N` — явное значение;
 - иначе repo variable `HARNESS_PROBE_BUDGET` в `--repo` (по умолчанию
-  harness-core), читается через GH_TOKEN/GITHUB_TOKEN.
+  fah-core), читается через GH_TOKEN/GITHUB_TOKEN.
 
 Fail-closed: нет ни `--budget`, ни читаемой переменной (нет токена,
 переменной нет, она не число) — явная ошибка и exit 2. Скрипт никогда не
@@ -44,7 +44,7 @@ EXPERIMENT_MODES = ("playbook", "retrieved")
 BUDGET_VARIABLE = "HARNESS_PROBE_BUDGET"
 
 #: Где по умолчанию лежит переменная (repo variables живут в core).
-DEFAULT_REPO = "free-autonomy-harness/harness-core"
+DEFAULT_REPO = "free-autonomy-harness/fah-core"
 
 
 class BudgetError(Exception):

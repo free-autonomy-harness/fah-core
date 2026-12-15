@@ -68,7 +68,7 @@ class AuditTest(unittest.TestCase):
         gh = FakeGH(
             issues=[],
             commits_by_repo={
-                "free-autonomy-harness/harness-core": [
+                "free-autonomy-harness/fah-core": [
                     dict(commit("abc1234567", "2026-12-08T10:00:00Z", "fix: direct push без PR"),
                          author={"login": "harness-bot"}),
                     commit("def1234567", "2026-12-08T11:00:00Z", "Merge pull request #24 from harness/issue-24"),
@@ -98,13 +98,13 @@ class AuditTest(unittest.TestCase):
         gh = FakeGH(
             issues=[],
             commits_by_repo={
-                "free-autonomy-harness/harness-core": [
+                "free-autonomy-harness/fah-core": [
                     commit("abc1234567", "2026-12-08T10:00:00Z", "fix: direct push"),
                 ],
             },
             comments=[],
         )
-        gh.commits_by_repo["free-autonomy-harness/harness-core"][0]["author"] = {"login": "beassaf01"}
+        gh.commits_by_repo["free-autonomy-harness/fah-core"][0]["author"] = {"login": "beassaf01"}
         report = audit_autonomy.audit(gh, days=7, now=NOW)
         self.assertTrue(report["passed"])
 
@@ -112,13 +112,13 @@ class AuditTest(unittest.TestCase):
         gh = FakeGH(
             issues=[],
             commits_by_repo={
-                "free-autonomy-harness/harness-core": [
+                "free-autonomy-harness/fah-core": [
                     commit("abc1234567", "2026-12-08T10:00:00Z", "fix: direct push"),
                 ],
             },
             comments=[],
         )
-        gh.commits_by_repo["free-autonomy-harness/harness-core"][0]["author"] = {"login": "harness-bot"}
+        gh.commits_by_repo["free-autonomy-harness/fah-core"][0]["author"] = {"login": "harness-bot"}
         report = audit_autonomy.audit(gh, days=7, now=NOW)
         self.assertEqual(len(report["kernel_pushes"]), 1)
 
@@ -126,7 +126,7 @@ class AuditTest(unittest.TestCase):
         gh = FakeGH(
             issues=[],
             commits_by_repo={
-                "free-autonomy-harness/harness-work": [
+                "free-autonomy-harness/fah-work": [
                     commit("d2fe062810", "2026-12-08T22:13:51Z", "memory: lessons snapshot"),
                 ],
             },
@@ -145,8 +145,8 @@ class AuditTest(unittest.TestCase):
             commits_by_repo={},
             comments=[],
         )
-        gh.issues[0]["body"] = "Родитель: free-autonomy-harness/harness-core#25"
-        gh.issues[1]["body"] = "Родитель: free-autonomy-harness/harness-core#25"
+        gh.issues[0]["body"] = "Родитель: free-autonomy-harness/fah-core#25"
+        gh.issues[1]["body"] = "Родитель: free-autonomy-harness/fah-core#25"
         report = audit_autonomy.audit(gh, days=7, now=NOW)
         self.assertTrue(report["passed"])
 
@@ -154,7 +154,7 @@ class AuditTest(unittest.TestCase):
         gh = FakeGH(
             issues=[issue(1, ["harness:task", "target:fain"], "2026-12-08T09:00:00Z")],
             commits_by_repo={
-                "free-autonomy-harness/harness-core": [
+                "free-autonomy-harness/fah-core": [
                     commit("def1234567", "2026-12-08T11:00:00Z", "Merge pull request #24"),
                 ],
             },

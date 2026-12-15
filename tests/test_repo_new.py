@@ -149,14 +149,14 @@ class PlanRepoBootstrapTest(unittest.TestCase):
 
     def test_first_issue_lives_in_core_not_in_target_repo(self) -> None:
         # Живой баг A5: задача в target-репо осиротела — dispatch читает только
-        # core. Значит первое issue обязано жить в <org>/harness-core.
+        # core. Значит первое issue обязано жить в <org>/fah-core.
         plan = self.plan()
         issue = plan["first_issue"]
-        self.assertEqual(issue["repo"], "acme/harness-core")
+        self.assertEqual(issue["repo"], "acme/fah-core")
         step = next(s for s in plan["steps"] if s["id"] == "first_issue")
-        self.assertEqual(step["repo"], "acme/harness-core")
+        self.assertEqual(step["repo"], "acme/fah-core")
         self.assertNotEqual(issue["repo"], plan["full_name"])
-        self.assertEqual(plan["issue_repo"], "acme/harness-core")
+        self.assertEqual(plan["issue_repo"], "acme/fah-core")
 
     def test_first_issue_labels_are_task_and_target(self) -> None:
         labels = self.plan()["first_issue"]["labels"]
@@ -175,10 +175,10 @@ class PlanRepoBootstrapTest(unittest.TestCase):
         self.assertNotIn("OWNER", body)
 
     def test_issue_repo_can_be_overridden(self) -> None:
-        plan = self.plan(issue_repo="other/harness-core")
-        self.assertEqual(plan["first_issue"]["repo"], "other/harness-core")
+        plan = self.plan(issue_repo="other/fah-core")
+        self.assertEqual(plan["first_issue"]["repo"], "other/fah-core")
         step = next(s for s in plan["steps"] if s["id"] == "first_issue")
-        self.assertEqual(step["repo"], "other/harness-core")
+        self.assertEqual(step["repo"], "other/fah-core")
 
     def test_labels_include_harness_task_and_backlog(self) -> None:
         names = [x["name"] for x in self.plan()["labels"]]
@@ -251,7 +251,7 @@ class LeafPlanTest(unittest.TestCase):
     """template=leaf: служебный лист — public + auto_init + Pages из ветки.
 
     Лист — не target: у него нет очереди задач, поэтому ни первого issue
-    в harness-core, ни target-лейблов/variables, ни манифеста target'а.
+    в fah-core, ни target-лейблов/variables, ни манифеста target'а.
     """
 
     def plan(self, **kwargs):
@@ -393,7 +393,7 @@ class ReconcileFirstIssueTest(unittest.TestCase):
         outcome, payload = _reconcile_first_issue(gh, self.plan_issue())
         self.assertEqual(outcome, "deduplicated")
         self.assertEqual(payload["number"], 178)
-        gh.close_issue.assert_called_once_with("acme/harness-core", 179, mock.ANY)
+        gh.close_issue.assert_called_once_with("acme/fah-core", 179, mock.ANY)
         self.assertIn("#178", gh.close_issue.call_args.args[2])
         gh.create_issue.assert_not_called()
 
@@ -422,7 +422,7 @@ class InitialCommitPlanTest(unittest.TestCase):
         self.assertEqual(
             step["content"],
             "# app-vite\n\nTarget-репозиторий harness; задачи и надзор — "
-            "в `harness-core` (target:vite-app).\n",
+            "в `fah-core` (target:vite-app).\n",
         )
         # Двойной \n после заголовка, финальный \n, без лишних пробелов.
         self.assertTrue(step["content"].endswith("\n"))
@@ -435,7 +435,7 @@ class InitialCommitPlanTest(unittest.TestCase):
         step = self.step(alias="task-42")
         self.assertEqual(step["content"], (
             "# app-vite\n\nTarget-репозиторий harness; задачи и надзор — "
-            "в `harness-core` (target:task-42).\n"
+            "в `fah-core` (target:task-42).\n"
         ))
         self.assertEqual(
             step["message"], "bootstrap: initial commit for target app-vite"
@@ -463,7 +463,7 @@ class CreateInitialCommitTest(unittest.TestCase):
         "path": "README.md",
         "content": (
             "# app-vite\n\nTarget-репозиторий harness; задачи и надзор — "
-            "в `harness-core` (target:vite-app).\n"
+            "в `fah-core` (target:vite-app).\n"
         ),
         "message": "bootstrap: initial commit for target app-vite",
     }

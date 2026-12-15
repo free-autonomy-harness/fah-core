@@ -1,8 +1,8 @@
 # Воркер harness'а (fah-work): AI-цепочка моделей, патч артефактом.
 # Манифест нужен core, потому что консоль резолвит target-манифесты из
-# harness-core через contents API; локальный манифест в work — только эталон.
+# fah-core через contents API; локальный манифест в work — только эталон.
 alias: work
-repo: free-autonomy-harness/harness-work
+repo: free-autonomy-harness/fah-work
 branch: main
 require_native_ci: true
 require_external_verify: true

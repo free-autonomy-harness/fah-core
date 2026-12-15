@@ -323,7 +323,7 @@ class PublishTest(unittest.TestCase):
 
     def test_pr_body_marks_partial_result(self) -> None:
         body = pr_body(
-            issue_repo="org/harness-core",
+            issue_repo="org/fah-core",
             issue=13,
             target="sandbox",
             route="mistral-large-4-nvidia",
@@ -336,7 +336,7 @@ class PublishTest(unittest.TestCase):
         self.assertIn("partial", body)
         self.assertIn("не мержится автоматически", body)
         plain = pr_body(
-            issue_repo="org/harness-core",
+            issue_repo="org/fah-core",
             issue=13,
             target="sandbox",
             route="r",
@@ -363,10 +363,10 @@ class PublishTest(unittest.TestCase):
         core = mock.Mock()
         core.issue_comments.return_value = []
         state = {"iteration": 1, "finished": True, "plan": ["a", "b"], "pr": "old"}
-        post_state(core, "org/harness-core", 3, state, 2, pr_url="new")
+        post_state(core, "org/fah-core", 3, state, 2, pr_url="new")
 
         args, _ = core.comment.call_args
-        self.assertEqual(args[:2], ("org/harness-core", 3))
+        self.assertEqual(args[:2], ("org/fah-core", 3))
         body = args[2]
         self.assertIn("1. a", body)
         self.assertIn("2. b", body)
@@ -384,7 +384,7 @@ class PublishTest(unittest.TestCase):
                 "body": body,
             }
         ]
-        post_state(core, "org/harness-core", 3, state, 2, pr_url="new")
+        post_state(core, "org/fah-core", 3, state, 2, pr_url="new")
         core.update_comment.assert_called_once()
         self.assertEqual(core.comment.call_count, 1)
 

@@ -15,7 +15,7 @@ on:
         required: true
         type: string
       work_repo:
-        description: owner/harness-work
+        description: owner/fah-work
         required: true
         type: string
       force_merge:

@@ -469,7 +469,7 @@ def post_report_if_changed(gh: Any, issue_repo: str, issue: int, text: str) -> b
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--issue-repo", required=True, help="owner/harness-core")
+    parser.add_argument("--issue-repo", required=True, help="owner/fah-core")
     parser.add_argument("--targets", type=Path, help="каталог targets/*.yml")
     parser.add_argument("--out", type=Path, help="записать markdown в файл")
     parser.add_argument("--comment-issue", type=int, help="опубликовать отчёт комментарием")

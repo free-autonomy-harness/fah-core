@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """P1.4: последовательный A/B-батч памяти (baseline vs retrieved) через Actions.
 
-Запускает пары `harness-core` issues против `work / agent` строго
+Запускает пары `fah-core` issues против `work / agent` строго
 последовательно: baseline agent → publish dry-run → retrieved agent →
 publish dry-run. GitHub Actions сам ничего не ждёт и не сравнивает — этот
 скрипт держит весь цикл: dispatch, ожидание run, publish, сбор метрик,
@@ -10,9 +10,9 @@ publish dry-run. GitHub Actions сам ничего не ждёт и не сра
 Переменные окружения (сохраняются и восстанавливаются в finally, даже при
 ошибке — старые значения не затираются безвозвратно):
 
-- ``HARNESS_DRY_RUN`` в issue-репозитории (harness-core): ``true`` по умолчанию
+- ``HARNESS_DRY_RUN`` в issue-репозитории (fah-core): ``true`` по умолчанию
   (publish создаёт PR без merge); ``--no-dry-run`` выставляет ``false``;
-- ``HERMES_DISABLED_ROUTES`` в work-репозитории (harness-work): все маршруты
+- ``HERMES_DISABLED_ROUTES`` в work-репозитории (fah-work): все маршруты
   из цепочки, кроме ``--model-route`` (pin одной модели на пару).
 
 App-токен живёт 1 час и не обязан дожить до конца батча (max_pairs=2,
@@ -1328,7 +1328,7 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
     if not issue_repo:
         raise HarnessError("issue repo не задан: --issue-repo, model в манифесте или env HARNESS_CORE_REPO/GITHUB_REPOSITORY")
     owner = issue_repo.split("/", 1)[0]
-    work_repo = args.work_repo or manifest.get("work_repo") or os.environ.get("WORK_REPO", "").strip() or f"{owner}/harness-work"
+    work_repo = args.work_repo or manifest.get("work_repo") or os.environ.get("WORK_REPO", "").strip() or f"{owner}/fah-work"
     target_manifest = load_target(target)
     target_repo = target_manifest["repo"]
 
@@ -1421,8 +1421,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="создать недостающие issue для new_pairs (поиск по <!-- ab-pair:pairN -->, без дублей)")
     parser.add_argument("--target", default=None, help="alias target'а (по умолчанию fain)")
     parser.add_argument("--model-route", default=None, help="маршрут модели для pin, напр. glm-5.3-flash-nvidia")
-    parser.add_argument("--issue-repo", default=None, help="owner/harness-core (env HARNESS_CORE_REPO/GITHUB_REPOSITORY)")
-    parser.add_argument("--work-repo", default=None, help="owner/harness-work (по умолчанию <owner>/harness-work)")
+    parser.add_argument("--issue-repo", default=None, help="owner/fah-core (env HARNESS_CORE_REPO/GITHUB_REPOSITORY)")
+    parser.add_argument("--work-repo", default=None, help="owner/fah-work (по умолчанию <owner>/fah-work)")
     parser.add_argument("--routes", default=None, help="цепочка маршрутов через запятую (по умолчанию встроенная копия model_chain.json)")
     parser.add_argument("--dry-run", dest="dry_run", action=argparse.BooleanOptionalAction, default=True,
                         help="HARNESS_DRY_RUN=true на время батча (по умолчанию включён; --no-dry-run выключает)")

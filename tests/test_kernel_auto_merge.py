@@ -51,7 +51,7 @@ class DispatchKernelMergeTest(unittest.TestCase):
     def setUp(self) -> None:
         self.pr = {
             "number": 59,
-            "html_url": "https://github.com/o/harness-core/pull/59",
+            "html_url": "https://github.com/o/fah-core/pull/59",
         }
         self.core = mock.Mock(name="core")
         self.target_api = mock.Mock(name="target_api")
@@ -66,9 +66,9 @@ class DispatchKernelMergeTest(unittest.TestCase):
             ok = publish_run.dispatch_kernel_merge(
                 self.core,
                 self.target_api,
-                "o/harness-core",
+                "o/fah-core",
                 7,
-                target_repo="o/harness-core",
+                target_repo="o/fah-core",
                 pr=self.pr,
                 head="a" * 40,
                 approval_paths=["publish/run.py"],
@@ -94,7 +94,7 @@ class DispatchKernelMergeTest(unittest.TestCase):
             {
                 "event_type": "meta-review",
                 "client_payload": {
-                    "repo": "o/harness-core",
+                    "repo": "o/fah-core",
                     "pr": 59,
                     "head_sha": "a" * 40,
                 },
@@ -105,11 +105,11 @@ class DispatchKernelMergeTest(unittest.TestCase):
             {
                 "event_type": "kernel-merge",
                 "client_payload": {
-                    "repo": "o/harness-core",
+                    "repo": "o/fah-core",
                     "pr": 59,
                     "head_sha": "a" * 40,
                     "issue": 7,
-                    "issue_repo": "o/harness-core",
+                    "issue_repo": "o/fah-core",
                 },
             },
         )

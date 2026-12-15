@@ -17,8 +17,8 @@ if str(ROOT) not in sys.path:
 from scripts import ab_batch, slot_lease  # noqa: E402
 from scripts.common import GitHubError, HarnessError  # noqa: E402
 
-CORE = "o/harness-core"
-WORK = "o/harness-work"
+CORE = "o/fah-core"
+WORK = "o/fah-work"
 TARGET_REPO = "o/fain"
 
 
@@ -837,7 +837,7 @@ class BuildConfigNewPairsTest(unittest.TestCase):
             path.write_text(
                 "target: fain\n"
                 "model_route: glm-5.3-flash-nvidia\n"
-                "issue_repo: o/harness-core\n"
+                "issue_repo: o/fah-core\n"
                 "pairs:\n"
                 "  - {pair: pair11, baseline: 46, retrieved: 47}\n"
                 "new_pairs:\n"

@@ -44,7 +44,7 @@ class FakeGitHub:
                 "body": body,
             }
         )
-        return {"number": 7, "html_url": "https://example.invalid/harness-work/pull/7"}
+        return {"number": 7, "html_url": "https://example.invalid/fah-work/pull/7"}
 
     def add_labels(self, repo: str, number: int, names: list[str]) -> None:
         self.pr_labels.append((number, names))
@@ -128,7 +128,7 @@ class HarnessEditTest(unittest.TestCase):
         self, patch: str, component: str = "prompt", **overrides: Any
     ) -> dict[str, Any]:
         kwargs = {
-            "work_repo": "owner/harness-work",
+            "work_repo": "owner/fah-work",
             "work_checkout": self.work,
             "patch": patch,
             "component": component,
@@ -190,7 +190,7 @@ class HarnessEditTest(unittest.TestCase):
         self.assertEqual(report["labels"], [PR_LABEL])
         self.assertEqual(report["merged"], False)
         self.assertEqual(len(self.gh.created), 1)
-        self.assertEqual(self.gh.labels, [("owner/harness-work", PR_LABEL)])
+        self.assertEqual(self.gh.labels, [("owner/fah-work", PR_LABEL)])
         self.assertEqual(self.gh.pr_labels, [(7, [PR_LABEL])])
         created = self.gh.created[0]
         self.assertEqual(created["base"], "main")
@@ -206,7 +206,7 @@ class HarnessEditTest(unittest.TestCase):
         self.assertIn(report["branch"], remote_branches)
 
     def test_pr_dispatches_independent_meta_review(self) -> None:
-        """P-H2.7b: PR в harness-work сам будит ревьюера в fah-verify.
+        """P-H2.7b: PR в fah-work сам будит ревьюера в fah-verify.
 
         Живой блокер: pull_request в чужом репо не срабатывает, dispatch
         никто не отправлял — merger fail-closed никогда бы не получил
@@ -229,7 +229,7 @@ class HarnessEditTest(unittest.TestCase):
         path, payload = verify.post.call_args.args
         self.assertEqual(path, "/repos/owner/fah-verify/dispatches")
         self.assertEqual(payload["event_type"], "meta-review")
-        self.assertEqual(payload["client_payload"]["repo"], "owner/harness-work")
+        self.assertEqual(payload["client_payload"]["repo"], "owner/fah-work")
         self.assertEqual(payload["client_payload"]["pr"], 7)
 
     def test_review_dispatch_failure_keeps_created_pr(self) -> None:

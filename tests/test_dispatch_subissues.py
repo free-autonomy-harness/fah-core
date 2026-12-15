@@ -52,9 +52,9 @@ class PromoteSubissuesTest(unittest.TestCase):
     def test_promotes_only_marked_subissues(self) -> None:
         api = mock.MagicMock()
         api.list_issues.return_value = [
-            issue(27, "Сделать X\n\nРодитель: free-autonomy-harness/harness-core#25\n\n"),
+            issue(27, "Сделать X\n\nРодитель: free-autonomy-harness/fah-core#25\n\n"),
             issue(36, "Просто идея без родителя"),
-            issue(38, "Родитель: free-autonomy-harness/harness-core#16"),
+            issue(38, "Родитель: free-autonomy-harness/fah-core#16"),
         ]
         promoted = dispatch.promote_subissues(api, "o/core")
         self.assertEqual(promoted, [27, 38])

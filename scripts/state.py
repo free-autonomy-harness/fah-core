@@ -7,7 +7,7 @@
 в следующей итерации (work/scripts/fetch_issue.py).
 
 Пример:
-  python scripts/state.py --repo OWNER/harness-core --issue 10 \
+  python scripts/state.py --repo OWNER/fah-core --issue 10 \
       --state '{"iteration":1,"finished":false,"plan":["шаг 1"],"summary":"", "next":"шаг 1"}'
 """
 from __future__ import annotations
@@ -54,7 +54,7 @@ def load_state(raw: str) -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo", required=True, help="owner/harness-core")
+    parser.add_argument("--repo", required=True, help="owner/fah-core")
     parser.add_argument("--issue", required=True, type=int)
     parser.add_argument("--state", required=True, help="JSON или @файл с JSON")
     parser.add_argument(
