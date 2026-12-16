@@ -530,11 +530,24 @@ class WorkflowTokenScopeRenameTest(unittest.TestCase):
     def test_daily_work_token_targets_fah_work(self) -> None:
         path = ROOT / ".github" / "workflows" / "daily.yml"
         data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        names: set[str] = set()
-        for scope in _workflow_scope_values(data):
-            names.update(_literal_repo_names(scope))
-        self.assertIn("fah-work", names)
-        self.assertNotIn("harness-work", names)
+        steps = data["jobs"]["daily"]["steps"]
+        ids = [s.get("id") for s in steps]
+        resolve = next(s for s in steps if s.get("id") == "work")
+        token = next(s for s in steps if s.get("id") == "work-token")
+        # Токен скоупится именем из resolve-шага (литерального скоупа больше
+        # нет); fallback resolve'а без переменной — fah-work у owner'а репо.
+        self.assertLess(ids.index("work"), ids.index("work-token"))
+        self.assertEqual(
+            token["with"]["repositories"], "${{ steps.work.outputs.name }}"
+        )
+        self.assertEqual(
+            resolve["env"]["WORK_REPO"],
+            "${{ vars.HARNESS_WORK_REPO || format('{0}/fah-work', github.repository_owner) }}",
+        )
+        # Имя для токена — последний сегмент, owner сверяется с репозиторием.
+        self.assertIn("${WORK_REPO##*/}", resolve["run"])
+        self.assertIn('[ "$owner" != "$REPO_OWNER" ]', resolve["run"])
+        self.assertNotIn("harness-work", token["with"]["repositories"])
 
 
 if __name__ == "__main__":
