@@ -15,7 +15,10 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from unittest import mock
+
 from scripts import issues_cleanup  # noqa: E402
+from scripts.common import GIVE_UP_LABEL  # noqa: E402
 
 NOW = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
 
@@ -84,6 +87,45 @@ class PlanClosuresTest(unittest.TestCase):
         plan = issues_cleanup.plan_closures([it], now=NOW, ab_age_hours=24,
                                             failed_age_days=3, dry_age_days=3)
         self.assertEqual(plan, [])
+
+    def test_give_up_never_planned_for_closure(self) -> None:
+        """#200 slice 1: терминальный give-up cleanup не закрывает ни по одному правилу."""
+        issues = [
+            issue(41, ["harness:failed", GIVE_UP_LABEL], age_hours=500.0),
+            issue(42, ["harness:dry-run", GIVE_UP_LABEL], age_hours=500.0),
+            issue(
+                43,
+                ["harness:dry-run", GIVE_UP_LABEL, "target:sandbox"],
+                age_hours=500.0,
+                body="<!-- ab-pair:pair9 -->\n<!-- harness-summary v1 -->",
+            ),
+        ]
+        plan = issues_cleanup.plan_closures(issues, now=NOW, ab_age_hours=24,
+                                            failed_age_days=3, dry_age_days=3)
+        self.assertEqual(plan, [])
+
+    def test_give_up_duplicate_and_autocreated_not_closed(self) -> None:
+        body = "Target-репозиторий: o/fah-docs\n"
+        old = issue(178, ["harness:task", "target:fah-docs"], title="[fah-docs] Bootstrap", body=body)
+        dup = issue(179, ["harness:task", GIVE_UP_LABEL, "target:fah-docs"],
+                    title="[fah-docs] Bootstrap", body=body, age_hours=1.0)
+        created = issue(
+            169,
+            ["harness:autocreated", GIVE_UP_LABEL, "target:fah-docs"],
+            title="Создать репо fah-docs",
+        )
+        bootstrap = issue(
+            180,
+            ["harness:task", "target:fah-docs"],
+            title="[fah-docs] Bootstrap o/fah-docs: репозиторий к работе",
+        )
+        plan = issues_cleanup.plan_closures(
+            [old, dup, created, bootstrap], now=NOW, ab_age_hours=24,
+            failed_age_days=3, dry_age_days=3,
+        )
+        numbers = [p[0] for p in plan]
+        self.assertNotIn(179, numbers)
+        self.assertNotIn(169, numbers)
 
     def test_diary_and_active_never_touched(self) -> None:
         issues = [
@@ -180,6 +222,12 @@ class RunCleanupTest(unittest.TestCase):
         def list_issues(self, repo: str, state: str = "open", limit: int = 100, **kwargs: Any):
             return self.issues
 
+        def get_issue(self, repo: str, number: int):
+            for it in self.issues:
+                if int(it["number"]) == number:
+                    return it
+            raise AssertionError(f"unknown issue {number}")
+
         def post(self, path: str, data: dict):
             if path.endswith("/comments"):
                 self.comments.append((path, data))
@@ -204,6 +252,36 @@ class RunCleanupTest(unittest.TestCase):
         self.assertEqual(
             gh.labels[0][1], {"labels": ["harness:archive"]})
         self.assertEqual(gh.patches[-1], ("/repos/o/core/issues/28", {"state": "closed"}))
+
+    def test_give_up_appearing_after_plan_is_not_closed(self) -> None:
+        """Live re-check перед закрытием: give-up после плана побеждает."""
+        gh = self.FakeGH([
+            issue(17, ["harness:failed", "target:lab"], age_hours=96.0),
+        ])
+        with mock.patch.object(
+            issues_cleanup, "live_issue_labels", return_value={GIVE_UP_LABEL}
+        ):
+            result = issues_cleanup.run_cleanup(
+                gh, "o/core", now=NOW, ab_age_hours=24, failed_age_days=3,
+                dry_age_days=3,
+            )
+        self.assertEqual(result["closed"], [])
+        self.assertEqual(gh.patches, [])
+        self.assertEqual(gh.comments, [])
+
+    def test_live_read_failure_after_plan_is_fail_closed(self) -> None:
+        gh = self.FakeGH([
+            issue(17, ["harness:failed", "target:lab"], age_hours=96.0),
+        ])
+        with mock.patch.object(
+            issues_cleanup, "live_issue_labels", side_effect=RuntimeError("down")
+        ):
+            result = issues_cleanup.run_cleanup(
+                gh, "o/core", now=NOW, ab_age_hours=24, failed_age_days=3,
+                dry_age_days=3,
+            )
+        self.assertEqual(result["closed"], [])
+        self.assertEqual(gh.patches, [])
 
     def test_dry_run_does_not_change_anything(self) -> None:
         gh = self.FakeGH([

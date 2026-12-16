@@ -11,6 +11,7 @@ import unittest
 from unittest import mock
 
 from publish import run as publish_run
+from scripts.common import GIVE_UP_LABEL
 
 
 def _env(**overrides: str) -> dict[str, str]:
@@ -54,6 +55,7 @@ class DispatchKernelMergeTest(unittest.TestCase):
             "html_url": "https://github.com/o/fah-core/pull/59",
         }
         self.core = mock.Mock(name="core")
+        self.core.get_issue.return_value = {"number": 7, "labels": []}
         self.target_api = mock.Mock(name="target_api")
 
     def _dispatch(self, env: dict[str, str], github_factory=None):
@@ -122,6 +124,18 @@ class DispatchKernelMergeTest(unittest.TestCase):
         self.assertIn("trusted merge", body)
         self.assertIn("publish/run.py", body)
         upsert.assert_called()
+
+    def test_give_up_blocks_review_and_trusted_merge_dispatch(self) -> None:
+        self.core.get_issue.return_value = {
+            "number": 7,
+            "labels": [{"name": GIVE_UP_LABEL}],
+        }
+
+        ok, gh_cls, upsert = self._dispatch(_env())
+
+        self.assertFalse(ok)
+        gh_cls.assert_not_called()
+        upsert.assert_not_called()
 
     def test_manage_repo_defaults_to_owner_manage_settings(self) -> None:
         env = _env()

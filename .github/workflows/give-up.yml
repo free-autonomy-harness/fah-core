@@ -1,0 +1,115 @@
+name: core / give-up
+# Доверенный operator trigger терминального safe exit harness:give-up (#200).
+# Только workflow_dispatch и только с ветки main: checkout всегда ref: main,
+# код — доверенное ядро, а не ветка из inputs. Actor-гейт fail-closed в двух
+# местах: job if (github.actor == vars.HARNESS_OPERATOR, пустая vars = skip)
+# и первый шаг до checkout/токенов; scripts/give_up.py гейт повторяет.
+# Inputs идут только через env (в run-скриптах нет интерполяции inputs).
+on:
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: "номер issue в этом репо для перевода в harness:give-up"
+        required: true
+        type: string
+      reason:
+        description: "причина остановки (попадёт в комментарий issue)"
+        required: true
+        type: string
+      expected_head_sha:
+        description: "необязательно: exact pin HEAD main (40 hex); пусто — без pin"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: core-give-up-${{ inputs.issue }}
+  cancel-in-progress: false
+
+jobs:
+  give-up:
+    if: ${{ github.ref == 'refs/heads/main' && vars.HARNESS_OPERATOR != '' && github.actor == vars.HARNESS_OPERATOR }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      HARNESS_BOT_LOGIN: free-autonomy-harness-bot[bot]
+    steps:
+      # Гейт первым шагом: без совпадения actor/HARNESS_OPERATOR — отказ до
+      # checkout и выдачи токена (паттерн ab-batch confirm).
+      - name: Actor gate
+        env:
+          ACTOR: ${{ github.actor }}
+          HARNESS_OPERATOR: ${{ vars.HARNESS_OPERATOR }}
+        run: |
+          if [ -z "$HARNESS_OPERATOR" ]; then
+            echo "HARNESS_OPERATOR не задана — give-up запрещён (fail-closed)" >&2
+            exit 1
+          fi
+          if [ "$ACTOR" != "$HARNESS_OPERATOR" ]; then
+            echo "actor не совпадает с HARNESS_OPERATOR — give-up запрещён" >&2
+            exit 1
+          fi
+          echo "actor gate: совпадение с HARNESS_OPERATOR"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      # Head pin проверяется shell (git rev-parse), до исполнения кода репо
+      # скриптом give_up: при заданном pin чекаут обязан совпасть точно.
+      - name: Head pin gate
+        env:
+          EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha }}
+        run: |
+          if [ -n "$EXPECTED_HEAD_SHA" ]; then
+            if ! [[ "$EXPECTED_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "expected_head_sha должен быть 40 lowercase hex" >&2
+              exit 1
+            fi
+            ACTUAL_SHA="$(git rev-parse HEAD)"
+            if [ "$ACTUAL_SHA" != "$EXPECTED_HEAD_SHA" ]; then
+              echo "head pin mismatch: expected $EXPECTED_HEAD_SHA, actual $ACTUAL_SHA" >&2
+              exit 1
+            fi
+          else
+            echo "head pin не задан — запуск с ref=main без pin"
+          fi
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # Без permission-*: give_up снимает лейблы и освобождает slot lease через
+      # repository variable, а Variables-право отдельным input не выдать
+      # (как в dispatch/resume). Репозиторий токена ограничен этим репо.
+      - name: GitHub App token
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+
+      - name: Give up issue
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          ACTOR: ${{ github.actor }}
+          HARNESS_OPERATOR: ${{ vars.HARNESS_OPERATOR }}
+          GIVE_UP_ISSUE: ${{ inputs.issue }}
+          GIVE_UP_REASON: ${{ inputs.reason }}
+          EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha }}
+        run: |
+          set -euo pipefail
+          python scripts/give_up.py \
+            --issue "$GIVE_UP_ISSUE" \
+            --reason "$GIVE_UP_REASON" \
+            --expected-head-sha "$EXPECTED_HEAD_SHA"

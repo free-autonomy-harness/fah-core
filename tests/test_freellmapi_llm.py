@@ -100,6 +100,7 @@ def dispatch_api(issue: dict):
         [issue] if labels == "harness:task" else []
     )
     api.issue_comments.return_value = []
+    api.get_issue.return_value = issue
     api.default_branch.return_value = "main"
     api.branch_sha.return_value = "a" * 40
     return api

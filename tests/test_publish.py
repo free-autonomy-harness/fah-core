@@ -133,6 +133,10 @@ class PublishTest(unittest.TestCase):
             if labels == "harness:failed"
             else []
         )
+        api.get_issue.return_value = {
+            "number": 9,
+            "labels": [{"name": "harness:failed"}],
+        }
         api.issue_comments.return_value = [
             {
                 "user": {"login": "free-autonomy-harness-bot[bot]"},
