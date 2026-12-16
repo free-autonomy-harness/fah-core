@@ -11,11 +11,17 @@
 
 1. содержимое workflow выводится из `package.json` target'а (fail-closed);
 2. scaffold создаёт ветку от базовой ветки и кладёт в неё файл;
-3. открывается PR, ставится статус `harness/verify` (контент — доверенный
-   шаблон из core, агент к нему отношения не имеет);
-4. `external/verify` проверяет код target'а на head SHA PR (реальные
-   npm ci/typecheck/test/build) — без него merge заблокирован защитой ветки;
-5. PR мержается (squash), ветка удаляется.
+3. открывается PR; `external/verify` проверяет код target'а на head SHA PR
+   (реальные npm ci/typecheck/test/build);
+4. статус `harness/verify=success` ставится ТОЛЬКО после прохождения
+   external/verify (контент — доверенный шаблон из core, агент к нему
+   отношения не имеет; самопостановка без verify запрещена);
+5. merge — только после свежего независимого meta-review на exact head SHA
+   (`dispatch_and_wait_meta_review`, manual-channel) и прохождения
+   `premerge_gate` по собранным `collect_premerge_inputs` evidence;
+   недоступность gate-конфига (verify repo/token, `META_REVIEW_APP_ID`) —
+   fail-closed: PR остаётся открытым, merge не выполняется;
+6. PR мержается (squash, exact head SHA pin), ветка удаляется.
 
 Свойства:
 
@@ -31,7 +37,6 @@ from __future__ import annotations
 
 import base64
 import json
-import os
 import sys
 import time
 from datetime import datetime, timezone
@@ -42,7 +47,16 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.common import GitHub, GitHubError, HarnessError  # noqa: E402
+from scripts.common import GitHub, GitHubError, HarnessError, env, truthy  # noqa: E402
+from scripts.premerge_gate import (  # noqa: E402
+    REVIEW_MODE_MANUAL_CHANNEL,
+    collect_premerge_inputs,
+    dispatch_and_wait_meta_review,
+    fetch_pull_changed_files,
+    gate_block_error,
+    gate_verdict,
+    premerge_gate,
+)
 
 MANAGED_MARKER = "harness-managed: pages-deploy v1"
 WORKFLOW_PATH = ".github/workflows/deploy.yml"
@@ -318,6 +332,7 @@ def scaffold_target(
     merge: bool = True,
     verify_repo: str = "",
     verify_api: Any | None = None,
+    verify_token: str = "",
     timeout: int = 1800,
     poll: int = 15,
 ) -> dict[str, Any]:
@@ -418,25 +433,25 @@ def scaffold_target(
     result["pr_url"] = str(pr.get("html_url") or "")
 
     # Метка времени для отсечения статусов от прошлых проверок. Считаем её
-    # ДО постановки своего статуса: иначе только что поставленный
-    # harness/verify выглядит «старым» и ожидание не завершается никогда.
+    # ДО dispatch'а external verify: иначе старый failure немедленно
+    # «убивает» свежий dispatch.
     since = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     result["since"] = since
 
-    # harness/verify: контент PR — доверенный шаблон core, guard к нему не
-    # применим (иначе scaffold невозможен в принципе).
-    api.create_status(
-        repo,
-        head_sha,
-        HARNESS_CONTEXT,
-        "success",
-        "harness scaffold: trusted template from core/deploy/scaffold.py",
-    )
+    # Premerge gate (общий с publish/revert, scripts/premerge_gate.py):
+    # merge возможен только по exact head SHA после свежего независимого
+    # meta-review и собранного evidence. Недоступный gate fail-closed:
+    # PR остаётся открытым, merge_pull не вызывается. FORCE_MERGE — единственный
+    # явный bypass (как в publish), он записывается в verdict результата.
+    force_merge = truthy(env("FORCE_MERGE"))
+    verify_token_value = str(verify_token or env("VERIFY_TOKEN") or "").strip()
+    result["force_merge"] = force_merge
+    result["external_verified"] = False
 
     if verify_repo:
         # repository_dispatch требует токена с write-доступом к verify-репо:
         # токен target'а туда не дотягивается, поэтому отдельный клиент.
-        client = verify_api or GitHub(os.environ.get("VERIFY_TOKEN") or "")
+        client = verify_api or GitHub(verify_token_value)
         client.post(
             f"/repos/{verify_repo}/dispatches",
             {
@@ -456,7 +471,7 @@ def scaffold_target(
             api,
             repo,
             head_sha,
-            [HARNESS_CONTEXT, EXTERNAL_CONTEXT],
+            [EXTERNAL_CONTEXT],
             timeout=timeout,
             poll=poll,
             since=since,
@@ -466,8 +481,81 @@ def scaffold_target(
                 f"{repo}: scaffold PR #{pr_number} is not mergeable: {reason} "
                 f"(PR: {result['pr_url']})"
             )
+        result["external_verified"] = True
+    elif merge and not force_merge:
+        raise HarnessError(
+            f"{repo}: scaffold merge blocked: premerge gate unavailable "
+            "(verify_repo/VERIFY_TOKEN/META_REVIEW_APP_ID not configured); "
+            f"PR #{pr_number} left open: {result['pr_url']}"
+        )
+
+    review_run = None
+    if merge and not force_merge:
+        # Свежий независимый verdict на exact head SHA ДО сбора evidence:
+        # старый meta-review на том же коммите не засчитывается (dispatch
+        # исключает pre-dispatch run'ы). manual-channel: scaffold PR — не
+        # harness/issue-<n> ветка, issue в target может отсутствовать.
+        review_run = dispatch_and_wait_meta_review(
+            api,
+            verify_repo,
+            verify_token_value,
+            repo,
+            pr_number,
+            head_sha,
+            timeout=int(env("META_REVIEW_WAIT_SECONDS", "1800")),
+            mode=REVIEW_MODE_MANUAL_CHANNEL,
+            channel_id=str(alias or repo.split("/", 1)[-1]).strip().lower(),
+            issue_repo="",
+            issue_number=0,
+            head_ref=work_branch,
+        )
+
+    # harness/verify — аттестация доверенного шаблона core, а НЕ decoration.
+    # Ставится только после реального verify: external/verify прошёл (код
+    # target'а) и — на merge-пути — свежий meta-review успешен. Без verify
+    # статус не постится (раньше scaffold ставил success безусловно).
+    if result["external_verified"] or force_merge:
+        api.create_status(
+            repo,
+            head_sha,
+            HARNESS_CONTEXT,
+            "success",
+            "harness scaffold: trusted template from core/deploy/scaffold.py; "
+            "external verify passed",
+        )
 
     if merge:
+        # Фетч обязателен и при FORCE_MERGE: immune-пути gate проверяет ДО
+        # forced-bypass, без полного списка forced merge fail-closed.
+        gate_files = fetch_pull_changed_files(
+            api,
+            repo,
+            pr_number,
+            expected_count=pr.get("changed_files"),
+        )
+        gate_files_complete = True
+        gate_inputs = collect_premerge_inputs(
+            api,
+            repo,
+            head_sha,
+            finished=True,
+            force_merge=force_merge,
+            review_run_id=(review_run or {}).get("id"),
+            review_repo=verify_repo,
+            require_native_ci=bool(manifest.get("require_native_ci", True)),
+            require_external=bool(verify_repo),
+            changed_files=gate_files,
+            changed_files_complete=gate_files_complete,
+            immune_paths=list(manifest.get("immune_paths") or ()),
+        )
+        gate_ok, gate_reasons = premerge_gate(gate_inputs)
+        if not gate_ok:
+            raise gate_block_error(
+                "scaffold merge", gate_inputs, (gate_ok, list(gate_reasons))
+            )
+        result["premerge_gate"] = gate_verdict(
+            gate_inputs, (gate_ok, list(gate_reasons))
+        )
         merged = api.merge_pull(repo, pr_number, head_sha, method="squash")
         if not (merged or {}).get("merged"):
             raise HarnessError(

@@ -14,6 +14,7 @@ import shutil
 import sys
 import tempfile
 import traceback
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -85,14 +86,109 @@ from scripts.failures import (  # noqa: E402
     increment_failure,
     reset_failures,
 )
+from scripts.premerge_gate import (  # noqa: E402
+    collect_premerge_inputs,
+    dispatch_and_wait_meta_review,
+    fetch_pull_changed_files,
+    gate_block_error,
+    gate_verdict,
+    premerge_gate,
+    select_review_mode,
+)
 from verify.run import verify  # noqa: E402
 
 FAILURE_VAR = "HARNESS_FAILURES"
 PAUSE_VAR = "HARNESS_PAUSED"
+FORCED_MERGE_NOTE = (
+    "Внимание: исходный merge выполнен с FORCE_MERGE — premerge gate был обойдён "
+    "(свидетельства были неполными, см. merge commit)."
+)
+FORCED_REVERT_NOTE = (
+    "Внимание: revert merge выполнен с FORCE_MERGE — premerge gate был обойдён "
+    "(свидетельства были неполными, см. merge commit)."
+)
+
+
+def forced_merge_evidence(
+    *,
+    merge_forced: bool,
+    forced_revert: bool,
+) -> tuple[list[str], list[str]]:
+    """Return issue notes and progress details for every forced merge.
+
+    The original merge and a forced revert are separate bypasses.  Neither may
+    disappear when post-merge verification fails or the revert itself fails.
+    """
+    issue_notes: list[str] = []
+    stage_notes: list[str] = []
+    if merge_forced:
+        issue_notes.append(FORCED_MERGE_NOTE)
+        stage_notes.append("исходный merge выполнен с FORCE_MERGE")
+    if forced_revert:
+        issue_notes.append(FORCED_REVERT_NOTE)
+        stage_notes.append(
+            "revert merge выполнен с FORCE_MERGE — premerge gate обойдён"
+        )
+    return issue_notes, stage_notes
 
 
 def log(message: str) -> None:
     print(f"[publish] {message}", flush=True)
+
+
+def merge_pr_with_gate(
+    api: GitHub,
+    repo: str,
+    number: int,
+    sha: str,
+    *,
+    gate_inputs: dict[str, Any],
+    title: str | None = None,
+    message: str | None = None,
+    branch: str | None = None,
+    base: str | None = None,
+    repo_dir: Path | None = None,
+    token: str = "",
+    wait_checks: Callable[[str], tuple[bool, str]] | None = None,
+) -> dict[str, Any]:
+    """Merge only after the shared deterministic pre-merge gate passes.
+
+    On block the error carries the structured gate verdict (ok/forced/reasons);
+    on a forced merge the verdict is returned in the result so the caller can
+    report the bypass visibly in issue/progress.
+    """
+    forced = truthy(str(gate_inputs.get("force_merge")))
+    if not forced and str(gate_inputs.get("head_sha") or "") != sha:
+        raise HarnessError(
+            "premerge gate blocked merge: head_sha does not match merge SHA"
+        )
+
+    ok, reasons = premerge_gate(gate_inputs)
+    if not ok:
+        raise gate_block_error("merge", gate_inputs, (ok, list(reasons)))
+
+    if forced:
+        marker = "Premerge gate: forced merge (FORCE_MERGE)."
+        message = f"{message}\n\n{marker}" if message else marker
+        log("premerge gate: forced merge (FORCE_MERGE)")
+    else:
+        log("premerge gate: passed")
+    result = merge_pr(
+        api,
+        repo,
+        number,
+        sha,
+        title=title,
+        message=message,
+        branch=branch,
+        base=base,
+        repo_dir=repo_dir,
+        token=token,
+        wait_checks=wait_checks,
+    )
+    if isinstance(result, dict):
+        result = {**result, "premerge_gate": gate_verdict(gate_inputs, (ok, list(reasons)))}
+    return result
 
 
 def external_verify_enabled(manifest: dict[str, Any]) -> bool:
@@ -149,6 +245,16 @@ def dispatch_external_verify(
     return since
 
 
+def state_finished(state: dict[str, Any] | None) -> bool:
+    """Fail-closed: задача завершена, только если агент явно написал finished.
+
+    ``harness-state.json`` отсутствует (агент не прислал state) или
+    ``finished`` не распознан — finished недоказуем, merge блокируется
+    premerge gate-ом.
+    """
+    return bool(state and truthy(str(state.get("finished"))))
+
+
 def record_failure(
     core: GitHub,
     issue_repo: str,
@@ -162,6 +268,8 @@ def record_failure(
     pr: dict[str, Any] | None = None,
     branch: str | None = None,
     keep_pr: bool = False,
+
+    stage_detail: str | None = None,
 ) -> int:
     if target_api and target_repo and head:
         try:
@@ -214,7 +322,7 @@ def record_failure(
         core,
         issue_repo,
         issue_number,
-        **{failed_stage: {"state": "failed", "detail": truncate(reason, 180)}},
+        **{failed_stage: {"state": "failed", "detail": truncate(stage_detail or reason, 180)}},
         done={"state": "failed", "detail": "pipeline остановлен; нужен разбор или manual retry"},
     )
 
@@ -428,6 +536,7 @@ def merge_summary_block(
     deploy: Any = None,
     merge_sha: str = "",
     manual_evidence: str = "",
+    forced: bool = False,
 ) -> str:
     """P2.6: человеческий итог закрытия по PR — «Сделано / Проверено / Осталось».
 
@@ -499,6 +608,12 @@ def merge_summary_block(
         f"- Deploy: {deploy_line}",
         done_when_line,
     ]
+    if forced:
+        # Bypass FORCE_MERGE обязан оставаться видимым в итоговом отчёте.
+        lines.append(
+            "- Premerge gate: **обойдён FORCE_MERGE** — merge без полного набора "
+            "гейт-свидетельств (см. merge commit)"
+        )
     for item in confirmed:
         lines.append(
             f"- Ручная проверка агента: {item.get('text') or '—'} "
@@ -585,9 +700,14 @@ def record_success(
     deploy: Any = None,
     merge_sha: str = "",
     manual_evidence: str = "",
+    forced: bool = False,
 ) -> None:
+    merge_detail = f"PR #{pr['number']} замержен"
+    if forced:
+        # Bypass FORCE_MERGE обязан быть виден и в progress-блоке issue.
+        merge_detail += " (FORCE_MERGE: premerge gate обойдён)"
     success_updates: dict[str, Any] = {
-        "merge": {"state": "done", "detail": f"PR #{pr['number']} замержен"},
+        "merge": {"state": "done", "detail": merge_detail},
     }
     if external_enabled:
         success_updates["external"] = {
@@ -619,6 +739,7 @@ def record_success(
             deploy=deploy,
             merge_sha=merge_sha,
             manual_evidence=manual_evidence,
+            forced=forced,
         )
     except Exception as exc:  # noqa: BLE001
         # Итог вспомогательный: его сбой не должен отменять закрытие issue.
@@ -633,6 +754,8 @@ def record_success(
             f"- Файлы: {', '.join(files) or '—'}\n"
             f"- Verify: {checks or '—'}\n"
         )
+        if forced:
+            summary += "- Premerge gate: **обойдён FORCE_MERGE**\n"
     body = "## Harness: готово\n\n" + summary + "\n"
     try:
         core.add_labels(issue_repo, issue_number, ["harness:done"])
@@ -1847,13 +1970,14 @@ def publish(args: argparse.Namespace) -> int:
             log(f"iteration {iteration} stored, waiting for next run")
             return 0
 
+        force_merge = truthy(env("FORCE_MERGE"))
         dry_run = compute_issue_dry_run(
             labels=labels,
             issue=issue,
             dry_run_var=truthy(env("HARNESS_DRY_RUN"))
             or truthy(core.get_variable(issue_repo, "HARNESS_DRY_RUN")),
             dry_run_all_var=truthy(env("HARNESS_DRY_RUN_ALL")),
-            force_merge=truthy(env("FORCE_MERGE")),
+            force_merge=force_merge,
         )
         if dry_run:
             apply_dry_run_labels(core, issue_repo, args.issue)
@@ -1896,6 +2020,34 @@ def publish(args: argparse.Namespace) -> int:
             )
             return 0
 
+        # Direct merge needs a fresh independent verdict on the exact SHA that
+        # will be merged.  The old verdict on the same SHA is not reused.
+        # FORCE_MERGE is the explicit premerge-gate bypass.
+        review_run = None
+        if not force_merge:
+            review_mode = select_review_mode(
+                issue_repo=issue_repo,
+                target_repo=target_repo,
+                branch=branch,
+                issue_number=args.issue,
+            )
+            review_channel = str(
+                manifest.get("alias") or args.target or target_repo.split("/", 1)[-1]
+            ).strip().lower()
+            review_run = dispatch_and_wait_meta_review(
+                target_api,
+                env("VERIFY_REPO"),
+                env("VERIFY_TOKEN"),
+                target_repo,
+                int(pr["number"]),
+                head,
+                timeout=int(env("META_REVIEW_WAIT_SECONDS", "1800")),
+                mode=review_mode,
+                channel_id=review_channel,
+                issue_repo=issue_repo,
+                issue_number=args.issue,
+                head_ref=branch,
+            )
         ok, message_checks = wait_for_checks(
             target_api,
             target_repo,
@@ -1943,11 +2095,41 @@ def publish(args: argparse.Namespace) -> int:
                 timeout=int(env("VERIFY_WAIT_SECONDS", "600")),
             )
 
-        merge_result = merge_pr(
+        # Для merge-гейта состав PR берётся только из полного paginated API.
+        # Ошибка/обрыв пагинации/пустой список не могут превратиться в
+        # «immune paths не затронуты» и блокируют merge до сбора evidence.
+        # Фетч обязателен и при FORCE_MERGE: immune-пути gate проверяет ДО
+        # forced-bypass, без полного списка forced merge fail-closed.
+        gate_files = fetch_pull_changed_files(
+            target_api,
+            target_repo,
+            int(pr["number"]),
+            expected_count=pr.get("changed_files"),
+        )
+        gate_files_complete = True
+        gate_inputs = collect_premerge_inputs(
+            target_api,
+            target_repo,
+            head,
+            # Fail-closed: merge только при явном finished=true из state агента.
+            # Нет state (агент не написал harness-state.json) — finished
+            # недоказуем, merge блокируется gate-ом.
+            finished=state_finished(state),
+            force_merge=force_merge,
+            review_run_id=(review_run or {}).get("id"),
+            review_repo=env("VERIFY_REPO"),
+            require_native_ci=bool(manifest.get("require_native_ci", True)),
+            require_external=external_enabled,
+            changed_files=gate_files,
+            changed_files_complete=gate_files_complete,
+            immune_paths=list(manifest.get("immune_paths") or ()),
+        )
+        merge_result = merge_pr_with_gate(
             target_api,
             target_repo,
             int(pr["number"]),
             head,
+            gate_inputs=gate_inputs,
             title=message,
             message=f"Harness issue #{args.issue}, route {route or 'unknown'}",
             branch=branch,
@@ -1957,6 +2139,10 @@ def publish(args: argparse.Namespace) -> int:
             wait_checks=recheck_after_head_change,
         )
         head = str(merge_result.get("head") or head)
+
+        merge_forced = bool(
+            (merge_result.get("premerge_gate") or {}).get("forced")
+        )
         merge_sha = str(merge_result.get("sha") or "")
         # GitHub отдаёт merge API раньше, чем обновляет git-ref. Verify должен
         # читать именно замерженное дерево, а не прежний tip ветки.
@@ -1986,25 +2172,47 @@ def publish(args: argparse.Namespace) -> int:
                 issue=args.issue,
             )
         except Exception as exc:  # noqa: BLE001
-            reason = str(exc)
+            failure_reason = str(exc)
+            original_notes, _ = forced_merge_evidence(
+                merge_forced=merge_forced,
+                forced_revert=False,
+            )
+            # FORCE-свидетельство исходного merge нельзя потерять, даже если
+            # post-merge verify упал или последующий revert не завершился.
+            # Notes идут в начале: failure reason может быть длинным и не
+            # должен вытеснить bypass evidence при truncation отчёта.
+            revert_reason = "\n".join([*original_notes, failure_reason])
+            forced_revert = False
+            revert_summary = ""
             try:
-                revert_merge(
+                revert_result = revert_merge(
                     target_api,
                     target_repo,
                     merge_sha,
                     branch_name,
                     target_token,
                     manifest,
-                    reason,
+                    revert_reason,
                     publish_url,
+                    issue_repo=issue_repo,
+                    issue_number=args.issue,
                 )
-                reason += "\nRevert PR создан и смержен."
+                forced_revert = bool(
+                    isinstance(revert_result, dict) and revert_result.get("forced")
+                )
+                revert_summary = "Revert PR создан и смержен."
             except HarnessError as revert_exc:
-                reason += f"\nRevert не удался: {revert_exc}"
+                revert_summary = f"Revert не удался: {revert_exc}"
                 try:
                     core.set_variable(issue_repo, PAUSE_VAR, "true")
                 except HarnessError:
                     pass
+            issue_notes, stage_notes = forced_merge_evidence(
+                merge_forced=merge_forced,
+                forced_revert=forced_revert,
+            )
+            reason = "\n".join([*issue_notes, failure_reason, revert_summary])
+            stage_detail = "; ".join(stage_notes) or None
             return record_failure(
                 core,
                 issue_repo,
@@ -2016,6 +2224,7 @@ def publish(args: argparse.Namespace) -> int:
                 head=head,
                 pr=pr,
                 branch=branch,
+                stage_detail=stage_detail,
             )
 
         record_success(
@@ -2032,6 +2241,7 @@ def publish(args: argparse.Namespace) -> int:
             deploy=deploy_info,
             merge_sha=merge_sha,
             manual_evidence=manual_evidence,
+            forced=merge_forced,
         )
         return 0
     except Exception as exc:  # noqa: BLE001

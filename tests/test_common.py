@@ -357,6 +357,41 @@ class CommonTest(unittest.TestCase):
         self.assertIn("labels=harness%3Abacklog", captured["path"])
         self.assertNotIn("%5B", captured["path"])  # repr(list) попал бы как %5B...%5D
 
+    def test_commit_statuses_uses_sha_bound_list_endpoint(self) -> None:
+        api = GitHub(token="test")
+        payload = [
+            {
+                "context": "harness/verify",
+                "state": "success",
+                "creator": {"login": "free-autonomy-harness-bot[bot]"},
+            }
+        ]
+        captured: dict[str, str] = {}
+
+        def fake_get(path, **kwargs):  # noqa: ANN001, ANN202
+            captured["path"] = path
+            return payload
+
+        with mock.patch.object(api, "get", side_effect=fake_get):
+            result = api.commit_statuses("o/target", "b" * 40)
+        self.assertEqual(result, payload)
+        self.assertIn(f"/repos/o/target/commits/{'b' * 40}/statuses", captured["path"])
+        self.assertNotIn("/status?", captured["path"])
+
+    def test_combined_status_keeps_signature_and_shape(self) -> None:
+        api = GitHub(token="test")
+        payload = {"sha": "b" * 40, "state": "success", "statuses": []}
+        captured: dict[str, str] = {}
+
+        def fake_get(path, **kwargs):  # noqa: ANN001, ANN202
+            captured["path"] = path
+            return payload
+
+        with mock.patch.object(api, "get", side_effect=fake_get):
+            result = api.combined_status("o/target", "b" * 40)
+        self.assertEqual(result, payload)
+        self.assertEqual(captured["path"], f"/repos/o/target/commits/{'b' * 40}/status")
+
     def test_state_loader_validates_plan_and_iteration(self) -> None:
         state = load_state('{"iteration":"2","plan":[" a ","","b"]}')
         self.assertEqual(state["iteration"], 2)

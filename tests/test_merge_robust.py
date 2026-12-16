@@ -456,6 +456,7 @@ class KeepPrOnConflictTest(unittest.TestCase):
         }
         pr = pull(7, "a" * 40, "clean")
         target.get_pull.return_value = pr
+        target.pull_files.return_value = [{"filename": "x.py"}]
         args = SimpleNamespace(
             artifact_dir="artifact", target="sandbox", issue=9, run_id="777"
         )
@@ -498,6 +499,12 @@ class KeepPrOnConflictTest(unittest.TestCase):
             stack.enter_context(mock.patch.object(publish_run, "checkout_ref", return_value="a" * 40))
             stack.enter_context(mock.patch.object(
                 publish_run, "wait_for_checks", return_value=(True, "ok")
+            ))
+            stack.enter_context(mock.patch.object(
+                publish_run, "dispatch_and_wait_meta_review", return_value={"id": "88"}
+            ))
+            stack.enter_context(mock.patch.object(
+                publish_run, "premerge_gate", return_value=(True, [])
             ))
             stack.enter_context(mock.patch.object(
                 publish_run, "merge_pr", side_effect=failure_reason

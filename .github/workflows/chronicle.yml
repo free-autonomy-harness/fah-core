@@ -14,8 +14,11 @@ name: core / chronicle
 #      зависимостей, поиск по тексту встроен в страницу; сайт группирует
 #      по репозиториям, внутри — по дням);
 #   3) sync — положить дерево в репозиторий-хронику через ветку+PR и
-#      автоматически squash-merge своего PR (автономный режим с 2026-12-08;
-#      sync аддитивен — опубликованные дни не стираются).
+#      автоматически squash-merge своего PR только через premerge gate по
+#      exact head SHA (scripts/chronicle.py merge_chronicle_pr; автономный
+#      режим с 2026-12-08, gate — scripts/premerge_gate.py; sync аддитивен —
+#      опубликованные дни не стираются). Без gate-evidence merge запрещён
+#      (fail-closed): PR остаётся открытым.
 #
 # Расписание — по желанию владельца (после дневного цикла `core / daily`,
 # который стартует в 06:00 UTC). Репозиторий-хронику создаёт оператор
@@ -66,6 +69,11 @@ on:
         required: false
         type: boolean
         default: true
+      force_merge:
+        description: "Явный bypass premerge gate (FORCE_MERGE)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -78,6 +86,8 @@ jobs:
   chronicle:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      HARNESS_BOT_LOGIN: free-autonomy-harness-bot[bot]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -110,8 +120,9 @@ jobs:
           repositories: ${{ github.event.repository.name }}
           permission-issues: read
 
-      # Запись в репозиторий-хронику: ветка + PR (contents: write,
-      # pull_requests: write). Merge не делается — это делает оператор.
+      # Запись в репозиторий-хронику: ветка + PR + merge pinned по exact SHA
+      # после premerge gate (contents: write, pull_requests: write,
+      # checks: read для evidence gate'а на head SHA).
       - name: Chronicle write token
         id: chronicle-token
         continue-on-error: true
@@ -123,6 +134,29 @@ jobs:
           repositories: ${{ steps.repos.outputs.name }}
           permission-contents: write
           permission-pull-requests: write
+          permission-checks: read
+          permission-statuses: read
+
+      # Premerge gate: meta-review диспатчится в verify-репо отдельным
+      # токеном (как в core / scaffold), evidence читается токеном хроники.
+      - name: Resolve verify repo
+        id: verify
+        env:
+          VERIFY_REPO: ${{ vars.HARNESS_VERIFY_REPO }}
+        run: |
+          if [ -n "$VERIFY_REPO" ]; then echo "name=${VERIFY_REPO#*/}" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Verify token (dispatch meta-review)
+        id: verify-token
+        if: ${{ vars.HARNESS_VERIFY_REPO != '' }}
+        continue-on-error: true
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.verify.outputs.name }}
+          permission-contents: write
 
       # Уже опубликованное дерево — в локальный вид: без этого сайт знал бы
       # только про сегодняшний день, а sync (аддитивный) всё равно сохранил бы
@@ -180,6 +214,15 @@ jobs:
           CHRONICLE_REPO: ${{ steps.repos.outputs.full }}
           BASE_BRANCH: ${{ github.event.inputs.base_branch || 'main' }}
           OUT: chronicle
+          # Premerge gate (scripts/premerge_gate.py): без VERIFY_REPO/
+          # VERIFY_TOKEN/META_REVIEW_APP_ID merge_chronicle_pr fail-closed
+          # не мержает (PR остаётся открытым).
+          VERIFY_REPO: ${{ vars.HARNESS_VERIFY_REPO }}
+          VERIFY_TOKEN: ${{ steps.verify-token.outputs.token }}
+          META_REVIEW_APP_ID: ${{ secrets.REVIEWER_APP_ID || secrets.APP_ID }}
+          HARNESS_APP_ID: ${{ secrets.APP_ID }}
+          META_REVIEW_WAIT_SECONDS: "600"
+          FORCE_MERGE: ${{ github.event.inputs.force_merge || 'false' }}
         run: |
           python scripts/chronicle.py sync \
             --out "$OUT" \

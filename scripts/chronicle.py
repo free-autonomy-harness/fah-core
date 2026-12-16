@@ -40,6 +40,15 @@ https://free-autonomy-harness.github.io/fah-chronicle/ (репозиторий
 ``redact_secret_values`` из ``scripts/common.py`` — и в md, и в PR. Перед
 публикацией содержимое проверяется на остаточные секреты (fail-closed).
 
+Merge PR хроники (``sync --merge``) идёт только через общий premerge gate
+(``scripts/premerge_gate.py``): свежий meta-review на exact head SHA
+sync-коммита, собранное evidence и pinned merge по этому SHA. Без gate-
+конфига/evidence merge запрещён (fail-closed, PR остаётся открытым);
+`require_native_ci=False`, потому что fah-chronicle — статичный контентный
+репозиторий без CI, а `harness/verify`-producer на репозиторий хроники пока
+не покрывается — до его появления gate будет блокировать auto-merge, и это
+честный результат, а не обещание.
+
 Самодостаточен по стилю соседних скриптов: argparse, stdlib, GitHub-клиент
 инжектится (в проде — ``scripts.common.GitHub``).
 
@@ -73,11 +82,21 @@ from scripts.common import (  # noqa: E402
     HarnessError,
     TARGETS_DIR,
     contains_secret_value,
+    env,
     issue_labels,
     load_target,
     redact_secret_values,
     redact_secrets,
     target_alias,
+    truthy,
+)
+from scripts.premerge_gate import (  # noqa: E402
+    REVIEW_MODE_MANUAL_CHANNEL,
+    collect_premerge_inputs,
+    dispatch_and_wait_meta_review,
+    gate_block_error,
+    gate_verdict,
+    premerge_gate,
 )
 from scripts.daily import TEST_USER_MARKER, parse_test_user_fields  # noqa: E402
 
@@ -1581,8 +1600,10 @@ def build_pr_body(result: dict[str, Any], facts_date: str = "") -> str:
         lines.append(f"- День в фокусе: `{facts_date}`")
     lines += [
         "",
-        "Merge не выполняется автоматически: оператор смотрит diff. Содержимое "
-        "прошло redact секретов (`scripts/common.py`).",
+        "Автоматический merge (`sync --merge`) выполняется лишь после "
+        "premerge gate на exact head SHA коммита этого PR; без gate PR "
+        "остаётся открытым для оператора. Содержимое прошло redact "
+        "секретов (`scripts/common.py`).",
         "",
     ]
     if files:
@@ -1600,6 +1621,90 @@ def build_pr_body(result: dict[str, Any], facts_date: str = "") -> str:
             lines.append(f"- …и ещё {len(removed) - 50}")
         lines.append("")
     return "\n".join(lines)
+
+
+def merge_chronicle_pr(
+    api: Any,
+    repo: str,
+    pr_number: int,
+    head_sha: str,
+    *,
+    branch: str = DEFAULT_SYNC_BRANCH,
+) -> dict[str, Any]:
+    """Merge своего sync PR только через premerge gate, по exact head SHA.
+
+    Fail-closed: без exact SHA, без gate-конфига
+    (``VERIFY_REPO``/``VERIFY_TOKEN``/``META_REVIEW_APP_ID``) или при
+    непрохождении gate merge не выполняется — поднимается ``HarnessError``
+    (с structured verdict для blocked gate), PR остаётся открытым и
+    следующий запуск обновит ветку/PR. Прямой PUT merge без ``sha`` pin'а
+    запрещён: ``merge_pull`` всегда отправляет exact head SHA.
+
+    ``require_native_ci=False``: fah-chronicle — статичный контентный
+    репозиторий (md + index.html), native CI на head PR нет.
+    ``require_external=False``: external/verify producer репозиторий
+    хроники не покрывает. Evidence = свежий meta-review (manual-channel,
+    канал ``chronicle``) + обязательный gate-канал ``harness/verify``, если
+    он присутствует на SHA с доверенным creator'ом; пока producer'а
+    harness/verify для хроники нет, gate честно блокирует auto-merge.
+    ``FORCE_MERGE`` — единственный явный bypass (как в publish).
+    """
+    head_sha = str(head_sha or "").strip()
+    if not head_sha:
+        raise HarnessError(
+            "chronicle merge blocked: exact head SHA is missing (sync commit_sha)"
+        )
+    if not callable(getattr(api, "merge_pull", None)):
+        raise HarnessError(
+            "chronicle merge blocked: GitHub client cannot merge_pull with exact head pin"
+        )
+    force_merge = truthy(env("FORCE_MERGE"))
+    verify_repo = str(env("VERIFY_REPO") or "").strip()
+    verify_token = str(env("VERIFY_TOKEN") or "").strip()
+    review_run = None
+    if not force_merge:
+        if not verify_repo or not verify_token:
+            raise HarnessError(
+                "chronicle merge blocked: premerge gate unavailable "
+                "(VERIFY_REPO/VERIFY_TOKEN not configured); PR left open"
+            )
+        review_run = dispatch_and_wait_meta_review(
+            api,
+            verify_repo,
+            verify_token,
+            repo,
+            int(pr_number),
+            head_sha,
+            timeout=int(env("META_REVIEW_WAIT_SECONDS", "600")),
+            mode=REVIEW_MODE_MANUAL_CHANNEL,
+            channel_id="chronicle",
+            issue_repo="",
+            issue_number=0,
+            head_ref=branch,
+        )
+    gate_inputs = collect_premerge_inputs(
+        api,
+        repo,
+        head_sha,
+        finished=True,
+        force_merge=force_merge,
+        review_run_id=(review_run or {}).get("id"),
+        review_repo=verify_repo,
+        require_native_ci=False,
+        require_external=False,
+    )
+    gate_ok, gate_reasons = premerge_gate(gate_inputs)
+    if not gate_ok:
+        raise gate_block_error(
+            "chronicle merge", gate_inputs, (gate_ok, list(gate_reasons))
+        )
+    verdict = gate_verdict(gate_inputs, (gate_ok, list(gate_reasons)))
+    merged = api.merge_pull(repo, int(pr_number), head_sha, method="squash")
+    if not isinstance(merged, dict) or not merged.get("merged"):
+        raise HarnessError(
+            f"chronicle merge blocked: merge_pull did not merge PR #{pr_number}: {merged}"
+        )
+    return {"merged": True, "premerge_gate": verdict, "head_sha": head_sha}
 
 
 # ---------------------------------------------------------------------------- CLI
@@ -1661,19 +1766,26 @@ def _cmd_sync(args: argparse.Namespace) -> int:
     )
     if args.merge and result.get("pr_number"):
         # Автономный режим (решение владельца 2026-12-08: «обновления —
-        # задача харнеса»): PR хроники мержится самим прогоном, без ручного
-        # review. Merge только своего PR, только что созданного/обновлённого
-        # sync'ом. Если merge невозможен (например dirty), PR остаётся
-        # открытым — следующий прогон обновит ветку и смержит.
+        # задача харнеса»): PR хроники мержит сам прогон — но только своего
+        # PR, только что созданного/обновлённого sync'ом, только по exact
+        # head SHA sync-коммита и только после premerge gate
+        # (merge_chronicle_pr). Если gate недоступен/заблокировал merge или
+        # merge невозможен (например dirty), PR остаётся открытым —
+        # следующий прогон обновит ветку и повторит gate на новом head.
         pr_number = int(result["pr_number"])
         try:
-            gh.put(
-                f"/repos/{repo}/pulls/{pr_number}/merge",
-                {"merge_method": "squash"},
+            gate_result = merge_chronicle_pr(
+                gh,
+                repo,
+                pr_number,
+                str(result.get("commit_sha") or ""),
+                branch=args.branch,
             )
-            result["merged"] = True
+            result["merged"] = bool(gate_result.get("merged"))
+            result["premerge_gate"] = gate_result.get("premerge_gate")
         except HarnessError as exc:
             result["merged"] = False
+            result["merge_blocked"] = str(exc)
             print(f"chronicle merge PR #{pr_number} не выполнен: {exc}", file=sys.stderr)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
@@ -1722,7 +1834,8 @@ def build_parser() -> argparse.ArgumentParser:
     sync.add_argument("--dry-run", action="store_true",
                       help="собрать план публикации, ничего не отправляя")
     sync.add_argument("--merge", action="store_true",
-                      help="автоматически squash-merge своего PR после sync")
+                      help="squash-merge своего PR после sync только через "
+                           "premerge gate по exact head SHA (fail-closed без gate)")
     sync.set_defaults(func=_cmd_sync)
     return parser
 
