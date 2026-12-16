@@ -136,6 +136,23 @@ jobs:
           repositories: ${{ steps.target.outputs.work_name }}
           permission-actions: read
 
+      # Cancel-only токен для give-up (slice 3): только Actions write на
+      # том же work-репо. Скачивающий артефакт work-token остаётся read;
+      # этот нужен publish/run.py исключительно для list/get/cancel runs
+      # при терминальном give-up (stagnation). continue-on-error как у
+      # manage-token: неудача токена не роняет publish, cross-repo cancel
+      # честно деградирует в лог/progress без отката terminal.
+      - name: Work cancel token (give-up)
+        id: work-cancel-token
+        continue-on-error: true
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.target.outputs.work_name }}
+          permission-actions: write
+
       - name: Target token (write, PR, statuses)
         id: target-token
         uses: actions/create-github-app-token@v2
@@ -180,7 +197,9 @@ jobs:
           VERIFY_REPO: ${{ vars.HARNESS_VERIFY_REPO }}
           VERIFY_TOKEN: ${{ steps.verify-token.outputs.token }}
           MANAGE_REPO: ${{ steps.manage.outputs.repo }}
+          HARNESS_MANAGE_REPO: ${{ steps.manage.outputs.repo }}
           MANAGE_TOKEN: ${{ steps.manage-token.outputs.token }}
+          WORK_CANCEL_TOKEN: ${{ steps.work-cancel-token.outputs.token }}
           HARNESS_KERNEL_AUTO_MERGE: ${{ vars.HARNESS_KERNEL_AUTO_MERGE }}
           WORK_RUN_URL: ${{ github.server_url }}/${{ inputs.work_repo }}/actions/runs/${{ inputs.run_id }}
           PUBLISH_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

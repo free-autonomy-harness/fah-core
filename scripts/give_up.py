@@ -68,6 +68,29 @@ def current_head_sha() -> str:
     return result.stdout.strip()
 
 
+def cancel_clients_for(repo: str) -> dict[str, GitHub] | None:
+    """Cancel-only клиенты operator trigger из ``GIVE_UP_CANCEL_TOKEN``.
+
+    Workflow ``core / give-up`` выдаёт отдельный узкий токен
+    (``permission-actions: write``, репозитории — только кандидаты отмены
+    slice 2: этот core-репо, ``fah-work``, ``fah-manage-settings``).
+    Основной токен шага он не сужает и не расширяет: тот по-прежнему
+    нужен give-up для issues/variables.  Токен пуст (шаг токена упал
+    fail-soft или env не задан) — ``None``: отмена идёт прежним
+    ``core``-клиентом и cross-repo 403 честно ляжет в лог/progress,
+    не откатывая terminal.
+    """
+    token = env("GIVE_UP_CANCEL_TOKEN").strip()
+    if not token or "/" not in repo:
+        return None
+    owner = repo.split("/", 1)[0]
+    return {
+        repo: GitHub(token),
+        f"{owner}/fah-work": GitHub(token),
+        f"{owner}/fah-manage-settings": GitHub(token),
+    }
+
+
 def _run_url(repo: str) -> str | None:
     server = (env("GITHUB_SERVER_URL") or "https://github.com").rstrip("/")
     run_id = env("GITHUB_RUN_ID")
@@ -114,7 +137,14 @@ def main(argv: list[str] | None = None) -> int:
 
     repo = env("GITHUB_REPOSITORY", required=True)
     api = GitHub()
-    give_up_issue(api, repo, issue, str(args.reason), run_url=_run_url(repo))
+    give_up_issue(
+        api,
+        repo,
+        issue,
+        str(args.reason),
+        run_url=_run_url(repo),
+        cancel_clients=cancel_clients_for(repo),
+    )
     # give_up_issue возвращает 1 и при успехе, и при отказе (контракт
     # record_stagnation). Для operator trigger истина — live-label после
     # вызова: лейбл есть только при состоявшемся terminal (при ошибке записи

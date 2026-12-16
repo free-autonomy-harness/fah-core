@@ -16,6 +16,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 WF = ROOT / ".github" / "workflows" / "give-up.yml"
+PUBLISH_WF = ROOT / ".github" / "workflows" / "publish.yml"
 
 from scripts import give_up  # noqa: E402
 from publish import run as publish_run  # noqa: E402
@@ -80,8 +81,38 @@ class GiveUpWorkflowTest(unittest.TestCase):
 
     def test_token_scoped_to_this_repo(self) -> None:
         token = next(s for s in self.steps if "create-github-app-token" in str(s.get("uses", "")))
+        self.assertEqual(token.get("id"), "app")
         self.assertEqual(
             token["with"]["repositories"], "${{ github.event.repository.name }}"
+        )
+        # Основной токен обязан остаться без permission-*: любой из них
+        # сузил бы токен и сломал issues/variables, нужные самому give-up.
+        self.assertEqual(
+            [k for k in token["with"] if k.startswith("permission-")], []
+        )
+
+    def test_cancel_token_actions_write_only_on_cancel_candidates(self) -> None:
+        # Slice 3: отдельный cancel-only токен — ровно Actions write и
+        # ровно три репозитория-кандидата отмены slice 2, ничего лишнего.
+        # Fail-soft: его неудача не должна ронять операторский give-up.
+        cancel = next(s for s in self.steps if s.get("id") == "cancel-app")
+        self.assertTrue(str(cancel.get("uses", "")).startswith("actions/create-github-app-token"))
+        self.assertTrue(cancel.get("continue-on-error"))
+        self.assertEqual(
+            cancel["with"]["repositories"],
+            "${{ github.event.repository.name }},fah-work,fah-manage-settings",
+        )
+        permissions = {
+            k: v for k, v in cancel["with"].items() if k.startswith("permission-")
+        }
+        self.assertEqual(permissions, {"permission-actions": "write"})
+
+    def test_give_up_step_receives_cancel_token_separately(self) -> None:
+        step = self._step("Give up issue")
+        self.assertEqual(step["env"]["GH_TOKEN"], "${{ steps.app.outputs.token }}")
+        self.assertEqual(
+            step["env"]["GIVE_UP_CANCEL_TOKEN"],
+            "${{ steps.cancel-app.outputs.token }}",
         )
 
 
@@ -176,6 +207,134 @@ class GiveUpCliGateTest(unittest.TestCase):
                 "--actor", "alice", "--operator", "alice",
             ])
         self.assertEqual(code, 1)
+
+
+class PublishCancelTokenWorkflowTest(unittest.TestCase):
+    """Slice 3: publish-путь получает cancel-токены, не расширяя прочие."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.doc = yaml.safe_load(PUBLISH_WF.read_text(encoding="utf-8"))
+        cls.steps = cls.doc["jobs"]["publish"]["steps"]
+        cls.by_id = {s.get("id"): s for s in cls.steps if s.get("id")}
+
+    @staticmethod
+    def _permissions(step: dict) -> dict:
+        return {
+            k: v for k, v in step["with"].items() if k.startswith("permission-")
+        }
+
+    def test_work_download_token_stays_read_only(self) -> None:
+        # Артефактный токен не расширяем до write: для cancel — свой шаг.
+        work = self.by_id["work-token"]
+        self.assertEqual(self._permissions(work), {"permission-actions": "read"})
+        self.assertEqual(
+            work["with"]["repositories"], "${{ steps.target.outputs.work_name }}"
+        )
+
+    def test_work_cancel_token_actions_write_only_on_work_repo(self) -> None:
+        cancel = self.by_id["work-cancel-token"]
+        self.assertTrue(cancel.get("continue-on-error"))
+        self.assertEqual(
+            cancel["with"]["repositories"], "${{ steps.target.outputs.work_name }}"
+        )
+        self.assertEqual(
+            self._permissions(cancel), {"permission-actions": "write"}
+        )
+
+    def test_core_token_not_extended_to_other_repos(self) -> None:
+        core = self.by_id["core-token"]
+        self.assertEqual(
+            core["with"]["repositories"], "${{ github.event.repository.name }}"
+        )
+        self.assertEqual(self._permissions(core), {})
+
+    def test_publish_step_receives_cancel_tokens_via_env(self) -> None:
+        publish = next(s for s in self.steps if s.get("id") == "publish")
+        env = publish["env"]
+        self.assertEqual(
+            env["WORK_CANCEL_TOKEN"], "${{ steps.work-cancel-token.outputs.token }}"
+        )
+        # Manage-токен уже был actions:write на manage-репо — теперь его
+        # же специализированный клиент используется и для cancel.
+        self.assertEqual(
+            env["MANAGE_TOKEN"], "${{ steps.manage-token.outputs.token }}"
+        )
+        self.assertEqual(
+            env["HARNESS_MANAGE_REPO"], "${{ steps.manage.outputs.repo }}"
+        )
+        self.assertEqual(
+            env["CORE_TOKEN"], "${{ steps.core-token.outputs.token }}"
+        )
+
+
+class GiveUpCliCancelClientsTest(unittest.TestCase):
+    """Slice 3: CLI строит cancel-клиенты только из cancel-токена."""
+
+    def test_cancel_clients_cover_exactly_three_candidate_repos(self) -> None:
+        made: list[str | None] = []
+
+        def fake_github(token: str | None = None) -> str:
+            made.append(token)
+            return f"client:{token}"
+
+        with (
+            mock.patch.dict(
+                os.environ, {"GIVE_UP_CANCEL_TOKEN": "cancel-token"}, clear=True
+            ),
+            mock.patch.object(give_up, "GitHub", side_effect=fake_github),
+        ):
+            clients = give_up.cancel_clients_for("o/core")
+
+        self.assertEqual(
+            clients,
+            {
+                "o/core": "client:cancel-token",
+                "o/fah-work": "client:cancel-token",
+                "o/fah-manage-settings": "client:cancel-token",
+            },
+        )
+        self.assertEqual(made, ["cancel-token"] * 3)
+
+    def test_missing_cancel_token_means_no_clients_and_no_fallback(self) -> None:
+        # GitHub("") молча подхватил бы GH_TOKEN основного потока —
+        # пустой cancel-токен обязан давать None, а не клиент.
+        with (
+            mock.patch.dict(os.environ, {"GH_TOKEN": "main-token"}, clear=True),
+            mock.patch.object(give_up, "GitHub") as github_cls,
+        ):
+            self.assertIsNone(give_up.cancel_clients_for("o/core"))
+        github_cls.assert_not_called()
+
+    def test_main_passes_cancel_clients_to_give_up_issue(self) -> None:
+        api = mock.Mock()
+        api.get_issue.return_value = {
+            "number": 9,
+            "labels": [{"name": GIVE_UP_LABEL}],
+        }
+        clients = {"o/fah-work": mock.Mock()}
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "GITHUB_REPOSITORY": "o/core",
+                    "GIVE_UP_CANCEL_TOKEN": "cancel-token",
+                },
+                clear=True,
+            ),
+            mock.patch.object(give_up, "GitHub", return_value=api) as github_cls,
+            mock.patch.object(give_up, "cancel_clients_for", return_value=clients) as build,
+            mock.patch.object(give_up, "give_up_issue", return_value=1) as give_up_issue,
+        ):
+            code = give_up.main([
+                "--issue", "9", "--reason", "stop",
+                "--actor", "alice", "--operator", "alice",
+            ])
+
+        self.assertEqual(code, 0)
+        build.assert_called_once_with("o/core")
+        self.assertIs(give_up_issue.call_args.kwargs["cancel_clients"], clients)
+        github_cls.assert_called_once_with()
 
 
 if __name__ == "__main__":

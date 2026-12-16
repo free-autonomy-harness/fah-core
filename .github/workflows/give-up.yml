@@ -88,7 +88,9 @@ jobs:
 
       # Без permission-*: give_up снимает лейблы и освобождает slot lease через
       # repository variable, а Variables-право отдельным input не выдать
-      # (как в dispatch/resume). Репозиторий токена ограничен этим репо.
+      # (как в dispatch/resume). Любой permission-* сузил бы этот основной
+      # токен (issues/variables нужны терминалу), поэтому cancel ниже —
+      # отдельный токен. Репозиторий основного токена ограничен этим репо.
       - name: GitHub App token
         id: app
         uses: actions/create-github-app-token@v2
@@ -98,9 +100,29 @@ jobs:
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
 
+      # Cancel-only токен (slice 3): только Actions write и только три
+      # репозитория-кандидата отмены slice 2 — core (issue-репо), fah-work
+      # (agent runs) и fah-manage-settings (repo_create marker). Он не
+      # используется основным give-up потоком: scripts/give_up.py берёт
+      # его только для list/get/cancel runs. continue-on-error: если App
+      # не установлен на одном из репо, операторский give-up не падает на
+      # токене — cross-repo cancel честно деградирует в лог/progress
+      # (прежнее поведение slice 2), а terminal не откатывается.
+      - name: GitHub App cancel token
+        id: cancel-app
+        continue-on-error: true
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }},fah-work,fah-manage-settings
+          permission-actions: write
+
       - name: Give up issue
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
+          GIVE_UP_CANCEL_TOKEN: ${{ steps.cancel-app.outputs.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           ACTOR: ${{ github.actor }}
           HARNESS_OPERATOR: ${{ vars.HARNESS_OPERATOR }}

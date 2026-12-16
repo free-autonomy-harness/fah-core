@@ -258,6 +258,24 @@ class GiveUpIssueTest(unittest.TestCase):
         self.assertIn("Код не менялся 2 итерации подряд", args[3])
         self.assertIn("live-проверка на проде", give_up.call_args.args[3])
 
+    def test_record_stagnation_forwards_cancel_clients_only(self) -> None:
+        # Slice 3: специализированные клиенты доходят до give_up_issue
+        # ровно как cancel_clients; основной core не подменяется.
+        core = mock.Mock()
+        clients = {"o/work": mock.Mock(), "o/fah-manage-settings": mock.Mock()}
+
+        with mock.patch.object(
+            publish_run, "give_up_issue", return_value=1
+        ) as give_up:
+            code = publish_run.record_stagnation(
+                core, "o/core", 9, 6, 2, "live-проверка", None,
+                cancel_clients=clients,
+            )
+
+        self.assertEqual(code, 1)
+        self.assertIs(give_up.call_args.args[0], core)
+        self.assertIs(give_up.call_args.kwargs["cancel_clients"], clients)
+
 
 class GiveUpTransactionTest(unittest.TestCase):
     """Terminal валиден только вместе с причиной; ошибки записи fail-closed."""
@@ -631,6 +649,213 @@ class GiveUpCancelLiveRunsTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertNotIn(("o/core", 901), self._cancelled(core))
         self.assertIn(("o/work", 555), self._cancelled(core))
+
+
+class GiveUpCancelClientsTest(unittest.TestCase):
+    """Slice 3: cross-repo cancel идёт специализированными токенами.
+
+    Основной ``core``-клиент этими клиентами не расширяется: он
+    по-прежнему обслуживает только issue-репо, а work/manage runs
+    list/get/cancel выполняет клиент своего репозитория. 403 на
+    cross-repo отмене — честная деградация в progress, terminal не
+    откатывается; ownership-проверки slice 2 (чужая ветка, неподтверждённый
+    голый run_id) специализированным клиентом не ослабляются.
+    """
+
+    ENV = {"HARNESS_MANAGE_REPO": "o/fah-manage-settings"}
+
+    def _clients(self):
+        core = mock.Mock()
+        core.get_issue.return_value = {"number": 9, "labels": []}
+        core.issue_comments.return_value = [_state_comment(555), _progress_comment()]
+        core.list_workflow_runs.side_effect = lambda repo, **kwargs: {
+            "o/core": [
+                {"id": 777, "status": "in_progress", "head_branch": "harness/issue-9-777"},
+                {"id": 779, "status": "in_progress", "head_branch": "main"},
+            ]
+        }.get(repo, [])
+        core.get_workflow_run.side_effect = lambda repo, rid: {
+            ("o/core", 901): {"id": 901, "status": "completed", "conclusion": "success"},
+            ("o/core", 902): {"id": 902, "status": "completed", "conclusion": "success"},
+        }[(repo, int(rid))]
+
+        work = mock.Mock()
+        work.list_workflow_runs.return_value = [
+            {"id": 556, "status": "in_progress", "head_branch": "harness/issue-12-556"}
+        ]
+        work.get_workflow_run.return_value = {
+            "id": 555, "status": "in_progress", "head_branch": "main"
+        }
+
+        manage = mock.Mock()
+        manage.list_workflow_runs.return_value = []
+        manage.get_workflow_run.return_value = {"id": 700, "status": "queued"}
+
+        clients = {"o/work": work, "o/fah-manage-settings": manage}
+        return core, work, manage, clients
+
+    def _give_up(self, core, clients):
+        with (
+            mock.patch.dict(os.environ, self.ENV, clear=True),
+            mock.patch.object(publish_run, "upsert_progress", return_value=True) as progress,
+            mock.patch.object(publish_run, "release_slot_lease"),
+        ):
+            code = publish_run.give_up_issue(
+                core, "o/core", 9, "стоп, внешний блокер",
+                cancel_clients=clients,
+            )
+        return code, progress
+
+    @staticmethod
+    def _cancelled(client: mock.Mock) -> set[tuple[str, int]]:
+        return {(call.args[0], call.args[1]) for call in client.cancel_workflow_run.call_args_list}
+
+    def test_cross_repo_runs_cancelled_with_dedicated_clients(self) -> None:
+        core, work, manage, clients = self._clients()
+        code, progress = self._give_up(core, clients)
+
+        self.assertEqual(code, 1)
+        self.assertEqual(self._cancelled(work), {("o/work", 555)})
+        self.assertEqual(self._cancelled(manage), {("o/fah-manage-settings", 700)})
+        self.assertEqual(self._cancelled(core), {("o/core", 777)})
+        # Основной клиент cross-repo runs не листал и не отменял.
+        self.assertEqual(
+            [c.args[0] for c in core.list_workflow_runs.call_args_list], ["o/core"]
+        )
+        self.assertEqual(
+            [c.args[0] for c in work.list_workflow_runs.call_args_list], ["o/work"]
+        )
+        self.assertEqual(
+            [c.args[0] for c in manage.list_workflow_runs.call_args_list],
+            ["o/fah-manage-settings"],
+        )
+        # Чужой issue (556, ветка harness/issue-12) не тронут.
+        self.assertNotIn(("o/work", 556), self._cancelled(work))
+        # Terminal стоит, отката лейбла нет.
+        core.add_labels.assert_called_once_with("o/core", 9, [GIVE_UP_LABEL])
+        self.assertNotIn(
+            mock.call.remove_label("o/core", 9, GIVE_UP_LABEL),
+            core.remove_label.call_args_list,
+        )
+        detail = progress.call_args_list[1].kwargs["done"]["detail"]
+        for run_id in ("555", "700", "777"):
+            self.assertIn(run_id, detail)
+
+    def test_cross_repo_403_does_not_roll_back_terminal(self) -> None:
+        core, work, manage, clients = self._clients()
+        work.cancel_workflow_run.side_effect = HarnessError(
+            "403 Forbidden: Resource not accessible by integration"
+        )
+        code, progress = self._give_up(core, clients)
+
+        self.assertEqual(code, 1)
+        # Отмена запрошена именно work-клиентом; остальные кандидаты
+        # (manage/core) от ошибки соседа не пострадали.
+        self.assertEqual(self._cancelled(work), {("o/work", 555)})
+        self.assertEqual(self._cancelled(manage), {("o/fah-manage-settings", 700)})
+        self.assertEqual(self._cancelled(core), {("o/core", 777)})
+        core.add_labels.assert_called_once_with("o/core", 9, [GIVE_UP_LABEL])
+        core.comment.assert_called_once()
+        self.assertNotIn(
+            mock.call.remove_label("o/core", 9, GIVE_UP_LABEL),
+            core.remove_label.call_args_list,
+        )
+        self.assertEqual(progress.call_args_list[1].kwargs["done"]["state"], "give-up")
+        detail = progress.call_args_list[1].kwargs["done"]["detail"]
+        self.assertIn("ошибки отмены runs", detail)
+        self.assertIn("403", detail)
+
+    def test_unconfirmed_state_run_not_cancelled_even_with_client(self) -> None:
+        # Голый state run_id, угаданный work-репо: без agent/branch
+        # подтверждения специализированный клиент отмену не выполняет.
+        core, work, _manage, _clients = self._clients()
+        core.issue_comments.return_value = [_state_comment(999)]
+        core.list_workflow_runs.side_effect = lambda repo, **kwargs: []
+        work.list_workflow_runs.return_value = [
+            {
+                "id": 999,
+                "status": "in_progress",
+                "head_branch": "main",
+                "name": "o / publish",
+                "path": ".github/workflows/publish.yml",
+            }
+        ]
+        env = {**self.ENV, "WORK_RUN_REPO": "o/work"}
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(publish_run, "upsert_progress", return_value=True),
+            mock.patch.object(publish_run, "release_slot_lease"),
+        ):
+            code = publish_run.give_up_issue(
+                core, "o/core", 9, "стоп",
+                cancel_clients={"o/work": work},
+            )
+
+        self.assertEqual(code, 1)
+        work.cancel_workflow_run.assert_not_called()
+        core.cancel_workflow_run.assert_not_called()
+        core.add_labels.assert_called_once_with("o/core", 9, [GIVE_UP_LABEL])
+        core.comment.assert_called_once()
+
+
+class BuildGiveUpCancelClientsTest(unittest.TestCase):
+    """Slice 3: сборка клиентов из env publish job — только заданные токены."""
+
+    def test_builds_work_and_manage_clients_from_env_tokens(self) -> None:
+        env = {
+            "WORK_CANCEL_TOKEN": "work-cancel-token",
+            "WORK_REPO": "o/work",
+            "MANAGE_TOKEN": "manage-token",
+            "MANAGE_REPO": "o/fah-manage-settings",
+        }
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(
+                publish_run, "GitHub", side_effect=lambda token=None: f"client:{token}"
+            ),
+        ):
+            clients = publish_run.build_give_up_cancel_clients("o/core", "o/target")
+
+        self.assertEqual(
+            clients,
+            {
+                "o/work": "client:work-cancel-token",
+                "o/fah-manage-settings": "client:manage-token",
+            },
+        )
+
+    def test_manage_repo_derived_from_target_owner_like_kernel_merge(self) -> None:
+        with (
+            mock.patch.dict(os.environ, {"MANAGE_TOKEN": "manage-token"}, clear=True),
+            mock.patch.object(
+                publish_run, "GitHub", side_effect=lambda token=None: f"client:{token}"
+            ),
+        ):
+            clients = publish_run.build_give_up_cancel_clients("o/core", "x/target")
+
+        self.assertEqual(clients, {"x/fah-manage-settings": "client:manage-token"})
+
+    def test_empty_tokens_build_nothing_and_never_fall_back_to_gh_token(self) -> None:
+        # GitHub("") подхватил бы GH_TOKEN основного потока — пустые
+        # cancel-токены обязаны давать None без создания клиентов.
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "GH_TOKEN": "core-token",
+                    "WORK_CANCEL_TOKEN": "",
+                    "WORK_REPO": "o/work",
+                    "MANAGE_TOKEN": "",
+                    "MANAGE_REPO": "o/fah-manage-settings",
+                },
+                clear=True,
+            ),
+            mock.patch.object(publish_run, "GitHub") as github_cls,
+        ):
+            self.assertIsNone(
+                publish_run.build_give_up_cancel_clients("o/core", "o/target")
+            )
+        github_cls.assert_not_called()
 
 
 class TerminalFailureTest(unittest.TestCase):

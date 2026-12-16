@@ -14,6 +14,7 @@ import shutil
 import sys
 import tempfile
 import traceback
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -1195,8 +1196,63 @@ def _self_run_refs(repo: str) -> set[tuple[str, int]]:
     return refs
 
 
+def _cancel_client_for(
+    core: GitHub,
+    run_repo: str,
+    cancel_clients: Mapping[str, GitHub] | None,
+) -> GitHub:
+    """Клиент только для одного cancel-вызова в ``run_repo``.
+
+    Специализированный токен под конкретный репозиторий-кандидат
+    подмешивается лишь на list/get/cancel runs; основной ``core``-клиент
+    (issues/variables/confidential) этим не расширяется.  Нет записи для
+    репозитория — прежнее поведение slice 2: вызов идёт ``core``-клиентом
+    и возможный 403 честно пишется в лог/progress.
+    """
+    if cancel_clients:
+        client = cancel_clients.get(run_repo)
+        if client is not None:
+            return client
+    return core
+
+
+def build_give_up_cancel_clients(
+    issue_repo: str, target_repo: str = ""
+) -> dict[str, GitHub] | None:
+    """Cancel-клиенты publish-пути из env-токенов (slice 3), или ``None``.
+
+    Источники — только уже существующие/целевые токены publish job:
+    ``WORK_CANCEL_TOKEN`` (отдельный шаг, actions: write только на
+    work-репо) для ``WORK_RUN_REPO``/``WORK_REPO`` и ``MANAGE_TOKEN``
+    (actions: write только на manage-репо) для ``HARNESS_MANAGE_REPO``/
+    ``MANAGE_REPO``/``<owner>/fah-manage-settings``.  Пустой токен клиент
+    не создаёт: ``GitHub("")`` молча подхватил бы ``GH_TOKEN`` из env и
+    специализированный клиент превратился бы в основной.
+    """
+    clients: dict[str, GitHub] = {}
+    work_token = env("WORK_CANCEL_TOKEN").strip()
+    work_repo = env("WORK_RUN_REPO").strip() or env("WORK_REPO").strip()
+    if work_token and work_repo:
+        clients[work_repo] = GitHub(work_token)
+    manage_token = env("MANAGE_TOKEN").strip()
+    manage_repo = (
+        env("HARNESS_MANAGE_REPO").strip() or env("MANAGE_REPO").strip()
+    )
+    if not manage_repo:
+        owner_repo = target_repo or issue_repo
+        if "/" in owner_repo:
+            manage_repo = f"{owner_repo.split('/', 1)[0]}/fah-manage-settings"
+    if manage_token and manage_repo:
+        clients[manage_repo] = GitHub(manage_token)
+    return clients or None
+
+
 def _discover_issue_run_candidates(
-    core: GitHub, repo: str, issue: int
+    core: GitHub,
+    repo: str,
+    issue: int,
+    *,
+    cancel_clients: Mapping[str, GitHub] | None = None,
 ) -> tuple[dict[tuple[str, int], dict[str, Any] | None], set[tuple[str, int]], list[str]]:
     """Кандидаты на отмену: (repo, run_id) -> уже известный run или None.
 
@@ -1297,7 +1353,9 @@ def _discover_issue_run_candidates(
         note_repo(work_repo)
     for run_repo in list_repos:
         try:
-            runs = core.list_workflow_runs(run_repo)
+            runs = _cancel_client_for(core, run_repo, cancel_clients).list_workflow_runs(
+                run_repo
+            )
         except Exception as exc:  # noqa: BLE001 — discovery best-effort
             errors.append(f"runs {run_repo} не перечислены: {exc}")
             continue
@@ -1320,7 +1378,13 @@ def _discover_issue_run_candidates(
     return candidates, trusted, errors
 
 
-def _cancel_live_issue_runs(core: GitHub, repo: str, issue: int) -> dict[str, Any]:
+def _cancel_live_issue_runs(
+    core: GitHub,
+    repo: str,
+    issue: int,
+    *,
+    cancel_clients: Mapping[str, GitHub] | None = None,
+) -> dict[str, Any]:
     """Best-effort отмена активных runs этого issue; никогда не бросает.
 
     Идемпотентность: завершённые run'ы пропускаются (повторный вызов на уже
@@ -1331,7 +1395,9 @@ def _cancel_live_issue_runs(core: GitHub, repo: str, issue: int) -> dict[str, An
     """
     summary: dict[str, Any] = {"cancelled": [], "skipped_completed": [], "errors": []}
     try:
-        candidates, trusted, errors = _discover_issue_run_candidates(core, repo, issue)
+        candidates, trusted, errors = _discover_issue_run_candidates(
+            core, repo, issue, cancel_clients=cancel_clients
+        )
     except Exception as exc:  # noqa: BLE001 — отмена не повод откатывать terminal
         log(f"issue #{issue}: поиск live runs для отмены упал ({exc})")
         summary["errors"].append(f"поиск runs не выполнен: {exc}")
@@ -1346,7 +1412,9 @@ def _cancel_live_issue_runs(core: GitHub, repo: str, issue: int) -> dict[str, An
         run = known_run
         if run is None:
             try:
-                fresh = core.get_workflow_run(run_repo, run_id)
+                fresh = _cancel_client_for(core, run_repo, cancel_clients).get_workflow_run(
+                    run_repo, run_id
+                )
             except Exception as exc:  # noqa: BLE001 — пропуск, не отмена вслепую
                 log(f"issue #{issue}: {label}: статус не прочитан ({exc}) — пропускаем")
                 summary["errors"].append(f"{label}: статус не прочитан: {exc}")
@@ -1386,7 +1454,9 @@ def _cancel_live_issue_runs(core: GitHub, repo: str, issue: int) -> dict[str, An
                 )
                 continue
         try:
-            core.cancel_workflow_run(run_repo, run_id)
+            _cancel_client_for(core, run_repo, cancel_clients).cancel_workflow_run(
+                run_repo, run_id
+            )
         except Exception as exc:  # noqa: BLE001 — ошибка отмены не откатывает give-up
             log(f"issue #{issue}: {label}: отмена не запрошена ({exc})")
             summary["errors"].append(f"{label}: отмена не запрошена: {exc}")
@@ -1420,6 +1490,7 @@ def give_up_issue(
     reason: str,
     *,
     run_url: str | None = None,
+    cancel_clients: Mapping[str, GitHub] | None = None,
 ) -> int:
     """Перевести issue в терминальное состояние ``harness:give-up``.
 
@@ -1429,6 +1500,9 @@ def give_up_issue(
     queue cleanup и освобождение slot всё равно выполняются (fail-closed).
     Идемпотентно: если ``harness:give-up`` уже стоит, повторный вызов только
     дочищает lifecycle-лейблы/slot и не пишет второй комментарий/progress.
+    ``cancel_clients`` (slice 3) — специализированные клиенты только под
+    list/get/cancel runs в своих репозиториях; основной ``core`` ими не
+    расширяется, а без записи для репозитория действует прежний fallback.
     """
     reason_text = str(reason or "").strip()
     if not reason_text:
@@ -1508,7 +1582,9 @@ def give_up_issue(
     # дописать не удалось — только лог (terminal остаётся валидным).
     # Повторный вызов сюда не доходит (already-give-up no-op в slice 1),
     # поэтому отмена не дублируется.
-    cancel_summary = _cancel_live_issue_runs(core, repo, issue)
+    cancel_summary = _cancel_live_issue_runs(
+        core, repo, issue, cancel_clients=cancel_clients
+    )
     cancel_note = _cancel_summary_detail(cancel_summary)
     if cancel_note:
         try:
@@ -1539,6 +1615,8 @@ def record_stagnation(
     streak: int,
     next_step: str,
     run_url: str | None,
+    *,
+    cancel_clients: Mapping[str, GitHub] | None = None,
 ) -> int:
     """Остановить цикл без изменений кода через терминальный give-up.
 
@@ -1559,6 +1637,7 @@ def record_stagnation(
         issue,
         reason,
         run_url=run_url,
+        cancel_clients=cancel_clients,
     )
 
 
@@ -2137,6 +2216,9 @@ def publish(args: argparse.Namespace) -> int:
                     return record_stagnation(
                         core, issue_repo, args.issue, iteration, streak,
                         next_step, run_url,
+                        cancel_clients=build_give_up_cancel_clients(
+                            issue_repo, target_repo
+                        ),
                     )
                 if give_up_is_active(core, issue_repo, args.issue):
                     log(
