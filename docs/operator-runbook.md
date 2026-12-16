@@ -136,8 +136,11 @@ kernel-merge` сливает после native `test` и строгого guard
 (ветка `harness/target-register/<alias>` + ровно один
 `targets/<alias>.yml`). Обычные kernel PR по-прежнему требуют оба статуса
 `harness/verify` + `external/verify` — target-register-исключение их не
-ослабляет. После merge мост можно удалить (Settings → Variables →
-`HARNESS_TARGET_<ALIAS>` → Delete). Если target-репо ещё создаётся (404),
+ослабляет. После merge мост удаляется автоматически: workflow
+`core / target-register` на закрытии PR с `merged` снимает
+`HARNESS_TARGET_<ALIAS>`, а reconcile-шаг при push в main чистит мосты всех
+уже мигрированных target'ов (переменные alias'ов без `targets/*.yml` не
+трогаются; ошибка API только логируется). Если target-репо ещё создаётся (404),
 issue откладывается (`deferred`), а не падает — следующий dispatch подхватит.
 Повторный repo-new идемпотентен: `_reconcile_first_issue` оставляет старший
 bootstrap, младшие дубли закрывает; `core / issues-cleanup` также закрывает

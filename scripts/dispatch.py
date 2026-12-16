@@ -59,6 +59,8 @@ from scripts.slot_lease import (  # noqa: E402
     release_slot_lease,
 )
 from scripts import subissues  # noqa: E402
+from scripts import target_register  # noqa: E402
+from scripts.target_register import new_target_manifest  # noqa: E402
 
 
 ALLOWED_TASK_AUTHORS = frozenset({"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"})
@@ -1333,32 +1335,6 @@ def count_autocreated_today(api: GitHub, core_repo: str) -> int:
     )
 
 
-def new_target_manifest(alias: str, repo: str, branch: str = "main") -> dict[str, Any]:
-    """Минимальный манифест нового target'а (образец `targets/console.yml`).
-
-    Vite-template: `mode: app`; проверки добавит agent/verify по мере
-    bootstrap'а. `allow-tests` разрешаем сразу — новый проект приходит без
-    тестов, и guard иначе остановил бы первый же патч.
-
-    `require_external_verify: true` — как в main target-register workflow
-    (`dbf9d6b`) и в смерженных targets (#171/#173/#174): variable-мост до
-    merge не должен быть слабее файла манифеста.
-    """
-    return {
-        "alias": alias,
-        "repo": repo,
-        "branch": branch,
-        "mode": "app",
-        "verify": [],
-        "auto_labels": ["allow-tests"],
-        "require_external_verify": True,
-        # Первый bootstrap-PR ещё не имеет native CI workflow (guard запрещает
-        # агенту создавать `.github/workflows/**`). Иначе publish падает с
-        # `native CI checks are missing` до того, как scaffold сможет доставить CI.
-        "require_native_ci": False,
-    }
-
-
 def register_target(
     api: GitHub, core_repo: str, alias: str, repo: str, number: int
 ) -> dict[str, Any]:
@@ -1366,8 +1342,11 @@ def register_target(
 
     (а) `target-register.yml` открывает PR с `core/targets/<alias>.yml`;
     (б) variable `HARNESS_TARGET_<ALIAS>` (JSON манифеста) — временный мост,
-    пока PR не смержен: `load_target` читает его, если файла ещё нет.
-    Обе части пробуем независимо: даже если workflow не запустился, мост
+    пока PR не смержен: `load_target` читает его, если файла ещё нет;
+    (в) umbrella-ишью проекта (`harness:project` + `target:<alias>`) —
+    владелец сразу получает точку входа для задач; идемпотентно и fail-soft.
+
+    Все части пробуем независимо: даже если workflow не запустился, мост
     позволяет задаче поехать, а PR догонит следующим dispatch.
     """
     manifest = new_target_manifest(alias, repo)
@@ -1393,6 +1372,10 @@ def register_target(
         )
     except (GitHubError, HarnessError) as exc:
         log(f"target-register: variable bridge failed for {alias}: {exc}")
+    # Umbrella проекта: создаётся один раз, дальше тело обновляется
+    # идемпотентно. Ошибка API уже проглочена внутри (fail-soft) — регистрация
+    # target'а не зависит от вспомогательного ишью.
+    target_register.ensure_umbrella_issue(api, core_repo, alias, repo)
     return manifest
 
 
@@ -1475,17 +1458,33 @@ def _repo_exists(api: GitHub, repo: str) -> bool:
 
 
 def _target_registered(api: GitHub, core_repo: str, alias: str) -> bool:
-    """Variable-мост target'а уже выставлен → target-register уже отработал.
+    """Target реально зарегистрирован: манифест в main или открытый PR.
 
-    Мост ставит сам `register_target` и сам workflow `target-register.yml`.
-    Его наличие — durable-признак, что повторный dispatch не нужен.
+    Variable-мост НЕ доказательство регистрации: `register_target`
+    выставляет его сам, даже если workflow `target-register` не запустился
+    и PR не открылся. Durable-признаки только два: `targets/<alias>.yml`
+    уже в main (contents API) или открытый PR
+    `harness/target-register/<alias>`. Нет ни одного → False, dispatch
+    повторит регистрацию (она идемпотентна).
     """
     try:
-        value = api.get_variable(core_repo, target_variable_name(alias))
+        api.get(f"/repos/{core_repo}/contents/targets/{alias}.yml")
+        return True
+    except GitHubError as exc:
+        if exc.status != 404:
+            log(f"target-register: манифест {alias} не прочитать ({exc})")
+    except HarnessError as exc:
+        log(f"target-register: манифест {alias} не прочитать ({exc})")
+    owner = core_repo.split("/", 1)[0]
+    try:
+        prs = api.get(
+            f"/repos/{core_repo}/pulls?state=open"
+            f"&head={owner}:harness/target-register/{alias}"
+        )
     except (GitHubError, HarnessError) as exc:
-        log(f"target-register: variable {alias} не прочитать ({exc})")
+        log(f"target-register: PR для {alias} не прочитать ({exc})")
         return False
-    return bool(value)
+    return bool(prs)
 
 
 def _repo_create_marker(
@@ -1605,10 +1604,10 @@ def _repo_new_run_state(run: dict[str, Any]) -> tuple[str, str]:
     return status, conclusion
 
 
-def _repo_new_run_artifact_repo(
+def _repo_new_run_artifact(
     api: GitHub, manage_repo: str, run: dict[str, Any]
-) -> str | None:
-    """Репозиторий из артефакта bootstrap-result (None — артефакта нет/не прочитан)."""
+) -> dict[str, Any] | None:
+    """JSON артефакта bootstrap-result прогона (None — нет/не прочитан)."""
     run_id = run.get("id")
     if not run_id:
         return None
@@ -1621,6 +1620,16 @@ def _repo_new_run_artifact_repo(
             data = json.loads((dest / "bootstrap-result.json").read_text(encoding="utf-8"))
     except (GitHubError, HarnessError, OSError, ValueError) as exc:
         log(f"repo-new: артефакт прогона {run_id} не прочитан ({exc})")
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _repo_new_run_artifact_repo(
+    api: GitHub, manage_repo: str, run: dict[str, Any]
+) -> str | None:
+    """Репозиторий из артефакта bootstrap-result (None — артефакта нет/не прочитан)."""
+    data = _repo_new_run_artifact(api, manage_repo, run)
+    if not data:
         return None
     repo = str(data.get("repo") or "").strip()
     return repo or None
@@ -2059,8 +2068,63 @@ def _triage_create_repo(
         log(f"issue #{number}: проверка репо {target_repo} не удалась ({exc}) — defer")
         return TRIAGE_DEFERRED
     if repo_exists:
-        # Репозиторий существует — подтверждаем создание (или повторяем
-        # идемпотентно, без дублей комментария и target-register).
+        # Репозиторий существует, но bootstrap мог упасть на середине:
+        # артефакт bootstrap-result прогона repo-new несёт `error`. Тогда
+        # повторяем ИДЕМПОТЕНТНЫЙ repo-new (настройки/лейблы/ишью догонятся) и
+        # НЕ ставим marker done. Нет marker'а/артефакта/ошибки — подтверждаем.
+        if state != "done" and marker:
+            info = _repo_new_attempt_state(api, manage_repo, target_repo, marker)
+            if str(info.get("kind") or "") == "running":
+                # Bootstrap ещё идёт: репо уже виден, но настройки/лейблы/
+                # ишью могут быть не применены. Не объявляем done.
+                return _defer_repo_create(
+                    api, core_repo, number, target_repo, marker, info
+                )
+            run = info.get("run") if isinstance(info, dict) else None
+            artifact = _repo_new_run_artifact(api, manage_repo, run) if run else None
+            if artifact and artifact.get("error"):
+                reason = (
+                    "bootstrap-result: "
+                    + _triage_short(
+                        redact_secret_values(str(artifact.get("error"))), 300
+                    )
+                )
+                max_attempts = repo_create_max_attempts(api, core_repo)
+                if attempts < max_attempts:
+                    ok, dispatch_reason = _dispatch_repo_new(
+                        api, core_repo, number, alias, target_repo,
+                        manage_repo, attempts + 1, template,
+                    )
+                    if ok or dispatch_reason.startswith("busy"):
+                        log(
+                            f"issue #{number}: репо {target_repo} есть, но "
+                            f"bootstrap не завершён ({reason}) — повторяю repo-new"
+                        )
+                        return TRIAGE_DEFERRED
+                    clarify_issue(
+                        api,
+                        core_repo,
+                        number,
+                        f"не удалось повторить создание `{alias}` через "
+                        f"`{manage_repo}`: "
+                        f"{_triage_short(redact_secret_values(dispatch_reason), 300)}",
+                    )
+                    return None
+                _write_repo_create_marker(
+                    api, core_repo, number, target_repo, max(1, attempts),
+                    "failed", conclusion="failed", detail=reason,
+                )
+                clarify_issue(
+                    api,
+                    core_repo,
+                    number,
+                    f"repo `{target_repo}` существует, но bootstrap не "
+                    f"завершился за {max(1, attempts)} попыток ({reason}) — "
+                    "верните harness:task для повтора",
+                )
+                return None
+        # Подтверждаем создание (или повторяем идемпотентно, без дублей
+        # комментария и target-register).
         result = _finish_created_repo(
             api,
             core_repo,

@@ -17,6 +17,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+# Единственный канонический regex alias'а target'а: определён в
+# scripts/repo_new.py (stdlib-only библиотека bootstrap'а) и переиспользуется
+# здесь, в target_register и repo_new — без трёх разных копий.
+from scripts.repo_new import ALIAS_RE, TARGET_LABEL_COLOR  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS_DIR = ROOT / "targets"
 DEFAULT_API = "https://api.github.com"
@@ -1239,6 +1244,34 @@ class GitHub:
             if exc.status != 404:
                 raise
 
+    def list_variables(self, repo: str) -> list[str]:
+        """Имена repo variables (Actions API, все страницы)."""
+        names: list[str] = []
+        page = 1
+        while True:
+            data = self.get(
+                f"/repos/{repo}/actions/variables?per_page=100&page={page}"
+            )
+            if data is None:
+                return names
+            if not isinstance(data, dict):
+                raise HarnessError(
+                    f"unexpected variables response for {repo}: {data!r}"
+                )
+            items = data.get("variables") or []
+            if not isinstance(items, list):
+                raise HarnessError(
+                    f"unexpected variables list for {repo}: {items!r}"
+                )
+            names.extend(
+                str(item["name"])
+                for item in items
+                if isinstance(item, dict) and item.get("name")
+            )
+            if len(items) < 100:
+                return names
+            page += 1
+
 
 # --------------------------------------------------------------------- helpers
 def env(name: str, default: str | None = None, *, required: bool = False) -> str:
@@ -1333,7 +1366,7 @@ def load_target(
     переменной: мост — временный, пока PR `target-register` не смержен.
     Невалидный JSON или пустая переменная — HarnessError.
     """
-    if not re.fullmatch(r"[a-z0-9_-]+", str(alias)):
+    if not ALIAS_RE.fullmatch(str(alias)):
         raise HarnessError(f"invalid target alias {alias!r}")
     path = TARGETS_DIR / f"{alias}.yml"
     if path.exists():
@@ -1360,6 +1393,14 @@ def load_target(
         raise HarnessError(f"unknown target {alias!r}: {path} not found")
     if not isinstance(data, dict):
         raise HarnessError(f"target {alias}: manifest must be a mapping")
+    # Манифест не должен отвечать за другой target: иначе чужой repo/branch
+    # молча уехал бы в dispatch под запрошенным alias'ом.
+    declared = str(data.get("alias") or "").strip()
+    if declared and declared != alias:
+        raise HarnessError(
+            f"target {alias}: manifest declares alias {declared!r}, "
+            f"requested {alias!r}"
+        )
     data.setdefault("alias", alias)
     for field in ("repo", "branch"):
         if not data.get(field):
@@ -1633,6 +1674,9 @@ def auto_grant_labels(body: str, labels: set[str]) -> list[str]:
 
 
 def label_color(name: str) -> str:
+    if str(name).startswith("target:"):
+        # Все target-лейблы одного цвета (fain/core и новые target:*).
+        return TARGET_LABEL_COLOR
     return {
         "harness:task": "1D76DB",
         "harness:active": "FBCA04",
@@ -1644,8 +1688,6 @@ def label_color(name: str) -> str:
         "harness:dry-run": "F9D0C4",
         "allow-tests": "C2E0C6",
         "allow-deps": "C2E0C6",
-        "target:fain": "BFD4F2",
-        "target:core": "BFD4F2",
     }.get(name, "EDEDED")
 
 

@@ -30,6 +30,7 @@ Contents API, заодно создаёт default-ветку.
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import os
 import re
@@ -42,6 +43,19 @@ API = "https://api.github.com"
 USER_AGENT = "free-autonomy-harness"
 
 REPO_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,38}$")
+# Единственный канонический формат target alias: lowercase slug без пробелов.
+# Его же импортирует scripts/common.py (load_target) и target_register.py.
+ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+# Маркер bootstrap-ишью: по нему ищется уже созданная задача (идемпотентность).
+BOOTSTRAP_ISSUE_MARKER = "<!-- harness-bootstrap-issue:v1 -->"
+# Единый цвет всех target-лейблов (совпадает с common.label_color).
+TARGET_LABEL_COLOR = "BFD4F2"
+# Лейблы состояния задачи: ишью с ними в работе/на разборе закрывать нельзя.
+STATE_LABELS = frozenset(
+    {"harness:active", "harness:failed", "harness:blocked", "harness:done"}
+)
+# Runtime-счётчики: при повторном repo-new их значения не перезаписываются.
+CREATE_ONLY_VARIABLES = frozenset({"HARNESS_FAILURES", "HARNESS_MAX_ITERATIONS"})
 
 
 class RepoError(RuntimeError):
@@ -106,6 +120,14 @@ class GitHub:
             ) from exc
         except urllib.error.URLError as exc:
             raise RepoError(f"GitHub API network error for {url}: {exc.reason}", url=url) from exc
+        except TimeoutError as exc:
+            # socket timeout (urllib может не завернуть его в URLError).
+            raise RepoError(f"GitHub API timeout for {url}: {exc}", url=url) from exc
+        except http.client.HTTPException as exc:
+            # RemoteDisconnected/IncompleteRead/BadStatusLine и т.п.
+            raise RepoError(
+                f"GitHub API protocol error for {url}: {exc!r}", url=url
+            ) from exc
         if not payload:
             return None
         try:
@@ -170,10 +192,10 @@ class GitHub:
 
         POST /repos/{full}/pages с `source` — это legacy-сборка из ветки
         (в UI: «Deploy from a branch»). 409/422 (Pages уже включены) →
-        смотрим текущие настройки: та же ветка → 'exists'; сайт на
-        workflow-сборке → 'kept' (не понижаем до legacy-ветки); иначе PUT
-        с новым `source` → 'updated'. Прочие ошибки — RepoError
-        (fail-closed).
+        смотрим текущие настройки: та же ветка → 'exists'; иначе PUT с
+        новым `source` → 'updated'. Сайт на workflow-сборке не понижаем
+        молча: для leaf-репо branch-деплой обязателен, поэтому это ошибка
+        (fail-closed), а не тихий 'kept'. Прочие ошибки — RepoError.
         """
         body = {"source": {"branch": branch, "path": path}}
         try:
@@ -184,7 +206,11 @@ class GitHub:
                 raise
         current = self.get(f"/repos/{full_name}/pages") or {}
         if str(current.get("build_type") or "") == "workflow":
-            return "kept"
+            raise RepoError(
+                f"Pages для {full_name} уже на workflow-сборке: branch-деплой "
+                f"({branch}{path}) включить нельзя — отключите workflow Pages "
+                "или выберите другой репозиторий/имя"
+            )
         source = current.get("source") or {}
         if (
             str(source.get("branch") or "") == branch
@@ -194,10 +220,17 @@ class GitHub:
         self.request("PUT", f"/repos/{full_name}/pages", body)
         return "updated"
 
-    def put_repo_variable(self, full_name: str, name: str, value: str) -> str:
+    def put_repo_variable(
+        self, full_name: str, name: str, value: str, *, create_only: bool = False
+    ) -> str:
         """Создать Actions variable; 409 (уже есть) → PATCH значения.
 
-        Возвращает 'created' или 'updated'.
+        PATCH шлёт и `name`, и `value`: GitHub требует оба поля в теле
+        обновления переменной. `create_only=True` (или имя из
+        CREATE_ONLY_VARIABLES) не перезаписывает существующее значение:
+        повторный repo-new не должен сбрасывать HARNESS_FAILURES/
+        HARNESS_MAX_ITERATIONS. Возвращает 'created', 'updated' или
+        'exists' (create-only и переменная уже есть).
         """
         create_path = f"/repos/{full_name}/actions/variables"
         try:
@@ -206,8 +239,13 @@ class GitHub:
         except RepoError as exc:
             if exc.status != 409:
                 raise
+            if create_only or name in CREATE_ONLY_VARIABLES:
+                return "exists"
             quoted = urllib.parse.quote(name, safe="")
-            self.patch(f"/repos/{full_name}/actions/variables/{quoted}", {"value": value})
+            self.patch(
+                f"/repos/{full_name}/actions/variables/{quoted}",
+                {"name": name, "value": value},
+            )
             return "updated"
 
     # ----------------------------------------------------------------- labels
@@ -228,7 +266,13 @@ class GitHub:
     def ensure_label(
         self, full_name: str, name: str, color: str, description: str = ""
     ) -> str:
-        """Создать лейбл; 422/409 (уже есть) → игнор. 'created'/'exists'."""
+        """Создать лейбл; 422/409 → проверить, что он реально есть.
+
+        409/422 от POST могут значить и «уже есть», и «невалидное имя/
+        цвет». Поэтому после них читаем GET /labels/{name}: только 200
+        даёт 'exists'; 404 (лейбла нет) и прочие ошибки пробрасывают
+        исходную ошибку создания. Успех → 'created'.
+        """
         try:
             self.post(
                 f"/repos/{full_name}/labels",
@@ -236,9 +280,16 @@ class GitHub:
             )
             return "created"
         except RepoError as exc:
-            if exc.status in (409, 422):
-                return "exists"
-            raise
+            if exc.status not in (409, 422):
+                raise
+            quoted = urllib.parse.quote(name, safe="")
+            try:
+                self.get(f"/repos/{full_name}/labels/{quoted}")
+            except RepoError as get_exc:
+                if get_exc.status == 404:
+                    raise exc from get_exc
+                raise
+            return "exists"
 
     # ----------------------------------------------------------------- issues
     def create_issue(
@@ -257,7 +308,12 @@ class GitHub:
     def list_open_issues(
         self, full_name: str, labels: list[str] | None = None
     ) -> list[dict[str, Any]]:
-        """Открытые issues по точному набору label'ов (с пагинацией)."""
+        """Открытые issues, у которых есть все указанные label'ы (пагинация).
+
+        GitHub фильтрует по «все перечисленные», а не по точному набору:
+        лишние лейблы (harness:active и т.п.) у ишью остаются. Точное
+        совпадение набора проверяет вызывающий.
+        """
         query = ["state=open", "per_page=100"]
         if labels:
             query.append("labels=" + urllib.parse.quote(",".join(labels), safe=","))
@@ -273,6 +329,15 @@ class GitHub:
             if len(batch) < 100:
                 return out
             page += 1
+
+    def update_issue(
+        self, full_name: str, number: int, body: str | None = None, **fields: Any
+    ) -> dict[str, Any]:
+        """PATCH issue: тело и/или другие поля (лейблы, состояние)."""
+        payload = dict(fields)
+        if body is not None:
+            payload["body"] = body
+        return self.patch(f"/repos/{full_name}/issues/{number}", payload) or {}
 
     def close_issue(self, full_name: str, number: int, body: str) -> None:
         """Закрыть issue как дубликат и оставить объяснение в комментарии."""
@@ -294,9 +359,10 @@ def create_initial_commit(gh: GitHub, full_name: str, step: dict[str, Any]) -> s
 
     `step` — данные из плана: path, content, message; ветка — default
     branch репозитория (ключ `branch` шага переопределяет, иначе GET
-    /repos/{full_name}). Ответы 409/422 с «already exists» →
-    идемпотентный пропуск ('exists'); успех → 'created'; прочие ошибки —
-    RepoError (fail-closed).
+    /repos/{full_name}). Ответ 409/422 сам по себе не значит «уже есть»:
+    проверяем GET contents по этому же path/ветке; файл существует →
+    идемпотентный пропуск ('exists'), иначе пробрасываем исходную ошибку.
+    Успех → 'created'; прочие ошибки — RepoError (fail-closed).
     """
     path = str(step.get("path") or "README.md").strip().lstrip("/")
     content = str(step.get("content") or "")
@@ -315,11 +381,18 @@ def create_initial_commit(gh: GitHub, full_name: str, step: dict[str, Any]) -> s
         gh.request("PUT", f"/repos/{full_name}/contents/{quoted}", payload)
         return "created"
     except RepoError as exc:
-        # «already_exists» — форма, которую отдаёт сам GitHub; нормализуем
-        # подчёркивание, чтобы ловить оба написания.
-        if exc.status in (409, 422) and "already exist" in exc.body.lower().replace("_", " "):
-            return "exists"
-        raise
+        if exc.status not in (409, 422):
+            raise
+        # 409/422: файл уже мог быть создан прошлым прогоном. Сверяемся с
+        # Contents API: только реально существующий файл → 'exists'.
+        ref = urllib.parse.quote(branch, safe="")
+        try:
+            gh.get(f"/repos/{full_name}/contents/{quoted}?ref={ref}")
+        except RepoError as get_exc:
+            if get_exc.status == 404:
+                raise exc from get_exc
+            raise
+        return "exists"
 
 
 # ----------------------------------------------------------------- plan (pure)
@@ -351,13 +424,27 @@ LABELS: list[dict[str, str]] = [
 ]
 
 
-def _variables(alias: str, template: str) -> list[dict[str, str]]:
-    """Заглушки Actions variables для нового репо (HARNESS_*)."""
+def _variables(alias: str, template: str) -> list[dict[str, Any]]:
+    """Заглушки Actions variables для нового репо (HARNESS_*).
+
+    ``create_only`` у runtime-счётчиков: повторный repo-new (репо уже есть)
+    не должен сбрасывать накопленные FAILURES/MAX_ITERATIONS.
+    """
     return [
         {"name": "HARNESS_TARGET", "value": alias, "note": "target alias для dispatch"},
         {"name": "HARNESS_TEMPLATE", "value": template, "note": "scaffold-шаблон"},
-        {"name": "HARNESS_MAX_ITERATIONS", "value": "7", "note": "лимит итераций агента"},
-        {"name": "HARNESS_FAILURES", "value": "0", "note": "счётчик ошибок подряд"},
+        {
+            "name": "HARNESS_MAX_ITERATIONS",
+            "value": "7",
+            "note": "лимит итераций агента",
+            "create_only": True,
+        },
+        {
+            "name": "HARNESS_FAILURES",
+            "value": "0",
+            "note": "счётчик ошибок подряд",
+            "create_only": True,
+        },
     ]
 
 
@@ -421,6 +508,36 @@ def _first_issue(
     }
 
 
+def issue_label_color(name: str) -> str:
+    """Цвет лейбла founding/bootstrap-ишью: target:* всегда один и тот же."""
+    label = str(name or "")
+    if label.startswith("target:"):
+        return TARGET_LABEL_COLOR
+    return {
+        "harness:task": "1D76DB",
+        "harness:project": "5319E7",
+        "allow-deps": "C2E0C6",
+        "allow-tests": "C2E0C6",
+    }.get(label, "EDEDED")
+
+
+def _label_names(item: dict[str, Any]) -> list[str]:
+    names: list[str] = []
+    for raw in item.get("labels") or []:
+        name = str(raw.get("name") or "") if isinstance(raw, dict) else str(raw)
+        if name:
+            names.append(name)
+    return names
+
+
+def _bootstrap_body(body: str) -> str:
+    """Тело bootstrap-ишью с маркером: по нему ишью ищется идемпотентно."""
+    text = str(body or "")
+    if BOOTSTRAP_ISSUE_MARKER in text:
+        return text
+    return f"{BOOTSTRAP_ISSUE_MARKER}\n\n{text}" if text else BOOTSTRAP_ISSUE_MARKER
+
+
 def _reconcile_first_issue(
     gh: GitHub, issue: dict[str, Any]
 ) -> tuple[str, dict[str, Any]]:
@@ -428,47 +545,77 @@ def _reconcile_first_issue(
 
     repo-new может запускаться повторно (создание репо отменили/удалили и
     пересоздали, retry, concurrency-перезапуск). Повторный success обязан не
-    плодить одинаковый bootstrap-ишу. Совпадение строгое: тот же title и тот
-    же набор label'ов. Если открыто несколько, старшая остаётся canonical,
-    младшие закрываются trusted bootstrap'ом как дубли. Возвращает
-    (outcome, issue_payload): created|existing|deduplicated.
+    плодить одинаковый bootstrap-ишу. Поиск идемпотентный: по маркеру в теле
+    или точному title; canonical выбирается среди ишью с ТОЧНЫМ набором
+    label'ов. Тело canonical обновляется до канонического, если отличается
+    (маркер сохраняется). Дубли закрываются только без state-лейблов
+    (harness:active/failed/blocked/done не трогаем). Перед созданием все
+    лейблы заводятся через ensure_label. Возвращает (outcome,
+    issue_payload): created|updated|deduplicated|existing.
     """
     if not issue:
         return "skipped", {}
     issue_repo = str(issue.get("repo") or "").strip()
     title = str(issue.get("title") or "")
     labels = [str(item) for item in (issue.get("labels") or [])]
+    body = _bootstrap_body(str(issue.get("body") or ""))
+    wanted = set(labels)
     matches = [
         item
         for item in gh.list_open_issues(issue_repo, labels=labels)
         if str(item.get("title") or "") == title
+        or BOOTSTRAP_ISSUE_MARKER in str(item.get("body") or "")
     ]
     if not matches:
+        # GitHub отклоняет create_issue с несуществующим лейблом: заводим все.
+        for name in labels:
+            gh.ensure_label(issue_repo, name, issue_label_color(name))
         return "created", gh.create_issue(
-            issue_repo, title, str(issue.get("body") or ""), labels=labels or None
+            issue_repo, title, body, labels=labels or None
         )
+    exact = [item for item in matches if set(_label_names(item)) == wanted]
     canonical = min(
-        matches,
-        key=lambda item: str(item.get("created_at") or ""),
+        exact or matches,
+        key=lambda item: (
+            str(item.get("created_at") or ""),
+            int(item.get("number") or 0),
+        ),
     )
+    canonical_number = int(canonical.get("number") or 0)
+    canonical_state = set(_label_names(canonical)) & STATE_LABELS
+    updated = False
+    if (
+        not canonical_state
+        and canonical_number > 0
+        and str(canonical.get("body") or "").strip() != body.strip()
+    ):
+        gh.update_issue(issue_repo, canonical_number, body=body)
+        updated = True
+    closed = False
     duplicates = sorted(
         (item for item in matches if item is not canonical),
         key=lambda item: str(item.get("created_at") or ""),
         reverse=True,
     )
-    if duplicates:
-        for duplicate in duplicates:
-            number = int(duplicate.get("number") or 0)
-            if number <= 0:
-                continue
-            gh.close_issue(
-                issue_repo,
-                number,
-                "Harness: закрыто как дубликат bootstrap-задачи; "
-                f"актуальная задача — #{int(canonical.get('number') or 0)} "
-                f"(тот же target и title).",
-            )
+    for duplicate in duplicates:
+        number = int(duplicate.get("number") or 0)
+        if number <= 0:
+            continue
+        if set(_label_names(duplicate)) & STATE_LABELS:
+            # Задача уже в работе/на разборе: закрывать её как дубликат нельзя.
+            continue
+        gh.close_issue(
+            issue_repo,
+            number,
+            "Harness: закрыто как дубликат bootstrap-задачи; "
+            f"актуальная задача — #{canonical_number} "
+            "(тот же target и title).",
+        )
+        closed = True
+    if closed:
         return "deduplicated", canonical
+    if updated:
+        return "updated", canonical
     return "existing", canonical
 
 
@@ -572,12 +719,16 @@ def plan_repo_bootstrap(
             "и валидируется до плана)"
         )
     name = validate_repo_name(name)
+    if template not in ("vite", TEMPLATE_LEAF):
+        raise RepoError(
+            f"invalid template {template!r}: ожидается 'vite' или 'leaf'"
+        )
     if template == TEMPLATE_LEAF:
         leaf_alias = str(alias or "").strip()
-        if leaf_alias and not re.fullmatch(r"[a-z0-9_-]+", leaf_alias):
+        if leaf_alias and not ALIAS_RE.fullmatch(leaf_alias):
             raise RepoError(f"invalid target alias {alias!r}")
         return _leaf_plan(name, org=org, alias=leaf_alias or name)
-    if not re.fullmatch(r"[a-z0-9_-]+", str(alias or "")):
+    if not ALIAS_RE.fullmatch(str(alias or "")):
         raise RepoError(f"invalid target alias {alias!r}")
     full_name = f"{org}/{name}" if org else name
     issue_repo = str(issue_repo or "").strip() or (

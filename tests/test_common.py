@@ -13,6 +13,7 @@ from scripts.common import (
     CrossHostRedirectHandler,
     GitHub,
     GitHubError,
+    HarnessError,
     extract_marked_json,
     state_comment,
     state_extra,
@@ -187,6 +188,28 @@ class CommonTest(unittest.TestCase):
             side_effect=GitHubError(404, "not found", "https://api.github.com/x"),
         ):
             self.assertEqual(gh.list_statuses("o/r", "a" * 40), [])
+
+    def test_list_variables_paginates_and_skips_junk(self) -> None:
+        # Reconcile моста читает ВСЕ переменные репо: одна страница = 100 штук.
+        gh = GitHub(token="t0k")
+        first = {"variables": [{"name": f"V{i}"} for i in range(100)]}
+        second = {"variables": [{"name": "LAST"}, {"value": "no-name"}, "junk"]}
+        with mock.patch.object(gh, "get", side_effect=[first, second]) as get:
+            names = gh.list_variables("o/r")
+        self.assertEqual(names, [f"V{i}" for i in range(100)] + ["LAST"])
+        self.assertEqual(
+            [call.args[0] for call in get.call_args_list],
+            [
+                "/repos/o/r/actions/variables?per_page=100&page=1",
+                "/repos/o/r/actions/variables?per_page=100&page=2",
+            ],
+        )
+
+    def test_list_variables_rejects_unexpected_payload(self) -> None:
+        gh = GitHub(token="t0k")
+        with mock.patch.object(gh, "get", return_value=["junk"]):
+            with self.assertRaises(HarnessError):
+                gh.list_variables("o/r")
 
     def test_cross_host_redirect_drops_authorization(self) -> None:
         """Артефакт-zip отдаётся редиректом на S3: Bearer-токен там ломает подпись.
