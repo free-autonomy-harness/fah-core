@@ -13,6 +13,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import traceback
 from collections.abc import Callable
 from pathlib import Path
@@ -35,7 +36,12 @@ from publish.apply import (  # noqa: E402
     push_branch,
     take_state,
 )
-from publish.deploy import run_deployment_gate  # noqa: E402
+from publish.deploy import (  # noqa: E402
+    DeploymentError,
+    DeploymentTimeout,
+    publish_wait_budgets,
+    run_deployment_gate,
+)
 from publish.merge import (  # noqa: E402
     MergeConflictError,
     ensure_base_updated,
@@ -314,6 +320,8 @@ def record_failure(
     lowered = reason.lower()
     if "external/verify" in lowered or "checks failed" in lowered:
         failed_stage = "external"
+    elif "deploy" in lowered or "live verify" in lowered:
+        failed_stage = "deploy"
     elif "merge" in lowered or "post-merge" in lowered:
         failed_stage = "merge"
     elif "verify failed" in lowered:
@@ -1365,6 +1373,128 @@ def base_merged_into(
     return bool(base_tree) and base_tree == main_tree
 
 
+def record_deploy_escalation(
+    core: GitHub,
+    issue_repo: str,
+    issue_number: int,
+    *,
+    pr: dict[str, Any] | None,
+    reason: str,
+    run_url: str | None = None,
+    deploy: dict[str, Any] | None = None,
+) -> None:
+    """Таймаут/учётный сбой gate: merge оставляем, зовём человека.
+
+    Это не ошибка агента и не повод для revert: deployment мог быть просто
+    медленным, а progress-сбой вообще не относится к коду. Поэтому счётчик
+    ошибок не увеличиваем, PR и ветку не трогаем, issue не закрываем.
+    """
+    detail = truncate(reason, 300)
+    pr_number = None
+    if pr and pr.get("number") is not None:
+        try:
+            pr_number = int(pr["number"])
+        except (TypeError, ValueError):
+            pr_number = None
+    merge_update = (
+        {"state": "done", "detail": f"PR #{pr_number} замержен"}
+        if pr_number is not None
+        else {"state": "done", "detail": "merge выполнен"}
+    )
+    try:
+        upsert_progress(
+            core,
+            issue_repo,
+            issue_number,
+            deploy=deploy or {"state": "timeout", "detail": detail},
+            merge=merge_update,
+            done={
+                "state": "running",
+                "detail": "деплой не подтверждён; нужен разбор или approve",
+            },
+        )
+    except Exception as exc:  # noqa: BLE001 — эскалация не должна ронять publish
+        log(f"cannot update progress on deploy escalation: {exc}")
+    body = (
+        "## Harness: деплой не подтверждён\n\n"
+        f"PR: {(pr or {}).get('html_url') or '—'}\n\n"
+        "Merge оставлен в силе: таймаут ожидания или сбой учёта внутри gate "
+        "не доказывают, что деплой сломан, поэтому автоматический revert не "
+        "выполнялся.\n\n"
+        f"```\n{redact_secrets(truncate(reason, 4000))}\n```\n"
+    )
+    if run_url:
+        body += f"\nRun: {run_url}\n"
+    body += (
+        "\nЧто дальше: проверьте deployment/live вручную. Если деплой "
+        "действительно упал (или live-проверка красная) — нужен revert или "
+        "повторный publish; если всё зелёное, снимите "
+        "`harness:needs-approval` и закройте issue."
+    )
+    try:
+        core.add_labels(issue_repo, issue_number, ["harness:needs-approval"])
+        for label in (
+            "harness:active",
+            "harness:task",
+            "harness:continue",
+            "harness:dry-run",
+            "harness:needs-labels",
+        ):
+            core.remove_label(issue_repo, issue_number, label)
+        core.comment(issue_repo, issue_number, body)
+    except Exception as exc:  # noqa: BLE001 — эскалация не должна ронять publish
+        log(f"cannot escalate unconfirmed deploy: {exc}")
+
+
+def revert_after_merge_failure(
+    *,
+    core: GitHub,
+    issue_repo: str,
+    issue_number: int,
+    target_api: GitHub,
+    target_repo: str,
+    target_token: str,
+    manifest: dict[str, Any],
+    merge_sha: str,
+    branch_name: str,
+    branch: str,
+    head: str | None,
+    pr: dict[str, Any] | None,
+    reason: str,
+    run_url: str | None,
+) -> int:
+    """Подтверждённый сбой после merge: revert PR и обычный record_failure."""
+    try:
+        revert_merge(
+            target_api,
+            target_repo,
+            merge_sha,
+            branch_name,
+            target_token,
+            manifest,
+            reason,
+            run_url,
+        )
+        reason += "\nRevert PR создан и смержен."
+    except HarnessError as revert_exc:
+        reason += f"\nRevert не удался: {revert_exc}"
+        try:
+            core.set_variable(issue_repo, PAUSE_VAR, "true")
+        except HarnessError:
+            pass
+    return record_failure(
+        core,
+        issue_repo,
+        issue_number,
+        reason,
+        run_url=run_url,
+        target_api=target_api,
+        target_repo=target_repo,
+        head=head,
+        pr=pr,
+        branch=branch,
+    )
+
 
 def publish(args: argparse.Namespace) -> int:
     issue_repo = env("ISSUE_REPO", required=True)
@@ -2048,6 +2178,12 @@ def publish(args: argparse.Namespace) -> int:
                 issue_number=args.issue,
                 head_ref=branch,
             )
+        verify_budget = publish_wait_budgets()["verify"]
+        # Общий дедлайн verify на весь publish: повторный gate после сдвига
+        # head (update/rebase) тратит остаток ТОГО ЖЕ бюджета, а не второй
+        # полный VERIFY_WAIT_SECONDS сверху (иначе total_wait_budget()
+        # недооценивает реальное ожидание).
+        verify_deadline = time.monotonic() + verify_budget
         ok, message_checks = wait_for_checks(
             target_api,
             target_repo,
@@ -2055,7 +2191,7 @@ def publish(args: argparse.Namespace) -> int:
             require_native_ci=bool(manifest.get("require_native_ci", True)),
             require_external=external_enabled,
             external_since=external_since,
-            timeout=int(env("VERIFY_WAIT_SECONDS", "600")),
+            timeout=verify_budget,
         )
         if not ok:
             raise HarnessError(f"checks failed: {message_checks}")
@@ -2092,7 +2228,7 @@ def publish(args: argparse.Namespace) -> int:
                 require_native_ci=bool(manifest.get("require_native_ci", True)),
                 require_external=external_enabled,
                 external_since=since,
-                timeout=int(env("VERIFY_WAIT_SECONDS", "600")),
+                timeout=max(1, int(verify_deadline - time.monotonic())),
             )
 
         # Для merge-гейта состав PR берётся только из полного paginated API.
@@ -2148,7 +2284,7 @@ def publish(args: argparse.Namespace) -> int:
         # читать именно замерженное дерево, а не прежний tip ветки.
         if merge_sha and not wait_for_ref(
             target_api, target_repo, branch_name, merge_sha,
-            timeout=int(env("MERGE_REF_WAIT_SECONDS", "120")),
+            timeout=publish_wait_budgets()["merge_ref"],
         ):
             raise HarnessError(
                 f"branch {branch_name} did not reach merge sha {merge_sha[:12]} in time"
@@ -2160,6 +2296,27 @@ def publish(args: argparse.Namespace) -> int:
             if not post["ok"]:
                 failed = [c["name"] for c in post.get("checks", []) if not c["ok"]]
                 raise HarnessError(f"post-merge verify failed: {', '.join(failed)}")
+        except Exception as exc:  # noqa: BLE001
+            # Merge-код не проходит проверку на замерженном дереве: это
+            # реальный сбой, путь отката штатный.
+            return revert_after_merge_failure(
+                core=core,
+                issue_repo=issue_repo,
+                issue_number=args.issue,
+                target_api=target_api,
+                target_repo=target_repo,
+                target_token=target_token,
+                manifest=manifest,
+                merge_sha=merge_sha,
+                branch_name=branch_name,
+                branch=branch,
+                head=head,
+                pr=pr,
+                reason=str(exc),
+                run_url=run_url,
+            )
+
+        try:
             deploy_info = run_deployment_gate(
                 target_api=target_api,
                 target_repo=target_repo,
@@ -2171,7 +2328,9 @@ def publish(args: argparse.Namespace) -> int:
                 issue_repo=issue_repo,
                 issue=args.issue,
             )
-        except Exception as exc:  # noqa: BLE001
+        except DeploymentError as exc:
+            # Единственный случай, когда post-deploy gate откатывает merge:
+            # подтверждённый failure деплоя или live-проверки.
             failure_reason = str(exc)
             original_notes, _ = forced_merge_evidence(
                 merge_forced=merge_forced,
@@ -2226,6 +2385,38 @@ def publish(args: argparse.Namespace) -> int:
                 branch=branch,
                 stage_detail=stage_detail,
             )
+        except DeploymentTimeout as exc:
+            # Таймаут не доказывает сбой: merge и код остаются, задача
+            # эскалируется человеку/test-user'у через needs-approval.
+            log(f"deploy not confirmed, merge kept: {exc}")
+            record_deploy_escalation(
+                core,
+                issue_repo,
+                args.issue,
+                pr=pr,
+                reason=f"deploy timeout: {exc}",
+                run_url=run_url,
+            )
+            return 0
+        except Exception as exc:  # noqa: BLE001
+            # Bookkeeping/неизвестный сбой gate (progress, кривой env, API):
+            # это не доказательство сбоя деплоя, revert запрещён.
+            log(f"deploy gate bookkeeping error: {type(exc).__name__}: {exc}")
+            record_deploy_escalation(
+                core,
+                issue_repo,
+                args.issue,
+                pr=pr,
+                reason=f"deploy gate bookkeeping error: {type(exc).__name__}: {exc}",
+                run_url=run_url,
+                deploy={
+                    "state": "failed",
+                    "detail": truncate(
+                        f"учёт/конфигурация gate: {type(exc).__name__}: {exc}", 300
+                    ),
+                },
+            )
+            return 0
 
         record_success(
             core,
