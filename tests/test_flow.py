@@ -80,10 +80,15 @@ class FlowTest(unittest.TestCase):
         api.add_labels.assert_called_once_with("o/r", 9, ["harness:failed"])
         self.assertEqual(
             [call.args[2] for call in api.remove_label.call_args_list],
-            ["harness:active", "harness:task", "harness:continue"],
+            [
+                "harness:active",
+                "harness:task",
+                "harness:continue",
+                "harness:autocreated-pending",
+            ],
         )
 
-    def test_comment_retry_removes_failure_before_adding_task(self) -> None:
+    def test_comment_retry_adds_task_before_removing_failure(self) -> None:
         api = mock.Mock()
         api.get_issue.return_value = {
             "number": 9,
@@ -96,9 +101,11 @@ class FlowTest(unittest.TestCase):
             for call in api.mock_calls
             if call[0] in {"remove_label", "add_labels"}
         ]
-        failed_index = calls.index(mock.call.remove_label("o/r", 9, "harness:failed"))
         task_index = calls.index(mock.call.add_labels("o/r", 9, ["harness:task"]))
-        self.assertLess(failed_index, task_index)
+        failed_index = calls.index(mock.call.remove_label("o/r", 9, "harness:failed"))
+        # Сначала новый queue-лейбл, потом снятие старого failed: сбой удаления
+        # не теряет команду.
+        self.assertLess(task_index, failed_index)
 
     def test_early_continue_event_cannot_pass_active_guard(self) -> None:
         api = mock.Mock()

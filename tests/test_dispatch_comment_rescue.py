@@ -246,8 +246,12 @@ class RescueCommentCommandsTest(unittest.TestCase):
         # 404 — перманентный пропуск: watermark идёт вперёд.
         self.api.set_variable.assert_called_once_with("o/r", WATERMARK_VAR, "111")
 
-    def test_transient_failure_holds_watermark(self) -> None:
-        """502/таймаут не должен потерять команду: watermark остаётся до неё."""
+    def test_transient_failure_stops_scan_before_replay(self) -> None:
+        """502/таймаут не теряет команду и не переигрывает более новые.
+
+        Временный сбой на 110 останавливает скан: 111 не применяется в этом
+        прогоне, watermark остаётся на 100, следующий прогон начнёт с 110.
+        """
         self.api.get_variable.return_value = "100"
         self.api.repo_issue_comments.return_value = [
             repo_comment(110, 48, "/harness retry"),
@@ -261,12 +265,12 @@ class RescueCommentCommandsTest(unittest.TestCase):
 
         self.api.get_issue.side_effect = get_issue
         rescued = dispatch.rescue_comment_commands(self.api, "o/r")
-        self.assertEqual(rescued, 1)
-        self.api.add_labels.assert_any_call("o/r", 49, ["harness:continue"])
-        # 110 отложен: следующий прогон начнёт с 109, а не с 111.
-        self.api.set_variable.assert_called_once_with("o/r", WATERMARK_VAR, "109")
+        self.assertEqual(rescued, 0)
+        self.api.add_labels.assert_not_called()
+        # Watermark не сдвинут: 110 будет повторён, 111 не переигран.
+        self.api.set_variable.assert_not_called()
 
-    def test_permanent_and_transient_mix_uses_earliest_transient(self) -> None:
+    def test_permanent_and_transient_mix_stops_at_transient(self) -> None:
         self.api.get_variable.return_value = "100"
         self.api.repo_issue_comments.return_value = [
             repo_comment(110, 404, "/harness run"),   # перманентный 404
@@ -283,7 +287,8 @@ class RescueCommentCommandsTest(unittest.TestCase):
 
         self.api.get_issue.side_effect = get_issue
         rescued = dispatch.rescue_comment_commands(self.api, "o/r")
-        self.assertEqual(rescued, 1)
+        self.assertEqual(rescued, 0)
+        # 404 обработан навсегда, 111 отложен: watermark = 110.
         self.api.set_variable.assert_called_once_with("o/r", WATERMARK_VAR, "110")
 
 
