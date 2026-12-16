@@ -442,6 +442,40 @@ class KeepPrOnConflictTest(unittest.TestCase):
         target.post.assert_called_once()
         self.assertIn("/issues/7/comments", target.post.call_args.args[0])
 
+    def test_record_failure_give_up_wins_over_keep_pr(self) -> None:
+        from publish.run import record_failure
+        from scripts.common import GIVE_UP_LABEL
+
+        core = mock.Mock()
+        core.get_issue.return_value = {
+            "number": 5,
+            "labels": [{"name": GIVE_UP_LABEL}],
+        }
+        target = mock.Mock()
+        with (
+            mock.patch("publish.run.upsert_progress") as progress,
+            mock.patch("publish.run.set_status"),
+            mock.patch("publish.run.close_pr") as close,
+            mock.patch("publish.run.log"),
+        ):
+            code = record_failure(
+                core,
+                "o/core",
+                5,
+                "MergeConflictError: PR #7 конфликт",
+                target_api=target,
+                target_repo="o/target",
+                head="a" * 40,
+                pr={"number": 7},
+                branch="harness/issue-5-1",
+                keep_pr=True,
+            )
+        self.assertEqual(code, 1)
+        close.assert_not_called()
+        target.delete_branch.assert_not_called()
+        target.post.assert_not_called()
+        progress.assert_not_called()
+
     def test_publish_passes_keep_pr_for_merge_conflict(self) -> None:
         from contextlib import ExitStack
         from types import SimpleNamespace
