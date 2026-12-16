@@ -15,6 +15,13 @@
 Победитель: больше успешных PR; при равенстве — меньше медианный ``wall_s``
 (ниже лучше), затем меньше суммарный ``cost_usd``; иначе ``tie``.
 
+Quality-агрегаты (#208) считаются по тем же сравнимым парам и только по
+известным исходам ног (`valid_pr`/`verify_passed` bool, `merge_sha`,
+`patch_size`, `retries`): unknown (None/строка "unknown") не считается ни
+успехом, ни провалом и не попадает в знаменатель. Вердикт это не меняет —
+сравнение по качеству доступно по долям/delta, прежний критерий сохранён
+для совместимости.
+
 Ничего не запускает и не меняет: только читает отчёты и печатает JSON/Markdown.
 Перед выводом все строки проходят redaction секретов и query-параметров
 ``api_key``/``token`` — в отчёт не попадают ни токены, ни ссылки с ними.
@@ -259,6 +266,29 @@ def mode_stats(states: list[dict[str, Any]], mode: str, comparable: list[dict[st
     attempts = values("attempts")
     cost = values("cost_usd")
     lessons = values("lessons")
+    patch_sizes = values("patch_size")
+    retries = values("retries")
+
+    def bool_known(field: str) -> list[bool]:
+        return [r[field] for r in results if isinstance(r.get(field), bool)]
+
+    def known_rate(field: str) -> float | None:
+        known = bool_known(field)
+        return round(sum(1 for value in known if value) / len(known), 4) if known else None
+
+    def effective_merged(result: dict[str, Any]) -> bool | None:
+        if isinstance(result.get("merged"), bool):
+            return result["merged"]
+        merge_sha = result.get("merge_sha") or result.get("merge_commit_sha")
+        if isinstance(merge_sha, str) and merge_sha.strip():
+            return True
+        return None
+
+    merge_known = [v for v in (effective_merged(r) for r in results) if v is not None]
+    regression_lists = [
+        r["regression_files"] for r in results
+        if isinstance(r.get("regression_files"), list)
+    ]
     stats: dict[str, Any] = dict(counts)
     stats["comparable_pairs"] = len(comparable)
     stats["success_pr"] = sum(1 for result in results if result.get("pr") is not None)
@@ -274,6 +304,31 @@ def mode_stats(states: list[dict[str, Any]], mode: str, comparable: list[dict[st
     stats["lessons_sum"] = int(sum(lessons)) if lessons else 0
     stats["lessons_avg"] = round(sum(lessons) / len(lessons), 2) if lessons else None
     stats["lessons_count"] = len(lessons)
+    # Quality (#208): доли только по известным исходам; "unknown"-строки и
+    # None в знаменатель не попадают (num()/bool-проверки их отсекают).
+    valid_known = bool_known("valid_pr")
+    verify_known = bool_known("verify_passed")
+    stats["valid_pr_count"] = sum(1 for value in valid_known if value)
+    stats["valid_pr_known"] = len(valid_known)
+    stats["valid_pr_rate"] = known_rate("valid_pr")
+    stats["verify_passed_count"] = sum(1 for value in verify_known if value)
+    stats["verify_passed_known"] = len(verify_known)
+    stats["verify_pass_rate"] = known_rate("verify_passed")
+    stats["merge_count"] = sum(1 for value in merge_known if value)
+    stats["merge_known"] = len(merge_known)
+    stats["merge_rate"] = (
+        round(stats["merge_count"] / len(merge_known), 4) if merge_known else None
+    )
+    stats["patch_size_avg"] = (
+        round(sum(patch_sizes) / len(patch_sizes), 2) if patch_sizes else None
+    )
+    stats["patch_size_count"] = len(patch_sizes)
+    stats["retries_sum"] = int(sum(retries)) if retries else None
+    stats["retries_known"] = len(retries)
+    stats["regression_files_total"] = (
+        sum(len(items) for items in regression_lists) if regression_lists else None
+    )
+    stats["regression_files_known"] = len(regression_lists)
     return stats
 
 
@@ -333,6 +388,14 @@ def compare(paths: list[str], min_pairs: int = DEFAULT_MIN_PAIRS) -> dict[str, A
         "wall_s_median": delta_value(retrieved["wall_s_median"], baseline["wall_s_median"]),
         "cost_usd_sum": delta_value(retrieved["cost_usd_sum"], baseline["cost_usd_sum"]),
         "lessons_sum": delta_value(retrieved["lessons_sum"], baseline["lessons_sum"]),
+        "valid_pr_rate": delta_value(retrieved.get("valid_pr_rate"), baseline.get("valid_pr_rate")),
+        "verify_pass_rate": delta_value(retrieved.get("verify_pass_rate"), baseline.get("verify_pass_rate")),
+        "merge_rate": delta_value(retrieved.get("merge_rate"), baseline.get("merge_rate")),
+        "patch_size_avg": delta_value(retrieved.get("patch_size_avg"), baseline.get("patch_size_avg")),
+        "retries_sum": delta_value(retrieved.get("retries_sum"), baseline.get("retries_sum")),
+        "regression_files_total": delta_value(
+            retrieved.get("regression_files_total"), baseline.get("regression_files_total")
+        ),
     }
 
     report_rows = []
@@ -398,6 +461,12 @@ def format_md(result: dict[str, Any]) -> str:
         f"| wall_s median | {cell(baseline['wall_s_median'])} | {cell(retrieved['wall_s_median'])} | {cell(delta['wall_s_median'], True)} |",
         f"| cost_usd sum | {cell(baseline['cost_usd_sum'])} | {cell(retrieved['cost_usd_sum'])} | {cell(delta['cost_usd_sum'], True)} |",
         f"| lessons sum | {baseline['lessons_sum']} | {retrieved['lessons_sum']} | {cell(delta['lessons_sum'], True)} |",
+        f"| valid PR rate | {cell(baseline.get('valid_pr_rate'))} | {cell(retrieved.get('valid_pr_rate'))} | {cell(delta.get('valid_pr_rate'), True)} |",
+        f"| verify pass rate | {cell(baseline.get('verify_pass_rate'))} | {cell(retrieved.get('verify_pass_rate'))} | {cell(delta.get('verify_pass_rate'), True)} |",
+        f"| merge rate | {cell(baseline.get('merge_rate'))} | {cell(retrieved.get('merge_rate'))} | {cell(delta.get('merge_rate'), True)} |",
+        f"| patch size avg | {cell(baseline.get('patch_size_avg'))} | {cell(retrieved.get('patch_size_avg'))} | {cell(delta.get('patch_size_avg'), True)} |",
+        f"| retries sum | {cell(baseline.get('retries_sum'))} | {cell(retrieved.get('retries_sum'))} | {cell(delta.get('retries_sum'), True)} |",
+        f"| regression files total | {cell(baseline.get('regression_files_total'))} | {cell(retrieved.get('regression_files_total'))} | {cell(delta.get('regression_files_total'), True)} |",
         "",
         "Счётчики (provider_error/slot_busy исключены из качества):",
         "",
