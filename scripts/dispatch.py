@@ -1946,6 +1946,35 @@ def _finish_created_repo(
     return alias
 
 
+def _repo_new_live_block(api: GitHub, core_repo: str, number: int) -> str | None:
+    """Live re-check перед dispatch repo-new (#200 slice 2).
+
+    Снимок лейблов triage может устареть за время гейтов: оператор/safe-exit
+    мог поставить ``harness:give-up`` уже после triage-решения.  Поэтому
+    непосредственно перед dispatch лейблы перечитываются live:
+
+    - ``"give-up"`` — терминальный лейбл уже стоит: repo-new не запускаем;
+    - ``"unverified"`` — live-чтение упало/невалидно: fail-closed, repo-new
+      не запускаем (отсутствует доказательство, что issue не terminal);
+    - ``None`` — terminal не подтверждён, dispatch разрешён.
+    """
+    try:
+        live = live_issue_labels(api, core_repo, number)
+    except Exception as exc:  # noqa: BLE001 — fail-closed без dispatch
+        log(
+            f"issue #{number}: live-лейблы перед repo-new не прочитаны ({exc}) — "
+            "fail-closed, dispatch не выполняем"
+        )
+        return "unverified"
+    if GIVE_UP_LABEL in live:
+        log(
+            f"issue #{number}: {GIVE_UP_LABEL} уже установлен (live) — "
+            "repo-new не запускаем"
+        )
+        return "give-up"
+    return None
+
+
 def _dispatch_repo_new(
     api: GitHub,
     core_repo: str,
@@ -1960,8 +1989,16 @@ def _dispatch_repo_new(
 
     (True, "") — dispatch прошёл; (False, причина) — не запустили:
     «busy: ...» — есть активный прогон repo-new (перебивать нельзя:
-    concurrency отменяет ожидающие прогоны), «error: ...» — API отказал.
+    concurrency отменяет ожидающие прогоны), «error: ...» — API отказал,
+    «give-up: ...»/«unverified: ...» — live re-check перед dispatch
+    запретил запуск (#200 slice 2: терминальный issue или непроверяемое
+    состояние не должны порождать создание репозитория).
     """
+    blocked = _repo_new_live_block(api, core_repo, number)
+    if blocked == "give-up":
+        return False, f"give-up: {GIVE_UP_LABEL} уже установлен (live)"
+    if blocked == "unverified":
+        return False, "unverified: live-лейблы issue недоступны (fail-closed)"
     active = _repo_new_active_run(api, core_repo, manage_repo)
     if active is not None:
         log(
@@ -2034,6 +2071,16 @@ def _repo_create_failed_attempt(
         if dispatch_reason.startswith("busy"):
             # Живой прогон repo-new: не перебиваем, следующий dispatch продолжит.
             return TRIAGE_DEFERRED
+        if dispatch_reason.startswith(("give-up", "unverified")):
+            # Slice 2: live re-check запретил повторный dispatch. Не пишем
+            # failed-marker (попытка не израсходована) и не clarify'им
+            # терминальный/непроверенный issue — следующий dispatch
+            # перечитает состояние заново.
+            log(
+                f"issue #{number}: repo-new повтор отложен ({dispatch_reason}) — "
+                "deferred to a later dispatch"
+            )
+            return TRIAGE_DEFERRED
         _write_repo_create_marker(
             api, core_repo, number, target_repo, attempt, "failed", detail=reason
         )
@@ -2046,6 +2093,16 @@ def _repo_create_failed_attempt(
             f"{_triage_short(redact_secret_values(dispatch_reason), 300)}",
         )
         return None
+    # Попытки исчерпаны, но dispatch здесь и не нужен: всё же не пишем
+    # терминальному/непроверенному issue failed-marker и clarify — live
+    # re-check (#200 slice 2), следующий dispatch разберётся после снятия
+    # give-up оператором или восстановления чтения.
+    if _repo_new_live_block(api, core_repo, number) is not None:
+        log(
+            f"issue #{number}: repo-new исчерпан, но live-лейблы запрещают "
+            "clarify — deferred to a later dispatch"
+        )
+        return TRIAGE_DEFERRED
     _write_repo_create_marker(
         api,
         core_repo,
@@ -2284,6 +2341,31 @@ def _triage_create_repo(
                 queued={
                     "state": "pending",
                     "detail": f"жду завершения repo-new: {dispatch_reason}",
+                },
+            )
+            log(
+                f"issue #{number}: {dispatch_reason} — deferred to a later dispatch"
+            )
+            return TRIAGE_DEFERRED
+        if dispatch_reason.startswith("give-up"):
+            # Slice 2: give-up появился между triage и dispatch. Терминальный
+            # issue не clarify'им и не помечаем pending repo-new — следующий
+            # dispatch увидит terminal в снимке очереди и пропустит issue.
+            log(
+                f"issue #{number}: repo-new не запущен ({dispatch_reason}) — "
+                "issue terminal, deferred to a later dispatch"
+            )
+            return TRIAGE_DEFERRED
+        if dispatch_reason.startswith("unverified"):
+            # Fail-closed: live-лейблы не прочитаны — оставляем pending,
+            # следующий dispatch перечитает и решит заново.
+            upsert_progress(
+                api,
+                core_repo,
+                number,
+                queued={
+                    "state": "pending",
+                    "detail": f"repo-new отложен: {dispatch_reason}",
                 },
             )
             log(

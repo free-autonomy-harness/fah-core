@@ -56,6 +56,7 @@ from publish.pr import (  # noqa: E402
 from publish.prepare import load_meta, load_patch, validate_meta  # noqa: E402
 from publish.revert import revert_merge  # noqa: E402
 from scripts.common import (  # noqa: E402
+    DEFAULT_BOT_LOGIN,
     GIVE_UP_DETAIL,
     GIVE_UP_LABEL,
     MAX_ITERATIONS,
@@ -65,6 +66,7 @@ from scripts.common import (  # noqa: E402
     env,
     issue_labels,
     live_issue_labels,
+    load_progress,
     load_target,
     normalize_state,
     parse_state_comment,
@@ -1147,6 +1149,270 @@ def _cleanup_give_up_issue(core: GitHub, repo: str, issue: int) -> None:
     release_give_up_slot(core, repo, issue)
 
 
+# --- Отмена live runs при give-up (#200 slice 2) ---------------------------
+#
+# Терминальный лейбл останавливает *новые* dispatch, но уже запущенный
+# work/agent или publish run продолжает работу до своей следующей проверки
+# harness:give-up.  Поэтому после подтверждённого terminal здесь best-effort
+# запрашивается отмена активных runs, связанных с этим issue.  Отмена —
+# вспомогательный эффект: её ошибки/пропуски никогда не откатывают give-up,
+# а только записываются в лог и (кратко) в progress ``done.detail``.
+
+ACTIVE_RUN_STATUSES = frozenset(
+    {"queued", "in_progress", "waiting", "requested", "pending"}
+)
+_RUN_URL_RE = re.compile(r"([^/\s]+/[^/\s]+)/actions/runs/(\d+)")
+_ISSUE_BRANCH_RE = re.compile(r"^harness/issue-(\d+)(?:-(?:\d+|continue))?$")
+
+
+def _run_id_int(value: Any) -> int | None:
+    text = str(value or "").strip()
+    return int(text) if text.isdigit() else None
+
+
+def _is_issue_head_branch(branch: str, issue: int) -> bool:
+    match = _ISSUE_BRANCH_RE.match(str(branch or "").strip())
+    return bool(match and int(match.group(1)) == issue)
+
+
+def _foreign_issue_head_branch(branch: str, issue: int) -> bool:
+    match = _ISSUE_BRANCH_RE.match(str(branch or "").strip())
+    return bool(match and int(match.group(1)) != issue)
+
+
+def _self_run_refs(repo: str) -> set[tuple[str, int]]:
+    """Собственные run'ы текущего процесса — их отменять нельзя никогда."""
+    refs: set[tuple[str, int]] = set()
+    pairs = (
+        (env("GITHUB_REPOSITORY"), env("GITHUB_RUN_ID")),
+        (env("WORK_RUN_REPO"), env("WORK_RUN_ID")),
+        (repo, env("PUBLISH_RUN_ID")),
+    )
+    for run_repo, run_id_text in pairs:
+        run_id = _run_id_int(run_id_text)
+        if run_repo and run_id is not None:
+            refs.add((run_repo, run_id))
+    return refs
+
+
+def _discover_issue_run_candidates(
+    core: GitHub, repo: str, issue: int
+) -> tuple[dict[tuple[str, int], dict[str, Any] | None], set[tuple[str, int]], list[str]]:
+    """Кандидаты на отмену: (repo, run_id) -> уже известный run или None.
+
+    Источники (только привязка к этому issue, без широкого sweep'а):
+    - URL'ы стадий progress-комментария (dispatch/agent/verify/...);
+    - ``repo_create.run_id`` marker'а (run в manage-репо);
+    - ``run_id`` из state-комментариев бота (repo — из agent-URL того же
+      run'а, либо WORK_RUN_REPO, либо issue-репо);
+    - свежий список runs репозиториев выше, отфильтрованный по head branch
+      ``harness/issue-<n>[-...]`` этого issue или по явным id.
+    Второй результат — доверенные пары (URL/marker/branch-match): по голому
+    state ``run_id`` (без URL-привязки) repo угадывается, и такой кандидат
+    обязан дополнительно подтвердиться метаданными run'а при отмене.
+    Ошибки discovery собираются в список и возвращаются, а не бросаются:
+    отмена best-effort и не должна ломать состоявшийся give-up.
+    """
+    candidates: dict[tuple[str, int], dict[str, Any] | None] = {}
+    trusted: set[tuple[str, int]] = set()
+    errors: list[str] = []
+    explicit_pairs: set[tuple[str, int]] = set()
+    list_repos: list[str] = []
+
+    def note_repo(run_repo: str) -> None:
+        if run_repo and run_repo not in list_repos:
+            list_repos.append(run_repo)
+
+    def add_candidate(
+        run_repo: str,
+        run_id: int | None,
+        *,
+        is_trusted: bool = False,
+    ) -> None:
+        if not run_repo or run_id is None:
+            return
+        key = (run_repo, run_id)
+        explicit_pairs.add(key)
+        if is_trusted:
+            trusted.add(key)
+        note_repo(run_repo)
+        candidates.setdefault(key, None)
+
+    bot = env("HARNESS_BOT_LOGIN") or DEFAULT_BOT_LOGIN
+    url_repo_by_id: dict[int, str] = {}
+    try:
+        comments = core.issue_comments(repo, issue)
+    except Exception as exc:  # noqa: BLE001 — discovery best-effort
+        errors.append(f"комментарии issue не прочитаны: {exc}")
+        comments = []
+    if not isinstance(comments, list):
+        comments = []
+    try:
+        progress = load_progress(comments, bot) if comments else {}
+    except Exception as exc:  # noqa: BLE001 — discovery best-effort
+        errors.append(f"progress issue не разобран: {exc}")
+        progress = {}
+    if isinstance(progress, dict):
+        for stage in progress.values():
+            if not isinstance(stage, dict):
+                continue
+            url = str(stage.get("url") or "")
+            match = _RUN_URL_RE.search(url)
+            if match:
+                run_id = _run_id_int(match.group(2))
+                if run_id is not None:
+                    url_repo_by_id[run_id] = match.group(1)
+                add_candidate(match.group(1), run_id, is_trusted=True)
+        marker = progress.get("repo_create")
+        if isinstance(marker, dict):
+            manage_repo = env("HARNESS_MANAGE_REPO")
+            if not manage_repo and "/" in repo:
+                manage_repo = f"{repo.split('/', 1)[0]}/fah-manage-settings"
+            add_candidate(
+                manage_repo or "", _run_id_int(marker.get("run_id")), is_trusted=True
+            )
+    # state-комментарии: run_id последней итерации (repo восстанавливаем по
+    # тому же id в progress-URL'ах, иначе env/issue-репо).
+    for comment in reversed(comments):
+        if not isinstance(comment, dict):
+            continue
+        author = str((comment.get("user") or {}).get("login") or "")
+        if bot and author and author != bot:
+            continue
+        try:
+            parsed = parse_state_comment(str(comment.get("body") or ""))
+        except Exception:  # noqa: BLE001 — один битый комментарий не повод падать
+            continue
+        run_id = _run_id_int((parsed or {}).get("run_id"))
+        if run_id is None:
+            continue
+        run_repo = url_repo_by_id.get(run_id) or env("WORK_RUN_REPO") or repo
+        # Доверен только если repo взят из progress-URL того же id; угаданный
+        # repo дополнительно подтвердится метаданными run'а при отмене.
+        add_candidate(run_repo, run_id, is_trusted=run_id in url_repo_by_id)
+
+    note_repo(repo)
+    work_repo = env("WORK_RUN_REPO")
+    if work_repo:
+        note_repo(work_repo)
+    for run_repo in list_repos:
+        try:
+            runs = core.list_workflow_runs(run_repo)
+        except Exception as exc:  # noqa: BLE001 — discovery best-effort
+            errors.append(f"runs {run_repo} не перечислены: {exc}")
+            continue
+        if not isinstance(runs, list):
+            continue
+        for run in runs:
+            if not isinstance(run, dict):
+                continue
+            run_id = _run_id_int(run.get("id"))
+            if run_id is None:
+                continue
+            branch = str(run.get("head_branch") or "")
+            if _is_issue_head_branch(branch, issue) or (run_repo, run_id) in explicit_pairs:
+                key = (run_repo, run_id)
+                explicit_pairs.add(key)
+                if _is_issue_head_branch(branch, issue):
+                    trusted.add(key)
+                if key not in candidates or candidates[key] is None:
+                    candidates[key] = run
+    return candidates, trusted, errors
+
+
+def _cancel_live_issue_runs(core: GitHub, repo: str, issue: int) -> dict[str, Any]:
+    """Best-effort отмена активных runs этого issue; никогда не бросает.
+
+    Идемпотентность: завершённые run'ы пропускаются (повторный вызов на уже
+    terminal issue вообще не доходит сюда — slice 1 no-op), собственный run
+    текущего процесса исключён, run чужого issue (head branch другого
+    ``harness/issue-<m>``) не трогается.  Ошибки отмены/чтения копятся в
+    summary для progress-детали, а не откатывают give-up.
+    """
+    summary: dict[str, Any] = {"cancelled": [], "skipped_completed": [], "errors": []}
+    try:
+        candidates, trusted, errors = _discover_issue_run_candidates(core, repo, issue)
+    except Exception as exc:  # noqa: BLE001 — отмена не повод откатывать terminal
+        log(f"issue #{issue}: поиск live runs для отмены упал ({exc})")
+        summary["errors"].append(f"поиск runs не выполнен: {exc}")
+        return summary
+    summary["errors"].extend(errors)
+    self_refs = _self_run_refs(repo)
+    for (run_repo, run_id), known_run in candidates.items():
+        label = f"run {run_id} ({run_repo})"
+        if (run_repo, run_id) in self_refs:
+            log(f"issue #{issue}: {label} — собственный run, отмену пропускаем")
+            continue
+        run = known_run
+        if run is None:
+            try:
+                fresh = core.get_workflow_run(run_repo, run_id)
+            except Exception as exc:  # noqa: BLE001 — пропуск, не отмена вслепую
+                log(f"issue #{issue}: {label}: статус не прочитан ({exc}) — пропускаем")
+                summary["errors"].append(f"{label}: статус не прочитан: {exc}")
+                continue
+            if not isinstance(fresh, dict) or not fresh:
+                log(f"issue #{issue}: {label}: пустой статус — пропускаем")
+                summary["errors"].append(f"{label}: пустой статус, отмена пропущена")
+                continue
+            run = fresh
+        status = str(run.get("status") or "").strip().lower()
+        conclusion = str(run.get("conclusion") or "").strip().lower()
+        if status == "completed" or conclusion:
+            summary["skipped_completed"].append((run_repo, run_id))
+            continue
+        if status not in ACTIVE_RUN_STATUSES:
+            log(f"issue #{issue}: {label}: статус {status or '<empty>'} — пропускаем")
+            summary["errors"].append(f"{label}: статус {status or 'неизвестен'}")
+            continue
+        if _foreign_issue_head_branch(str(run.get("head_branch") or ""), issue):
+            log(f"issue #{issue}: {label}: ветка другого issue — пропускаем")
+            continue
+        if (run_repo, run_id) not in trusted:
+            # Кандидат только по голому state run_id c угаданным repo: id
+            # может совпасть с чужим run в этом репо. Отменяем лишь когда
+            # метаданные подтверждают agent-run либо ветку этого issue.
+            branch = str(run.get("head_branch") or "")
+            workflow = (
+                f"{run.get('name') or ''} {run.get('path') or ''}".lower()
+            )
+            if "agent" not in workflow and not _is_issue_head_branch(branch, issue):
+                log(
+                    f"issue #{issue}: {label}: не подтверждён как run этого "
+                    "issue — пропускаем"
+                )
+                summary["errors"].append(
+                    f"{label}: не подтверждён как run этого issue"
+                )
+                continue
+        try:
+            core.cancel_workflow_run(run_repo, run_id)
+        except Exception as exc:  # noqa: BLE001 — ошибка отмены не откатывает give-up
+            log(f"issue #{issue}: {label}: отмена не запрошена ({exc})")
+            summary["errors"].append(f"{label}: отмена не запрошена: {exc}")
+            continue
+        summary["cancelled"].append((run_repo, run_id))
+        log(f"issue #{issue}: запрошена отмена {label} (give-up)")
+    return summary
+
+
+def _cancel_summary_detail(summary: dict[str, Any]) -> str:
+    """Однострочный итог отмены для progress ``done.detail`` (без секретов)."""
+    parts: list[str] = []
+    cancelled = summary.get("cancelled") or []
+    if cancelled:
+        rendered = ", ".join(f"{rid} ({r})" for r, rid in cancelled[:5])
+        parts.append(f"запрошена отмена live runs: {rendered}")
+    skipped = summary.get("skipped_completed") or []
+    if skipped:
+        parts.append(f"завершённых runs пропущено: {len(skipped)}")
+    errors = summary.get("errors") or []
+    if errors:
+        rendered = redact_secrets("; ".join(str(e) for e in errors[:3]))
+        parts.append(f"ошибки отмены runs: {truncate(rendered, 200)}")
+    return "; ".join(parts)
+
+
 def give_up_issue(
     core: GitHub,
     repo: str,
@@ -1235,6 +1501,31 @@ def give_up_issue(
         _rollback_give_up_label(core, repo, issue)
         _cleanup_give_up_issue(core, repo, issue)
         return 1
+
+    # Slice 2: terminal уже подтверждён (лейбл+причина+progress), поэтому
+    # отмена live runs — только вспомогательный эффект после него.  Ошибки
+    # отмены не откатывают give-up, а кратко дописываются в progress; если
+    # дописать не удалось — только лог (terminal остаётся валидным).
+    # Повторный вызов сюда не доходит (already-give-up no-op в slice 1),
+    # поэтому отмена не дублируется.
+    cancel_summary = _cancel_live_issue_runs(core, repo, issue)
+    cancel_note = _cancel_summary_detail(cancel_summary)
+    if cancel_note:
+        try:
+            noted = upsert_progress(
+                core,
+                repo,
+                issue,
+                done={
+                    "state": "give-up",
+                    "detail": truncate(f"{reason_text} {cancel_note}", 400),
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 — terminal уже валиден
+            log(f"issue #{issue}: cancel note not persisted ({exc})")
+            noted = False
+        if noted is False:
+            log(f"issue #{issue}: cancel note was not persisted")
 
     _cleanup_give_up_issue(core, repo, issue)
     return 1

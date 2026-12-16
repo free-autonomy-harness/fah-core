@@ -1080,6 +1080,19 @@ class GitHub:
     def get_workflow_run(self, repo: str, run_id: int | str) -> dict[str, Any]:
         return self.get(f"/repos/{repo}/actions/runs/{run_id}")
 
+    def list_workflow_runs(
+        self, repo: str, *, per_page: int = 100
+    ) -> list[dict[str, Any]]:
+        """Последние workflow runs репозитория (GET /repos/{repo}/actions/runs)."""
+        per_page = max(1, min(int(per_page or 100), 100))
+        data = self.get(f"/repos/{repo}/actions/runs?per_page={per_page}") or {}
+        runs = data.get("workflow_runs") if isinstance(data, dict) else []
+        return [run for run in (runs or []) if isinstance(run, dict)]
+
+    def cancel_workflow_run(self, repo: str, run_id: int | str) -> None:
+        """Запросить отмену workflow run (POST .../actions/runs/{id}/cancel)."""
+        self.post(f"/repos/{repo}/actions/runs/{run_id}/cancel", None)
+
     def list_run_artifacts(self, repo: str, run_id: int | str) -> list[dict[str, Any]]:
         data = self.get(f"/repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100") or {}
         return data.get("artifacts", [])

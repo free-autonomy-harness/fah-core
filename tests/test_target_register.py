@@ -521,6 +521,7 @@ class NewTargetManifestTest(unittest.TestCase):
 class TriageRegistersTargetTest(unittest.TestCase):
     def setUp(self) -> None:
         self.api = mock.MagicMock()
+        self.api.get_issue.return_value = {"number": 7, "labels": []}
         self.api.list_issues.return_value = []
         self.api.default_branch.return_value = "main"
         self.api.get_variable.side_effect = lambda repo, name: {

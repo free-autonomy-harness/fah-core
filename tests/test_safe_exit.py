@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import unittest
 from contextlib import ExitStack
@@ -18,7 +19,14 @@ from unittest import mock
 
 from publish import run as publish_run
 from scripts import dispatch, notify, resume
-from scripts.common import GIVE_UP_DETAIL, GIVE_UP_LABEL, HarnessError
+from scripts.common import (
+    GIVE_UP_DETAIL,
+    GIVE_UP_LABEL,
+    STATE_MARKER,
+    GitHub,
+    HarnessError,
+    render_progress,
+)
 from scripts.slot_lease import SlotLease
 
 
@@ -379,6 +387,250 @@ class GiveUpTransactionTest(unittest.TestCase):
         core.remove_label.assert_not_called()
         progress.assert_not_called()
         release.assert_not_called()
+
+
+BOT_LOGIN = "free-autonomy-harness-bot[bot]"
+
+
+def _state_comment(run_id: int) -> dict:
+    state = {"iteration": 2, "run_id": str(run_id), "finished": False}
+    return {
+        "id": 1,
+        "user": {"login": BOT_LOGIN},
+        "body": f"text\n\n{STATE_MARKER}\n```json\n{json.dumps(state)}\n```\n",
+    }
+
+
+def _progress_comment() -> dict:
+    progress = {
+        "dispatch": {
+            "state": "done",
+            "url": "https://github.com/o/core/actions/runs/901",
+        },
+        "agent": {
+            "state": "running",
+            "url": "https://github.com/o/work/actions/runs/555",
+        },
+        "verify": {
+            "state": "running",
+            "url": "https://github.com/o/core/actions/runs/902",
+        },
+        "repo_create": {
+            "state": "pending",
+            "repo": "o/harness-notes",
+            "attempts": 1,
+            "run_id": 700,
+        },
+    }
+    return {"id": 2, "user": {"login": BOT_LOGIN}, "body": render_progress(progress)}
+
+
+class GitHubWorkflowRunClientTest(unittest.TestCase):
+    """Endpoints отмены/списка runs (slice 2): actions cancel по контракту API."""
+
+    def test_cancel_and_list_workflow_runs_endpoints(self) -> None:
+        gh = GitHub(token="t")
+        gh.post = mock.Mock()
+        gh.get = mock.Mock(return_value={"workflow_runs": [{"id": 1}, {"id": 2}]})
+        gh.cancel_workflow_run("o/work", 555)
+        gh.post.assert_called_once_with("/repos/o/work/actions/runs/555/cancel", None)
+        runs = gh.list_workflow_runs("o/work")
+        gh.get.assert_called_once_with("/repos/o/work/actions/runs?per_page=100")
+        self.assertEqual([run["id"] for run in runs], [1, 2])
+
+
+class GiveUpCancelLiveRunsTest(unittest.TestCase):
+    """Slice 2: после подтверждённого give-up отменяются только активные
+    runs этого issue; ошибки отмены не откатывают terminal; повторный
+    give-up отмену не дублирует."""
+
+    ENV = {"HARNESS_MANAGE_REPO": "o/fah-manage-settings"}
+
+    def _core(self, *, dispatch_status: str = "completed") -> mock.Mock:
+        core = mock.Mock()
+        core.get_issue.return_value = {"number": 9, "labels": []}
+        core.issue_comments.return_value = [_state_comment(555), _progress_comment()]
+        listed = {
+            "o/core": [
+                {"id": 777, "status": "in_progress", "head_branch": "harness/issue-9-777"},
+                {"id": 778, "status": "completed", "conclusion": "success",
+                 "head_branch": "harness/issue-9-778"},
+                {"id": 779, "status": "in_progress", "head_branch": "main"},
+            ],
+            "o/work": [
+                {"id": 556, "status": "in_progress", "head_branch": "harness/issue-12-556"},
+            ],
+            "o/fah-manage-settings": [],
+        }
+        core.list_workflow_runs.side_effect = lambda repo, **kwargs: listed.get(repo, [])
+        statuses = {
+            ("o/work", 555): {"id": 555, "status": "in_progress", "head_branch": "main"},
+            ("o/core", 901): {
+                "id": 901, "status": dispatch_status,
+                "conclusion": "success" if dispatch_status == "completed" else None,
+            },
+            ("o/core", 902): {"id": 902, "status": "completed", "conclusion": "success"},
+            ("o/fah-manage-settings", 700): {"id": 700, "status": "queued"},
+        }
+        core.get_workflow_run.side_effect = lambda repo, rid: statuses[(repo, int(rid))]
+        return core
+
+    def _give_up(self, core: mock.Mock):
+        with (
+            mock.patch.dict(os.environ, self.ENV, clear=True),
+            mock.patch.object(publish_run, "upsert_progress", return_value=True) as progress,
+            mock.patch.object(publish_run, "release_slot_lease"),
+        ):
+            code = publish_run.give_up_issue(core, "o/core", 9, "стоп, внешний блокер")
+        return code, progress
+
+    @staticmethod
+    def _cancelled(core: mock.Mock) -> set[tuple[str, int]]:
+        return {(call.args[0], call.args[1]) for call in core.cancel_workflow_run.call_args_list}
+
+    def test_active_runs_cancelled_completed_and_unrelated_skipped(self) -> None:
+        core = self._core()
+        code, progress = self._give_up(core)
+
+        self.assertEqual(code, 1)
+        core.add_labels.assert_called_once_with("o/core", 9, [GIVE_UP_LABEL])
+        core.comment.assert_called_once()
+        # Активные и связанные с issue: state run 555 (work), repo_create run
+        # 700 (manage), branch run 777 (core). Завершённые (901/902/778),
+        # чужой issue (556) и main-run (779) — не трогаем.
+        self.assertEqual(
+            self._cancelled(core),
+            {("o/work", 555), ("o/fah-manage-settings", 700), ("o/core", 777)},
+        )
+        self.assertNotIn(
+            mock.call.remove_label("o/core", 9, GIVE_UP_LABEL),
+            core.remove_label.call_args_list,
+        )
+        # Итог отмены дописан в progress вторым upsert'ом done=give-up.
+        self.assertEqual(progress.call_count, 2)
+        detail = progress.call_args_list[1].kwargs["done"]["detail"]
+        self.assertEqual(progress.call_args_list[1].kwargs["done"]["state"], "give-up")
+        for run_id in ("555", "700", "777"):
+            self.assertIn(run_id, detail)
+
+    def test_cancel_error_does_not_roll_back_give_up(self) -> None:
+        core = self._core()
+        core.cancel_workflow_run.side_effect = HarnessError("cancel boom")
+        code, progress = self._give_up(core)
+
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            self._cancelled(core),
+            {("o/work", 555), ("o/fah-manage-settings", 700), ("o/core", 777)},
+        )
+        core.add_labels.assert_called_once_with("o/core", 9, [GIVE_UP_LABEL])
+        self.assertNotIn(
+            mock.call.remove_label("o/core", 9, GIVE_UP_LABEL),
+            core.remove_label.call_args_list,
+        )
+        core.comment.assert_called_once()
+        detail = progress.call_args_list[1].kwargs["done"]["detail"]
+        self.assertIn("ошибки отмены runs", detail)
+        self.assertIn("cancel boom", detail)
+
+    def test_repeat_give_up_does_not_duplicate_cancel(self) -> None:
+        core = self._core()
+        with (
+            mock.patch.dict(os.environ, self.ENV, clear=True),
+            mock.patch.object(publish_run, "upsert_progress", return_value=True) as progress,
+            mock.patch.object(publish_run, "release_slot_lease"),
+        ):
+            self.assertEqual(
+                publish_run.give_up_issue(core, "o/core", 9, "стоп"), 1
+            )
+            core.cancel_workflow_run.reset_mock()
+            comments_after_first = core.comment.call_count
+            progress_after_first = progress.call_count
+            core.get_issue.return_value = {
+                "number": 9,
+                "labels": [{"name": GIVE_UP_LABEL}],
+            }
+            self.assertEqual(
+                publish_run.give_up_issue(core, "o/core", 9, "повтор"), 1
+            )
+
+        core.cancel_workflow_run.assert_not_called()
+        self.assertEqual(core.comment.call_count, comments_after_first)
+        self.assertEqual(progress.call_count, progress_after_first)
+
+    def _state_only_core(self, run_id: int, listed: dict) -> mock.Mock:
+        core = mock.Mock()
+        core.get_issue.return_value = {"number": 9, "labels": []}
+        core.issue_comments.return_value = [_state_comment(run_id)]
+        core.list_workflow_runs.side_effect = (
+            lambda repo, **kwargs: listed.get(repo, [])
+        )
+        return core
+
+    def test_state_only_agent_run_cancelled_via_work_repo_env(self) -> None:
+        core = self._state_only_core(
+            888,
+            {
+                "o/work": [
+                    {
+                        "id": 888,
+                        "status": "in_progress",
+                        "head_branch": "main",
+                        "name": "work / agent",
+                        "path": ".github/workflows/agent.yml",
+                    }
+                ],
+                "o/core": [],
+            },
+        )
+        env = {**self.ENV, "WORK_RUN_REPO": "o/work"}
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(publish_run, "upsert_progress", return_value=True),
+            mock.patch.object(publish_run, "release_slot_lease"),
+        ):
+            code = publish_run.give_up_issue(core, "o/core", 9, "стоп")
+
+        self.assertEqual(code, 1)
+        self.assertEqual(self._cancelled(core), {("o/work", 888)})
+
+    def test_state_only_unconfirmed_run_not_cancelled(self) -> None:
+        # Голый state run_id без URL-привязки: repo угадан (issue-репо), а
+        # run по этому id там — чужой publish. Отмена запрещена, give-up валиден.
+        core = self._state_only_core(
+            999,
+            {
+                "o/core": [
+                    {
+                        "id": 999,
+                        "status": "in_progress",
+                        "head_branch": "main",
+                        "name": "core / publish",
+                        "path": ".github/workflows/publish.yml",
+                    }
+                ],
+            },
+        )
+        code, _progress = self._give_up(core)
+
+        self.assertEqual(code, 1)
+        core.cancel_workflow_run.assert_not_called()
+        core.add_labels.assert_called_once_with("o/core", 9, [GIVE_UP_LABEL])
+        core.comment.assert_called_once()
+
+    def test_own_run_is_never_cancelled(self) -> None:
+        core = self._core(dispatch_status="in_progress")
+        env = {**self.ENV, "GITHUB_REPOSITORY": "o/core", "GITHUB_RUN_ID": "901"}
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(publish_run, "upsert_progress", return_value=True),
+            mock.patch.object(publish_run, "release_slot_lease"),
+        ):
+            code = publish_run.give_up_issue(core, "o/core", 9, "стоп")
+
+        self.assertEqual(code, 1)
+        self.assertNotIn(("o/core", 901), self._cancelled(core))
+        self.assertIn(("o/work", 555), self._cancelled(core))
 
 
 class TerminalFailureTest(unittest.TestCase):
