@@ -14,6 +14,7 @@ import sys
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -368,6 +369,106 @@ class HealthIntegrationTest(unittest.TestCase):
         line = health.progress_check_line(api, "o/r", self.ISSUE, api.comments, BOT)
         self.assertIn("fail-soft", line)
         self.assertIn("boom", line)
+
+
+class ReviewFixesTest(unittest.TestCase):
+    """P1–P6: уточнения правил после ревью progress_check."""
+
+    def collect(self, progress, state_body: str, labels=()):
+        return progress_check.collect_issue_text(
+            render_progress(progress) if progress is not None else "",
+            state_body,
+            list(labels),
+        )
+
+    def test_rule2_requires_every_stage_terminal(self) -> None:
+        """P1: один pending этап снимает «все этапы завершены»."""
+        progress = {
+            "agent": {"state": "done"},
+            "patch": {"state": "skipped"},
+            "pr": {"state": "pending"},
+        }
+        text = self.collect(progress, "", ["harness:failed"])
+        self.assertEqual(progress_check.find_contradictions(text), [])
+
+    def test_rule2_still_fires_when_all_stages_terminal(self) -> None:
+        text = self.collect(all_done_progress(), "", ["harness:failed"])
+        self.assertEqual(len(progress_check.find_contradictions(text)), 1)
+
+    def test_negated_all_done_summary_is_not_a_claim(self) -> None:
+        """P2: «не всё готово» не является done-утверждением."""
+        for summary in (
+            "не всё готово",
+            "ещё не все готово: падают тесты",
+            "не полностью завершена",
+        ):
+            with self.subTest(summary=summary):
+                text = self.collect(
+                    None,
+                    state_comment({"summary": summary, "next": "чинить"}),
+                    [],
+                )
+                self.assertEqual(progress_check.find_contradictions(text), [])
+
+    def test_non_negated_all_done_summary_still_fires(self) -> None:
+        text = self.collect(
+            None, state_comment({"summary": "всё готово", "next": "чинить"}), []
+        )
+        self.assertEqual(len(progress_check.find_contradictions(text)), 1)
+
+    def test_broad_prefix_removed(self) -> None:
+        """P2: «задача полностью …» больше не считается «готово»."""
+        text = self.collect(
+            None,
+            state_comment({"summary": "задача полностью провалена", "next": "чинить"}),
+            [],
+        )
+        self.assertEqual(progress_check.find_contradictions(text), [])
+
+    def test_finished_string_true_counts_as_done_claim(self) -> None:
+        """P3: finished может прийти строкой "true"."""
+        text = self.collect(
+            {"pr": {"state": "failed"}},
+            state_comment({"iteration": 3, "finished": "true"}),
+            [],
+        )
+        contradictions = progress_check.find_contradictions(text)
+        self.assertEqual(len(contradictions), 1)
+        self.assertIn("finished: true", contradictions[0])
+
+    def test_nested_archive_details_are_stripped(self) -> None:
+        """P5: вложенный <details> вырезается целиком, хвост наружу не течёт."""
+        body = (
+            "## Harness: состояние итерации\n"
+            "- Завершено: **да ✅**\n\n"
+            "<details><summary>outer</summary>\n"
+            "<details><summary>inner</summary>\n"
+            "- ⏳ **[Pull request](https://x/pull/1)**: pending\n"
+            "</details>\n"
+            "- ⏳ **[Merge](https://x/pull/1)**: pending\n"
+            "</details>\n"
+        )
+        self.assertEqual(progress_check.find_contradictions(body), [])
+
+    def test_rule1_accounts_for_failed_stage(self) -> None:
+        """P6: done-лейбл при упавшем PR — тоже противоречие."""
+        text = self.collect({"pr": {"state": "failed"}}, "", ["harness:done"])
+        contradictions = progress_check.find_contradictions(text)
+        self.assertEqual(len(contradictions), 1)
+        self.assertIn("Pull request", contradictions[0])
+        self.assertIn("failed", contradictions[0])
+
+    def test_has_items_is_based_on_items_not_rendered_text(self) -> None:
+        """P4: has_items = bool(items), а не поиск фразы в теле."""
+        api = FakeApi()
+        with mock.patch.object(
+            progress_check,
+            "render_check_comment",
+            return_value="найдены взаимоисключающие",
+        ):
+            action = progress_check.sync_comment(api, "o/r", 7, [], bot=BOT)
+        self.assertEqual(action, "clean")
+        self.assertEqual(api.posted, [])
 
 
 if __name__ == "__main__":

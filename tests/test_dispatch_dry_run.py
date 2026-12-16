@@ -273,7 +273,7 @@ class HealthDryRunTest(unittest.TestCase):
             "HARNESS_FAILURES": "0",
             "HARNESS_DRY_RUN": "true",
         }[name]
-        api.list_issues.side_effect = lambda repo, labels: (
+        api.list_issues.side_effect = lambda repo, labels, **kwargs: (
             [{"number": 18}] if labels == "harness:dry-run" else []
         )
         api.issue_comments.return_value = []
@@ -295,7 +295,7 @@ class ResumeDryRunTest(unittest.TestCase):
     def _api(self, issues_by_label: dict[str, list[dict]]) -> mock.Mock:
         api = mock.Mock()
         api.default_branch.return_value = "main"
-        api.list_issues.side_effect = lambda repo, labels: list(
+        api.list_issues.side_effect = lambda repo, labels, **kwargs: list(
             issues_by_label.get(labels, [])
         )
         api.issue_comments.return_value = []

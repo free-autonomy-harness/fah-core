@@ -141,7 +141,7 @@ class FlowTest(unittest.TestCase):
             "HARNESS_FAILURES": "0",
             "HARNESS_DRY_RUN": "false",
         }[name]
-        api.list_issues.side_effect = lambda repo, labels: (
+        api.list_issues.side_effect = lambda repo, labels, **kwargs: (
             [{"number": 9}] if labels == "harness:failed" else []
         )
         api.issue_comments.return_value = [
