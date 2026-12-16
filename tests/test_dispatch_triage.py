@@ -1150,6 +1150,8 @@ class TriageRepoExistsBootstrapIncompleteTest(unittest.TestCase):
 
     def setUp(self) -> None:
         self.api = mock.MagicMock()
+        # Slice 2: live re-check перед repo-new читает лейблы через get_issue.
+        self.api.get_issue.return_value = {"number": 7, "labels": []}
         self.api.list_issues.return_value = []
         self.api.default_branch.return_value = "main"
         self.api.get_repo.return_value = {"default_branch": "main"}

@@ -415,6 +415,7 @@ class KeepPrOnConflictTest(unittest.TestCase):
 
         core = mock.Mock()
         core.get_variable.return_value = "0"
+        core.get_issue.return_value = {"number": 5, "labels": []}
         target = mock.Mock()
         with (
             mock.patch("publish.run.increment_failure", return_value=1),

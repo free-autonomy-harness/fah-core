@@ -1385,7 +1385,7 @@ class PublishTerminalGuardTest(unittest.TestCase):
             stack.enter_context(
                 mock.patch.object(
                     publish_run,
-                    "ensure_up_to_date_branch",
+                    "ensure_base_updated",
                     return_value=(head, pr),
                 )
             )
