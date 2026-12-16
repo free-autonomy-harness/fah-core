@@ -80,6 +80,35 @@ def revert_merge(
         )
         if not ok:
             raise HarnessError(f"revert PR checks failed: {message}")
+
+        def recheck_after_head_change(new_head: str) -> tuple[bool, str]:
+            """Gate на новый HEAD: revert-патч не менялся, base мог уехать."""
+            set_status(
+                api, repo, new_head, "success",
+                "revert to last known good (base updated)", run_url,
+            )
+            if external_enabled:
+                GitHub(verify_token).post(
+                    f"/repos/{verify_repo}/dispatches",
+                    {
+                        "event_type": "verify-ref",
+                        "client_payload": {
+                            "mode": "ref",
+                            "target": manifest.get("alias") or repo.split("/", 1)[-1],
+                            "target_repo": repo,
+                            "head_sha": new_head,
+                        },
+                    },
+                )
+            return wait_for_checks(
+                api,
+                repo,
+                new_head,
+                require_native_ci=bool(manifest.get("require_native_ci", True)),
+                require_external=external_enabled,
+                timeout=int(env("REVERT_WAIT_SECONDS", "600")),
+            )
+
         result = merge_pr(
             api,
             repo,
@@ -87,6 +116,7 @@ def revert_merge(
             sha,
             title=f"Revert harness merge {merge_sha[:12]}",
             message=reason,
+            wait_checks=recheck_after_head_change,
         )
         return {"pull": pr, "merge": result, "sha": sha}
     finally:

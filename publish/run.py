@@ -35,13 +35,18 @@ from publish.apply import (  # noqa: E402
     take_state,
 )
 from publish.deploy import run_deployment_gate  # noqa: E402
-from publish.merge import merge_pr, post_merge_verify, wait_for_ref  # noqa: E402
+from publish.merge import (  # noqa: E402
+    MergeConflictError,
+    ensure_base_updated,
+    merge_pr,
+    post_merge_verify,
+    wait_for_ref,
+)
 from publish.pr import (  # noqa: E402
     EXTERNAL_CONTEXT,
     attempts_count,
     close_pr,
     create_pr,
-    ensure_up_to_date_branch,
     find_open_pr,
     pr_body,
     refresh_pr_body,
@@ -99,6 +104,51 @@ def external_verify_enabled(manifest: dict[str, Any]) -> bool:
     )
 
 
+def dispatch_external_verify(
+    api: GitHub,
+    repo: str,
+    head: str,
+    *,
+    target: str,
+    run_id: str,
+    issue: int,
+    verify_repo: str = "",
+    verify_token: str = "",
+    publish_url: str | None = None,
+) -> str | None:
+    """Поставить external/verify=pending и задиспатчить проверку для head.
+
+    Возвращает ``created_at`` pending-статуса: по нему wait_for_checks
+    отсекает stale-статусы прошлых прогонов на том же SHA. Вызывается и при
+    первом merge, и повторно, если head сдвинулся после update-branch/rebase.
+    """
+    since = None
+    try:
+        pending = set_status(
+            api, repo, head, "pending", "external verify dispatched",
+            publish_url, context=EXTERNAL_CONTEXT,
+        )
+        since = str((pending or {}).get("created_at") or "") or None
+    except HarnessError as exc:
+        log(f"cannot reset external verify status: {exc}")
+    GitHub(verify_token).post(
+        f"/repos/{verify_repo}/dispatches",
+        {
+            "event_type": "verify-patch",
+            "client_payload": {
+                "target": target,
+                "target_repo": repo,
+                "work_repo": env("WORK_REPO") or "",
+                "run_id": run_id,
+                "head_sha": head,
+                "issue": issue,
+            },
+        },
+    )
+    log(f"external verify dispatched: {verify_repo} @ {head[:12]}")
+    return since
+
+
 def record_failure(
     core: GitHub,
     issue_repo: str,
@@ -111,19 +161,42 @@ def record_failure(
     head: str | None = None,
     pr: dict[str, Any] | None = None,
     branch: str | None = None,
+    keep_pr: bool = False,
 ) -> int:
     if target_api and target_repo and head:
         try:
             set_status(target_api, target_repo, head, "failure", "harness publish failed", run_url)
         except HarnessError as exc:
             log(f"cannot set failure status: {exc}")
-    if target_api and target_repo and pr:
+    if target_api and target_repo and pr and not keep_pr:
         try:
             close_pr(target_api, target_repo, int(pr["number"]))
         except HarnessError as exc:
             log(f"cannot close PR: {exc}")
+    if target_api and target_repo and pr and keep_pr:
+        # Merge-конфликт: PR оставляем открытым для оператора/повторного
+        # прогона, но диагностика должна быть видна в самом PR, а не только
+        # в issue.
+        try:
+            target_api.post(
+                f"/repos/{target_repo}/issues/{int(pr['number'])}/comments",
+                {
+                    "body": redact_secrets(
+                        "## Harness: merge остановлен\n\n"
+                        "PR не закрыт: publish не смог привести ветку к mergeable.\n\n"
+                        f"```\n{truncate(reason, 3000)}\n```"
+                    )
+                },
+            )
+        except HarnessError as exc:
+            log(f"cannot comment on PR: {exc}")
     # Ветку многошаговой задачи сохраняем: в ней лежит накопленный патч.
-    if target_api and target_repo and branch and not branch.endswith("-continue"):
+    # При merge-конфликте ветка тоже нужна: в ней диагностика и ручное
+    # разрешение оператором.
+    if (
+        target_api and target_repo and branch
+        and not keep_pr and not branch.endswith("-continue")
+    ):
         try:
             target_api.delete_branch(target_repo, branch)
         except HarnessError as exc:
@@ -1599,9 +1672,18 @@ def publish(args: argparse.Namespace) -> int:
                 )
         # PR мог стать dirty, пока шла проверка: base ушла вперёд (например,
         # смержены чужие PR с пересечениями). Перед статусами/checks/merge
-        # подтягиваем base в ветку (merge-upstream), чтобы все последующие
-        # проверки и сам merge относились к финальному HEAD.
-        head, pr = ensure_up_to_date_branch(target_api, target_repo, pr, head=head)
+        # подтягиваем base в ветку (merge-upstream или локальный rebase), чтобы
+        # все последующие проверки и сам merge относились к финальному HEAD.
+        head, pr = ensure_base_updated(
+            target_api,
+            target_repo,
+            pr,
+            head=head,
+            branch=branch,
+            base=branch_name,
+            repo_dir=target_dir,
+            token=target_token,
+        )
         if pr.get("html_url"):
             os.environ["PR_URL"] = str(pr["html_url"])
         set_status(target_api, target_repo, head, "success", "guard + verify passed", publish_url)
@@ -1678,34 +1760,17 @@ def publish(args: argparse.Namespace) -> int:
             # прогона (retry publish того же коммита). Сбрасываем в pending до
             # dispatch, иначе wait_for_checks увидит stale failure и упадёт
             # мгновенно, не дождавшись новой проверки.
-            try:
-                pending = set_status(
-                    target_api,
-                    target_repo,
-                    head,
-                    "pending",
-                    "external verify dispatched",
-                    publish_url,
-                    context=EXTERNAL_CONTEXT,
-                )
-                external_since = str((pending or {}).get("created_at") or "") or None
-            except HarnessError as exc:
-                log(f"cannot reset external verify status: {exc}")
-            GitHub(env("VERIFY_TOKEN") or "").post(
-                f"/repos/{verify_repo}/dispatches",
-                {
-                    "event_type": "verify-patch",
-                    "client_payload": {
-                        "target": args.target,
-                        "target_repo": target_repo,
-                        "work_repo": env("WORK_REPO") or "",
-                        "run_id": args.run_id,
-                        "head_sha": head,
-                        "issue": args.issue,
-                    },
-                },
+            external_since = dispatch_external_verify(
+                target_api,
+                target_repo,
+                head,
+                target=args.target,
+                run_id=str(args.run_id),
+                issue=args.issue,
+                verify_repo=verify_repo,
+                verify_token=env("VERIFY_TOKEN") or "",
+                publish_url=publish_url,
             )
-            log(f"external verify dispatched: {verify_repo} @ {head[:12]}")
 
         if partial and not reuse_pr_only:
             # Частичный результат: PR создан, но автоматический merge запрещён
@@ -1843,6 +1908,41 @@ def publish(args: argparse.Namespace) -> int:
         if not ok:
             raise HarnessError(f"checks failed: {message_checks}")
 
+        def recheck_after_head_change(new_head: str) -> tuple[bool, str]:
+            """Повторный gate, если merge_pr сдвинул HEAD (update/rebase).
+
+            Патч PR не менялся, но дерево теперь включает свежий base:
+            harness/verify относится к патчу и переопубликовывается на новый
+            SHA, external/verify передиспатчивается, нативный CI GitHub
+            перезапускает сам. Merge без этого gate запрещён.
+            """
+            set_status(
+                target_api, target_repo, new_head, "success",
+                "guard + verify passed (base updated)", publish_url,
+            )
+            since = external_since
+            if external_enabled:
+                since = dispatch_external_verify(
+                    target_api,
+                    target_repo,
+                    new_head,
+                    target=args.target,
+                    run_id=str(args.run_id),
+                    issue=args.issue,
+                    verify_repo=verify_repo,
+                    verify_token=env("VERIFY_TOKEN") or "",
+                    publish_url=publish_url,
+                )
+            return wait_for_checks(
+                target_api,
+                target_repo,
+                new_head,
+                require_native_ci=bool(manifest.get("require_native_ci", True)),
+                require_external=external_enabled,
+                external_since=since,
+                timeout=int(env("VERIFY_WAIT_SECONDS", "600")),
+            )
+
         merge_result = merge_pr(
             target_api,
             target_repo,
@@ -1850,7 +1950,13 @@ def publish(args: argparse.Namespace) -> int:
             head,
             title=message,
             message=f"Harness issue #{args.issue}, route {route or 'unknown'}",
+            branch=branch,
+            base=branch_name,
+            repo_dir=target_dir,
+            token=target_token,
+            wait_checks=recheck_after_head_change,
         )
+        head = str(merge_result.get("head") or head)
         merge_sha = str(merge_result.get("sha") or "")
         # GitHub отдаёт merge API раньше, чем обновляет git-ref. Verify должен
         # читать именно замерженное дерево, а не прежний tip ветки.
@@ -1930,6 +2036,9 @@ def publish(args: argparse.Namespace) -> int:
         return 0
     except Exception as exc:  # noqa: BLE001
         traceback.print_exc()
+        keep_pr = isinstance(exc, MergeConflictError)
+        if keep_pr and getattr(exc, "head", ""):
+            head = exc.head
         return record_failure(
             core,
             issue_repo,
@@ -1941,6 +2050,7 @@ def publish(args: argparse.Namespace) -> int:
             head=head,
             pr=pr,
             branch=branch,
+            keep_pr=keep_pr,
         )
     finally:
         shutil.rmtree(workdir, ignore_errors=True)

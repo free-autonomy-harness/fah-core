@@ -58,6 +58,16 @@ class EnsureUpToDateBranchTest(unittest.TestCase):
         self.assertEqual(head, "a" * 40)
         self.assertEqual(api.put_calls, [])
 
+    def test_clean_pr_returns_actual_head(self) -> None:
+        # Внешний push мог сдвинуть head уже после прогона checks: merge обязан
+        # идти по фактическому head PR, а не по переданному ожидаемому.
+        api = FakeApi([pull(7, "b" * 40, "clean")])
+        head, _ = ensure_up_to_date_branch(
+            api, "o/target", pull(7, "a" * 40, "clean"), head="a" * 40
+        )
+        self.assertEqual(head, "b" * 40)
+        self.assertEqual(api.put_calls, [])
+
     def test_dirty_pr_update_branch_called_and_new_head_returned(self) -> None:
         api = FakeApi([
             pull(7, "a" * 40, "dirty"),   # первый get_pull: грязно
@@ -187,10 +197,18 @@ class DirtyPrFlowTest(unittest.TestCase):
                     publish_run, "wait_for_checks", return_value=(True, "ok")
                 )
             )
+
+            def fake_merge(*args, **kwargs):
+                # merge_pr обязан получить callback повторного gate: если он
+                # сдвинет head, checks должны быть перепройдены до merge.
+                callback = kwargs.get("wait_checks")
+                self.assertIsNotNone(callback)
+                ok, _ = callback("d" * 40)
+                self.assertTrue(ok)
+                return {"sha": "c" * 40}
+
             merge = stack.enter_context(
-                mock.patch.object(
-                    publish_run, "merge_pr", return_value={"sha": "c" * 40}
-                )
+                mock.patch.object(publish_run, "merge_pr", side_effect=fake_merge)
             )
             stack.enter_context(
                 mock.patch.object(publish_run, "wait_for_ref", return_value=True)
@@ -218,10 +236,14 @@ class DirtyPrFlowTest(unittest.TestCase):
             "/repos/free-autonomy-harness/harness-sandbox/pulls/7/update-branch",
             {"expected_head_sha": "a" * 40},
         )
-        # checks и merge ушли на НОВЫЙ head, а не на старый
-        self.assertEqual(wait.call_args.args[2], "b" * 40)
+        # checks и merge ушли на НОВЫЙ head, а не на старый; повторный gate
+        # callback'а merge_pr относится уже к сдвинутому head.
+        self.assertEqual(
+            [call.args[2] for call in wait.call_args_list], ["b" * 40, "d" * 40]
+        )
         self.assertEqual(merge.call_args.args[2], 7)
         self.assertEqual(merge.call_args.args[3], "b" * 40)
+        self.assertIsNotNone(merge.call_args.kwargs.get("wait_checks"))
 
 
 if __name__ == "__main__":
