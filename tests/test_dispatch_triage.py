@@ -983,6 +983,10 @@ class FakeRepoCreateApi:
         return []
 
     def list_pulls(self, repo: str, *, state: str = "open", head: str | None = None, base: str | None = None) -> list[dict]:
+        # Второй durable-сигнал рядом с target_branches/branch_sha: пока
+        # регистрация жива (флаг или ветка), pulls-all видит открытый PR.
+        if self.registered or self.target_branches:
+            return [{"number": 1, "state": "open"}]
         return []
 
     def branch_sha(self, repo: str, branch: str) -> str:
@@ -1113,7 +1117,10 @@ class TriageCreateRepoIdempotencyTest(unittest.TestCase):
             api, "o/core", 7, self.decision, "LLM",
             issue_body="template: vite\nЗадача.",
         )
+        # «Потеряна регистрация» = сняты ОБА durable-сигнала (#274 registered
+        # и #276 target_branches/list_pulls), иначе ветка/PR ещё живы.
         api.registered = False
+        api.target_branches.clear()
         api.dispatches.clear()
         dispatch._triage_create_repo(
             api, "o/core", 7, self.decision, "LLM",

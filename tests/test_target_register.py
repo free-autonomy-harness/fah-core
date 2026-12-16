@@ -536,11 +536,11 @@ class TriageRegistersTargetTest(unittest.TestCase):
             "repo_name": "harness-notes",
             "labels": ["allow-deps"],
         }
-        # repo-new асинхронен: до dispatch репо ещё нет (404), после — появился.
-        self.api.get_repo.side_effect = [
-            GitHubError(404, "Not Found", "u"),
-            {"default_branch": "main"},
-        ]
+        # Async-модель #276: triage вызывается, когда репо уже появилось
+        # (следующий dispatch после repo-new). Синхронный список #274
+        # [404, есть] здесь не нужен и мешал return_value в отдельных тестах;
+        # отсутствие репо моделирует test_missing_repo_* своим side_effect.
+        self.api.get_repo.return_value = {"default_branch": "main"}
 
         def get(path, *args, **kwargs):
             # BR-2: ни манифеста в main, ни открытого PR регистрации.
@@ -631,10 +631,14 @@ class TriageRegistersTargetTest(unittest.TestCase):
 
     def test_bridge_is_not_proof_of_registration(self) -> None:
         # BR-2: мост есть, но ни манифеста, ни PR — регистрацию повторяем.
+        # Мост указывает на ЭТОТ же репозиторий (свой target на повторном
+        # triage, #276-гейт коллизии alias), но durable-признаков нет.
         self.api.get_variable.side_effect = lambda repo, name: {
             dispatch.AUTO_CREATE_SWITCH: "1",
             dispatch.AUTO_CREATE_DAILY: "2",
-            "HARNESS_TARGET_HARNESS_NOTES": json.dumps({"alias": "harness-notes"}),
+            "HARNESS_TARGET_HARNESS_NOTES": json.dumps(
+                {"alias": "harness-notes", "repo": "o/harness-notes"}
+            ),
         }.get(name)
         dispatch._triage_create_repo(
             self.api, "o/core", 7, self.decision, "LLM",

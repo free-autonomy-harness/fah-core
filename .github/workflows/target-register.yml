@@ -108,6 +108,10 @@ jobs:
           RUNNER_TMP: ${{ runner.temp }}
           GH_TOKEN: ${{ steps.app.outputs.token }}
         run: |
+          # Существующий манифест НЕ перезаписываем: alias уже занят (target
+          # живёт в main) — регистрация должна упасть, а не затереть чужой
+          # target. Повторный dispatch для незамерженной ветки безопасен:
+          # файла в checkout основной ветки ещё нет.
           if [ -f "targets/$ALIAS.yml" ]; then
             echo "targets/$ALIAS.yml уже существует в $(git rev-parse --abbrev-ref HEAD) — не перезаписываю" >&2
             exit 1

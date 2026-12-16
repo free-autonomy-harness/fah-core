@@ -1810,9 +1810,9 @@ def _target_registered(api: GitHub, core_repo: str, alias: str) -> bool:
     for pr in pulls:
         if pr.get("merged_at") or str(pr.get("state") or "").lower() == "open":
             return True
-    if pulls:
-        # PR есть, но закрыт без merge: регистрация отклонена/отменена.
-        return False
+    # PR есть, но закрыт без merge: сам по себе регистрацией не считается,
+    # но и не отменяет живую ветку регистрации — проверяем дальше:
+    # branch_sha, затем содержимое/открытый PR (union #274+#276).
     try:
         sha = api.branch_sha(core_repo, branch)
         if isinstance(sha, str) and sha:
@@ -1839,7 +1839,9 @@ def _target_registered(api: GitHub, core_repo: str, alias: str) -> bool:
     except (GitHubError, HarnessError) as exc:
         log(f"target-register: PR для {alias} не прочитать ({exc})")
         return False
-    return bool(prs) if isinstance(prs, list) else False
+    if not isinstance(prs, list):
+        return False
+    return any(isinstance(pr, dict) for pr in prs)
 
 
 def _repo_create_marker(
@@ -2347,6 +2349,63 @@ def _repo_create_failed_attempt(
     return None
 
 
+def _repo_create_artifact_error_attempt(
+    api: GitHub,
+    core_repo: str,
+    number: int,
+    alias: str,
+    target_repo: str,
+    manage_repo: str,
+    attempts: int,
+    template: str,
+    artifact: dict[str, Any],
+) -> "TriageDeferred | None":
+    """BR-4 (#274): репо есть, но bootstrap-result несёт ``error``.
+
+    ``conclusion=success`` прогона repo-new не отменяет внутреннюю ошибку
+    bootstrap'а: в этом случае НЕ ставим done — повторяем идемпотентный
+    repo-new в пределах лимита попыток, иначе вопрос оператору.
+    """
+    reason = (
+        "bootstrap-result: "
+        + _triage_short(redact_secret_values(str(artifact.get("error"))), 300)
+    )
+    max_attempts = repo_create_max_attempts(api, core_repo)
+    if attempts < max_attempts:
+        ok, dispatch_reason = _dispatch_repo_new(
+            api, core_repo, number, alias, target_repo,
+            manage_repo, attempts + 1, template,
+        )
+        if ok or dispatch_reason.startswith("busy"):
+            log(
+                f"issue #{number}: репо {target_repo} есть, но "
+                f"bootstrap не завершён ({reason}) — повторяю repo-new"
+            )
+            return TRIAGE_DEFERRED
+        clarify_issue(
+            api,
+            core_repo,
+            number,
+            f"не удалось повторить создание `{alias}` через "
+            f"`{manage_repo}`: "
+            f"{_triage_short(redact_secret_values(dispatch_reason), 300)}",
+        )
+        return None
+    _write_repo_create_marker(
+        api, core_repo, number, target_repo, max(1, attempts),
+        "failed", conclusion="failed", detail=reason,
+    )
+    clarify_issue(
+        api,
+        core_repo,
+        number,
+        f"repo `{target_repo}` существует, но bootstrap не "
+        f"завершился за {max(1, attempts)} попыток ({reason}) — "
+        "верните harness:task для повтора",
+    )
+    return None
+
+
 def _triage_create_repo(
     api: GitHub,
     core_repo: str,
@@ -2453,7 +2512,7 @@ def _triage_create_repo(
         # Репо существует, но при pending-попытке GET 200 сам по себе не
         # успех: repo-new мог создать репо и упасть на bootstrap. Подтверждаем
         # только conclusion=success прогона; иначе ждём/повторяем и НЕ ставим
-        # done marker. Для прочих marker-состояний — проверка артефакта (#274).
+        # done marker. При success + артефакт с ошибкой — также повтор (#274 BR-4).
         if state == "pending":
             info = _repo_new_attempt_state(api, manage_repo, target_repo, marker)
             kind = str(info.get("kind") or "unknown")
@@ -2473,6 +2532,15 @@ def _triage_create_repo(
                     api, core_repo, number, alias, target_repo, manage_repo, attempts,
                     reason, template,
                 )
+            # conclusion=success, но bootstrap мог упасть внутри прогона:
+            # артефакт с error — не done, повторяем repo-new (#274 BR-4).
+            run = info.get("run") if isinstance(info, dict) else None
+            artifact = _repo_new_run_artifact(api, manage_repo, run) if run else None
+            if artifact and artifact.get("error"):
+                return _repo_create_artifact_error_attempt(
+                    api, core_repo, number, alias, target_repo,
+                    manage_repo, attempts, template, artifact,
+                )
         elif state != "done" and marker:
             info = _repo_new_attempt_state(api, manage_repo, target_repo, marker)
             if str(info.get("kind") or "") == "running":
@@ -2484,46 +2552,10 @@ def _triage_create_repo(
             run = info.get("run") if isinstance(info, dict) else None
             artifact = _repo_new_run_artifact(api, manage_repo, run) if run else None
             if artifact and artifact.get("error"):
-                reason = (
-                    "bootstrap-result: "
-                    + _triage_short(
-                        redact_secret_values(str(artifact.get("error"))), 300
-                    )
+                return _repo_create_artifact_error_attempt(
+                    api, core_repo, number, alias, target_repo,
+                    manage_repo, attempts, template, artifact,
                 )
-                max_attempts = repo_create_max_attempts(api, core_repo)
-                if attempts < max_attempts:
-                    ok, dispatch_reason = _dispatch_repo_new(
-                        api, core_repo, number, alias, target_repo,
-                        manage_repo, attempts + 1, template,
-                    )
-                    if ok or dispatch_reason.startswith("busy"):
-                        log(
-                            f"issue #{number}: репо {target_repo} есть, но "
-                            f"bootstrap не завершён ({reason}) — повторяю repo-new"
-                        )
-                        return TRIAGE_DEFERRED
-                    clarify_issue(
-                        api,
-                        core_repo,
-                        number,
-                        f"не удалось повторить создание `{alias}` через "
-                        f"`{manage_repo}`: "
-                        f"{_triage_short(redact_secret_values(dispatch_reason), 300)}",
-                    )
-                    return None
-                _write_repo_create_marker(
-                    api, core_repo, number, target_repo, max(1, attempts),
-                    "failed", conclusion="failed", detail=reason,
-                )
-                clarify_issue(
-                    api,
-                    core_repo,
-                    number,
-                    f"repo `{target_repo}` существует, но bootstrap не "
-                    f"завершился за {max(1, attempts)} попыток ({reason}) — "
-                    "верните harness:task для повтора",
-                )
-                return None
         default_branch = str(repo_info.get("default_branch") or "")
         if default_branch and default_branch != "main":
             # Abandon: резерв капа не должен остаться на issue.
