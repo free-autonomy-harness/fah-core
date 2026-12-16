@@ -1156,6 +1156,26 @@ class TargetRegisteredTest(unittest.TestCase):
             "head=o:harness/target-register/notes", api.get.call_args_list[1].args[0]
         )
 
+    def test_closed_unmerged_pr_invalidates_leftover_branch(self) -> None:
+        api = mock.MagicMock()
+        api.list_pulls.return_value = [
+            {"number": 7, "state": "closed", "merged_at": None}
+        ]
+        api.branch_sha.return_value = "a" * 40
+        self.assertFalse(dispatch._target_registered(api, "o/core", "notes"))
+        api.branch_sha.assert_not_called()
+        api.get.assert_not_called()
+
+    def test_branch_is_registered_when_pr_lookup_has_no_records(self) -> None:
+        api = mock.MagicMock()
+        api.list_pulls.return_value = []
+        api.branch_sha.return_value = "a" * 40
+        self.assertTrue(dispatch._target_registered(api, "o/core", "notes"))
+        api.branch_sha.assert_called_once_with(
+            "o/core", "harness/target-register/notes"
+        )
+        api.get.assert_not_called()
+
     def test_bridge_only_is_not_registered(self) -> None:
         api = mock.MagicMock()
 

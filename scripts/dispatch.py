@@ -1793,7 +1793,8 @@ def _target_registered(api: GitHub, core_repo: str, alias: str) -> bool:
       * `targets/<alias>.yml` уже в main (локально / contents API);
       * PR `harness/target-register/<alias>` открыт или смержен
         (state=all: закрытый без merge регистрацией не считается);
-      * ветка регистрации существует (PR мог быть потерян, но пуш был).
+      * ветка регистрации существует, если PR не найден (PR мог быть потерян,
+        но пуш был); закрытый без merge PR делает оставшуюся ветку недействительной.
     Нет ни одного → False, dispatch повторит регистрацию (она идемпотентна).
     """
     if (TARGETS_DIR / f"{alias}.yml").exists():
@@ -1810,9 +1811,11 @@ def _target_registered(api: GitHub, core_repo: str, alias: str) -> bool:
     for pr in pulls:
         if pr.get("merged_at") or str(pr.get("state") or "").lower() == "open":
             return True
-    # PR есть, но закрыт без merge: сам по себе регистрацией не считается,
-    # но и не отменяет живую ветку регистрации — проверяем дальше:
-    # branch_sha, затем содержимое/открытый PR (union #274+#276).
+    # Любой найденный closed-unmerged PR означает отклонённую регистрацию:
+    # оставшаяся после close ветка не должна навсегда блокировать повтор.
+    if pulls:
+        return False
+    # PR не найден: ветка может быть единственным durable-свидетельством пуша.
     try:
         sha = api.branch_sha(core_repo, branch)
         if isinstance(sha, str) and sha:
