@@ -312,6 +312,14 @@ class FlowTest(unittest.TestCase):
         target = mock.Mock()
         target.get.return_value = {"status": "behind"}
         target.pull_files.return_value = [{"filename": "src/App.tsx"}]
+        # #290: merge идёт по фактическому head PR из get_pull, поэтому стаб
+        # должен отдавать реальный PR, а не Mock.
+        target.get_pull.return_value = {
+            "number": 11,
+            "head": {"sha": "a" * 40},
+            "base": {"ref": "main"},
+            "mergeable_state": "clean",
+        }
         core.get_issue.return_value = {
             "number": 9,
             "title": "[sandbox] test",
@@ -446,6 +454,8 @@ class FlowTest(unittest.TestCase):
             "labels": [{"name": "harness:continue"}, {"name": "target:sandbox"}],
         }
         pr = {"number": 10, "head": {"sha": "b" * 40}}
+        # #290: merge идёт по фактическому head PR из get_pull.
+        target.get_pull.return_value = pr
         args = SimpleNamespace(
             artifact_dir="artifact", target="sandbox", issue=9, run_id="123"
         )
