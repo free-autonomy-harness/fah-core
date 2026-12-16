@@ -132,6 +132,21 @@ class TargetsTest(unittest.TestCase):
             self.assertGreaterEqual(check["timeout_seconds"], 60)
             self.assertTrue(check["run"].strip())
 
+    def test_leaf_python_manifests(self) -> None:
+        """Docs/shell — python targets, а не автодетект node-app по умолчанию."""
+        expected_commands = {
+            "fah-docs": {"unit-tests", "docs-check"},
+            "fah-shell": {"unit-tests", "shell-syntax", "harness2-path-smoke"},
+        }
+        for alias, names in expected_commands.items():
+            with self.subTest(alias=alias):
+                manifest = load_target(alias)
+                self.assertEqual(manifest["mode"], "python")
+                self.assertTrue(manifest["require_native_ci"])
+                self.assertTrue(manifest["require_external_verify"])
+                self.assertEqual({c["name"] for c in manifest["verify"]}, names)
+                self.assertNotIn("deployment", manifest)
+
     def test_core_kernel_paths(self) -> None:
         manifest = load_target("core")
         self.assertIn("guard/", manifest["kernel_paths"])
