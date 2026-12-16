@@ -180,6 +180,26 @@ class CollectProjectCardTest(unittest.TestCase):
         self.assertIn("Надзор: от SPEC.md", text)
         self.assertIn("✅ результат соответствует ишью", text)
 
+    def test_legacy_verdict_line_is_readable_by_target_register(self) -> None:
+        # target_register._test_user_summary ищет в общей карточке строку
+        # `Последний вердикт:` для umbrella: рендер обязан её сохранять.
+        from scripts import target_register
+
+        gh = FakeGH(
+            comments=[card_comment(1, (
+                "## ✅ Тестовый пользователь: результат соответствует ишью\n"
+                "- Проверено на живом URL: https://fain.test"
+            ))],
+            spec=True,
+        )
+        text = render_project_card(collect_project_card(gh, "o/core", project()))
+        self.assertIn(LEGACY_CARD_MARKER, text)
+        api = mock.MagicMock()
+        api.issue_comments.return_value = [{"id": 1, "body": text}]
+        summary = target_register._test_user_summary(api, "o/core", 25)
+        self.assertTrue(summary.startswith("Последний вердикт:"), summary)
+        self.assertIn("✅", summary)
+
     def test_without_spec_supervision_is_from_issue(self) -> None:
         # Репо доступно, SPEC.md нет: это настоящий факт, а не догадка.
         card = collect_project_card(FakeGH(spec=False, accessible=True), "o/core", project())

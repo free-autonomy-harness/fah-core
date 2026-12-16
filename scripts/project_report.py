@@ -802,6 +802,9 @@ def render_project_card(card: dict[str, Any]) -> str:
             f"- Надзор: {supervision} · последний вердикт тест-юзера: "
             f"{mark} {label} ({at}, {where})"
         )
+        # Совместимость с work/test-user: target_register._test_user_summary
+        # читает из карточки последнюю строку `Последний вердикт:` для umbrella.
+        lines.append(f"- Последний вердикт: {mark} {label} ({at})")
     else:
         lines.append(
             f"- Надзор: {supervision} · вердиктов тест-юзера ещё нет"
