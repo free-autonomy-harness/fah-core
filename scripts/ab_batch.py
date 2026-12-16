@@ -74,6 +74,17 @@ from scripts.slot_lease import (  # noqa: E402
     read_slot_lease,
     release_slot_lease,
 )
+from scripts.ab_report import (  # noqa: E402
+    compute_valid_pr,
+    COST_UNKNOWN,
+    file_list_or_none,
+    int_or_none,
+    patch_stats_from_dir,
+    regression_from,
+    review_passed_from_sources,
+    str_or_none,
+    verify_passed_from_sources,
+)
 from scripts.usage import aggregate  # noqa: E402
 
 DRY_RUN_VAR = "HARNESS_DRY_RUN"
@@ -773,14 +784,26 @@ class Batch:
 
     # ---- метрики из артефакта ------------------------------------------
     def collect_metrics(self, run_id: int) -> dict[str, Any]:
+        # Quality (#208) считается из того же артефакта, что и в ab_report:
+        # patch.diff → patch_size/patch_files, verify-чеки attempts →
+        # verify_passed, явные retries/retry_reason/merge_sha/review из meta.
+        # Отсутствующие данные — None (unknown), кроме cost_usd: "unknown".
         metrics: dict[str, Any] = {
             "attempts": None,
             "wall_s": None,
-            "cost_usd": None,
+            "cost_usd": COST_UNKNOWN,
             "lessons": None,
             "meta_status": None,
             "provider_error": False,
             "error": None,
+            "patch_size": None,
+            "patch_files": None,
+            "verify_passed": None,
+            "review_passed": None,
+            "merge_sha": None,
+            "retries": None,
+            "retry_reason": None,
+            "regression_files": None,
         }
         with tempfile.TemporaryDirectory(prefix=f"ab-run-{run_id}-") as tmp:
             dest = Path(tmp) / "harness-output"
@@ -817,8 +840,39 @@ class Batch:
                     metrics["lessons"] = len(memory.get("lesson_ids") or [])
                 except json.JSONDecodeError:
                     pass
-            totals = aggregate(dest).get("totals") or {}
-            metrics["cost_usd"] = round(float(totals.get("estimated_cost_usd") or 0.0), 6)
+            usage_report = aggregate(dest)
+            totals = usage_report.get("totals") or {}
+            if usage_report.get("rows"):
+                metrics["cost_usd"] = round(float(totals.get("estimated_cost_usd") or 0.0), 6)
+            else:
+                metrics["cost_usd"] = COST_UNKNOWN
+            patch_size, patch_files = patch_stats_from_dir(dest)
+            if patch_size is None and meta:
+                patch_size = int_or_none(meta.get("patch_size"))
+            if patch_files is None and meta:
+                patch_files = file_list_or_none(meta.get("patch_files"))
+                if patch_files is None:
+                    patch_files = file_list_or_none(meta.get("files"))
+            metrics["patch_size"] = patch_size
+            metrics["patch_files"] = patch_files
+            if meta:
+                metrics["verify_passed"] = verify_passed_from_sources([meta])
+                metrics["review_passed"] = review_passed_from_sources([meta])
+                metrics["merge_sha"] = (
+                    str_or_none(meta.get("merge_sha"))
+                    or str_or_none(meta.get("merge_commit_sha"))
+                )
+                retries = int_or_none(meta.get("retries"))
+                if retries is None:
+                    retries = int_or_none(meta.get("retry_count"))
+                metrics["retries"] = retries
+                metrics["retry_reason"] = (
+                    None if retries == 0 else str_or_none(meta.get("retry_reason"))
+                )
+                scope_files = file_list_or_none(meta.get("scope_files"))
+                if scope_files is None:
+                    scope_files = file_list_or_none(meta.get("allowed_files"))
+                metrics["regression_files"] = regression_from(patch_files, scope_files)
         return metrics
 
     # ---- один прогон agent + publish -----------------------------------
@@ -938,14 +992,35 @@ class Batch:
                 metrics["wall_s"] = round((t1 - t0).total_seconds(), 1)
             except ValueError:
                 pass
+        # PR-ного на этой фазе ещё нет: pr_exists=None (unknown) — valid_pr
+        # может стать False по patch/status/..., но не ложным True. После
+        # find_pr ниже компонент PR становится известным в обе стороны.
         result = {
             "issue": issue,
             "run_id": run_id,
             "conclusion": conclusion,
             "attempts": metrics.get("attempts"),
             "wall_s": metrics.get("wall_s"),
-            "cost_usd": metrics.get("cost_usd"),
+            "cost_usd": (
+                COST_UNKNOWN if metrics.get("cost_usd") is None
+                else metrics.get("cost_usd")
+            ),
             "lessons": metrics.get("lessons"),
+            "patch_size": metrics.get("patch_size"),
+            "patch_files": metrics.get("patch_files"),
+            "verify_passed": metrics.get("verify_passed"),
+            "valid_pr": compute_valid_pr(
+                pr_exists=None,
+                patch_size=metrics.get("patch_size"),
+                patch_files=metrics.get("patch_files"),
+                status=metrics.get("meta_status"),
+                review_passed=metrics.get("review_passed"),
+            ),
+            "merge_sha": metrics.get("merge_sha"),
+            "retries": metrics.get("retries"),
+            "retry_reason": metrics.get("retry_reason"),
+            "regression_files": metrics.get("regression_files"),
+            "review_passed": metrics.get("review_passed"),
         }
         if metrics.get("error"):
             result["artifact_error"] = metrics["error"]
@@ -982,6 +1057,15 @@ class Batch:
             issue=issue,
         )
         result["pr"] = pr
+        # find_pr перебрал open+all: None здесь — известное «PR нет» (False),
+        # а не unknown. Статус ноги от valid_pr не зависит (прежняя семантика).
+        result["valid_pr"] = compute_valid_pr(
+            pr_exists=pr is not None,
+            patch_size=metrics.get("patch_size"),
+            patch_files=metrics.get("patch_files"),
+            status=metrics.get("meta_status"),
+            review_passed=metrics.get("review_passed"),
+        )
         result["status"] = "success"
         result["error"] = None
         entry[mode] = result
