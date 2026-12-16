@@ -68,13 +68,25 @@ jobs:
         id: work
         env:
           WORK_REPO: ${{ vars.HARNESS_WORK_REPO || format('{0}/fah-work', github.repository_owner) }}
+          REPO_OWNER: ${{ github.repository_owner }}
         run: |
+          owner="${WORK_REPO%%/*}"
+          name="${WORK_REPO##*/}"
           case "$WORK_REPO" in
+            */*/*) echo "HARNESS_WORK_REPO must be exactly owner/name (got '$WORK_REPO')" >&2; exit 1 ;;
             */*) ;;
-            *) echo "HARNESS_WORK_REPO must be owner/repo" >&2; exit 1 ;;
+            *) echo "HARNESS_WORK_REPO must be owner/name (got '$WORK_REPO')" >&2; exit 1 ;;
           esac
+          if [ -z "$owner" ] || [ -z "$name" ]; then
+            echo "HARNESS_WORK_REPO must be owner/name (got '$WORK_REPO')" >&2
+            exit 1
+          fi
+          if [ "$owner" != "$REPO_OWNER" ]; then
+            echo "HARNESS_WORK_REPO owner must be '$REPO_OWNER' (got '$owner')" >&2
+            exit 1
+          fi
           echo "repo=$WORK_REPO" >> "$GITHUB_OUTPUT"
-          echo "name=${WORK_REPO#*/}" >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
 
       - name: Work token (dispatch test-user)
         id: work-token

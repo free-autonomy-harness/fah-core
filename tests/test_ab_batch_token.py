@@ -544,6 +544,9 @@ class WorkflowTokenScopeRenameTest(unittest.TestCase):
             resolve["env"]["WORK_REPO"],
             "${{ vars.HARNESS_WORK_REPO || format('{0}/fah-work', github.repository_owner) }}",
         )
+        # Имя для токена — последний сегмент, owner сверяется с репозиторием.
+        self.assertIn("${WORK_REPO##*/}", resolve["run"])
+        self.assertIn('[ "$owner" != "$REPO_OWNER" ]', resolve["run"])
         self.assertNotIn("harness-work", token["with"]["repositories"])
 
 

@@ -809,13 +809,16 @@ class DailyWorkflowWiringTest(unittest.TestCase):
             resolve["env"]["WORK_REPO"],
             "${{ vars.HARNESS_WORK_REPO || format('{0}/fah-work', github.repository_owner) }}",
         )
+        self.assertEqual(resolve["env"]["REPO_OWNER"], "${{ github.repository_owner }}")
         run = resolve["run"]
-        # Fail-closed: значение без owner/repo роняет шаг, а не уходит в токен.
+        # Fail-closed: ровно owner/name и owner совпадает с owner репозитория.
         self.assertIn('case "$WORK_REPO" in', run)
-        self.assertIn("*/*", run)
+        self.assertIn("*/*/*", run)  # a/b/c отвергается
+        self.assertIn('owner="${WORK_REPO%%/*}"', run)
+        self.assertIn("${WORK_REPO##*/}", run)
+        self.assertIn('[ "$owner" != "$REPO_OWNER" ]', run)
         self.assertIn("exit 1", run)
         self.assertIn('echo "repo=$WORK_REPO"', run)
-        self.assertIn("name=${WORK_REPO#*/}", run)
 
     def test_work_token_uses_resolved_name_after_resolve(self) -> None:
         ids = [s.get("id") for s in self.steps]
