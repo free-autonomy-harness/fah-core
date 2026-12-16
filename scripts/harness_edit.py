@@ -12,7 +12,7 @@ Allow-list ровно такой:
 - ``work/scripts/prompt.md`` — system prompt + протокол subagent;
 - ``work/memory/playbook.md`` — rules/playbook.
 
-Snapshot ``published.json`` и ``EXPERIENCE.md`` меняет только ``core / lessons``;
+Snapshot ``published.json`` и ``EXPERIENCE.md`` меняет только ``fah-shell / memory-publish``;
 ``model_chain.json``, kernel core и workflows мета-редактору недоступны.
 """
 from __future__ import annotations
