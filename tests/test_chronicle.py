@@ -847,39 +847,151 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(ref_patches[0][1]["sha"], "new-commit-sha")
         self.assertIs(ref_patches[0][1]["force"], True)
 
-    def test_sync_merge_squashes_own_pr(self) -> None:
-        """Автономный режим (2026-12-08): sync --merge мержит свой PR."""
+    def test_sync_merge_squashes_own_pr_after_gate(self) -> None:
+        """sync --merge: meta-review + gate pass → pinned squash mergePull.
+
+        Merge возможен только по exact head SHA sync-коммита после свежего
+        meta-review и собранного evidence (mock'и на уровне модуля
+        chronicle — как publish-тесты)."""
         class MergeGitHub(FakeGitHub):
             def __init__(self, **kwargs: Any) -> None:
                 super().__init__(**kwargs)
-                self.puts: list[tuple[str, Any]] = []
+                self.merges: list[tuple[int, str]] = []
 
-            def put(self, path: str, data: Any = None, **kwargs: Any) -> Any:
-                self.puts.append((path, data))
-                return {"merged": True}
+            def merge_pull(self, repo: str, number: int, sha: str, **kwargs: Any) -> Any:
+                self.merges.append((number, sha))
+                return {"merged": True, "sha": sha}
+
+        gh = MergeGitHub()
+        env = {
+            "VERIFY_REPO": "o/fah-verify",
+            "VERIFY_TOKEN": "verify-token",
+            "META_REVIEW_APP_ID": "12345",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._tree(root)
+            with mock.patch.object(chronicle, "GitHub", return_value=gh), \
+                mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(
+                    chronicle, "dispatch_and_wait_meta_review",
+                    return_value={"id": 99},
+                ) as review, \
+                mock.patch.object(
+                    chronicle, "collect_premerge_inputs",
+                    return_value={"head_sha": "new-commit-sha", "force_merge": False},
+                ) as collect, \
+                mock.patch.object(
+                    chronicle, "premerge_gate", return_value=(True, [])
+                ):
+                rc = chronicle.main([
+                    "sync", "--out", str(root), "--repo", "o/chronicle", "--merge",
+                ])
+        self.assertEqual(rc, 0)
+        # pinned по exact head SHA коммита этого sync'а
+        self.assertEqual(gh.merges, [(7, "new-commit-sha")])
+        self.assertEqual(review.call_args.args[5], "new-commit-sha")
+        self.assertEqual(collect.call_args.args[2], "new-commit-sha")
+
+    def test_sync_merge_without_gate_config_fails_closed(self) -> None:
+        """Без VERIFY_REPO/VERIFY_TOKEN meta-review не диспатчится и merge
+        не выполняется: PR остаётся открытым, прогон не падает."""
+        class MergeGitHub(FakeGitHub):
+            def __init__(self, **kwargs: Any) -> None:
+                super().__init__(**kwargs)
+                self.merges: list[tuple[int, str]] = []
+
+            def merge_pull(self, repo: str, number: int, sha: str, **kwargs: Any) -> Any:
+                self.merges.append((number, sha))
+                return {"merged": True, "sha": sha}
 
         gh = MergeGitHub()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self._tree(root)
-            with mock.patch.object(chronicle, "GitHub", return_value=gh):
+            with mock.patch.object(chronicle, "GitHub", return_value=gh), \
+                mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(
+                    chronicle, "dispatch_and_wait_meta_review"
+                ) as review:
                 rc = chronicle.main([
                     "sync", "--out", str(root), "--repo", "o/chronicle", "--merge",
                 ])
         self.assertEqual(rc, 0)
-        self.assertEqual(gh.puts, [("/repos/o/chronicle/pulls/7/merge", {"merge_method": "squash"})])
+        review.assert_not_called()
+        self.assertEqual(gh.merges, [])
+        self.assertEqual(len(gh.created_pulls), 1)
+
+    def test_sync_merge_gate_block_leaves_pr_open(self) -> None:
+        """Gate заблокировал merge (например, нет harness/verify) — merge_pull
+        не вызывается, PR остаётся открытым, прогон завершается с rc=0."""
+        class MergeGitHub(FakeGitHub):
+            def __init__(self, **kwargs: Any) -> None:
+                super().__init__(**kwargs)
+                self.merges: list[tuple[int, str]] = []
+
+            def merge_pull(self, repo: str, number: int, sha: str, **kwargs: Any) -> Any:
+                self.merges.append((number, sha))
+                return {"merged": True, "sha": sha}
+
+        gh = MergeGitHub()
+        env = {
+            "VERIFY_REPO": "o/fah-verify",
+            "VERIFY_TOKEN": "verify-token",
+            "META_REVIEW_APP_ID": "12345",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._tree(root)
+            with mock.patch.object(chronicle, "GitHub", return_value=gh), \
+                mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(
+                    chronicle, "dispatch_and_wait_meta_review",
+                    return_value={"id": 99},
+                ), \
+                mock.patch.object(
+                    chronicle, "collect_premerge_inputs",
+                    return_value={"head_sha": "new-commit-sha", "force_merge": False},
+                ), \
+                mock.patch.object(
+                    chronicle, "premerge_gate",
+                    return_value=(False, ["required channel harness/verify is missing"]),
+                ):
+                rc = chronicle.main([
+                    "sync", "--out", str(root), "--repo", "o/chronicle", "--merge",
+                ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(gh.merges, [])
+        self.assertEqual(len(gh.created_pulls), 1)
 
     def test_sync_merge_failure_leaves_pr_open(self) -> None:
         """Merge не прошёл (dirty) — прогон не падает, PR остаётся открытым."""
         class DirtyGitHub(FakeGitHub):
-            def put(self, path: str, data: Any = None, **kwargs: Any) -> Any:
+            def merge_pull(self, repo: str, number: int, sha: str, **kwargs: Any) -> Any:
                 raise GitHubError(405, "Pull Request is not mergeable")
 
         gh = DirtyGitHub()
+        env = {
+            "VERIFY_REPO": "o/fah-verify",
+            "VERIFY_TOKEN": "verify-token",
+            "META_REVIEW_APP_ID": "12345",
+        }
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self._tree(root)
-            with mock.patch.object(chronicle, "GitHub", return_value=gh):
+            with mock.patch.object(chronicle, "GitHub", return_value=gh), \
+                mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(
+                    chronicle, "dispatch_and_wait_meta_review",
+                    return_value={"id": 99},
+                ), \
+                mock.patch.object(
+                    chronicle, "collect_premerge_inputs",
+                    return_value={"head_sha": "new-commit-sha", "force_merge": False},
+                ), \
+                mock.patch.object(
+                    chronicle, "premerge_gate", return_value=(True, [])
+                ):
                 rc = chronicle.main([
                     "sync", "--out", str(root), "--repo", "o/chronicle", "--merge",
                 ])

@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from guard.check import check, load_rules
+from scripts.common import load_target
 
 ROOT = Path(__file__).resolve().parents[1]
 RULES = load_rules(ROOT / "guard" / "rules.yml")
@@ -195,6 +196,32 @@ class GuardTest(unittest.TestCase):
         self.assertTrue(report["ok"], report["violations"])
         self.assertTrue(report["requires_approval"])
         self.assertIn("guard/rules.yml", report["approval_paths"])
+
+    def test_premerge_gate_kernel_path_requires_approval(self) -> None:
+        # scripts/premerge_gate.py — merge-gate. Он объявлен в kernel_paths
+        # core, поэтому любое его изменение требует approve (kernel-контур),
+        # а не проходит в обход контура.
+        manifest = load_target("core")
+        self.assertIn("scripts/premerge_gate.py", manifest["kernel_paths"])
+
+        (self.repo / "scripts").mkdir(parents=True)
+        (self.repo / "scripts" / "premerge_gate.py").write_text(
+            "def gate(): pass\n", encoding="utf-8"
+        )
+        patch, size = self.stage()
+        report = check(
+            self.repo,
+            target="core",
+            labels=set(),
+            rules=RULES,
+            patch_bytes=size,
+            kernel_paths=list(manifest["kernel_paths"]),
+            use_gitleaks=False,
+            patch_path=patch,
+        )
+        self.assertTrue(report["ok"], report["violations"])
+        self.assertTrue(report["requires_approval"])
+        self.assertIn("scripts/premerge_gate.py", report["approval_paths"])
 
     def test_symlink_denied(self) -> None:
         os.symlink("README.md", self.repo / "link")

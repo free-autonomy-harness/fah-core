@@ -128,6 +128,7 @@ class DirtyPrFlowTest(unittest.TestCase):
 
         core = mock.Mock()
         target = mock.Mock()
+        target.pull_files.return_value = [{"filename": "x.py"}]
         core.get_issue.return_value = {
             "number": 66,
             "title": "[console] P6.4",
@@ -207,6 +208,18 @@ class DirtyPrFlowTest(unittest.TestCase):
                 self.assertTrue(ok)
                 return {"sha": "c" * 40}
 
+            review = stack.enter_context(
+                mock.patch.object(
+                    publish_run,
+                    "dispatch_and_wait_meta_review",
+                    return_value={"id": "88"},
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    publish_run, "premerge_gate", return_value=(True, [])
+                )
+            )
             merge = stack.enter_context(
                 mock.patch.object(publish_run, "merge_pr", side_effect=fake_merge)
             )
@@ -241,6 +254,7 @@ class DirtyPrFlowTest(unittest.TestCase):
         self.assertEqual(
             [call.args[2] for call in wait.call_args_list], ["b" * 40, "d" * 40]
         )
+        self.assertEqual(review.call_args.args[5], "b" * 40)
         self.assertEqual(merge.call_args.args[2], 7)
         self.assertEqual(merge.call_args.args[3], "b" * 40)
         self.assertIsNotNone(merge.call_args.kwargs.get("wait_checks"))

@@ -16,6 +16,11 @@ on:
         required: false
         type: boolean
         default: true
+      force_merge:
+        description: явный bypass premerge gate (FORCE_MERGE)
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -27,7 +32,9 @@ concurrency:
 jobs:
   scaffold:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
+    env:
+      HARNESS_BOT_LOGIN: free-autonomy-harness-bot[bot]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -66,21 +73,30 @@ jobs:
           # Workflows: contents:write недостаточно (403 Resource not accessible
           # by integration).
           permission-workflows: write
-          # PR scaffold'а и статусы на его head-коммите.
+          # PR scaffold'а, статусы и чтение check-runs на его head-коммите.
           permission-pull-requests: write
           permission-statuses: write
+          permission-checks: read
+          permission-actions: read
 
       - name: Resolve verify repo
         id: verify
         env:
           VERIFY_REPO: ${{ vars.HARNESS_VERIFY_REPO }}
-          VERIFY_TOKEN: ${{ steps.verify-token.outputs.token }}
         run: |
           if [ -n "$VERIFY_REPO" ]; then echo "name=${VERIFY_REPO#*/}" >> "$GITHUB_OUTPUT"; fi
 
-      - name: Verify token (dispatch external check)
+      - name: Require verifier configuration
+        env:
+          VERIFY_REPO: ${{ vars.HARNESS_VERIFY_REPO }}
+        run: |
+          if [ -z "$VERIFY_REPO" ]; then
+            echo "HARNESS_VERIFY_REPO is required for the premerge reviewer" >&2
+            exit 1
+          fi
+
+      - name: Verify token (dispatch external check and meta-review)
         id: verify-token
-        if: ${{ vars.HARNESS_VERIFY_REPO != '' }}
         uses: actions/create-github-app-token@v2
         with:
           app-id: ${{ secrets.APP_ID }}
@@ -89,7 +105,6 @@ jobs:
           repositories: ${{ steps.verify.outputs.name }}
           # repository_dispatch требует Contents: write.
           permission-contents: write
-          permission-actions: write
 
       - name: Scaffold
         env:
@@ -97,8 +112,12 @@ jobs:
           TARGET_ALIAS: ${{ inputs.target }}
           DRY_RUN: ${{ inputs.dry_run }}
           MERGE: ${{ inputs.merge }}
+          FORCE_MERGE: ${{ inputs.force_merge }}
           VERIFY_REPO: ${{ vars.HARNESS_VERIFY_REPO }}
           VERIFY_TOKEN: ${{ steps.verify-token.outputs.token }}
+          META_REVIEW_WAIT_SECONDS: "1800"
+          META_REVIEW_APP_ID: ${{ secrets.REVIEWER_APP_ID || secrets.APP_ID }}
+          HARNESS_APP_ID: ${{ secrets.APP_ID }}
         run: |
           set -euo pipefail
           ARGS=(--target "$TARGET_ALIAS")

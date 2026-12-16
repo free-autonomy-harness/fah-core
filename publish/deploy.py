@@ -6,6 +6,7 @@ import time
 from typing import Any
 
 from scripts.common import GitHub, GitHubError, HarnessError, env, upsert_progress
+from scripts.premerge_gate import fetch_commit_statuses
 
 EXTERNAL_CONTEXT = "external/verify"
 DEFAULT_WORKFLOWS = ("pages build and deployment", "Deploy to GitHub Pages")
@@ -57,7 +58,9 @@ def wait_for_deployment(
 def wait_live_status(api: GitHub, repo: str, sha: str, *, timeout: int = 2400, poll: int = 15) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        statuses = api.combined_status(repo, sha).get("statuses") or []
+        # Same SHA-bound list source as the trusted paths (combined_status
+        # remains available for legacy doubles via the helper's fallback).
+        statuses = fetch_commit_statuses(api, repo, sha)
         external = next((item for item in statuses if item.get("context") == EXTERNAL_CONTEXT), None)
         if external:
             if external.get("state") == "success":
