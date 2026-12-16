@@ -216,8 +216,8 @@ python3 -m unittest tests.test_check_docs tests.test_report_consistency -q
 
 Docs check в CI: локальный `scripts/check_docs.py` — авторитетный гейт;
 дополнительно shadow-прогон того же скрипта из закреплённого checkout `fah-docs`
-(ref в `.github/workflows/ci.yml` — exact head fah-docs PR #17 `a39a75c` до его
-merge в main; после merge пин обновить на squash SHA follow-up коммитом).
+(fah-docs PR #17 merged; пин в `.github/workflows/ci.yml` = squash-main SHA
+`cb19173a852cf5f2d3a354456b7554f5237535ae`).
 Cutover: путь `guides/CAPABILITIES.md` + сортировка CVxx в реестре core, затем
 снять shadow и удалить локальный скрипт.
 
