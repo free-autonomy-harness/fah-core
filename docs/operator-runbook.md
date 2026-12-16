@@ -169,7 +169,7 @@ Actions → Variables** (если ниже не сказано иное).
 | `HARNESS_META_EDIT_PAUSE=true` | **Задаётся не в core**, а в `fah-manage-settings`; merger дополнительно читает её в `fah-work`. Значение `true` в любом месте запрещает `manage / harness-edit-merge` слить PR мета-редактора | снять `true` во всех заданных местах. Не задана = не на паузе; ошибка чтения или значение кроме `true`/`false` = merge запрещён (fail-closed) |
 | `WATCHDOG_MINUTES` (число) | резервный watchdog (hard limit): если `harness:active` завис и notify потерян, после N минут снимаются active/task/continue и ставится `harness:failed` (`core/scripts/dispatch.py`). С `7283d41` — только резерв: основной сброс зависшего active делает idle-watchdog по heartbeat, см. `HARNESS_ACTIVE_IDLE_MINUTES` ниже | default **450**; обычно менять не нужно. Удаление переменной возвращает default в `core/.github/workflows/dispatch.yml` |
 | `HARNESS_ACTIVE_IDLE_MINUTES` (число) | idle-watchdog (`7283d41`): у `harness:active` нет свежего heartbeat в progress-комментарии (`heartbeat_at`) дольше N минут → снимаются active/task/continue, ставится `harness:failed`, слот освобождается. Вернуть issue после сброса — `/harness retry` (или лейбл `harness:task`) | default **90** (запас на длинные модельные вызовы, выбросы до 90 мин по CV108); некорректное или неположительное значение → default. Оговорка: health heartbeat может освежать метку и маскировать зомби-агента — настоящий `last_activity` из run_chain в работе |
-| `HARNESS_PROBE_BUDGET` (число) | максимум probe-прогонов (`playbook`/`retrieved`) на пакет A/B; сейчас заведено **50** (2026-12-06). `core/scripts/probe_budget.py`: превышение = exit 1, новые пробы не запускать | это гейт отчёта, **сам dispatch он не останавливает**. Нет переменной и `--budget`, нет доступа или значение не число = exit 2 (fail-closed) |
+| `HARNESS_PROBE_BUDGET` (число) | максимум probe-прогонов (`playbook`/`retrieved`) на пакет A/B; сейчас заведено **50** (2026-12-06). `fah-shell/scripts/probe_budget.py`: превышение = exit 1, новые пробы не запускать | это гейт отчёта, **сам dispatch он не останавливает**. Нет переменной и `--budget`, нет доступа или значение не число = exit 2 (fail-closed) |
 
 **`core / resume` — не точечная кнопка одной issue.** Он ставит
 `HARNESS_PAUSED=false`, `HARNESS_DRY_RUN=false`, `HARNESS_FAILURES=0`, сбрасывает
@@ -284,7 +284,7 @@ env/secrets репозитория; модуль `influencer` отключает
 - dry-run: `HARNESS_DRY_RUN=true` + `HARNESS_PAUSED=true`; пары — A/B-issues с маркером `<!-- ab-pair:pairN -->`, merge запрещён; все 6
   прогонов success, созданы PR `sandbox#17–#22` без merge.
 
-Числа `core/scripts/ab_report.py` (отчёт `.harness-state/ab_live/ab_report.md`,
+Числа `fah-shell/scripts/ab_report.py` (отчёт `.harness-state/ab_live/ab_report.md`,
 артефакты там же, вне git):
 
 - avg wall-time: **baseline 964.6 с vs retrieved 910.4 с** (по 3 прогонам);
