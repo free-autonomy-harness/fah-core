@@ -23,8 +23,9 @@ def arm(
     wall_s: float | None = 100.0,
     cost_usd: float | None = 0.01,
     lessons: int | None = 0,
+    seed=None,
 ) -> dict:
-    return {
+    data = {
         "status": status,
         "pr": pr,
         "attempts": attempts,
@@ -32,6 +33,9 @@ def arm(
         "cost_usd": cost_usd,
         "lessons": lessons,
     }
+    if seed is not None:
+        data["seed"] = seed
+    return data
 
 
 def pair(name: str, baseline, retrieved, status: str = "done") -> dict:
@@ -214,6 +218,60 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(result["comparable_pairs"], 50)
         self.assertEqual(result["retrieved"]["pairs_pending"], 1)
         self.assertEqual(result["winner"], "tie")
+
+    # ---- seed-пин --------------------------------------------------------
+    def test_seed_mismatch_pair_not_comparable(self) -> None:
+        pairs = good_pairs(50)
+        for entry in pairs:
+            entry["baseline"]["seed"] = 42
+            entry["retrieved"]["seed"] = 42
+        pairs[0]["retrieved"]["seed"] = 43  # разные известные seed
+        result = self.compare_one(report(pairs))
+        self.assertEqual(result["comparable_pairs"], 49)
+        self.assertEqual(result["seed_mismatch_pairs"], 1)
+        self.assertEqual(result["winner"], "insufficient_data")
+        self.assertEqual(
+            self.compare_one(report(pairs), min_pairs=49)["comparable_pairs"], 49
+        )
+
+    def test_seed_equal_including_zero_and_string_comparable(self) -> None:
+        pairs = [
+            pair("pair0", arm(seed=0), arm(seed=0)),
+            pair("pair42", arm(seed=42), arm(seed="42")),
+            pair("pair7", arm(seed=7), arm(seed=7)),
+        ]
+        result = self.compare_one(report(pairs))
+        self.assertEqual(result["comparable_pairs"], 3)
+        self.assertEqual(result["seed_mismatch_pairs"], 0)
+
+    def test_missing_seed_legacy_artefacts_comparable(self) -> None:
+        # arm() без seed — старые артефакты до plumbing: прежние пины решают.
+        result = self.compare_one(report(good_pairs(50)))
+        self.assertEqual(result["comparable_pairs"], 50)
+        self.assertEqual(result["seed_mismatch_pairs"], 0)
+        self.assertEqual(result["winner"], "tie")
+        # Одна нога с seed, вторая без (unknown) — тоже не mismatch.
+        pairs = [pair("p1", arm(seed=42), arm())]
+        result = self.compare_one(report(pairs))
+        self.assertEqual(result["comparable_pairs"], 1)
+
+    def test_seed_fallback_entry_and_report_levels(self) -> None:
+        # Ноги без seed, но пара/отчёт несут общий пин — сравнима.
+        entry = pair("p1", arm(), arm())
+        entry["seed"] = 42
+        result = self.compare_one(report([entry], seed=42))
+        self.assertEqual(result["comparable_pairs"], 1)
+        self.assertEqual(result["reports"][0]["seed"], 42)
+        # Прямой state: разные entry_seed ног — mismatch на уровне is_comparable.
+        state = {"modes": {
+            "baseline": {"result": arm(), "entry_seed": 42},
+            "retrieved": {"result": arm(), "entry_seed": 43},
+        }}
+        self.assertTrue(ab_compare.seed_mismatch(state))
+        self.assertFalse(ab_compare.is_comparable(state))
+        state["modes"]["retrieved"]["entry_seed"] = 42
+        self.assertTrue(ab_compare.is_comparable(state))
+        self.assertEqual(ab_compare.leg_seed(state["modes"]["baseline"], state), 42)
 
     # ---- вывод и redaction ---------------------------------------------
     def test_json_output_is_parseable(self) -> None:

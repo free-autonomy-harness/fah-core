@@ -29,6 +29,7 @@ def make_run(
     cost: float = 0.5,
     issue_body: str | None = None,
     prompt: str | None = None,
+    seed=None,
 ) -> Path:
     run = root / name
     run.mkdir(parents=True)
@@ -44,6 +45,8 @@ def make_run(
     }
     if issue_body is not None:
         meta["issue_body"] = issue_body
+    if seed is not None:
+        meta["seed"] = seed
     (run / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
     if memory is not None:
         (run / "memory.json").write_text(json.dumps(memory), encoding="utf-8")
@@ -152,6 +155,39 @@ class AbReportTest(unittest.TestCase):
             build_report(self.dir, None)["by_mode"]["retrieved"]["revert_rate"]
         )
 
+    def test_seed_from_meta_propagated_and_zero_preserved(self) -> None:
+        make_run(self.dir, "pair1-baseline", status="success", memory={}, seed=42)
+        make_run(self.dir, "pair1-retrieved", status="success",
+                 memory={"enabled": True}, seed=42)
+        make_run(self.dir, "pair2-baseline", status="success", memory={}, seed=0)
+        make_run(self.dir, "pair2-retrieved", status="success",
+                 memory={"enabled": True})
+        report = build_report(self.dir, None)
+        by_run = {r["run"]: r for r in report["rows"]}
+        self.assertEqual(by_run["pair1-baseline"]["seed"], 42)
+        self.assertEqual(by_run["pair1-retrieved"]["seed"], 42)
+        self.assertEqual(by_run["pair2-baseline"]["seed"], 0)  # 0 — валиден
+        self.assertIsNone(by_run["pair2-retrieved"]["seed"])  # старый артефакт
+        self.assertEqual(report["by_pair"]["pair1"]["seed"], 42)
+        self.assertIs(report["by_pair"]["pair1"]["seed_mismatch"], False)
+        # pair2: известен только один seed (0) — mismatch нет, общий seed 0.
+        self.assertEqual(report["by_pair"]["pair2"]["seed"], 0)
+        self.assertIs(report["by_pair"]["pair2"]["seed_mismatch"], False)
+
+    def test_seed_mismatch_flagged_in_pair(self) -> None:
+        make_run(self.dir, "pair1-baseline", status="success", memory={}, seed=42)
+        make_run(self.dir, "pair1-retrieved", status="success",
+                 memory={"enabled": True}, seed=43)
+        make_run(self.dir, "pair2-baseline", status="success", memory={})
+        make_run(self.dir, "pair2-retrieved", status="success",
+                 memory={"enabled": True})
+        report = build_report(self.dir, None)
+        self.assertIs(report["by_pair"]["pair1"]["seed_mismatch"], True)
+        self.assertIsNone(report["by_pair"]["pair1"]["seed"])
+        # Без seed везде — не mismatch (unknown), как у старых артефактов.
+        self.assertIs(report["by_pair"]["pair2"]["seed_mismatch"], False)
+        self.assertIsNone(report["by_pair"]["pair2"]["seed"])
+
     def test_markdown_table_renders(self) -> None:
         make_run(self.dir, "run-shadow", status="success",
                  memory={"shadow": True, "lesson_ids": ["a"]})
@@ -197,7 +233,8 @@ class AbPairGroupingTest(unittest.TestCase):
             entry = report["by_pair"][pair_id]
             self.assertEqual(
                 {k for k in entry
-                 if k not in ("body_mismatch", "body_unverified", "duplicates")},
+                 if k not in ("body_mismatch", "body_unverified", "duplicates",
+                              "seed", "seed_mismatch")},
                 set(modes),
             )
             for name, mode in zip(names, modes):

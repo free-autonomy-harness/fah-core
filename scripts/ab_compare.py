@@ -22,6 +22,9 @@ Quality-агрегаты (#208) считаются по тем же сравни
 сравнение по качеству доступно по долям/delta, прежний критерий сохранён
 для совместимости.
 
+Seed-пин: пара с разными известными seed ног (нога → запись пары → отчёт)
+не сравнима; отсутствие seed у старых артефактов пина не блокирует.
+
 Ничего не запускает и не меняет: только читает отчёты и печатает JSON/Markdown.
 Перед выводом все строки проходят redaction секретов и query-параметров
 ``api_key``/``token`` — в отчёт не попадают ни токены, ни ссылки с ними.
@@ -42,6 +45,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.common import redact_obj  # noqa: E402
+from scripts.ab_report import seed_or_none  # noqa: E402
 
 MODES = ("baseline", "retrieved")
 REPORT_GLOB = "*ab_batch_report*.json"
@@ -160,6 +164,10 @@ def collect_latest(reports: list[tuple[Path, dict[str, Any]]]) -> tuple[dict[str
                         "key": key,
                         "seq": seq,
                         "entry_status": entry.get("status"),
+                        # Seed-пин: запись пары и верхний уровень отчёта —
+                        # fallback, если у ноги нет собственного seed.
+                        "entry_seed": entry.get("seed"),
+                        "report_seed": report.get("seed"),
                     }
                 )
 
@@ -211,7 +219,40 @@ def normalize_status(result: dict[str, Any] | None, entry_status: Any, report_st
     return ""
 
 
-def is_comparable(state: dict[str, Any]) -> bool:
+def leg_seed(item: Any, state: dict[str, Any] | None = None) -> int | None:
+    """Seed ноги: запись ноги → запись пары → верхний уровень отчёта/state.
+
+    Первый валидный int (0 валиден); отсутствие/мусор — None (unknown).
+    """
+    candidates: list[Any] = []
+    if isinstance(item, dict):
+        result = item.get("result")
+        if isinstance(result, dict):
+            candidates.append(result.get("seed"))
+        candidates.extend([item.get("entry_seed"), item.get("seed"), item.get("report_seed")])
+    if isinstance(state, dict):
+        candidates.append(state.get("seed"))
+    for value in candidates:
+        seed = seed_or_none(value)
+        if seed is not None:
+            return seed
+    return None
+
+
+def seed_mismatch(state: dict[str, Any]) -> bool:
+    """True только при разных ИЗВЕСТНЫХ seed ног baseline и retrieved.
+
+    Отсутствие seed (старые артефакты, unknown) — не mismatch: пара остаётся
+    сравнимой по прежним пинам. Известные разные seed — не comparable, как
+    разные model/base_sha.
+    """
+    modes = state.get("modes") or {}
+    seeds = [leg_seed(modes.get(mode), state) for mode in MODES]
+    known = [seed for seed in seeds if seed is not None]
+    return len(known) == 2 and known[0] != known[1]
+
+
+def _legs_success(state: dict[str, Any]) -> bool:
     modes = state.get("modes") or {}
     for mode in MODES:
         item = modes.get(mode)
@@ -220,6 +261,10 @@ def is_comparable(state: dict[str, Any]) -> bool:
         if str(item["result"].get("status") or "").lower() != "success":
             return False
     return True
+
+
+def is_comparable(state: dict[str, Any]) -> bool:
+    return _legs_success(state) and not seed_mismatch(state)
 
 
 def mode_stats(states: list[dict[str, Any]], mode: str, comparable: list[dict[str, Any]]) -> dict[str, Any]:
@@ -375,6 +420,10 @@ def compare(paths: list[str], min_pairs: int = DEFAULT_MIN_PAIRS) -> dict[str, A
     latest, duplicates = collect_latest(reports)
     states = [latest[name] for name in sorted(latest)]
     comparable = [state for state in states if is_comparable(state)]
+    # Аддитивно: сколько успешных пар исключено только seed-пином.
+    seed_mismatch_pairs = sum(
+        1 for state in states if _legs_success(state) and seed_mismatch(state)
+    )
 
     baseline = mode_stats(states, "baseline", comparable)
     retrieved = mode_stats(states, "retrieved", comparable)
@@ -408,6 +457,7 @@ def compare(paths: list[str], min_pairs: int = DEFAULT_MIN_PAIRS) -> dict[str, A
                 "finished_at": report.get("finished_at"),
                 "pairs": len(report.get("pairs") or []),
                 "error": report.get("error"),
+                "seed": seed_or_none(report.get("seed")),
             }
         )
 
@@ -416,6 +466,7 @@ def compare(paths: list[str], min_pairs: int = DEFAULT_MIN_PAIRS) -> dict[str, A
         "pairs_total": len(states),
         "pairs_done": len(comparable),
         "comparable_pairs": len(comparable),
+        "seed_mismatch_pairs": seed_mismatch_pairs,
         "winner": winner,
         "winner_reason": winner_reason,
         "baseline": baseline,

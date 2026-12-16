@@ -39,6 +39,10 @@ run -> запись, список записей с полем `run` или од
 Старые поля (wall_time_s, attempts, merged/reverted, merged_rate/revert_rate)
 сохраняют прежний смысл; quality-поля и агрегаты — только добавление.
 
+Seed-пин (AB-NEW): строка прогона несёт аддитивное `seed` (первый валидный
+из источников/meta, 0 валиден), пара — общий `seed` и `seed_mismatch`
+(известные разные seed внутри пары); отсутствие seed — None, не mismatch.
+
 P-H2.1 (парная группировка): опциональный `--pairs FILE` (JSON `run -> pair_id`)
 или конвенция имён подкаталогов `pair<N>-<что-то>` → pair=`pair<N>`. Внутри пары
 режимы сравниваются напрямую (один и тот же issue). Тело issue берётся из
@@ -152,6 +156,26 @@ def int_or_none(value: Any) -> int | None:
     return result if result >= 0 else None
 
 
+def seed_or_none(value: Any) -> int | None:
+    """Seed пина A/B: целое число (0 валиден), иначе None (unknown/отсутствует).
+
+    bool не seed (True == 1 молча): отбрасывается. Отрицательные значения
+    допускаются — plumbing не сужает пины сверх формата int.
+    """
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and float(value).is_integer():
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
 def str_or_none(value: Any) -> str | None:
     """Непустая строка, иначе None."""
     if isinstance(value, str):
@@ -192,6 +216,19 @@ def int_from_sources(sources: list[dict[str, Any]], *keys: str) -> int | None:
         for key in keys:
             if key in source:
                 value = int_or_none(source[key])
+                if value is not None:
+                    return value
+    return None
+
+
+def seed_from_sources(sources: list[dict[str, Any]], *keys: str) -> int | None:
+    """Первый валидный seed по источникам; мусорные значения пропускаются."""
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        for key in keys:
+            if key in source:
+                value = seed_or_none(source[key])
                 if value is not None:
                     return value
     return None
@@ -446,7 +483,7 @@ def regression_from(patch_files: list[str] | None,
 _ENTRY_KEYS = (
     "pr", "pr_number", "pr_url", "valid_pr", "verify_passed", "merge_sha",
     "merge_commit_sha", "merged", "review", "review_passed", "patch_size",
-    "patch_files", "files", "scope_files", "retries", "retry_reason",
+    "patch_files", "files", "scope_files", "retries", "retry_reason", "seed",
 )
 
 
@@ -617,6 +654,14 @@ def group_pairs(
         }
         entry["body_mismatch"] = len(hashes) > 1
         entry["body_unverified"] = not hashes
+        # Seed-пин пары (аддитивно): общий известный seed или mismatch.
+        # Отсутствие seed у старых прогонов — не mismatch (unknown).
+        seeds = {
+            seed for r in all_rows
+            if (seed := seed_or_none(r.get("seed"))) is not None
+        }
+        entry["seed"] = next(iter(seeds)) if len(seeds) == 1 else None
+        entry["seed_mismatch"] = len(seeds) > 1
     return by_pair
 
 
@@ -779,6 +824,9 @@ def summarize_run(
         "reverted": bool_or_none(oc.get("reverted")),
         "pr_iterations": oc.get("iterations"),
         "memory_error": memory.get("error"),
+        # Seed-пин прогона (аддитивно): первый валидный из источников/meta;
+        # старые артефакты без seed — None (unknown), не 0.
+        "seed": seed_from_sources(sources, "seed"),
         # Quality-поля #208: вычисленные; отсутствие данных — None (unknown).
         "pr": pr_number,
         "valid_pr": valid_pr,
