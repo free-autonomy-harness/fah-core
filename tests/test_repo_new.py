@@ -15,6 +15,7 @@ from scripts.repo_new import (
     RepoError,
     _reconcile_first_issue,
     create_initial_commit,
+    pages_homepage,
     plan_repo_bootstrap,
     validate_repo_name,
 )
@@ -71,6 +72,39 @@ class ValidateRepoNameTest(unittest.TestCase):
     def test_error_mentions_expected_format(self) -> None:
         with self.assertRaisesRegex(RepoError, "a-z0-9"):
             validate_repo_name("Bad!")
+
+
+class PagesHomepageTest(unittest.TestCase):
+    """P4.4: Pages URL строится из owner + ИМЕНИ репо, не из alias."""
+
+    def test_url_is_owner_github_io_repo_slash(self) -> None:
+        self.assertEqual(
+            pages_homepage("acme", "app-vite"), "https://acme.github.io/app-vite/"
+        )
+
+    def test_repo_name_used_not_alias_shape(self) -> None:
+        # targets/*.yml: alias console → репо fah-console, base_path
+        # /fah-console/ — сегмент пути всегда имя репозитория.
+        self.assertEqual(
+            pages_homepage("free-autonomy-harness", "fah-console"),
+            "https://free-autonomy-harness.github.io/fah-console/",
+        )
+
+    def test_empty_owner_returns_empty_not_placeholder(self) -> None:
+        # Owner неизвестен — URL не выдумываем (никакого OWNER.github.io
+        # в значении homepage быть не должно).
+        self.assertEqual(pages_homepage("", "app-vite"), "")
+        self.assertEqual(pages_homepage("   ", "app-vite"), "")
+
+    def test_whitespace_is_stripped(self) -> None:
+        self.assertEqual(
+            pages_homepage("  acme  ", "  app-vite  "),
+            "https://acme.github.io/app-vite/",
+        )
+
+    def test_invalid_name_rejected_fail_explicit(self) -> None:
+        with self.assertRaises(RepoError):
+            pages_homepage("acme", "Bad Name")
 
 
 class PlanRepoBootstrapTest(unittest.TestCase):
@@ -218,6 +252,40 @@ class PlanRepoBootstrapTest(unittest.TestCase):
         self.assertEqual(plan["full_name"], "acme/app-vite")
         self.assertEqual(plan["steps"][0]["repo"], "acme/app-vite")
 
+    def test_homepage_is_pages_url_in_create_step_and_top_level(self) -> None:
+        # P4.4: автоматически при создании — в шаге create_repo (его
+        # executor отдаёт в POST /orgs/{org}/repos) и зеркально сверху.
+        plan = self.plan()
+        expected = "https://acme.github.io/app-vite/"
+        self.assertEqual(plan["homepage"], expected)
+        self.assertEqual(plan["steps"][0]["homepage"], expected)
+
+    def test_homepage_uses_repo_name_not_alias(self) -> None:
+        # alias=console, репо fah-console (как targets/console.yml):
+        # URL обязан быть /fah-console/, а не /console/.
+        plan = plan_repo_bootstrap(
+            "fah-console", org="free-autonomy-harness", alias="console",
+            template="vite",
+        )
+        self.assertEqual(
+            plan["homepage"],
+            "https://free-autonomy-harness.github.io/fah-console/",
+        )
+
+    def test_homepage_empty_when_owner_unknown(self) -> None:
+        # Без org owner неизвестен: homepage честно пуст, а не заглушка.
+        plan = self.plan(org="")
+        self.assertEqual(plan["homepage"], "")
+        self.assertEqual(plan["steps"][0]["homepage"], "")
+
+    def test_settings_step_does_not_duplicate_homepage(self) -> None:
+        # settings-PATCH исполнитель шлёт всегда; homepage там дублировать
+        # нельзя — существующий корректный не перезаписываем без нужды
+        # (для него есть ensure_homepage).
+        plan = self.plan()
+        settings = next(s for s in plan["steps"] if s["id"] == "settings")
+        self.assertNotIn("homepage", settings["settings"])
+
     def test_explicit_vite_template(self) -> None:
         plan = plan_repo_bootstrap("app-vite", org="acme", alias="t", template="vite")
         self.assertEqual(plan["template"], "vite")
@@ -303,6 +371,22 @@ class LeafPlanTest(unittest.TestCase):
         self.assertIs(step["private"], False)
         self.assertIs(step["auto_init"], True)
         self.assertEqual(step["repo"], "acme/fah-chronicle")
+
+    def test_homepage_is_pages_url_in_create_step_and_top_level(self) -> None:
+        # P4.4 для листа: homepage = тот Pages URL, что включит шаг
+        # pages_branch (Deploy from a branch, main /).
+        plan = self.plan()
+        expected = "https://acme.github.io/fah-chronicle/"
+        self.assertEqual(plan["homepage"], expected)
+        self.assertEqual(self.step("create_repo")["homepage"], expected)
+
+    def test_homepage_empty_when_owner_unknown(self) -> None:
+        plan = plan_repo_bootstrap(
+            "fah-chronicle", org="", alias="chronicle", template="leaf"
+        )
+        self.assertEqual(plan["homepage"], "")
+        create = next(s for s in plan["steps"] if s["id"] == "create_repo")
+        self.assertEqual(create["homepage"], "")
 
     def test_description_is_service_leaf(self) -> None:
         description = self.step("create_repo")["description"]
@@ -873,6 +957,67 @@ class PagesBranchTest(unittest.TestCase):
         with mock.patch("urllib.request.urlopen", side_effect=err):
             with self.assertRaises(RepoError):
                 gh.enable_pages_from_branch("o/r")
+
+
+class EnsureHomepageTest(unittest.TestCase):
+    """ensure_homepage: идемпотентно, корректное не трогаем, ошибки — наружу."""
+
+    URL = "https://acme.github.io/app/"
+
+    def gh(self, current_homepage: str) -> GitHub:
+        gh = GitHub(token="t0k")
+        gh.get_repo = mock.Mock(return_value={"homepage": current_homepage})
+        gh.patch = mock.Mock(return_value=None)
+        return gh
+
+    def test_already_correct_is_exists_without_patch(self) -> None:
+        gh = self.gh(self.URL)
+        self.assertEqual(gh.ensure_homepage("acme/app", self.URL), "exists")
+        gh.patch.assert_not_called()
+
+    def test_trailing_slash_difference_is_exists_without_patch(self) -> None:
+        # Тот же URL без завершающего `/` — корректен, PATCH не нужен.
+        gh = self.gh("https://acme.github.io/app")
+        self.assertEqual(gh.ensure_homepage("acme/app", self.URL), "exists")
+        gh.patch.assert_not_called()
+
+    def test_missing_homepage_is_patched(self) -> None:
+        gh = self.gh("")
+        self.assertEqual(gh.ensure_homepage("acme/app", self.URL), "updated")
+        gh.patch.assert_called_once_with(
+            "/repos/acme/app", {"homepage": self.URL}
+        )
+
+    def test_different_homepage_is_patched(self) -> None:
+        gh = self.gh("https://example.com/old/")
+        self.assertEqual(gh.ensure_homepage("acme/app", self.URL), "updated")
+        gh.patch.assert_called_once_with(
+            "/repos/acme/app", {"homepage": self.URL}
+        )
+
+    def test_empty_expected_is_explicit_error_without_requests(self) -> None:
+        gh = self.gh("")
+        with self.assertRaisesRegex(RepoError, "пустой homepage"):
+            gh.ensure_homepage("acme/app", "")
+        gh.get_repo.assert_not_called()
+        gh.patch.assert_not_called()
+
+    def test_read_error_propagates_not_masked_as_exists(self) -> None:
+        gh = self.gh(self.URL)
+        gh.get_repo = mock.Mock(
+            side_effect=RepoError.api(500, "boom", "u")
+        )
+        with self.assertRaisesRegex(RepoError, "GitHub API 500"):
+            gh.ensure_homepage("acme/app", self.URL)
+        gh.patch.assert_not_called()
+
+    def test_patch_error_propagates_not_masked_as_updated(self) -> None:
+        gh = self.gh("")
+        gh.patch = mock.Mock(
+            side_effect=RepoError.api(403, "forbidden", "u")
+        )
+        with self.assertRaisesRegex(RepoError, "GitHub API 403"):
+            gh.ensure_homepage("acme/app", self.URL)
 
 
 class GitHubHttpTest(unittest.TestCase):

@@ -26,6 +26,13 @@ Contents API, заодно создаёт default-ветку.
   (ветка `main`, путь `/`). Без первого issue, без target-лейблов и
   variables, без манифеста target'а: у листа нет очереди задач, контент
   попадает в репо только доверенными PR из core.
+
+Homepage (P4.4): шаг `create_repo` в обоих шаблонах несёт `homepage` =
+Pages URL (`https://<owner>.github.io/<repo>/` — имя репо, не target
+alias; пусто, если owner неизвестен). Клиент отдаёт его в POST создания
+репо, а `GitHub.ensure_homepage` идемпотентно догоняет homepage уже
+существующего репо (совпадение с точностью до завершающего `/` —
+без PATCH; ошибки API пробрасываются, не маскируются под успех).
 """
 from __future__ import annotations
 
@@ -183,6 +190,29 @@ class GitHub:
     def get_repo(self, full_name: str) -> dict[str, Any]:
         """Получить репозиторий по full_name (owner/name)."""
         return self.get(f"/repos/{full_name}") or {}
+
+    def ensure_homepage(self, full_name: str, homepage: str) -> str:
+        """Идемпотентно поставить homepage репозитория (P4.4).
+
+        Читаем репозиторий: текущий homepage совпал с ожидаемым с
+        точностью до завершающего `/` → 'exists' (PATCH не шлём —
+        корректное значение не перезаписываем без нужды). Иначе PATCH
+        /repos/{full} с новым homepage → 'updated'. Пустой ожидаемый
+        homepage — явный RepoError до любых запросов (URL не
+        выдумываем). Ошибки чтения/PATCH пробрасываются RepoError:
+        неуспех не маскируется под 'exists'/'updated'.
+        """
+        expected = str(homepage or "").strip()
+        if not expected:
+            raise RepoError(
+                f"ensure_homepage {full_name}: пустой homepage — "
+                "Pages URL неизвестен (owner пуст), ставить нечего"
+            )
+        current = str((self.get_repo(full_name) or {}).get("homepage") or "").strip()
+        if current.rstrip("/") == expected.rstrip("/"):
+            return "exists"
+        self.patch(f"/repos/{full_name}", {"homepage": expected})
+        return "updated"
 
     # ------------------------------------------------------------------ pages
     def enable_pages_from_branch(
@@ -424,6 +454,22 @@ LABELS: list[dict[str, str]] = [
 ]
 
 
+def pages_homepage(org: str, name: str) -> str:
+    """Pages URL репозитория: `https://<owner>.github.io/<repo>/`.
+
+    P4.4: homepage репозитория = ссылка на его GitHub Pages. Сегмент
+    пути — имя репозитория (base_path `/<repo>/` у target'ов в
+    `targets/*.yml`), НЕ target alias: alias `console` → репо
+    `fah-console` → `.../fah-console/`. Owner пустой → '' (URL не
+    выдумываем заглушкой: пустота в плане честно означает «homepage
+    неизвестен»); невалидное имя — RepoError (fail-explicit).
+    """
+    owner = str(org or "").strip()
+    if not owner:
+        return ""
+    return f"https://{owner}.github.io/{validate_repo_name(name)}/"
+
+
 def _variables(alias: str, template: str) -> list[dict[str, Any]]:
     """Заглушки Actions variables для нового репо (HARNESS_*).
 
@@ -464,11 +510,9 @@ def _first_issue(
     bootstrap-задача никогда не закроется без PR (вечный harness:continue).
     """
     owner = full_name.split("/", 1)[0] if "/" in full_name else ""
-    site_url = (
-        f"https://{owner}.github.io/{name}/"
-        if owner
-        else f"https://OWNER.github.io/{name}/"
-    )
+    # Та же формула, что у homepage плана (pages_homepage); заглушка
+    # OWNER — только текстовая подсказка человеку, не значение homepage.
+    site_url = pages_homepage(owner, name) or f"https://OWNER.github.io/{name}/"
     title = f"[{alias}] Bootstrap {full_name}: репозиторий к работе"
     body = (
         "## Что сделать\n"
@@ -644,14 +688,19 @@ def _leaf_plan(name: str, *, org: str, alias: str) -> dict[str, Any]:
 
     `pages_branch` — Pages «Deploy from a branch»: ветка `main`, путь `/`
     (в API: POST /repos/{full}/pages с `source`).
+
+    `homepage` (P4.4) = Pages URL листа — тот же URL, что отдаёт Pages
+    из ветки; пустой, если owner неизвестен.
     """
     full_name = f"{org}/{name}" if org else name
+    homepage = pages_homepage(org, name)
     return {
         "name": name,
         "full_name": full_name,
         "org": org,
         "alias": alias,
         "template": TEMPLATE_LEAF,
+        "homepage": homepage,
         "issue_repo": "",
         "steps": [
             {
@@ -663,6 +712,7 @@ def _leaf_plan(name: str, *, org: str, alias: str) -> dict[str, Any]:
                 "description": LEAF_DESCRIPTION,
                 "private": False,
                 "auto_init": True,
+                "homepage": homepage,
             },
             {
                 "id": "pages_branch",
@@ -711,6 +761,12 @@ def plan_repo_bootstrap(
       у листа нет очереди задач, контент попадает в репо только
       доверенными PR из core. Alias у листа необязателен (пустой → имя
       репо), `issue_repo` игнорируется.
+
+    В обоих шаблонах шаг `create_repo` (и топ-левел плана) несёт
+    `homepage` = Pages URL из `pages_homepage(org, name)` (P4.4);
+    шаги `settings` homepage специально не дублируют: PATCH settings
+    исполнитель шлёт всегда, а homepage существующего репо догоняется
+    идемпотентно через `GitHub.ensure_homepage`.
     """
     if template not in (TEMPLATE_VITE, TEMPLATE_LEAF):
         raise RepoError(
@@ -735,6 +791,9 @@ def plan_repo_bootstrap(
         f"{org}/fah-core" if org else "fah-core"
     )
     description = REPO_DESCRIPTION.format(alias=alias, template=template)
+    # P4.4: homepage = Pages URL (`/<repo>/`, как base_path target'а);
+    # пустой при неизвестном owner — create_repo тогда поле не шлёт.
+    homepage = pages_homepage(org, name)
     labels = [dict(item) for item in LABELS]
     variables = _variables(alias, template)
     issue = _first_issue(full_name, name, alias, template, issue_repo)
@@ -745,6 +804,7 @@ def plan_repo_bootstrap(
         "org": org,
         "alias": alias,
         "template": template,
+        "homepage": homepage,
         "issue_repo": issue_repo,
         "steps": [
             {
@@ -753,6 +813,7 @@ def plan_repo_bootstrap(
                 "repo": full_name,
                 "description": description,
                 "private": False,
+                "homepage": homepage,
             },
             {
                 "id": "settings",
