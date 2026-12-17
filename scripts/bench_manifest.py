@@ -15,13 +15,16 @@
                     task_id   str, обязателен, уникален внутри tasks;
                     file      str, обязателен: путь к файлу задания
                               (относительный, без traversal);
-                    pin       объект, опционален:
+                    pin       объект, опционален (явный null не допускается —
+                              fail-closed; отсутствие ключа = нет пина):
                               sha256 str — 64 hex-символов (хеш промпта);
                               k      int — обязан быть равен 1.
 
 Fail-closed (всё перечисленное — BenchManifestError): неизвестные ключи на
-любом уровне, неверные типы (в т.ч. ``seed: "1"``-строки вместо int), дубликаты task_id, отсутствующие обязательные
-поля, некорректные SHA/хеши, traversal-пути, ``k != 1``.
+любом уровне, неверные типы (в т.ч. ``seed: "1"``-строки вместо int и
+явный ``pin: null``), дубликаты task_id, отсутствующие обязательные
+поля, некорректные SHA/хеши, traversal-пути, ``k != 1``,
+слишком глубокая вложенность JSON.
 
 ЗДЕСЬ НЕТ сетевых вызовов и НЕТ запуска verify-команды — только чтение и
 валидация. Запуск — зона ответственности вызовающего кода.
@@ -258,8 +261,10 @@ def validate_bench_manifest(data: Any) -> dict[str, Any]:
         seen_task_ids.add(task_id)
 
         task_entry: dict[str, Any] = {"task_id": task_id, "file": task_file}
-        pin = task.get("pin")
-        if pin is not None:
+        # fail-closed: явный "pin": null — нарушение типа, а не «нет пина»;
+        # молчаливое схлопывание делало бы пин неявным.
+        if "pin" in task:
+            pin = task["pin"]
             _only_allowed_keys(pin, ALLOWED_PIN_KEYS, f"{task_where}.pin")
             if "sha256" not in pin:
                 raise BenchManifestError(
@@ -319,6 +324,10 @@ def load_bench_manifest(path: str | Path) -> dict[str, Any]:
         raise
     except (json.JSONDecodeError, ValueError) as exc:
         raise BenchManifestError(f"{where}: invalid JSON: {exc}") from exc
+    except RecursionError as exc:
+        raise BenchManifestError(
+            f"{where}: JSON слишком глубоко вложен (fail-closed)"
+        ) from exc
     return validate_bench_manifest(data)
 
 

@@ -214,6 +214,34 @@ class ValidateBenchManifestTest(unittest.TestCase):
         with self.assertRaises(BenchManifestError):
             validate_bench_manifest(m)
 
+    def test_task_unknown_key_rejected(self) -> None:
+        m = valid_manifest()
+        m["tasks"][0]["priority"] = 1
+        with self.assertRaises(BenchManifestError) as ctx:
+            validate_bench_manifest(m)
+        self.assertIn("priority", str(ctx.exception))
+
+    def test_pin_explicit_null_rejected(self) -> None:
+        # fail-closed: явный null в pin — нарушение типа, а не «нет пина»;
+        # молчаливое схлопывание null -> отсутствие пина делает пин неявным.
+        m = valid_manifest()
+        m["tasks"][0]["pin"] = None
+        with self.assertRaises(BenchManifestError) as ctx:
+            validate_bench_manifest(m)
+        self.assertIn("pin", str(ctx.exception))
+
+    def test_deep_nesting_rejected_as_manifest_error(self) -> None:
+        # Bomb из вложенных массивов: RecursionError -> BenchManifestError.
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+            fh.write("[" * 100000)
+            tmp = fh.name
+        try:
+            with self.assertRaises(BenchManifestError):
+                load_bench_manifest(tmp)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+
     def test_top_level_must_be_dict(self) -> None:
         with self.assertRaises(BenchManifestError):
             validate_bench_manifest(["not", "a", "dict"])
