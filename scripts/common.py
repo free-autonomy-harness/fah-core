@@ -1323,20 +1323,33 @@ class GitHub:
         creator НЕ содержат (drycheck #233), поэтому creator-гейты по ней
         работать не могут. Этот endpoint сам привязан к ref (SHA из пути),
         а каждый статус несёт creator.login.
+
+        Страницы обходятся целиком (per_page=100): выбор «самого нового»
+        статуса не должен зависеть от того, на какую страницу попал status.
         """
-        try:
-            data = self.get(f"/repos/{repo}/commits/{ref}/statuses?per_page=100")
-        except GitHubError as exc:
-            if exc.status == 404:
-                return []
-            raise
-        if isinstance(data, list):
-            return [item for item in data if isinstance(item, dict)]
-        if isinstance(data, dict):
-            items = data.get("statuses") or []
-            if isinstance(items, list):
-                return [item for item in items if isinstance(item, dict)]
-        return []
+        out: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            try:
+                data = self.get(
+                    f"/repos/{repo}/commits/{ref}/statuses?per_page=100&page={page}"
+                )
+            except GitHubError as exc:
+                if exc.status == 404:
+                    return out
+                raise
+            if isinstance(data, dict):
+                batch = [
+                    item for item in (data.get("statuses") or []) if isinstance(item, dict)
+                ]
+            elif isinstance(data, list):
+                batch = [item for item in data if isinstance(item, dict)]
+            else:
+                batch = []
+            out.extend(batch)
+            if len(batch) < 100:
+                return out
+            page += 1
 
     def commit_statuses(self, repo: str, ref: str) -> list[dict[str, Any]]:
         """Creator-bearing commit statuses for one exact ``ref``/SHA.
@@ -1354,13 +1367,33 @@ class GitHub:
         return self.list_statuses(repo, ref)
 
     def check_runs(self, repo: str, ref: str) -> list[dict[str, Any]]:
-        try:
-            data = self.get(f"/repos/{repo}/commits/{ref}/check-runs?per_page=100")
-        except GitHubError as exc:
-            if exc.status == 404:
-                return []
-            raise
-        return (data or {}).get("check_runs", [])
+        """GET /commits/{ref}/check-runs со всеми страницами.
+
+        Один PR может иметь >100 check-runs (матрица job'ов): первая
+        страница не должна решать, что «всё completed».
+        """
+        out: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            try:
+                data = self.get(
+                    f"/repos/{repo}/commits/{ref}/check-runs?per_page=100&page={page}"
+                )
+            except GitHubError as exc:
+                if exc.status == 404:
+                    return out
+                raise
+            payload = data if isinstance(data, dict) else {}
+            batch = [
+                item for item in (payload.get("check_runs") or []) if isinstance(item, dict)
+            ]
+            out.extend(batch)
+            total = payload.get("total_count")
+            if len(batch) < 100:
+                return out
+            if isinstance(total, int) and not isinstance(total, bool) and len(out) >= total:
+                return out
+            page += 1
 
     # --------------------------------------------------------------- variables
     def get_variable(self, repo: str, name: str) -> str | None:

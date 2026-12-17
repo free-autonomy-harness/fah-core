@@ -61,6 +61,7 @@ from publish.pr import (  # noqa: E402
     refresh_pr_body,
     resolve_authoritative_head,
     set_status,
+    status_marker,
     wait_for_checks,
 )
 from publish.prepare import load_meta, load_patch, validate_meta  # noqa: E402
@@ -71,6 +72,7 @@ from scripts.common import (  # noqa: E402
     HarnessError,
     auto_grant_labels,
     env,
+    git,
     issue_labels,
     load_target,
     normalize_state,
@@ -241,9 +243,14 @@ def dispatch_external_verify(
             api, repo, head, "pending", "external verify dispatched",
             publish_url, context=EXTERNAL_CONTEXT,
         )
-        since = str((pending or {}).get("created_at") or "") or None
+        since = status_marker(pending)
     except HarnessError as exc:
-        log(f"cannot reset external verify status: {exc}")
+        # Без pending-маркера свежесть external/verify недоказуема: старый
+        # success на том же SHA мог бы закрыть merge без новой проверки.
+        raise HarnessError(
+            f"cannot set {EXTERNAL_CONTEXT}=pending before dispatch: {exc}; "
+            "merge is not allowed without a fresh external check"
+        ) from exc
     GitHub(verify_token).post(
         f"/repos/{verify_repo}/dispatches",
         {
@@ -1355,6 +1362,56 @@ def verify_in_copy(target_dir: Path, manifest: dict[str, Any]) -> dict[str, Any]
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+def recheck_updated_head(
+    target_dir: Path,
+    manifest: dict[str, Any],
+    *,
+    target: str,
+    labels: set[str],
+    rules: dict[str, Any],
+    patch_path: Path,
+    base_ref: str,
+    fallback_ref: str,
+    head: str,
+    token: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Перегнать guard/verify на новом head после update-branch.
+
+    update-branch мержит base в PR-ветку и меняет head: прежний verify-report
+    относится к старому дереву, и harness/verify=success на новом head без
+    повторной проверки был бы ложным доказательством.
+
+    Guard гоняется на diff base..head: checkout head, затем soft-reset HEAD на
+    base (индекс остаётся деревом head), поэтому ``git diff --cached`` guard'а
+    видит именно изменения PR, а не всю базу. После guard HEAD возвращается на
+    head. ``fallback_ref`` (base-ветка) нужен, если exact base SHA недоступен
+    в shallow clone.
+    """
+    checkout_ref(target_dir, head, token)
+    try:
+        git(target_dir, "fetch", "origin", base_ref, token=token, timeout=300)
+    except HarnessError:
+        git(target_dir, "fetch", "origin", fallback_ref, token=token, timeout=300)
+    git(target_dir, "reset", "--soft", "FETCH_HEAD")
+    try:
+        diff_text = git(target_dir, "diff", "--cached", "--binary").stdout
+        guard_report = guard_check(
+            target_dir,
+            target=target,
+            labels=labels,
+            rules=rules,
+            patch_bytes=len(diff_text.encode("utf-8")),
+            kernel_paths=list(manifest.get("kernel_paths", [])),
+            allow_paths=list(manifest.get("allow_guard_paths", [])),
+            use_gitleaks=True,
+            patch_path=patch_path,
+        )
+    finally:
+        git(target_dir, "reset", "--soft", head, check=False)
+    verify_report = verify_in_copy(target_dir, manifest)
+    return guard_report, verify_report
+
+
 AGENT_REPORT_MAX_CHARS = 4000
 
 
@@ -2066,6 +2123,7 @@ def publish(args: argparse.Namespace) -> int:
         # смержены чужие PR с пересечениями). Перед статусами/checks/merge
         # подтягиваем base в ветку (merge-upstream или локальный rebase), чтобы
         # все последующие проверки и сам merge относились к финальному HEAD.
+        previous_head = head
         head, pr = ensure_base_updated(
             target_api,
             target_repo,
@@ -2076,6 +2134,42 @@ def publish(args: argparse.Namespace) -> int:
             repo_dir=target_dir,
             token=target_token,
         )
+        if head != previous_head:
+            # update-branch/rebase изменил дерево PR: старые guard/verify
+            # относятся к прежнему head. До harness/verify=success обязателен
+            # повторный прогон минимум guard+verify на новом head.
+            log(
+                f"PR head moved {str(previous_head)[:12]} -> {head[:12]}: "
+                "re-running guard/verify before success status"
+            )
+            guard_report, verify_report = recheck_updated_head(
+                target_dir,
+                manifest,
+                target=args.target,
+                labels=labels,
+                rules=rules,
+                patch_path=patch,
+                base_ref=str((pr.get("base") or {}).get("sha") or branch_name),
+                fallback_ref=branch_name,
+                head=head,
+                token=target_token,
+            )
+            write_json(workdir / "guard.json", guard_report)
+            write_json(workdir / "verify.json", verify_report)
+            if not guard_report["ok"]:
+                raise HarnessError(
+                    "guard failed on updated head:\n"
+                    + "\n".join(guard_report["violations"])
+                )
+            if not verify_report["ok"]:
+                failed = [c for c in verify_report.get("checks", []) if not c["ok"]]
+                details = "\n".join(
+                    f"- {c['name']}: exit={c.get('exit_code')} "
+                    f"timeout={c.get('timed_out')}\n"
+                    f"  stderr: {truncate(c.get('stderr') or '', 2000)}"
+                    for c in failed
+                )
+                raise HarnessError("verify failed on updated head:\n" + details)
         if pr.get("html_url"):
             os.environ["PR_URL"] = str(pr["html_url"])
         set_status(target_api, target_repo, head, "success", "guard + verify passed", publish_url)
@@ -2457,6 +2551,8 @@ def publish(args: argparse.Namespace) -> int:
                 require_native_ci=bool(manifest.get("require_native_ci", True)),
                 require_external=external_enabled,
                 external_since=external_since,
+                allow_skipped=truthy(env("HARNESS_ALLOW_SKIPPED", "1")),
+                pr_number=int(pr["number"]),
                 timeout=verify_timeout(head),
             )
             if not ok:
@@ -2537,6 +2633,8 @@ def publish(args: argparse.Namespace) -> int:
                 require_native_ci=bool(manifest.get("require_native_ci", True)),
                 require_external=external_enabled,
                 external_since=external_since,
+                allow_skipped=truthy(env("HARNESS_ALLOW_SKIPPED", "1")),
+                pr_number=int(pr["number"]),
                 timeout=verify_timeout(new_head),
             )
             if not ok:

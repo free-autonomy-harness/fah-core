@@ -190,16 +190,14 @@ class PublishTest(unittest.TestCase):
 
     def test_wait_for_checks_fails_fast_on_bad_status(self) -> None:
         api = mock.Mock()
-        api.combined_status.return_value = {
-            "statuses": [
-                {
-                    "context": "harness/verify",
-                    "state": "failure",
-                    "sha": "abc",
-                    "creator": {"login": "free-autonomy-harness-bot[bot]"},
-                }
-            ]
-        }
+        api.list_statuses.return_value = [
+            {
+                "id": 11,
+                "context": "harness/verify",
+                "state": "failure",
+                "creator": {"login": "free-autonomy-harness-bot[bot]"},
+            }
+        ]
         api.check_runs.return_value = []
         with mock.patch("publish.pr.time.sleep") as sleep:
             ok, message = wait_for_checks(
@@ -211,16 +209,14 @@ class PublishTest(unittest.TestCase):
 
     def test_wait_for_checks_requires_external_status(self) -> None:
         api = mock.Mock()
-        api.combined_status.return_value = {
-            "statuses": [
-                {
-                    "context": "harness/verify",
-                    "state": "success",
-                    "sha": "abc",
-                    "creator": {"login": "free-autonomy-harness-bot[bot]"},
-                }
-            ]
-        }
+        api.list_statuses.return_value = [
+            {
+                "id": 11,
+                "context": "harness/verify",
+                "state": "success",
+                "creator": {"login": "free-autonomy-harness-bot[bot]"},
+            }
+        ]
         api.check_runs.return_value = []
         with mock.patch("publish.pr.time.sleep"):
             ok, message = wait_for_checks(
@@ -237,23 +233,21 @@ class PublishTest(unittest.TestCase):
     def test_wait_for_checks_ignores_stale_external_success(self) -> None:
         """Retry того же SHA: старый external success не должен закрывать merge."""
         api = mock.Mock()
-        api.combined_status.return_value = {
-            "statuses": [
-                {
-                    "context": "harness/verify",
-                    "state": "success",
-                    "sha": "abc",
-                    "creator": {"login": "free-autonomy-harness-bot[bot]"},
-                },
-                {
-                    "context": "external/verify",
-                    "state": "success",
-                    "sha": "abc",
-                    "creator": {"login": "free-autonomy-harness-bot[bot]"},
-                    "created_at": "2026-12-05T11:58:25Z",
-                },
-            ]
-        }
+        api.list_statuses.return_value = [
+            {
+                "id": 11,
+                "context": "harness/verify",
+                "state": "success",
+                "creator": {"login": "free-autonomy-harness-bot[bot]"},
+            },
+            {
+                "id": 12,
+                "context": "external/verify",
+                "state": "success",
+                "created_at": "2026-12-05T11:58:25Z",
+                "creator": {"login": "free-autonomy-harness-bot[bot]"},
+            },
+        ]
         api.check_runs.return_value = []
         with mock.patch("publish.pr.time.sleep"):
             ok, message = wait_for_checks(
@@ -270,23 +264,21 @@ class PublishTest(unittest.TestCase):
 
     def test_wait_for_checks_accepts_fresh_external_success(self) -> None:
         api = mock.Mock()
-        api.combined_status.return_value = {
-            "statuses": [
-                {
-                    "context": "harness/verify",
-                    "state": "success",
-                    "sha": "abc",
-                    "creator": {"login": "free-autonomy-harness-bot[bot]"},
-                },
-                {
-                    "context": "external/verify",
-                    "state": "success",
-                    "sha": "abc",
-                    "creator": {"login": "free-autonomy-harness-bot[bot]"},
-                    "created_at": "2026-12-05T12:01:37Z",
-                },
-            ]
-        }
+        api.list_statuses.return_value = [
+            {
+                "id": 11,
+                "context": "harness/verify",
+                "state": "success",
+                "creator": {"login": "free-autonomy-harness-bot[bot]"},
+            },
+            {
+                "id": 12,
+                "context": "external/verify",
+                "state": "success",
+                "created_at": "2026-12-05T12:01:37Z",
+                "creator": {"login": "free-autonomy-harness-bot[bot]"},
+            },
+        ]
         api.check_runs.return_value = []
         ok, message = wait_for_checks(
             api,
@@ -301,8 +293,16 @@ class PublishTest(unittest.TestCase):
     def test_find_open_pr_reuses_same_head_and_base(self) -> None:
         api = mock.Mock()
         api.list_pulls.return_value = [
-            {"number": 1, "head": {"ref": "harness/issue-2-999"}, "base": {"ref": "main"}},
-            {"number": 7, "head": {"ref": "harness/issue-1-123"}, "base": {"ref": "main"}},
+            {
+                "number": 1,
+                "head": {"ref": "harness/issue-2-999", "repo": {"full_name": "org/harness-sandbox"}},
+                "base": {"ref": "main"},
+            },
+            {
+                "number": 7,
+                "head": {"ref": "harness/issue-1-123", "repo": {"full_name": "org/harness-sandbox"}},
+                "base": {"ref": "main"},
+            },
         ]
         pr = find_open_pr(
             api, "org/harness-sandbox", head="harness/issue-1-123", base="main"

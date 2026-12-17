@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from publish import revert as publish_revert
-from publish.pr import wait_for_checks
+from publish.pr import CONTEXT, EXTERNAL_CONTEXT, wait_for_checks
 from scripts.common import HarnessError
 from scripts.premerge_gate import (
     collect_premerge_inputs,
@@ -357,6 +357,7 @@ class FreshMetaReviewTest(unittest.TestCase):
                             "state": "success",
                             "sha": HEAD,
                             "creator": {"login": "free-autonomy-harness-bot[bot]"},
+                            "created_at": "2026-12-05T12:01:37Z",
                         },
                     ]
                 }
@@ -382,6 +383,7 @@ class FreshMetaReviewTest(unittest.TestCase):
             HEAD,
             require_native_ci=True,
             require_external=True,
+            external_since="2026-12-05T12:00:58Z",
             timeout=0.01,
         )
         self.assertTrue(ok, reason)
@@ -705,6 +707,169 @@ class RevertDirectReviewTest(unittest.TestCase):
         # Признак обхода возвращается вызывающему: тот обязан показать
         # FORCE_MERGE в отчёте issue/progress.
         self.assertTrue(result["forced"])
+
+
+NEW_HEAD = "d" * 40
+
+
+class RevertRecheckExternalTest(unittest.TestCase):
+    """B1: recheck после смены head обязан обновить pending-маркер external.
+
+    Без свежего маркера ``wait_for_checks`` не может доказать, что
+    external/verify=success относится к новой проверке, и уходит в timeout
+    («cannot be proven fresh: no pending marker»).
+    """
+
+    def _run_recheck(self, pending_for_new_head: dict):
+        api = mock.Mock()
+        api.create_pull.return_value = {
+            "number": 9,
+            "html_url": "https://example/pr/9",
+        }
+        api.pull_files.return_value = [{"filename": "reverted.py"}]
+        api.get_pull.return_value = {"number": 9, "state": "open"}
+        api.check_runs.return_value = []
+
+        def harness_status() -> dict:
+            return {
+                "context": CONTEXT,
+                "state": "success",
+                "creator": {"login": "free-autonomy-harness-bot[bot]"},
+            }
+
+        def external_status(created_at: str) -> dict:
+            return {
+                "id": 22,
+                "context": EXTERNAL_CONTEXT,
+                "state": "success",
+                "created_at": created_at,
+                "creator": {"login": "free-autonomy-harness-bot[bot]"},
+            }
+
+        statuses = {
+            HEAD: [harness_status(), external_status("2026-12-05T12:00:01Z")],
+            NEW_HEAD: [harness_status(), external_status("2026-12-05T12:00:59Z")],
+        }
+        api.commit_statuses.side_effect = lambda repo, sha: statuses.get(sha, [])
+
+        events: list[tuple] = []
+
+        def fake_set_status(
+            api_, repo_, sha_, state_, description_, url_=None, *, context=None
+        ):
+            events.append(("status", sha_, state_, context))
+            if state_ != "pending":
+                return {"id": 19, "created_at": "2026-12-05T11:59:59Z"}
+            if sha_ == NEW_HEAD:
+                return pending_for_new_head
+            return {"id": 20, "created_at": "2026-12-05T12:00:00Z"}
+
+        class RecordingVerify(FakeVerify):
+            def post(self, path: str, payload: dict) -> None:
+                events.append(
+                    ("dispatch", payload["client_payload"]["head_sha"])
+                )
+                super().post(path, payload)
+
+        captured: dict = {}
+
+        def fake_merge(api_, repo_, number_, sha_, **kwargs):
+            captured["wait_checks"] = kwargs["wait_checks"]
+            return {"sha": "b" * 40}
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "VERIFY_REPO": "o/verify",
+                    "VERIFY_TOKEN": "verify-token",
+                    "FORCE_MERGE": "false",
+                    "REVERT_WAIT_SECONDS": "1",
+                },
+                clear=True,
+            ),
+            mock.patch("publish.pr.time.sleep"),
+            mock.patch.object(publish_revert, "clone_target"),
+            mock.patch.object(
+                publish_revert,
+                "git",
+                return_value=SimpleNamespace(returncode=0, stderr=""),
+            ),
+            mock.patch.object(publish_revert, "head_sha", return_value=HEAD),
+            mock.patch.object(publish_revert, "push_branch", return_value=HEAD),
+            mock.patch.object(
+                publish_revert,
+                "verify_revert_copy",
+                return_value={
+                    "ok": True,
+                    "checks": [{"name": "unit-tests", "ok": True}],
+                },
+            ),
+            mock.patch.object(
+                publish_revert, "set_status", side_effect=fake_set_status
+            ),
+            mock.patch.object(
+                publish_revert, "GitHub", return_value=RecordingVerify()
+            ),
+            mock.patch.object(
+                publish_revert,
+                "dispatch_and_wait_meta_review",
+                return_value={"id": 44},
+            ),
+            mock.patch.object(
+                publish_revert,
+                "collect_premerge_inputs",
+                return_value={
+                    "head_sha": HEAD,
+                    "checks": [],
+                    "native_tests": [],
+                    "review_success": True,
+                    "finished": True,
+                    "force_merge": False,
+                },
+            ),
+            mock.patch.object(
+                publish_revert, "premerge_gate", return_value=(True, [])
+            ),
+            mock.patch.object(publish_revert, "merge_pr", side_effect=fake_merge),
+        ):
+            publish_revert.revert_merge(
+                api,
+                "o/target",
+                "c" * 40,
+                "main",
+                "target-token",
+                {
+                    "alias": "target",
+                    "require_external_verify": True,
+                    "require_native_ci": False,
+                },
+                "post-merge verify failed",
+                "https://example/run/1",
+            )
+            result = captured["wait_checks"](NEW_HEAD)
+        return result, events
+
+    def test_recheck_after_head_change_sets_pending_marker_on_new_head(self) -> None:
+        (ok, reason), events = self._run_recheck(
+            {"id": 21, "created_at": "2026-12-05T12:00:58Z"}
+        )
+        self.assertTrue(ok, reason)
+        # pending на новый head выставлен ДО dispatch verify-ref.
+        tail = [event for event in events if event[1] == NEW_HEAD][-2:]
+        self.assertEqual(
+            tail,
+            [
+                ("status", NEW_HEAD, "pending", EXTERNAL_CONTEXT),
+                ("dispatch", NEW_HEAD),
+            ],
+        )
+
+    def test_recheck_after_head_change_without_marker_fails_closed(self) -> None:
+        # pending без created_at: маркер недоказуем -> external не засчитывается.
+        (ok, reason), _ = self._run_recheck({"id": 21})
+        self.assertFalse(ok)
+        self.assertIn("no pending marker", reason)
 
 
 if __name__ == "__main__":

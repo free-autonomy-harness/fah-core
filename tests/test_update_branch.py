@@ -248,6 +248,25 @@ class DirtyPrFlowTest(unittest.TestCase):
             stack.enter_context(
                 mock.patch("publish.merge.git_ls_remote", return_value="b" * 40)
             )
+            # update-branch сменил head: publish обязан перегнать guard/verify.
+            stack.enter_context(
+                mock.patch.object(
+                    publish_run, "git", return_value=mock.Mock(stdout="")
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    publish_run,
+                    "guard_check",
+                    return_value={
+                        "ok": True,
+                        "violations": [],
+                        "requires_approval": False,
+                        "approval_paths": [],
+                        "files": [],
+                    },
+                )
+            )
             wait = stack.enter_context(
                 mock.patch.object(
                     publish_run, "wait_for_checks", return_value=(True, "ok")

@@ -6,6 +6,7 @@ import re
 import sys
 import time
 from collections.abc import Callable, Mapping
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +35,6 @@ from scripts.premerge_gate import (  # noqa: E402
     STATUS_CREATOR_ENV,
     _app_id_set,
     _creator_set,
-    _latest_statuses,
     _trusted_check_run,
     _trusted_status,
     fetch_commit_statuses,
@@ -45,6 +45,188 @@ CONTEXT = _GATE_HARNESS_CONTEXT
 EXTERNAL_CONTEXT = _GATE_EXTERNAL_CONTEXT
 REVIEW_CHECK_NAME = META_REVIEW_CHECK_NAME
 FAIL_CONCLUSIONS = {"failure", "cancelled", "timed_out", "action_required", "stale"}
+# Allowlist, а не denylist: неизвестное/новое conclusion не должно молча
+# считаться успехом. skipped принимается только осознанно (allow_skipped).
+NATIVE_OK_CONCLUSIONS = frozenset({"success", "neutral"})
+# Свои commit-status/check-run отличаем по creator/app, а не по строке
+# context/name: имя может выставить кто угодно.
+HARNESS_BOT_LOGINS = frozenset(
+    {"free-autonomy-harness-bot[bot]", "free-autonomy-harness-bot"}
+)
+HARNESS_APP_IDENTITIES = frozenset(
+    {"free-autonomy-harness-bot", "free autonomy harness bot"}
+)
+TRANSIENT_HTTP = frozenset({429, 500, 502, 503, 504})
+
+
+def parse_timestamp(value: Any) -> datetime | None:
+    """ISO-8601 от GitHub (``Z`` или offset) -> aware datetime в UTC.
+
+    Пусто/мусор -> None: статус без валидного created_at не может доказать
+    свежесть и трактуется вызывающим как stale.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def status_id(status: dict[str, Any]) -> int:
+    raw = status.get("id")
+    if isinstance(raw, bool):
+        return -1
+    try:
+        return int(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return -1
+
+
+def status_sort_key(status: dict[str, Any]) -> tuple[float, int]:
+    """Порядок статусов: created_at, затем id (больший = новее)."""
+    created = parse_timestamp(status.get("created_at"))
+    return (created.timestamp() if created else float("-inf"), status_id(status))
+
+
+def status_marker(status: Any) -> str | None:
+    """Метка pending-статуса: ``created_at`` (``#id`` при наличии).
+
+    Локальные часы не доказывают свежесть: маркер обязан происходить из
+    самого статуса. id сохраняется, потому что created_at у GitHub имеет
+    секундную точность и pending/success могут попасть в одну секунду.
+    """
+    if not isinstance(status, dict):
+        return None
+    created = str(status.get("created_at") or "").strip()
+    if not created:
+        return None
+    raw_id = status.get("id")
+    if isinstance(raw_id, int) and not isinstance(raw_id, bool):
+        return f"{created}#{raw_id}"
+    return created
+
+
+def parse_marker(value: Any) -> tuple[datetime | None, int | None]:
+    """``external_since`` -> (UTC created_at, id). Пусто/мусор -> (None, None)."""
+    text = str(value or "").strip()
+    if not text:
+        return None, None
+    created_text, sep, raw_id = text.partition("#")
+    created = parse_timestamp(created_text)
+    marker_id: int | None = None
+    if sep and raw_id.strip():
+        try:
+            marker_id = int(raw_id)
+        except ValueError:
+            marker_id = None
+    return created, marker_id
+
+
+def _older_than_marker(
+    item: dict[str, Any], created: datetime | None, marker: datetime | None, marker_id: int | None
+) -> bool:
+    """Статус не новее маркера: created_at строго больше, при равенстве — id."""
+    if marker is None or created is None:
+        return True
+    if created < marker:
+        return True
+    if created > marker:
+        return False
+    return marker_id is None or status_id(item) <= marker_id
+
+
+def latest_by_context(statuses: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Последний статус каждого context: max(created_at, id), не first-match.
+
+    Один context может встречаться многократно (retry/несколько App): выбор
+    «самого нового» не должен зависеть от порядка страниц API.
+    """
+    latest: dict[str, dict[str, Any]] = {}
+    for item in statuses:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("context") or item.get("name") or "").strip()
+        if not name:
+            continue
+        current = latest.get(name)
+        if current is None or status_sort_key(item) > status_sort_key(current):
+            latest[name] = item
+    return latest
+
+
+def check_run_sort_key(check: dict[str, Any]) -> tuple[float, int]:
+    """Порядок check-runs: completed_at/started_at, затем id (больший = новее)."""
+    created = parse_timestamp(check.get("completed_at") or check.get("started_at"))
+    return (created.timestamp() if created else float("-inf"), status_id(check))
+
+
+def latest_check_run(
+    checks: list[dict[str, Any]], name: str
+) -> dict[str, Any] | None:
+    """Последний check-run имени ``name``: max(completed_at/started_at, id).
+
+    Retry ревью оставляет несколько check-runs с одним именем: старый failure
+    не должен блокировать, если более новый прогон успешен.
+    """
+    latest: dict[str, Any] | None = None
+    for check in checks:
+        if not isinstance(check, dict):
+            continue
+        if str(check.get("name") or "").strip() != name:
+            continue
+        if latest is None or check_run_sort_key(check) > check_run_sort_key(latest):
+            latest = check
+    return latest
+
+
+def creator_login(status: dict[str, Any]) -> str:
+    node = status.get("creator")
+    if isinstance(node, dict) and node.get("login"):
+        return str(node["login"]).strip().lower()
+    return ""
+
+
+def is_harness_status(status: dict[str, Any]) -> bool:
+    return creator_login(status) in HARNESS_BOT_LOGINS
+
+
+def check_run_app_identity(check: dict[str, Any]) -> str:
+    app = check.get("app")
+    if not isinstance(app, dict):
+        return ""
+    for key in ("slug", "name"):
+        value = str(app.get(key) or "").strip().lower()
+        if value:
+            return value
+    return ""
+
+
+def is_harness_check_run(check: dict[str, Any]) -> bool:
+    """Наш channel check-run (harness/verify, external/verify) от нашего App.
+
+    Исключаются только каналы, а не все check-runs App целиком: ``meta-review``
+    публикует тот же App, и его failure обязан блокировать merge (см.
+    :func:`latest_check_run` в ``wait_for_checks``). App ревьюера
+    (free-autonomy-harness-verify и т.п.) тоже не «наш»: это независимый гейт.
+    """
+    name = str(check.get("name") or "").strip()
+    return (
+        name in (CONTEXT, EXTERNAL_CONTEXT)
+        and check_run_app_identity(check) in HARNESS_APP_IDENTITIES
+    )
+
+
+def is_transient_error(exc: BaseException) -> bool:
+    if isinstance(exc, GitHubError):
+        return exc.status in TRANSIENT_HTTP
+    return isinstance(exc, HarnessError)
 
 
 class MergeConflictError(HarnessError):
@@ -463,17 +645,58 @@ def create_pr(
 
 
 def find_open_pr(api: GitHub, repo: str, *, head: str, base: str) -> dict[str, Any] | None:
-    """Найти уже открытый PR для того же head/base (повтор publish без нового issue)."""
+    """Найти уже открытый PR для того же head/base (повтор publish без нового issue).
+
+    PR из fork'а не переиспользуем: head.ref там совпадает по имени ветки, но
+    ветка живёт в чужом репозитории. Сверяем head.repo.full_name с целевым
+    repo (owner/repo), а не только owner.
+    """
+    wanted = repo.strip().lower()
     owner = repo.split("/", 1)[0]
     for pr in api.list_pulls(repo, state="open", base=base):
-        pr_head = str(pr.get("head", {}).get("ref") or "")
-        if pr_head in (head, f"{owner}:{head}") and pr.get("base", {}).get("ref") == base:
+        head_node = pr.get("head") or {}
+        # head.ref у cross-repo PR бывает "owner:branch" — сравниваем ветку.
+        raw_ref = str(head_node.get("ref") or "")
+        head_ref = raw_ref.split(":", 1)[-1]
+        if "repo" in head_node:
+            # Fork PR не переиспользуем: сверяем полное имя head-репозитория.
+            # Явный null (удалённая ветка) не совпадёт ни с чем.
+            head_repo_node = head_node.get("repo")
+            head_repo = (
+                str(head_repo_node.get("full_name") or "").strip().lower()
+                if isinstance(head_repo_node, dict)
+                else ""
+            )
+            if head_repo != wanted:
+                continue
+        elif head_ref != head and raw_ref not in (head, f"{owner}:{head}"):
+            # Старый payload без head.repo: не доказан fork, но и не доказан
+            # свой репозиторий — принимаем только точное совпадение ветки.
+            continue
+        if head_ref != head:
+            continue
+        if (pr.get("base") or {}).get("ref") == base:
             return pr
     return None
 
 
 def pull_head_sha(pr: dict[str, Any], default: str = "") -> str:
     return str((pr.get("head") or {}).get("sha") or default)
+
+
+def _mergeable_state(pr: dict[str, Any]) -> str:
+    return str(pr.get("mergeable_state") or "").strip().lower()
+
+
+def _fresh_pr(pr: dict[str, Any], current: Any) -> dict[str, Any]:
+    """Свежие поля get_pull поверх исходного PR.
+
+    get_pull может вернуть не-словарь (тестовый Mock, пустой ответ) —
+    тогда отдаём исходный PR, не теряя его поля (html_url, number, ...).
+    """
+    if isinstance(current, dict):
+        return {**pr, **current}
+    return pr
 
 
 def ensure_up_to_date_branch(
@@ -490,10 +713,17 @@ def ensure_up_to_date_branch(
 ) -> tuple[str, dict[str, Any]]:
     """Update base without ever replacing a pushed SHA by a stale PR-cache SHA.
 
-    A non-update/422 path returns the caller's head only after stable PR reads.
-    A contradictory API head is resolved against direct remote git.  Callers
-    with a real checkout inject ``ls_remote`` so a 202-produced head receives
-    the same exact remote-tip verification before checks are redispatched.
+    A non-update/422 path returns the actual PR head only after stable PR
+    reads.  A contradictory API head is resolved against direct remote git.
+    Callers with a real checkout inject ``ls_remote`` so a 202-produced head
+    receives the same exact remote-tip verification before checks are
+    redispatched.
+
+    ``mergeable_state`` считается асинхронно: ``unknown``/пусто опрашиваются
+    до определённого состояния (с таймаутом). ``dirty``/``behind`` означают,
+    что нужен update-branch (merge-upstream). ``force`` вызывается после
+    405/409 от merge: пробуем update-branch даже без dirty, а 422 «обновлять
+    нечего» не считаем отказом.
     """
     try:
         number = int(pr["number"])
@@ -543,13 +773,23 @@ def ensure_up_to_date_branch(
             poll=poll,
             ls_remote=ls_remote,
         )
-    state = str(current.get("mergeable_state") or "").lower()
-    if state not in ("behind", "dirty") and not force:
-        # If the first read contradicted the caller, the resolver above already
-        # required stable remote+API reads.  Otherwise the caller head and PR
-        # head agree; the independent pre-dispatch GET remains mandatory.
-        return head, current
-    head_sha = head
+    deadline = time.monotonic() + timeout
+    state = _mergeable_state(current)
+    while state in ("", "unknown") and time.monotonic() < deadline:
+        time.sleep(poll)
+        current = api.get_pull(repo, number) or {}
+        state = _mergeable_state(current)
+    if state in ("", "unknown"):
+        print(
+            f"[pr] PR #{number}: mergeable_state unknown after {timeout}s; "
+            "merge API decides",
+            file=sys.stderr,
+        )
+        if not force:
+            return pull_head_sha(current) or head, current
+    elif state not in ("dirty", "behind") and not force:
+        return pull_head_sha(current) or head, current
+    head_sha = pull_head_sha(current) or head
     print(
         f"[pr] PR #{number} mergeable_state={state or 'unknown'}; "
         "requesting update-branch (merge-upstream)",
@@ -575,6 +815,14 @@ def ensure_up_to_date_branch(
             # The initial read and this fresh read are the required stable
             # double-read, and neither contradicts the caller head.
             return head_sha, fresh
+        if force and exc.status == 422:
+            # Обновлять нечего (base уже в ветке) или GitHub не смог:
+            # не считаем отказом, checks/merge дадут окончательный ответ.
+            print(
+                f"[pr] update-branch not needed (HTTP 422): {exc.body[:200]}",
+                file=sys.stderr,
+            )
+            return head_sha, _fresh_pr(pr, current)
         if exc.status == 422:
             raise MergeConflictError(
                 f"PR #{number}: ветка конфликтует с base, update-branch отклонён "
@@ -588,23 +836,36 @@ def ensure_up_to_date_branch(
             "обновление ветки недоступно — обновите ветку вручную (merge/rebase main) "
             "и перезапустите publish (`/harness publish`)."
         ) from exc
-    deadline = time.monotonic() + timeout
     fresh = current
     while time.monotonic() < deadline:
         time.sleep(poll)
         fresh = api.get_pull(repo, number) or {}
         new_head = pull_head_sha(fresh)
-        new_state = str(fresh.get("mergeable_state") or "").lower()
-        if new_head and new_head != head_sha and new_state != "dirty":
-            print(f"[pr] PR #{number} updated to {new_head[:12]} (state={new_state or '?'})",
-                  file=sys.stderr)
+        if new_head and new_head != head_sha:
+            new_state = _mergeable_state(fresh) or "unknown"
+            print(
+                f"[pr] PR #{number} updated to {new_head[:12]} "
+                f"(mergeable_state={new_state})",
+                file=sys.stderr,
+            )
+            # dirty/unknown на новом head не конфликт: head уже обновлён,
+            # mergeability GitHub ещё не пересчитал.
             if ls_remote is not None:
                 return resolve_authoritative_head(
                     api, repo, fresh, pushed_sha=new_head, branch=branch,
                     timeout=timeout, poll=poll, ls_remote=ls_remote,
                 )[:2]
             return new_head, fresh
-    final_state = str((fresh or {}).get("mergeable_state") or "unknown")
+    final_state = _mergeable_state(fresh or {}) or "unknown"
+    if force:
+        # Retry-цикл после 405/409 best-effort: если head не сменился,
+        # окончательный вердикт даст checks/merge, а не этот вызов.
+        print(
+            f"[pr] PR #{number}: update-branch accepted, but head unchanged after "
+            f"{timeout}s (mergeable_state={final_state}); continuing",
+            file=sys.stderr,
+        )
+        return pull_head_sha(fresh or {}) or head_sha, _fresh_pr(pr, fresh or current)
     reason = (
         f"PR #{number}: update-branch запрошен, но за {timeout}s ветка не стала "
         f"mergeable (mergeable_state={final_state})."
@@ -660,21 +921,34 @@ def wait_for_checks(
     poll: int = 15,
     require_external: bool = False,
     external_since: str | None = None,
+    allow_skipped: bool = False,
+    pr_number: int | None = None,
+    max_transient_errors: int = 5,
 ) -> tuple[bool, str]:
     """Дождаться provenance-bound harness/verify, external/verify и native CI.
 
-    ``external_since`` — ISO-время выставленного pending-статуса. Старый
-    external/verify на том же SHA (retry publish) игнорируется: иначе
-    combined status может ещё отдавать прошлый success/failure, пока новая
-    проверка не опубликовала свой статус.
+    ``external_since`` — ISO-метка pending-статуса, снятая ДО dispatch внешней
+    проверки. Статус external/verify засчитывается только если его
+    ``created_at`` строго больше метки: старый success на том же SHA (retry
+    publish) не разрешает merge. Статус без ``created_at`` не доказывает
+    свежесть = stale. Если ``require_external``, а метки нет, external не
+    засчитывается никогда (fail closed).
 
-    Статусы принимаются только для exact SHA и доверенного creator.  Check
+    Статусы принимаются только для exact SHA и доверенного creator. Check
     runs принимаются только с exact SHA, numeric ``app.id`` и строгим
-    same-repo Actions URL.  Native evidence дополнительно должен иметь
-    test/tests/coverage-подобное имя и provenance нативного CI.
+    same-repo Actions URL. Native evidence дополнительно должно иметь
+    test/tests/coverage-подобное имя и provenance нативного CI; conclusion
+    проверяется по allowlist (success/neutral, skipped только при
+    ``allow_skipped``).
+
+    Транзиентные ошибки сети/5xx не роняют ожидание сразу: до
+    ``max_transient_errors`` повторов. Закрытый PR проверять бессмысленно:
+    при ``pr_number`` состояние PR проверяется на каждом poll.
     """
     deadline = time.monotonic() + timeout
     last = "no checks yet"
+    marker, marker_id = parse_marker(external_since)
+    transient_errors = 0
     # Named-channel check runs must come from the explicitly configured
     # harness App; the reviewer identity is not an implicit substitute.
     harness_apps = _app_id_set(env(HARNESS_APP_ENV, ""))
@@ -691,10 +965,44 @@ def wait_for_checks(
     )
 
     while time.monotonic() < deadline:
-        # Creator-bearing statuses from the SHA-bound list endpoint; the
-        # combined payload has no creator and could never be trusted.
-        statuses = _latest_statuses(fetch_commit_statuses(api, repo, sha))
-        checks = api.check_runs(repo, sha) or []
+        try:
+            if pr_number is not None:
+                current_pr = api.get_pull(repo, pr_number) or {}
+                pr_state = str(current_pr.get("state") or "").lower()
+                if pr_state and pr_state != "open":
+                    return False, f"PR #{pr_number} is {pr_state}, checks cannot pass"
+            # Creator-bearing statuses from the SHA-bound list endpoint; the
+            # combined payload has no creator and could never be trusted.
+            raw_statuses = fetch_commit_statuses(api, repo, sha)
+            checks = api.check_runs(repo, sha) or []
+        except HarnessError as exc:
+            if not is_transient_error(exc) or transient_errors >= max_transient_errors:
+                return False, f"cannot read checks: {exc}"
+            transient_errors += 1
+            last = f"transient error, retrying: {exc}"
+            time.sleep(poll)
+            continue
+        transient_errors = 0
+
+        # Один context может прийти многократно: берём последний по
+        # (created_at, id), а не первый попавшийся.
+        statuses = latest_by_context(raw_statuses)
+
+        # meta-review - независимый гейт: failure блокирует merge, даже если
+        # формально это не native-тест. Решает последний прогон: retry после
+        # failure не должен навсегда закрывать merge.
+        review = latest_check_run(checks, REVIEW_CHECK_NAME)
+        if (
+            review is not None
+            and str(review.get("status") or "").strip().lower() == "completed"
+        ):
+            conclusion = str(review.get("conclusion") or "").strip().lower()
+            if conclusion in FAIL_CONCLUSIONS or conclusion not in (
+                NATIVE_OK_CONCLUSIONS | {"skipped"}
+            ):
+                return False, (
+                    f"{REVIEW_CHECK_NAME} failed: {conclusion or 'missing-conclusion'}"
+                )
 
         def channel_evidence(name: str) -> dict[str, Any] | None:
             status = statuses.get(name)
@@ -714,13 +1022,24 @@ def wait_for_checks(
 
         our = channel_evidence(CONTEXT)
         external = channel_evidence(EXTERNAL_CONTEXT)
-        if external_since and isinstance(external, dict) and "created_at" in external:
-            created = str(external.get("created_at") or "")
-            if created and created < external_since:
-                external = None
+        external_created = parse_timestamp((external or {}).get("created_at"))
+        external_stale = bool(
+            external is not None
+            and _older_than_marker(external, external_created, marker, marker_id)
+        )
+        fresh_external = bool(
+            require_external
+            and external is not None
+            and _evidence_success(external)
+            and marker is not None
+            and external_created is not None
+            and not external_stale
+        )
 
         native: list[dict[str, Any]] = []
         for name, status in statuses.items():
+            if is_harness_status(status):
+                continue
             if (
                 is_native_test_name(name)
                 and _trusted_status(status, repo, sha, native_creators)
@@ -728,6 +1047,8 @@ def wait_for_checks(
                 native.append(status)
         for check in checks:
             name = str(check.get("name") or "") if isinstance(check, dict) else ""
+            if is_harness_check_run(check):
+                continue
             if (
                 name != REVIEW_CHECK_NAME
                 and is_native_test_name(name)
@@ -741,23 +1062,29 @@ def wait_for_checks(
             name = str(item.get("name") or item.get("context") or "native CI")
             if "state" in item:
                 state = str(item.get("state") or "").strip().lower()
-                if state in ("failure", "error"):
-                    failing.append(name)
-                elif state != "success":
+                if state == "success":
+                    continue
+                if state == "pending":
                     pending.append(name)
+                else:
+                    failing.append(f"{name}={state or 'missing-state'}")
                 continue
             status = str(item.get("status") or "").strip().lower()
             conclusion = str(item.get("conclusion") or "").strip().lower()
-            if status == "completed" and conclusion in FAIL_CONCLUSIONS:
-                failing.append(name)
-            elif status != "completed" or conclusion != "success":
+            if status != "completed":
                 pending.append(name)
+                continue
+            if conclusion in NATIVE_OK_CONCLUSIONS:
+                continue
+            if conclusion == "skipped" and allow_skipped:
+                continue
+            failing.append(f"{name}={conclusion or 'missing-conclusion'}")
 
         if failing:
             return False, f"native CI failed: {', '.join(sorted(set(failing)))}"
         if our and _evidence_failed(our):
             return False, f"{CONTEXT} failed: {our.get('description') or our.get('conclusion') or our.get('state')}"
-        if external and _evidence_failed(external):
+        if external and _evidence_failed(external) and not external_stale:
             return False, (
                 f"{EXTERNAL_CONTEXT} failed: "
                 f"{external.get('description') or external.get('conclusion') or external.get('state')}"
@@ -766,8 +1093,20 @@ def wait_for_checks(
             last = f"{CONTEXT} status is missing or has untrusted provenance"
         elif not _evidence_success(our):
             last = f"{CONTEXT} state is {our.get('state') or our.get('conclusion') or our.get('status')}"
-        elif require_external and (external is None or not _evidence_success(external)):
-            last = f"{EXTERNAL_CONTEXT} state is {external.get('state') if external else 'missing'}"
+        elif require_external and not fresh_external:
+            if external is None:
+                last = f"{EXTERNAL_CONTEXT} status is missing"
+            elif not _evidence_success(external):
+                last = f"{EXTERNAL_CONTEXT} state is {external.get('state') or external.get('conclusion')}"
+            elif marker is None:
+                last = f"{EXTERNAL_CONTEXT} cannot be proven fresh: no pending marker"
+            elif external_created is None:
+                last = f"{EXTERNAL_CONTEXT} has no created_at (stale)"
+            else:
+                last = (
+                    f"{EXTERNAL_CONTEXT} success is stale "
+                    f"(created_at <= {external_since})"
+                )
         elif require_native_ci:
             if not native:
                 last = "native CI checks are missing or have untrusted provenance"

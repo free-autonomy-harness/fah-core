@@ -586,6 +586,13 @@ class PublishHeadSyncFlowTest(unittest.TestCase):
             stack.enter_context(
                 mock.patch.object(publish_run, "checkout_ref", return_value=PUSHED)
             )
+            # recheck_updated_head после смены head перечитывает diff через git
+            # на реальном clone; в unit-тесте clone_target замокан.
+            stack.enter_context(
+                mock.patch.object(
+                    publish_run, "git", return_value=mock.Mock(stdout="")
+                )
+            )
             stack.enter_context(
                 mock.patch("publish.merge.git_ls_remote", return_value=ls_remote)
             )

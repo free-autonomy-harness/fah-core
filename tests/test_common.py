@@ -177,7 +177,7 @@ class CommonTest(unittest.TestCase):
         with mock.patch.object(gh, "get", return_value=payload) as get:
             result = gh.list_statuses("o/r", "a" * 40)
         get.assert_called_once_with(
-            "/repos/o/r/commits/" + "a" * 40 + "/statuses?per_page=100"
+            "/repos/o/r/commits/" + "a" * 40 + "/statuses?per_page=100&page=1"
         )
         self.assertEqual(result, [payload[0]])
 

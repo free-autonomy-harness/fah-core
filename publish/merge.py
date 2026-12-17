@@ -379,6 +379,48 @@ def _merged_pull(api: GitHub, repo: str, number: int) -> dict[str, Any] | None:
             "message": "Pull Request already merged",
         }
     return None
+# merge API отказывает по-разному: 405 = политика/чеки, 409 = head уехал или
+# конфликт. Вызывающий (publish) по status решает, делать ли retry-цикл.
+MERGE_RETRY_STATUSES = frozenset({405, 409})
+# Остальные 4xx не ретраятся: повтор не изменит ответ.
+MERGE_FATAL_STATUSES = frozenset({400, 401, 403, 404, 422})
+
+
+class MergeError(MergeConflictError):
+    """merge отклонён; ``status``/``reason`` нужны для retry-решения.
+
+    Наследуется от MergeConflictError: вызывающий код (publish), который
+    ловит конфликт merge, обязан одинаково видеть оба класса.
+    """
+
+    def __init__(
+        self, message: str, *, status: int | None = None, reason: str = "", head: str = ""
+    ) -> None:
+        self.status = status
+        self.reason = reason
+        super().__init__(message, head=head)
+
+
+def merge_rejection_reason(status: int, body: str) -> str:
+    """Человеческая причина отказа merge API (405 и 409 различаются)."""
+    text = (body or "").lower()
+    if status == 409:
+        if "head branch was modified" in text or "head branch is out of date" in text:
+            return "head branch was modified; re-check the new head"
+        if "merge conflict" in text:
+            return "merge conflict with base"
+        return "conflict: head branch changed or does not merge"
+    if status == 405:
+        if "not mergeable" in text:
+            return "pull request is not mergeable (conflicts or incomplete checks)"
+        if "required status check" in text or "status check" in text:
+            return "required status checks are not satisfied"
+        if "review" in text:
+            return "required review is missing"
+        if "protected branch" in text or "policy" in text:
+            return "protected branch policy blocks merge"
+        return "merge is not allowed"
+    return "merge rejected"
 
 
 def merge_pr(
@@ -463,18 +505,35 @@ def merge_pr(
             )
             if result.get("merged"):
                 return {**result, "head": head}
-            last_error = HarnessError(f"merge not completed: {result}")
+            detail = str(result.get("message") or result)
+            last_error = MergeError(f"merge not completed: {detail}", head=head)
         except GitHubError as exc:
-            last_error = exc
-            if exc.status not in (405, 409):
-                raise
-            merged = _merged_pull(api, repo, number)
-            if merged:
-                return merged
-        time.sleep(min(5 * attempt, 15))
-    raise MergeConflictError(
+            reason = merge_rejection_reason(exc.status, exc.body)
+            if exc.status in MERGE_RETRY_STATUSES:
+                # 405/409: base ушёл вперёд, конфликт или PR уже смержен.
+                # Повторяем цикл с update-branch/перечитыванием PR.
+                merged = _merged_pull(api, repo, number)
+                if merged:
+                    return merged
+                last_error = MergeError(
+                    f"merge rejected (HTTP {exc.status}): {reason}",
+                    status=exc.status, reason=reason, head=head,
+                )
+            elif exc.status in MERGE_FATAL_STATUSES:
+                # Остальные 4xx не ретраятся: повтор не изменит ответ.
+                raise MergeError(
+                    f"merge failed (HTTP {exc.status}): {reason}",
+                    status=exc.status, reason=reason, head=head,
+                ) from exc
+            else:
+                last_error = exc
+        if attempt < retries:
+            time.sleep(min(5 * attempt, 15))
+    raise MergeError(
         f"PR #{number}: merge не удался после {retries} попыток: {last_error}. "
         "PR оставлен открытым для оператора.",
+        status=getattr(last_error, "status", None),
+        reason=getattr(last_error, "reason", ""),
         head=head,
     )
 
