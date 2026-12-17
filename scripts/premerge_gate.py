@@ -96,6 +96,28 @@ REVIEW_MODE_LEGACY = "legacy"
 REVIEW_MODE_MANUAL_CHANNEL = "manual-channel"
 
 
+class ReviewerUnavailableError(HarnessError):
+    """No trustworthy verdict was produced; this is not a task rejection."""
+
+
+def _head_sync_error(message: str, *, classification: str, head: str = "") -> HarnessError:
+    # Local import avoids the module-level cycle: publish.pr imports gate
+    # constants and evidence helpers, while the gate raises the publisher's
+    # common transient exception for its exact-SHA pre-dispatch guard.
+    from publish.pr import HeadSyncError
+
+    return HeadSyncError(message, classification=classification, head=head)
+
+
+def _review_output_text(run: Mapping[str, Any]) -> str:
+    output = run.get("output")
+    fields: list[str] = []
+    if isinstance(output, Mapping):
+        fields.extend(str(output.get(key) or "") for key in ("title", "summary", "text"))
+    fields.extend(str(run.get(key) or "") for key in ("conclusion", "description"))
+    return "\n".join(fields).strip()
+
+
 def select_review_mode(
     *,
     issue_repo: str,
@@ -749,10 +771,53 @@ def dispatch_and_wait_meta_review(
         head_ref=str(head_ref or "").strip(),
     )
 
+    # Refuse to spend a reviewer run on a payload already contradicted by the
+    # PR.  Legacy lightweight test doubles expose only check_runs; the real
+    # GitHub client always implements get_pull and therefore always takes this
+    # fail-closed path.
+    get_pull = getattr(target_api, "get_pull", None)
+    if callable(get_pull):
+        try:
+            fresh_pr = get_pull(repo, int(pr_number))
+        except Exception as exc:  # noqa: BLE001 — no fresh PR proof, no dispatch
+            raise _head_sync_error(
+                f"cannot re-read PR {repo}#{pr_number} before meta-review: {exc}",
+                classification="api_error",
+                head=head_sha,
+            ) from exc
+        if not isinstance(fresh_pr, Mapping):
+            raise _head_sync_error(
+                f"malformed PR payload before meta-review for {repo}#{pr_number}",
+                classification="api_error",
+                head=head_sha,
+            )
+        state = str(fresh_pr.get("state") or "open").strip().lower()
+        actual_ref = str((fresh_pr.get("head") or {}).get("ref") or "")
+        actual_head = str((fresh_pr.get("head") or {}).get("sha") or "")
+        if state != "open":
+            raise _head_sync_error(
+                f"PR {repo}#{pr_number} is {state}; meta-review dispatch blocked",
+                classification="pr_closed",
+                head=head_sha,
+            )
+        if head_ref and actual_ref and actual_ref != head_ref:
+            raise _head_sync_error(
+                f"PR {repo}#{pr_number} head ref mismatch: {actual_ref} != {head_ref}",
+                classification="branch_mismatch",
+                head=head_sha,
+            )
+        if actual_head != head_sha:
+            raise _head_sync_error(
+                f"PR {repo}#{pr_number} pre-dispatch head mismatch: "
+                f"payload={head_sha} api={actual_head}; reviewer was not dispatched",
+                classification="stale_api",
+                head=head_sha,
+            )
+
     try:
         before = target_api.check_runs(repo, head_sha) or []
-    except Exception as exc:  # noqa: BLE001 — inability to prove freshness blocks merge
-        raise HarnessError(
+    except Exception as exc:  # noqa: BLE001 — inability to prove freshness is transient
+        raise ReviewerUnavailableError(
             f"cannot inspect existing meta-review runs before dispatch: {exc}"
         ) from exc
 
@@ -800,8 +865,8 @@ def dispatch_and_wait_meta_review(
                 "client_payload": client_payload,
             },
         )
-    except Exception as exc:  # noqa: BLE001 — reviewer failure blocks merge
-        raise HarnessError(
+    except Exception as exc:  # noqa: BLE001 — unavailable reviewer is not a task reject
+        raise ReviewerUnavailableError(
             f"cannot dispatch meta-review for {repo}#{pr_number} @ {head_sha[:12]}: {exc}"
         ) from exc
 
@@ -849,6 +914,22 @@ def dispatch_and_wait_meta_review(
             if status == "completed":
                 if conclusion == "success":
                     return dict(latest)
+                review_text = _review_output_text(latest)
+                lowered = review_text.casefold()
+                if "head sha mismatch" in lowered or "head_sha mismatch" in lowered:
+                    raise _head_sync_error(
+                        f"meta-review observed a transient head mismatch for "
+                        f"{repo}#{pr_number} @ {head_sha}: {review_text[:800]}",
+                        classification="stale_api",
+                        head=head_sha,
+                    )
+                if "verdict=unavailable" in lowered or "verdict: unavailable" in lowered:
+                    raise ReviewerUnavailableError(
+                        f"meta-review unavailable for {repo}#{pr_number} @ "
+                        f"{head_sha[:12]} (run {run_id}): {review_text[:800]}"
+                    )
+                # A substantive reject on the exact SHA follows the existing
+                # cached-reject policy: no implicit retry is performed here.
                 raise HarnessError(
                     f"meta-review failed for {repo}#{pr_number} @ {head_sha[:12]} "
                     f"(run {run_id}, conclusion={conclusion or 'none'})"
@@ -856,7 +937,7 @@ def dispatch_and_wait_meta_review(
             last_reason = f"meta-review run {run_id} is not completed (status={status})"
 
         if time.monotonic() >= deadline:
-            raise HarnessError(
+            raise ReviewerUnavailableError(
                 f"timeout waiting for fresh meta-review on {head_sha[:12]}: {last_reason}"
             )
         time.sleep(max(0.2, int(poll)))

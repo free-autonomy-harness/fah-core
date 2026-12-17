@@ -2,8 +2,10 @@
 """publish/pr: PR, commit status harness/verify, ожидание CI."""
 from __future__ import annotations
 
+import re
 import sys
 import time
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +13,14 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.common import GitHub, GitHubError, HarnessError, env  # noqa: E402
+from scripts.common import (  # noqa: E402
+    GitHub,
+    GitHubError,
+    HarnessError,
+    env,
+    git_env,
+    run,
+)
 from scripts.premerge_gate import (  # noqa: E402
     DEFAULT_NATIVE_CI_APP_IDS,
     DEFAULT_NATIVE_STATUS_CREATORS,
@@ -48,6 +57,322 @@ class MergeConflictError(HarnessError):
     def __init__(self, message: str, *, head: str = "") -> None:
         super().__init__(message)
         self.head = head
+
+
+class HeadSyncError(HarnessError):
+    """Transient exact-SHA mismatch; the PR must stay open for a later retry."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        classification: str,
+        head: str = "",
+        api_head: str = "",
+        remote_tip: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.classification = classification
+        self.head = head
+        self.api_head = api_head
+        self.remote_tip = remote_tip
+
+
+# The publish error handler historically referred to this transient family by
+# this name.  Keep one concrete exception type so every caller catches both.
+TransientHeadError = HeadSyncError
+
+
+def classify_head(
+    pushed_sha: str,
+    api_head: str,
+    remote_tip: str,
+    *,
+    relation: str = "diverged",
+) -> str:
+    """Classify three observed SHAs without doing I/O.
+
+    Git ancestry cannot be inferred from hexadecimal SHAs.  ``relation`` is
+    the remote compare result for ``pushed_sha...remote_tip``: ``ahead`` means
+    a fast-forward advance and ``behind`` means a rewind.  Unknown or ambiguous
+    ancestry deliberately fails closed as ``diverged``.
+    """
+    pushed = str(pushed_sha or "").strip()
+    api = str(api_head or "").strip()
+    remote = str(remote_tip or "").strip()
+    if pushed and pushed == api == remote:
+        return "exact"
+    if pushed and remote == pushed and api != pushed:
+        return "stale_api"
+    return {
+        "ahead": "ff_advance",
+        "behind": "rewind",
+        "diverged": "diverged",
+    }.get(str(relation or "").strip().lower(), "diverged")
+
+
+def git_ls_remote(api: GitHub, repo: str, branch: str) -> str:
+    """Read a branch tip directly from remote git, bypassing the PR cache."""
+    token = getattr(api, "token", "")
+    if not isinstance(token, str):
+        token = ""
+    server = env("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
+    ref = f"refs/heads/{branch}"
+    try:
+        proc = run(
+            ["git", "ls-remote", f"{server}/{repo}.git", ref],
+            env=git_env(token),
+            check=False,
+            timeout=60,
+        )
+    except Exception as exc:  # noqa: BLE001 — no remote proof means fail closed
+        raise HeadSyncError(
+            f"cannot ls-remote {repo} {ref}: {exc}",
+            classification="remote_error",
+        ) from exc
+    if proc.returncode != 0:
+        raise HeadSyncError(
+            f"cannot ls-remote {repo} {ref}: {proc.stderr[-1000:]}",
+            classification="remote_error",
+        )
+    rows = [line.split() for line in proc.stdout.splitlines() if line.strip()]
+    matches = [parts[0] for parts in rows if len(parts) == 2 and parts[1] == ref]
+    if len(matches) != 1 or not re.fullmatch(r"[0-9a-fA-F]{40}", matches[0]):
+        raise HeadSyncError(
+            f"remote branch {repo}:{branch} is missing or ambiguous",
+            classification="remote_error",
+        )
+    return matches[0].lower()
+
+
+def _validated_pr(
+    pr: Any,
+    *,
+    repo: str,
+    number: int,
+    branch: str,
+    classification: str = "api_error",
+) -> dict[str, Any]:
+    if not isinstance(pr, Mapping):
+        raise HeadSyncError(
+            f"PR {repo}#{number}: GitHub returned a malformed PR payload",
+            classification=classification,
+        )
+    result = dict(pr)
+    state = str(result.get("state") or "open").strip().lower()
+    if state != "open":
+        raise HeadSyncError(
+            f"PR {repo}#{number} is {state}; refusing head sync",
+            classification="pr_closed",
+        )
+    actual_ref = str((result.get("head") or {}).get("ref") or "").strip()
+    owner = repo.split("/", 1)[0]
+    if (
+        actual_ref
+        and branch
+        and "state" in result  # real GitHub payloads always carry state
+        and actual_ref not in (branch, f"{owner}:{branch}")
+    ):
+        raise HeadSyncError(
+            f"PR {repo}#{number} head ref changed: expected {branch}, got {actual_ref}",
+            classification="branch_mismatch",
+        )
+    if not pull_head_sha(result):
+        raise HeadSyncError(
+            f"PR {repo}#{number}: GitHub returned no head SHA",
+            classification=classification,
+        )
+    return result
+
+
+def _get_validated_pr(
+    api: GitHub,
+    repo: str,
+    number: int,
+    branch: str,
+) -> dict[str, Any]:
+    try:
+        current = api.get_pull(repo, number)
+    except Exception as exc:  # noqa: BLE001 — API failure is transient, not task failure
+        raise HeadSyncError(
+            f"cannot read PR {repo}#{number} for head sync: {exc}",
+            classification="api_error",
+        ) from exc
+    return _validated_pr(current, repo=repo, number=number, branch=branch)
+
+
+def _remote_relation(api: GitHub, repo: str, pushed_sha: str, remote_tip: str) -> str:
+    try:
+        compared = api.get(f"/repos/{repo}/compare/{pushed_sha}...{remote_tip}") or {}
+    except Exception as exc:  # noqa: BLE001 — ambiguous ancestry fails closed
+        raise HeadSyncError(
+            f"cannot compare pushed head {pushed_sha[:12]} with remote tip "
+            f"{remote_tip[:12]}: {exc}",
+            classification="api_error",
+            api_head=pushed_sha,
+            remote_tip=remote_tip,
+        ) from exc
+    relation = str(compared.get("status") or "").strip().lower()
+    if relation not in {"ahead", "behind", "diverged", "identical"}:
+        raise HeadSyncError(
+            f"ambiguous ancestry for {pushed_sha[:12]}...{remote_tip[:12]}: {relation or 'missing'}",
+            classification="diverged",
+            head=remote_tip,
+            remote_tip=remote_tip,
+        )
+    return relation
+
+
+def resolve_authoritative_head(
+    api: GitHub,
+    repo: str,
+    pr: dict[str, Any],
+    *,
+    pushed_sha: str,
+    branch: str,
+    base: str = "",
+    timeout: float = 90,
+    poll: float = 3,
+    ls_remote: Callable[[GitHub, str, str], str] | None = None,
+) -> tuple[str, dict[str, Any], str]:
+    """Return a stable PR head that exactly matches the remote branch tip.
+
+    Both PR API and direct ``git ls-remote`` observations must agree for two
+    consecutive polls.  A stale PR cache is bounded-polled; a fast-forward is
+    returned only after the PR API catches up to that new tip.  Rewind,
+    divergence, a closed/redirected PR, transport errors and timeout raise
+    :class:`HeadSyncError` and never trigger a write to the branch.
+    """
+    del base  # Base updates are orchestrated separately; head sync never rebases.
+    number = int(pr["number"])
+    pushed = str(pushed_sha or "").strip()
+    if not pushed:
+        raise HeadSyncError(
+            f"PR {repo}#{number}: pushed head is empty",
+            classification="diverged",
+        )
+    reader = ls_remote or git_ls_remote
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    previous: tuple[str, str, str] | None = None
+    first_classification = ""
+    last_classification = "stale_api"
+    last_api = ""
+    last_remote = ""
+    while True:
+        current = _get_validated_pr(api, repo, number, branch)
+        api_head = pull_head_sha(current)
+        try:
+            remote_tip = str(reader(api, repo, branch) or "").strip()
+        except HeadSyncError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — injected readers fail closed too
+            raise HeadSyncError(
+                f"cannot read remote tip for {repo}:{branch}: {exc}",
+                classification="remote_error",
+                api_head=api_head,
+            ) from exc
+        if not remote_tip:
+            raise HeadSyncError(
+                f"remote branch {repo}:{branch} returned an empty tip",
+                classification="remote_error",
+                api_head=api_head,
+            )
+        relation = "diverged"
+        if remote_tip != pushed:
+            relation = _remote_relation(api, repo, pushed, remote_tip)
+        classification = classify_head(
+            pushed, api_head, remote_tip, relation=relation
+        )
+        if not first_classification:
+            first_classification = classification
+        if remote_tip != pushed:
+            result_classification = "ff_advance"
+        elif first_classification == "exact":
+            result_classification = "exact"
+        else:
+            result_classification = "stale_api"
+        print(
+            f"[pr] PR #{number} head sync: api={api_head[:12]} "
+            f"tip={remote_tip[:12]} class={classification}",
+            file=sys.stderr,
+        )
+        last_classification = classification
+        last_api, last_remote = api_head, remote_tip
+        if classification in {"rewind", "diverged"}:
+            raise HeadSyncError(
+                f"PR {repo}#{number} head {classification}: pushed={pushed} "
+                f"api={api_head} remote={remote_tip}; no force/rebase attempted",
+                classification=classification,
+                head=remote_tip,
+                api_head=api_head,
+                remote_tip=remote_tip,
+            )
+        stable_key = (api_head, remote_tip, classification)
+        if (
+            classification in {"exact", "ff_advance"}
+            and api_head == remote_tip
+            and previous == stable_key
+        ):
+            return remote_tip, current, result_classification
+        previous = stable_key
+        if time.monotonic() >= deadline:
+            raise HeadSyncError(
+                f"PR {repo}#{number} head sync timeout ({last_classification}): "
+                f"pushed={pushed} api={last_api} remote={last_remote}",
+                classification=last_classification,
+                head=last_remote,
+                api_head=last_api,
+                remote_tip=last_remote,
+            )
+        time.sleep(max(0.0, float(poll)))
+
+
+def assert_pr_head(
+    api: GitHub,
+    repo: str,
+    number: int,
+    sha: str,
+    *,
+    branch: str = "",
+) -> dict[str, Any]:
+    """Fresh one-GET pre-dispatch guard; never substitutes an expected SHA."""
+    expected_branch = branch
+    if not expected_branch:
+        try:
+            current = api.get_pull(repo, number)
+        except Exception as exc:  # noqa: BLE001
+            raise HeadSyncError(
+                f"cannot read PR {repo}#{number} before dispatch: {exc}",
+                classification="api_error",
+                head=sha,
+            ) from exc
+        expected_branch = str((current.get("head") or {}).get("ref") or "") if isinstance(current, Mapping) else ""
+    else:
+        current = None
+    if current is None:
+        try:
+            current = api.get_pull(repo, number)
+        except Exception as exc:  # noqa: BLE001
+            raise HeadSyncError(
+                f"cannot read PR {repo}#{number} before dispatch: {exc}",
+                classification="api_error",
+                head=sha,
+            ) from exc
+    fresh = _validated_pr(
+        current,
+        repo=repo,
+        number=number,
+        branch=expected_branch,
+    )
+    actual = pull_head_sha(fresh)
+    if actual != sha:
+        raise HeadSyncError(
+            f"PR {repo}#{number} pre-dispatch head mismatch: payload={sha} api={actual}",
+            classification="stale_api",
+            head=sha,
+            api_head=actual,
+        )
+    return fresh
 
 
 def attempts_count(meta: dict[str, Any]) -> int:
@@ -151,38 +476,47 @@ def ensure_up_to_date_branch(
     timeout: int = 120,
     poll: int = 5,
     force: bool = False,
+    branch: str = "",
+    ls_remote: Callable[[GitHub, str, str], str] | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    """Подтянуть base в ветку PR, если PR отстал или конфликтует с base.
+    """Update base without ever replacing a pushed SHA by a stale PR-cache SHA.
 
-    GitHub ``mergeable_state``:
-    - ``behind`` — ветка отстала от base без конфликтов;
-    - ``dirty``  — main ушёл вперёд с пересечениями (живой случай: PR#7
-      harness-sandbox).
-
-    Через ``PUT .../update-branch`` (merge-upstream) GitHub мержит base в
-    ветку PR; endpoint асинхронный (202), поэтому ждём смены head sha и
-    снятия dirty. ``force=True`` пробует update-branch и при ``clean``:
-    нужен после merge-405, когда mergeability устарела.
-
-    Ответы update-branch:
-    - 202 — обновление принято, ждём новый head;
-    - 422 «already up to date» — обновлять нечего, возвращаем текущий head;
-    - 422 «merge conflict» — MergeConflictError: вызывающий код может
-      попробовать локальный rebase или оставить PR оператору.
-
-    Возвращает (head_sha, pr). Ветку PR переписывает только update-branch
-    (merge-upstream) или явный локальный rebase вызывающего кода; base-ветка
-    не трогается никогда.
+    A non-update/422 path returns the caller's head only after stable PR reads.
+    A contradictory API head is resolved against direct remote git.  Callers
+    with a real checkout inject ``ls_remote`` so a 202-produced head receives
+    the same exact remote-tip verification before checks are redispatched.
     """
     number = int(pr["number"])
     current = api.get_pull(repo, number) or {}
+    branch = branch or str((current.get("head") or {}).get("ref") or (pr.get("head") or {}).get("ref") or "")
+    if not branch:
+        raise HeadSyncError(
+            f"PR {repo}#{number}: cannot prove head branch",
+            classification="branch_mismatch",
+            head=head,
+        )
+    current_head = pull_head_sha(current)
+    if current_head != head:
+        # In particular, a reused PR may still return its pre-push head here.
+        # The just-pushed caller SHA is the comparison anchor, never the stale
+        # API value returned by this first GET.
+        head, current, _ = resolve_authoritative_head(
+            api,
+            repo,
+            current,
+            pushed_sha=head,
+            branch=branch,
+            timeout=timeout,
+            poll=poll,
+            ls_remote=ls_remote,
+        )
     state = str(current.get("mergeable_state") or "").lower()
     if state not in ("behind", "dirty") and not force:
-        # Возвращаем фактический head PR: он мог измениться внешним push'ем,
-        # и merge обязан идти только по проверенному HEAD. Сам dict PR
-        # оставляем исходным: в нём html_url/number для вызывающего кода.
-        return pull_head_sha(current, head), pr
-    head_sha = pull_head_sha(current, head)
+        # If the first read contradicted the caller, the resolver above already
+        # required stable remote+API reads.  Otherwise the caller head and PR
+        # head agree; the independent pre-dispatch GET remains mandatory.
+        return head, current
+    head_sha = head
     print(
         f"[pr] PR #{number} mergeable_state={state or 'unknown'}; "
         "requesting update-branch (merge-upstream)",
@@ -197,10 +531,17 @@ def ensure_up_to_date_branch(
         body = str(exc.body or "").lower()
         already = "up to date" in body or "up-to-date" in body
         if exc.status == 422 and already:
-            fresh = api.get_pull(repo, number) or current
+            fresh = _get_validated_pr(api, repo, number, branch)
             print(f"[pr] PR #{number}: update-branch says already up to date",
                   file=sys.stderr)
-            return pull_head_sha(fresh, head_sha), fresh
+            if pull_head_sha(fresh) != head_sha:
+                return resolve_authoritative_head(
+                    api, repo, fresh, pushed_sha=head_sha, branch=branch,
+                    timeout=timeout, poll=poll, ls_remote=ls_remote,
+                )[:2]
+            # The initial read and this fresh read are the required stable
+            # double-read, and neither contradicts the caller head.
+            return head_sha, fresh
         if exc.status == 422:
             raise MergeConflictError(
                 f"PR #{number}: ветка конфликтует с base, update-branch отклонён "
@@ -224,6 +565,11 @@ def ensure_up_to_date_branch(
         if new_head and new_head != head_sha and new_state != "dirty":
             print(f"[pr] PR #{number} updated to {new_head[:12]} (state={new_state or '?'})",
                   file=sys.stderr)
+            if ls_remote is not None:
+                return resolve_authoritative_head(
+                    api, repo, fresh, pushed_sha=new_head, branch=branch,
+                    timeout=timeout, poll=poll, ls_remote=ls_remote,
+                )[:2]
             return new_head, fresh
     final_state = str((fresh or {}).get("mergeable_state") or "unknown")
     reason = (

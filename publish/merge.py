@@ -17,7 +17,13 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from publish.apply import clone_target  # noqa: E402
-from publish.pr import MergeConflictError, ensure_up_to_date_branch  # noqa: E402
+from publish.pr import (  # noqa: E402
+    MergeConflictError,
+    assert_pr_head,
+    ensure_up_to_date_branch,
+    git_ls_remote,
+    resolve_authoritative_head,
+)
 from scripts.common import GitHub, GitHubError, HarnessError, git  # noqa: E402
 from verify.run import verify  # noqa: E402
 
@@ -56,9 +62,20 @@ def ensure_base_updated(
     генерируемых JSON. Base-ветка (main) не переписывается никогда.
     """
     number = int(pr["number"])
+    # With a publish checkout every push/rebase/update result is verified
+    # against direct remote git before checks can be redispatched.
+    ls_remote = git_ls_remote if repo_dir else None
     try:
         return ensure_up_to_date_branch(
-            api, repo, pr, head=head, timeout=timeout, poll=poll, force=force
+            api,
+            repo,
+            pr,
+            head=head,
+            timeout=timeout,
+            poll=poll,
+            force=force,
+            branch=branch or "",
+            ls_remote=ls_remote,
         )
     except MergeConflictError as exc:
         if not (repo_dir and branch and base):
@@ -71,6 +88,17 @@ def ensure_base_updated(
                 head=head,
             ) from exc
         fresh = api.get_pull(repo, number) or pr
+        if ls_remote is not None and branch:
+            new_head, fresh, _ = resolve_authoritative_head(
+                api,
+                repo,
+                fresh,
+                pushed_sha=new_head,
+                branch=branch,
+                timeout=timeout,
+                poll=poll,
+                ls_remote=ls_remote,
+            )
         print(f"[merge] PR #{number} locally rebased onto {base}: {new_head[:12]}",
               file=sys.stderr)
         return new_head, fresh
@@ -412,6 +440,11 @@ def merge_pr(
                     f"{head[:12]}: {reason}"
                 )
         try:
+            if branch:
+                # The merge API expected_head_sha is necessary but not
+                # sufficient: re-read the PR immediately before the write so a
+                # late concurrent advance cannot reuse earlier review evidence.
+                assert_pr_head(api, repo, number, head, branch=branch)
             result = api.merge_pull(
                 repo, number, head, method="squash", title=title, message=message
             )
