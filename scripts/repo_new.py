@@ -166,8 +166,9 @@ class GitHub:
 
         `auto_init=True` просит GitHub сразу создать default-ветку с
         README (нужно leaf-репо: Pages «Deploy from a branch» требует
-        существующей ветки). Без флага тело запроса не меняется — обычное
-        создание репо остаётся байт-в-байт прежним.
+        существующей ветки). `homepage` (P4.4) уходит в тело только
+        непустым: пустое поле не выдумываем, а без него и без auto_init
+        тело запроса остаётся байт-в-байт прежним.
         """
         path = (
             f"/orgs/{urllib.parse.quote(org, safe='')}/repos"
@@ -462,12 +463,14 @@ def pages_homepage(org: str, name: str) -> str:
     `targets/*.yml`), НЕ target alias: alias `console` → репо
     `fah-console` → `.../fah-console/`. Owner пустой → '' (URL не
     выдумываем заглушкой: пустота в плане честно означает «homepage
-    неизвестен»); невалидное имя — RepoError (fail-explicit).
+    неизвестен»); невалидное имя — RepoError (fail-explicit, проверяется
+    и при неизвестном owner).
     """
+    repo_name = validate_repo_name(name)
     owner = str(org or "").strip()
     if not owner:
         return ""
-    return f"https://{owner}.github.io/{validate_repo_name(name)}/"
+    return f"https://{owner}.github.io/{repo_name}/"
 
 
 def _variables(alias: str, template: str) -> list[dict[str, Any]]:

@@ -106,6 +106,12 @@ class PagesHomepageTest(unittest.TestCase):
         with self.assertRaises(RepoError):
             pages_homepage("acme", "Bad Name")
 
+    def test_invalid_name_rejected_even_without_owner(self) -> None:
+        # Пустой owner не отключает проверку имени: опечатка в имени репо
+        # не должна проглатываться молча.
+        with self.assertRaises(RepoError):
+            pages_homepage("", "Bad Name")
+
 
 class PlanRepoBootstrapTest(unittest.TestCase):
     def plan(self, **kwargs):
