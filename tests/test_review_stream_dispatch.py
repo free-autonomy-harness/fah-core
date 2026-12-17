@@ -1,51 +1,72 @@
-"""Выбор потока ревью при dispatch meta-review (схема владельца 2026-12-17).
+"""Выбор потока ревью при dispatch meta-review (канон T43/UVA-12).
 
-Покрываются: выбор потока 1 без активных ревью, поток 2 при одном
-активном, lowest free при «дырявом» наборе невозможен на dispatcher-стороне
-(count-контракт), fail-soft при ошибке API (dispatch без stream-полей),
-поля payload и интеграция в dispatch_kernel_merge / harness_edit /
-premerge_gate.
+Покрываются: выбор по ФАКТИЧЕСКИ занятым id из lease-check-runs (без
+count-аппроксимаций), lowest free, исчерпание потоков НЕ маскируется
+(dispatch без stream-полей), fail-soft при ошибке API, поля payload и
+интеграция в dispatch_kernel_merge / harness_edit.
 """
 from __future__ import annotations
 
 import os
 import unittest
+import datetime as dt
 from unittest import mock
 
 from scripts.review_stream_dispatch import (
     REVIEW_STREAM_COUNT,
-    count_active_meta_review_runs,
+    list_busy_review_streams,
     select_review_stream,
     stream_payload_fields,
 )
 from publish import run as publish_run
 
 
-class FakeVerifyGH:
-    """GitHub-фейк для runs-листа fah-verify."""
+def _lease_row(lease_id: int, stream: int, *, age_seconds: float = 0.0) -> dict:
+    created = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=age_seconds)
+    return {
+        "id": lease_id,
+        "name": "meta-review-stream-lease",
+        "status": "in_progress",
+        "created_at": created.isoformat().replace("+00:00", "Z"),
+        "title": f"stream={stream}",
+        "external_id": "run",
+    }
 
-    def __init__(self, totals: dict[str, int] | Exception) -> None:
-        self.totals = totals
+
+class FakeVerifyGH:
+    """GitHub-фейк: lease-check-runs на anchor-коммите fah-verify."""
+
+    def __init__(self, runs: list[dict] | Exception | None = None) -> None:
+        self.runs = runs if runs is not None else []
         self.gets: list[str] = []
 
     def get(self, path: str) -> dict:
         self.gets.append(path)
-        if isinstance(self.totals, Exception):
-            raise self.totals
+        if isinstance(self.runs, Exception):
+            raise self.runs
         status = "in_progress" if "status=in_progress" in path else "queued"
-        return {"total_count": self.totals.get(status, 0)}
+        return {
+            "check_runs": [r for r in self.runs if r["status"] == status],
+            "total_count": 0,
+        }
 
 
-class CountActiveRunsTest(unittest.TestCase):
-    def test_counts_in_progress_and_queued(self) -> None:
-        gh = FakeVerifyGH({"in_progress": 2, "queued": 1})
-        self.assertEqual(count_active_meta_review_runs(gh, "o/fah-verify"), 3)
-        self.assertEqual(len(gh.gets), 2)
-        self.assertIn("/actions/workflows/meta-review.yml/runs", gh.gets[0])
+class ListBusyStreamsTest(unittest.TestCase):
+    def test_busy_ids_from_actual_leases(self) -> None:
+        gh = FakeVerifyGH([_lease_row(100, 1), _lease_row(101, 3)])
+        self.assertEqual(list_busy_review_streams(gh, "o/fah-verify"), [1, 3])
+        self.assertIn("/commits/", gh.gets[0])
+        self.assertIn("check_name=meta-review-stream-lease", gh.gets[0])
+
+    def test_completed_and_stale_leases_do_not_hold_capacity(self) -> None:
+        stale = _lease_row(102, 2, age_seconds=10_000)
+        stale["status"] = "completed"
+        gh = FakeVerifyGH([stale, _lease_row(103, 1)])
+        self.assertEqual(list_busy_review_streams(gh, "o/fah-verify"), [1])
 
     def test_api_error_returns_none(self) -> None:
         gh = FakeVerifyGH(RuntimeError("boom"))
-        self.assertIsNone(count_active_meta_review_runs(gh, "o/fah-verify"))
+        self.assertIsNone(list_busy_review_streams(gh, "o/fah-verify"))
 
     def test_unexpected_payload_returns_none(self) -> None:
         class Weird(FakeVerifyGH):
@@ -53,34 +74,24 @@ class CountActiveRunsTest(unittest.TestCase):
                 super().get(path)
                 return "not-a-dict"
 
-        self.assertIsNone(count_active_meta_review_runs(Weird({}), "o/fah-verify"))
-
-        class BadCount(FakeVerifyGH):
-            def get(self, path: str):  # type: ignore[override]
-                super().get(path)
-                return {"total_count": "many"}
-
-        self.assertIsNone(
-            count_active_meta_review_runs(BadCount({}), "o/fah-verify")
-        )
+        self.assertIsNone(list_busy_review_streams(Weird(), "o/fah-verify"))
 
 
 class SelectReviewStreamTest(unittest.TestCase):
-    def test_no_active_runs_picks_stream1(self) -> None:
-        gh = FakeVerifyGH({"in_progress": 0, "queued": 0})
-        self.assertEqual(
-            select_review_stream(gh, "o/fah-verify"), (1, 0, "2,3")
-        )
+    def test_no_active_leases_picks_stream1(self) -> None:
+        gh = FakeVerifyGH([])
+        self.assertEqual(select_review_stream(gh, "o/fah-verify"), (1, [], "2,3"))
 
-    def test_parallel_request_picks_stream2_then_stream3(self) -> None:
-        gh = FakeVerifyGH({"in_progress": 1, "queued": 0})
-        self.assertEqual(select_review_stream(gh, "o/fah-verify"), (2, 1, "1,3"))
-        gh = FakeVerifyGH({"in_progress": 1, "queued": 1})
-        self.assertEqual(select_review_stream(gh, "o/fah-verify"), (3, 2, "1,2"))
+    def test_lowest_free_by_actual_busy_ids(self) -> None:
+        # Заняты 1 и 3 → свободный lowest = 2 (не по счётчику прогонов).
+        gh = FakeVerifyGH([_lease_row(100, 1), _lease_row(101, 3)])
+        self.assertEqual(select_review_stream(gh, "o/fah-verify"), (2, [1, 3], "1,3"))
 
-    def test_all_busy_shares_lowest_stream(self) -> None:
-        gh = FakeVerifyGH({"in_progress": 5, "queued": 2})
-        self.assertEqual(select_review_stream(gh, "o/fah-verify"), (1, 7, "2,3"))
+    def test_exhaustion_is_not_masked(self) -> None:
+        # Канон UVA-12: все потоки заняты — dispatcher не маскирует:
+        # dispatch без stream-полей, ревьюер даст явную capacity-ошибку.
+        gh = FakeVerifyGH([_lease_row(100, 1), _lease_row(101, 2), _lease_row(102, 3)])
+        self.assertEqual(select_review_stream(gh, "o/fah-verify"), (None, [1, 2, 3], None))
 
     def test_api_error_fails_soft_without_stream(self) -> None:
         gh = FakeVerifyGH(RuntimeError("boom"))
@@ -97,11 +108,11 @@ class SelectReviewStreamTest(unittest.TestCase):
 class StreamPayloadFieldsTest(unittest.TestCase):
     def test_fields_when_selected(self) -> None:
         self.assertEqual(
-            stream_payload_fields(2, 1, "1,3"),
+            stream_payload_fields(2, [1], "1,3"),
             {
                 "stream": 2,
                 "fallback_streams": "1,3",
-                "assumed_active": 1,
+                "assumed_busy": "1",
             },
         )
 
@@ -113,21 +124,22 @@ class DispatchKernelMergeStreamTest(unittest.TestCase):
     """Интеграция выбора потока в kernel auto-merge dispatch."""
 
     def test_payload_carries_stream_metadata_when_selection_works(self) -> None:
-        clients: dict[str, object] = {}
-
         class VerifyClient:
             def __init__(self) -> None:
                 self.payloads: list[dict] = []
 
             def get(self, path: str) -> dict:
-                return {"total_count": 1} if "in_progress" in path else {"total_count": 0}
+                # Активная lease на потоке 1 → dispatcher берёт поток 2.
+                return {
+                    "check_runs": [_lease_row(100, 1)],
+                    "total_count": 0,
+                }
 
             def post(self, path: str, data: dict) -> None:
                 self.payloads.append(data)
 
         verify = VerifyClient()
         manage = mock.Mock()
-        clients["verify"] = verify
 
         pr = {"number": 59, "html_url": "https://github.com/o/fah-core/pull/59"}
         with mock.patch.dict(
@@ -157,9 +169,8 @@ class DispatchKernelMergeStreamTest(unittest.TestCase):
             )
         self.assertTrue(ok)
         payload = verify.payloads[0]["client_payload"]
-        # Один активный run → свободный поток с наименьшим номером = 2.
         self.assertEqual(payload["stream"], 2)
-        self.assertEqual(payload["assumed_active"], 1)
+        self.assertEqual(payload["assumed_busy"], "1")
         self.assertEqual(payload["fallback_streams"], "1,3")
         self.assertEqual(payload["head_sha"], "a" * 40)
 
@@ -203,13 +214,9 @@ class DispatchKernelMergeStreamTest(unittest.TestCase):
         payload = verify.payload["client_payload"]
         self.assertNotIn("stream", payload)
         self.assertNotIn("fallback_streams", payload)
-        self.assertNotIn("assumed_active", payload)
+        self.assertNotIn("assumed_busy", payload)
         # kernel-merge dispatch не зависит от выбора потока.
         manage.post.assert_called_once()
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class HarnessEditStreamTest(unittest.TestCase):
@@ -223,7 +230,7 @@ class HarnessEditStreamTest(unittest.TestCase):
                 self.payloads: list[dict] = []
 
             def get(self, path: str) -> dict:
-                return {"total_count": 0}
+                return {"check_runs": [], "total_count": 0}
 
             def post(self, path: str, data: dict) -> None:
                 self.payloads.append(data)
@@ -239,7 +246,10 @@ class HarnessEditStreamTest(unittest.TestCase):
             )
         self.assertEqual(status, "dispatched")
         payload = verify.payloads[0]["client_payload"]
-        # Нет активных ревью → поток 1 (minimax → glm).
+        # Нет активных lease → поток 1 (minimax → glm).
         self.assertEqual(payload["stream"], 1)
         self.assertEqual(payload["fallback_streams"], "2,3")
-        self.assertEqual(payload["assumed_active"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
