@@ -32,6 +32,20 @@ from verify.run import verify  # noqa: E402
 # пересобрать из main + дельты PR вместо ручного разрешения конфликта
 # (data/news.json, data/tg_state.json и подобные).
 REGENERABLE_JSON_PREFIXES: tuple[str, ...] = ("data/",)
+# Точные пути JSON, которыми владеет main (часовая генерация в target):
+# PR-снимок такого файла при rebase выбрасывается целиком в пользу blob
+# из pinned base_head, если снимок PR объясним устаревшей генерацией
+# (см. can_discard_pr_news_snapshot). Никаких glob/prefix — только exact.
+MAIN_OWNED_JSON_PATHS: frozenset[str] = frozenset({"data/news.json"})
+# Ключи, которые генератор перезаписывает при каждом запуске и которые
+# поэтому не несут содержимого: сравнение «PR == известный base/main»
+# ведётся по нормализованному имени ключа без учёта этих ключей.
+_NEWS_VOLATILE_KEYS: frozenset[str] = frozenset({
+    "updatedat", "generatedat", "fetchedat", "lastfetchedat",
+    "lastupdated", "lastupdatedat", "downloadedat", "checkedat",
+    "lastseenat", "refreshedat", "retrievedat", "crawledat",
+    "timestamp",
+})
 # Глубина истории для локального rebase: shallow clone publish не содержит
 # merge-base, а тянуть всю историю target'а незачем.
 REBASE_FETCH_DEPTH = 200
@@ -114,6 +128,193 @@ def is_regenerable_json(
     return normalized.endswith(".json") and any(
         normalized.startswith(prefix) for prefix in prefixes
     )
+
+
+def _normalize_repo_path(path: str | Path) -> str:
+    normalized = str(path).replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized
+
+
+def is_main_owned_json(path: str | Path) -> bool:
+    """True только для exact-путей из MAIN_OWNED_JSON_PATHS (без glob).
+
+    Регистр и суффиксы значимы: ``data/News.json`` и ``data/news.json.bak``
+    main-owned не являются.
+    """
+    return _normalize_repo_path(path) in MAIN_OWNED_JSON_PATHS
+
+
+def _is_volatile_news_key(key: Any) -> bool:
+    normalized = str(key).lower().replace("_", "").replace("-", "")
+    return normalized in _NEWS_VOLATILE_KEYS
+
+
+def _canonical_json(value: Any) -> str:
+    try:
+        return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return repr(value)
+
+
+def _news_item_identity(item: Any) -> Any:
+    """Hashable identity новости/source-записи или None для не-словаря.
+
+    Приоритет — стабильные ключи генератора (id/link/url/…). Значение
+    приводится к hashable: нехешируемое (list/dict) кодируется каноническим
+    JSON. Если стабильного ключа нет, identity — всё содержимое записи
+    без volatile-ключей, поэтому совпадение означает точное равенство.
+    """
+    if not isinstance(item, dict):
+        return None
+    for key in ("id", "link", "url", "guid", "key", "slug", "name"):
+        if key not in item:
+            continue
+        value = item[key]
+        if value is None or value == "":
+            continue
+        try:
+            hash(value)
+        except TypeError:
+            return (key, _canonical_json(value))
+        return (key, value)
+    content = {
+        field: value for field, value in item.items()
+        if not _is_volatile_news_key(field)
+    }
+    return ("__content__", _canonical_json(content))
+
+
+def _equal_modulo_volatile(pr_value: Any, known_value: Any) -> bool:
+    """Равенство словаря известному с точностью до volatile-ключей.
+
+    Неvolatile-ключи обязаны совпадать по составу и значениям: новый или
+    удалённый ключ, а также изменённое значение — ручная дельта.
+    """
+    if isinstance(pr_value, dict) and isinstance(known_value, dict):
+        pr_keys = {k for k in pr_value if not _is_volatile_news_key(k)}
+        known_keys = {k for k in known_value if not _is_volatile_news_key(k)}
+        if pr_keys != known_keys:
+            return False
+        return all(pr_value[key] == known_value[key] for key in pr_keys)
+    return pr_value == known_value
+
+
+def _coerce_news_snapshot(value: Any) -> tuple[Any, bool]:
+    """Привести снимок (parsed/text/bytes/None/_MISSING) к значению.
+
+    Возвращает (значение, valid); None и _MISSING означают «файла нет».
+    Некорректный JSON — (значение-заглушка, False), вызывающий отказывает.
+    """
+    if value is None or value is _MISSING:
+        return _MISSING, True
+    if isinstance(value, (str, bytes)):
+        try:
+            # decode внутри try: невалидные bytes (не UTF-8) — отказ, не падение.
+            text = (
+                value.decode("utf-8", errors="strict")
+                if isinstance(value, bytes)
+                else value
+            )
+            if not text.strip():
+                return _MISSING, False
+            return json.loads(text), True
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return _MISSING, False
+    return value, True
+
+
+def _news_list_is_known(
+    pr_snapshot: dict[str, Any],
+    base_snapshot: dict[str, Any],
+    main_snapshot: dict[str, Any],
+    key: str,
+) -> bool:
+    """Каждый элемент PR items/sources равен известному (base/main)."""
+    pr_value = pr_snapshot.get(key, _MISSING)
+    base_value = base_snapshot.get(key, _MISSING)
+    main_value = main_snapshot.get(key, _MISSING)
+    if pr_value is _MISSING:
+        # PR не имел ключа: снимок объясним, только если ключ отсутствовал
+        # в base (файл добавили уже на main) или отсутствует на main.
+        return base_value is _MISSING or main_value is _MISSING
+    if not isinstance(pr_value, list):
+        return pr_value == base_value or pr_value == main_value
+    known_pool: list[Any] = []
+    for known in (base_value, main_value):
+        if isinstance(known, list):
+            known_pool.extend(known)
+    for entry in pr_value:
+        if isinstance(entry, dict):
+            identity = _news_item_identity(entry)
+            candidates = [
+                known for known in known_pool
+                if isinstance(known, dict)
+                and _news_item_identity(known) == identity
+            ]
+            if not any(_equal_modulo_volatile(entry, cand) for cand in candidates):
+                return False
+        elif not any(entry == known for known in known_pool):
+            return False
+    return True
+
+
+def _news_snapshot_decision(base: Any, main: Any, pr: Any) -> tuple[bool, str]:
+    """Решение по PR-снимку data/news.json: (выбрасывать ли, причина).
+
+    Причина короткая и без содержимого новостей: она идёт в stderr-аудит
+    (discard/keep/refuse), а не в лог с текстами ленты.
+    """
+    base_value, base_ok = _coerce_news_snapshot(base)
+    main_value, main_ok = _coerce_news_snapshot(main)
+    pr_value, pr_ok = _coerce_news_snapshot(pr)
+    if not (base_ok and main_ok and pr_ok):
+        return False, "invalid json snapshot"
+    if pr_value is _MISSING:
+        if base_value is _MISSING or main_value is _MISSING:
+            return True, "pr has no file, base/main has none"
+        return False, "pr deleted the file"
+    if not (
+        isinstance(base_value, dict) and isinstance(main_value, dict)
+        and isinstance(pr_value, dict)
+    ):
+        if pr_value == base_value or pr_value == main_value:
+            return True, "pr snapshot equals base or main"
+        return False, "pr snapshot differs from base and main"
+    for key in sorted(set(base_value) | set(main_value) | set(pr_value), key=str):
+        if key in ("items", "sources") or _is_volatile_news_key(key):
+            continue
+        pr_key_value = pr_value.get(key, _MISSING)
+        if pr_key_value == base_value.get(key, _MISSING):
+            continue
+        if pr_key_value == main_value.get(key, _MISSING):
+            continue
+        return False, f"top-level {key!r} is a manual delta"
+    for key in ("items", "sources"):
+        if not _news_list_is_known(pr_value, base_value, main_value, key):
+            return False, f"{key} contain unknown or changed entries"
+    return True, "pr snapshot explained by base/main"
+
+
+def can_discard_pr_news_snapshot(base: Any, main: Any, pr: Any) -> bool:
+    """Можно ли выбросить PR-снимок data/news.json ради main-снимка.
+
+    True, только если PR-снимок не несёт информации сверх base/main:
+    каждый item/source PR равен известному item/source из base или main
+    (с точностью до volatile timestamp-ключей генератора), каждый прочий
+    top-level ключ PR равен base- или main-значению, а новых top-level
+    ключей у PR нет. Ручной новый item/source, поле или значение →
+    False (fail-closed: main-owned путь не применяется).
+    Аргументы — parsed-значения, JSON-текст или _MISSING/None («нет файла»).
+    """
+    return _news_snapshot_decision(base, main, pr)[0]
+
+
+def _audit_news_decision(path: str, decision: str, reason: str) -> None:
+    """stderr-аудит решения по main-owned news.json: discard/keep/refuse."""
+    print(f"[merge] news {path}: {decision} PR snapshot ({reason})",
+          file=sys.stderr)
 
 
 def _json_identity_key(items: list[Any]) -> str | None:
@@ -215,14 +416,47 @@ def resolve_generated_conflicts(
     """Разрешить конфликты rebase только для генерируемых JSON.
 
     Для каждого conflicted-файла берём три версии (merge-base, актуальный
-    base, PR) и собираем main + дельту PR. Любой неразрешимый файл или
-    оставшийся конфликт → False (rebase будет отменён).
+    base, PR). Main-owned exact-пути (data/news.json) берутся из pinned
+    base_head как есть — без переформатирования, — если PR-снимок
+    объясним устаревшей генерацией базы; иначе отказ. Прочие
+    генерируемые JSON собираются прежним three-way merge
+    (main + дельта PR). Сначала проверяются все пути и только потом
+    что-либо пишется: любой неразрешимый файл → False (fail-closed,
+    ничего не записано, rebase будет отменён вызывающим кодом).
     """
     proc = git(repo_dir, "diff", "--name-only", "--diff-filter=U", check=False)
     conflicted = [line for line in proc.stdout.splitlines() if line.strip()]
     if not conflicted:
         return False
-    for path in conflicted:
+    planned: list[tuple[str, str]] = []  # (normalized path, exact text)
+    for raw_path in conflicted:
+        path = _normalize_repo_path(raw_path)
+        if is_main_owned_json(path):
+            # Строго pinned base_head — никогда текущий main-ref/HEAD.
+            base_text = _show_blob(repo_dir, merge_base, path)
+            main_text = _show_blob(repo_dir, base_head, path)
+            pr_text = _show_blob(repo_dir, pr_head, path)
+            if main_text is None:
+                return False
+            try:
+                base_value = (
+                    json.loads(base_text) if base_text is not None else _MISSING
+                )
+                main_value = json.loads(main_text)
+                pr_value = (
+                    json.loads(pr_text) if pr_text is not None else _MISSING
+                )
+            except (json.JSONDecodeError, TypeError):
+                return False
+            discard, reason = _news_snapshot_decision(
+                base_value, main_value, pr_value
+            )
+            if not discard:
+                _audit_news_decision(path, "refuse", reason)
+                return False
+            _audit_news_decision(path, "discard", reason)
+            planned.append((path, main_text))
+            continue
         if not is_regenerable_json(path, prefixes):
             return False
         base_text = _show_blob(repo_dir, merge_base, path)
@@ -239,16 +473,71 @@ def resolve_generated_conflicts(
         merged, conflicts = merge_json_three_way(base_value, main_value, pr_value)
         if conflicts or merged is _MISSING:
             return False
+        planned.append(
+            (path, json.dumps(merged, indent=2, ensure_ascii=False) + "\n")
+        )
+    for path, text in planned:
         target = repo_dir / path
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(
-            json.dumps(merged, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-        )
+        target.write_text(text, encoding="utf-8")
         git(repo_dir, "add", "--", path, check=False)
     remaining = git(
         repo_dir, "diff", "--name-only", "--diff-filter=U", check=False
     ).stdout.strip()
     return not remaining
+
+
+def _apply_main_owned_news_after_rebase(
+    repo_dir: Path, merge_base: str, base_head: str, pr_head: str
+) -> bool:
+    """Main-owned news.json после rebase без конфликта — всё равно main.
+
+    Git может авто-смержить расходящиеся правки news.json по разным
+    ханкам без конфликта; результат при этом — смесь снимков. Если
+    итоговый HEAD отличается от pinned base_head, проверяем исходный
+    PR-снимок тем же can_discard_pr_news_snapshot: при необъяснимой
+    дельте — False (fail-closed, ветка не пушится), иначе записываем
+    blob base_head byte-for-byte и правим HEAD-коммит amend'ом.
+    """
+    for path in sorted(MAIN_OWNED_JSON_PATHS):
+        main_text = _show_blob(repo_dir, base_head, path)
+        head_text = _show_blob(repo_dir, "HEAD", path)
+        if head_text == main_text:
+            _audit_news_decision(path, "keep", "rebase result already equals main")
+            continue
+        if main_text is None:
+            _audit_news_decision(path, "refuse", "main has no file")
+            return False
+        base_text = _show_blob(repo_dir, merge_base, path)
+        pr_text = _show_blob(repo_dir, pr_head, path)
+        try:
+            base_value = json.loads(base_text) if base_text is not None else _MISSING
+            main_value = json.loads(main_text)
+            pr_value = json.loads(pr_text) if pr_text is not None else _MISSING
+        except (json.JSONDecodeError, TypeError):
+            _audit_news_decision(path, "refuse", "invalid json snapshot")
+            return False
+        discard, reason = _news_snapshot_decision(
+            base_value, main_value, pr_value
+        )
+        if not discard:
+            _audit_news_decision(path, "refuse", reason)
+            return False
+        _audit_news_decision(path, "discard", reason)
+        target = repo_dir / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(main_text, encoding="utf-8")
+        git(repo_dir, "add", "--", path, check=False)
+        # --allow-empty: после замены blob коммит может стать пустым
+        # (родитель уже несёт main-снимок) — это no-op, а не ошибка.
+        amend = git(
+            repo_dir, "-c", "core.editor=true", "commit", "--amend", "--no-edit",
+            "--allow-empty", check=False,
+        )
+        if amend.returncode != 0:
+            _audit_news_decision(path, "refuse", "amend failed")
+            return False
+    return True
 
 
 def rebase_pr_branch(
@@ -334,6 +623,12 @@ def rebase_pr_branch(
                 continue
             return None
         if rebase.returncode != 0:
+            return None
+        # Rebase мог пройти без конфликта по news.json (авто-merge разных
+        # ханков): main-owned путь всё равно обязан совпадать с base_head.
+        if not _apply_main_owned_news_after_rebase(
+            repo_dir, merge_base, base_head, pr_head
+        ):
             return None
         new_head = _rev(repo_dir, "HEAD")
         if not new_head:
