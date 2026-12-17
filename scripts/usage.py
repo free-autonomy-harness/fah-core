@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any
@@ -17,35 +18,85 @@ def load_usage(path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def number(value: Any) -> float:
-    try:
-        return float(value or 0)
-    except (TypeError, ValueError):
-        return 0.0
+def _safe_float(value: Any) -> float | None:
+    """Число для валидного значения, None для отсутствия или мусора.
+
+    None означает «неизвестно», а не «ноль»: явный 0 остаётся 0.0.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        result = float(value)
+    elif isinstance(value, str):
+        try:
+            result = float(value.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    return result if math.isfinite(result) else None
+
+
+def _int_field(data: dict[str, Any], *keys: str) -> int:
+    for key in keys:
+        parsed = _safe_float(data.get(key))
+        if parsed is not None:
+            return int(parsed)
+    return 0
+
+
+def _cost(data: dict[str, Any]) -> float | None:
+    """Стоимость из estimated_cost (приоритет) или estimated_cost_usd.
+
+    Отсутствие обоих полей и мусор дают None; явный 0 остаётся 0.0 и не
+    подменяется вторым полем.
+    """
+    for key in ("estimated_cost", "estimated_cost_usd"):
+        if key in data:
+            parsed = _safe_float(data[key])
+            if parsed is not None:
+                return parsed
+    return None
 
 
 def aggregate(directory: Path) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
-    totals = {"api_calls": 0, "input_tokens": 0, "output_tokens": 0, "estimated_cost_usd": 0.0}
+    totals: dict[str, Any] = {
+        "api_calls": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "estimated_cost_usd": 0.0,
+        "cost_unknown_count": 0,
+    }
     for path in sorted(directory.rglob("usage*.json")):
         data = load_usage(path)
         if not data:
             continue
+        cost = _cost(data)
         row = {
             "file": str(path),
             "route": data.get("route") or data.get("model") or path.stem,
             "model": data.get("model"),
-            "api_calls": int(number(data.get("api_calls"))),
-            "input_tokens": int(number(data.get("input_tokens") or data.get("prompt_tokens"))),
-            "output_tokens": int(number(data.get("output_tokens") or data.get("completion_tokens"))),
-            "estimated_cost_usd": number(data.get("estimated_cost") or data.get("estimated_cost_usd")),
+            "api_calls": _int_field(data, "api_calls"),
+            "input_tokens": _int_field(data, "input_tokens", "prompt_tokens"),
+            "output_tokens": _int_field(data, "output_tokens", "completion_tokens"),
+            "estimated_cost_usd": cost,
+            "cost_missing": cost is None,
         }
         rows.append(row)
         totals["api_calls"] += row["api_calls"]
         totals["input_tokens"] += row["input_tokens"]
         totals["output_tokens"] += row["output_tokens"]
-        totals["estimated_cost_usd"] += row["estimated_cost_usd"]
+        if cost is None:
+            totals["cost_unknown_count"] += 1
+        else:
+            totals["estimated_cost_usd"] += cost
     return {"rows": rows, "totals": totals}
+
+
+def format_cost(value: float | None) -> str:
+    """Колонка стоимости: unknown вместо ложного нуля для None."""
+    return f"{value:10.4f}" if value is not None else f"{'unknown':>10}"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -55,22 +106,31 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     report = aggregate(Path(args.dir))
+    rows = report["rows"]
+    totals = report["totals"]
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
         return 0
     print(f"{'route':28} {'model':40} {'calls':>6} {'in':>10} {'out':>10} {'usd':>10}")
-    for row in report["rows"]:
+    for row in rows:
         print(
             f"{str(row['route'])[:28]:28} {str(row['model'])[:40]:40} "
             f"{row['api_calls']:6d} {row['input_tokens']:10d} {row['output_tokens']:10d} "
-            f"{row['estimated_cost_usd']:10.4f}"
+            f"{format_cost(row['estimated_cost_usd'])}"
         )
-    totals = report["totals"]
+    total_cost: float | None = totals["estimated_cost_usd"]
+    if rows and totals["cost_unknown_count"] == len(rows):
+        total_cost = None
     print(
         f"{'TOTAL':28} {'':40} {totals['api_calls']:6d} "
         f"{totals['input_tokens']:10d} {totals['output_tokens']:10d} "
-        f"{totals['estimated_cost_usd']:10.4f}"
+        f"{format_cost(total_cost)}"
     )
+    if totals["cost_unknown_count"]:
+        print(
+            f"({totals['cost_unknown_count']} artifact(s) with unknown cost "
+            "are not included in the total)"
+        )
     return 0
 
 
