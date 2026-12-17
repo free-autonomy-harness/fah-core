@@ -16,6 +16,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+
 def load_json_any(path: Path) -> Any:
     """JSON любого типа или None; битый файл — отсутствие evidence, не crash."""
     try:
@@ -179,11 +180,18 @@ def list_from_sources(
     return None
 
 
+_HUNK_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+
+
 def parse_patch_text(text: str) -> tuple[int, list[str]]:
     """(patch_size, patch_files) из unified diff.
 
     patch_size — insertions+deletions (строки +/- без +++/--- заголовков);
     patch_files — пути из `diff --git`/`+++ b/...` в порядке появления.
+
+    Строки ханка считаются по счётчикам `@@ -n,m +n,m @@`: контентная строка,
+    текст которой начинается с `++ `/`-- `, выглядит как `+++ `/`--- ` и не
+    должна приниматься за заголовок файла.
     """
     size = 0
     files: list[str] = []
@@ -197,11 +205,31 @@ def parse_patch_text(text: str) -> tuple[int, list[str]]:
             seen.add(path)
             files.append(path)
 
+    old_left = new_left = 0
     for line in str(text or "").splitlines():
         if line.startswith("diff --git "):
+            old_left = new_left = 0
             parts = line.split()
             if parts:
                 _add_file(parts[-1])
+            continue
+        match = _HUNK_RE.match(line)
+        if match:
+            old_left = int(match.group(1)) if match.group(1) is not None else 1
+            new_left = int(match.group(2)) if match.group(2) is not None else 1
+            continue
+        if old_left > 0 or new_left > 0:
+            if line.startswith("\\"):  # "\ No newline at end of file"
+                continue
+            if line.startswith("-"):
+                size += 1
+                old_left = max(0, old_left - 1)
+            elif line.startswith("+"):
+                size += 1
+                new_left = max(0, new_left - 1)
+            else:  # контекст (включая пустую строку без ведущего пробела)
+                old_left = max(0, old_left - 1)
+                new_left = max(0, new_left - 1)
             continue
         if line.startswith("+++ "):
             _add_file(line[4:])
@@ -214,17 +242,33 @@ def parse_patch_text(text: str) -> tuple[int, list[str]]:
 
 
 def patch_stats_from_dir(run_dir: Path) -> tuple[int | None, list[str] | None]:
-    """(patch_size, patch_files) из patch.diff/patch прогона; (None, None),
-    если файла патча нет. Пустой файл — известное (0, []), как в load_patch."""
+    """(patch_size, patch_files) из patch.diff/patch прогона.
+
+    Если полного патча нет, берётся самый свежий `patch-partial-*.patch`
+    (частичные патчи упавших маршрутов — снимки workspace против base, поэтому
+    последний по mtime/имени самый полный). (None, None) — файлов патча нет;
+    пустой файл — известное (0, []), как в load_patch.
+    """
+    run_dir = Path(run_dir)
     for name in ("patch.diff", "patch"):
-        path = Path(run_dir) / name
+        path = run_dir / name
         if path.is_file():
             try:
                 text = path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 return None, None
             return parse_patch_text(text)
-    return None, None
+    partials = sorted(
+        (path for path in run_dir.glob("patch-partial-*.patch") if path.is_file()),
+        key=lambda path: (path.stat().st_mtime, path.name),
+    )
+    if not partials:
+        return None, None
+    try:
+        text = partials[-1].read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None, None
+    return parse_patch_text(text)
 
 
 def _check_ok(check: Any) -> bool:
@@ -279,8 +323,53 @@ _REVIEW_PASS = {"PASS", "PASSED", "APPROVE", "APPROVED", "OK", "SUCCESS"}
 _REVIEW_FAIL = {"FAIL", "FAILED", "REJECT", "REJECTED", "PENDING"}
 
 
+def _review_word(value: Any) -> bool | None:
+    """Вердикт из bool/слова/первой строки текста; иное слово — unknown."""
+    if isinstance(value, bool):
+        return value
+    word = str_or_none(value)
+    if word is None:
+        return None
+    tokens = word.upper().split()
+    head = tokens[0].strip(":.,;!-") if tokens else ""
+    if head in _REVIEW_PASS:
+        return True
+    if head in _REVIEW_FAIL:
+        return False
+    return None
+
+
+def _review_passed_value(value: Any) -> bool | None:
+    """Вердикт review-значения: строка/bool или dict субагента run_chain.
+
+    Dict субагента: ``{"status": "completed"|"failed", "result": "PASS ...",
+    "error": ...}``; явный ``review_passed``/``verdict`` важнее текста.
+    """
+    if isinstance(value, dict):
+        if "review_passed" in value:
+            passed = bool_or_none(value["review_passed"])
+            if passed is not None:
+                return passed
+        for key in ("verdict", "review_verdict", "result"):
+            if key in value:
+                passed = _review_word(value[key])
+                if passed is not None:
+                    return passed
+        status = str_or_none(value.get("status"))
+        if status is not None and status.lower() != "completed":
+            # Ревью упало/timed out, не вынеся вердикт: гейт не пройден.
+            return False
+        return None
+    return _review_word(value)
+
+
 def review_passed_from_sources(sources: list[dict[str, Any]]) -> bool | None:
-    """Review PASS по явным полям источников; иные слова — unknown."""
+    """Review PASS по явным полям источников и attempts[].review; иначе unknown.
+
+    Агент пишет вердикт в ``meta["attempts"][-1]["review"]`` (dict субагента),
+    поэтому после flat-полей источника attempts просматриваются в обратном
+    порядке (поздняя попытка замещает раннюю) — как у verify.
+    """
     for source in sources:
         if not isinstance(source, dict):
             continue
@@ -291,14 +380,17 @@ def review_passed_from_sources(sources: list[dict[str, Any]]) -> bool | None:
         for key in ("review", "review_verdict", "verdict"):
             if key not in source:
                 continue
-            word = str_or_none(source[key])
-            if word is None:
-                continue
-            upper = word.upper()
-            if upper in _REVIEW_PASS:
-                return True
-            if upper in _REVIEW_FAIL:
-                return False
+            value = _review_passed_value(source[key])
+            if value is not None:
+                return value
+        attempts = source.get("attempts")
+        if isinstance(attempts, list):
+            for attempt in reversed(attempts):
+                if not isinstance(attempt, dict) or "review" not in attempt:
+                    continue
+                value = _review_passed_value(attempt["review"])
+                if value is not None:
+                    return value
     return None
 
 

@@ -140,6 +140,49 @@ def pair_seed(pair: dict[str, Any], default: object = None) -> int | None:
     return normalize_seed(raw)
 
 
+def usage_file_has_cost(path: object) -> bool:
+    """В usage-JSON есть явная числовая цена (aggregate молча делает 0.0)."""
+    name = str_or_none(path)
+    if name is None:
+        return False
+    try:
+        data = json.loads(Path(name).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    for key in ("estimated_cost", "estimated_cost_usd"):
+        value = data.get(key)
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            float(value)
+        except (TypeError, ValueError):
+            continue
+        return True
+    return False
+
+
+def usage_cost_usd(report: dict[str, Any]) -> float | str:
+    """Known-стоимость usage-отчёта или COST_UNKNOWN.
+
+    ``usage.aggregate`` подставляет 0.0, когда цены в usage-файле нет, поэтому
+    одних rows/totals недостаточно: total known только если цена есть в каждом
+    usage-файле (иначе это нижняя граница, а не стоимость). Явный 0.0 остаётся
+    known-ценой.
+    """
+    rows = report.get("rows") or []
+    if not rows:
+        return COST_UNKNOWN
+    if not all(
+        isinstance(row, dict) and usage_file_has_cost(row.get("file"))
+        for row in rows
+    ):
+        return COST_UNKNOWN
+    totals = report.get("totals") or {}
+    return round(float(totals.get("estimated_cost_usd") or 0.0), 6)
+
+
 def ensure_llm_marker(body: str, llm: str) -> str:
     if not llm:
         return body
@@ -872,11 +915,7 @@ class Batch:
                 except json.JSONDecodeError:
                     pass
             usage_report = aggregate(dest)
-            totals = usage_report.get("totals") or {}
-            if usage_report.get("rows"):
-                metrics["cost_usd"] = round(float(totals.get("estimated_cost_usd") or 0.0), 6)
-            else:
-                metrics["cost_usd"] = COST_UNKNOWN
+            metrics["cost_usd"] = usage_cost_usd(usage_report)
             patch_size, patch_files = patch_stats_from_dir(dest)
             if patch_size is None and meta:
                 patch_size = int_or_none(meta.get("patch_size"))
@@ -947,9 +986,14 @@ class Batch:
     def run_mode(self, pair: dict[str, Any], mode: str, issue: int, base_sha: str, entry: dict[str, Any]) -> dict[str, Any]:
         target, target_repo = self.pair_target(pair)
         llm = pair_llm(pair, self.cfg.get("llm") or "")
-        seed = pair_seed(pair, self.cfg.get("seed"))
-        if seed is not None:
-            entry["seed"] = seed
+        if "seed" in entry:
+            # Пин уже согласован на уровне пары (run): готовые ноги и их seed
+            # не перетираются новым --seed. None здесь — осознанно без пина.
+            seed = seed_or_none(entry["seed"])
+        else:
+            seed = pair_seed(pair, self.cfg.get("seed"))
+            if seed is not None:
+                entry["seed"] = seed
         result = entry.get(mode) or {}
         if result.get("status") == "success" and result.get("run_id"):
             log(f"{pair['pair']}/{mode}: уже успешно (issue #{issue}, run {result['run_id']}) — пропуск")
@@ -1342,11 +1386,27 @@ class Batch:
                             "seed": resolved_seed,
                         }
                         self.report["pairs"].append(entry)
-                    elif resolved_seed is not None:
-                        entry["seed"] = resolved_seed
                     if entry.get("status") == "done":
                         log(f"{pair['pair']}: уже done в отчёте — пропуск")
                         continue
+                    if entry.get("seed") != resolved_seed:
+                        # Смена пина на resume: успешные ноги уже шли со старым
+                        # seed и не перезапускаются, поэтому пара не должна
+                        # приписать себе новый. Без готовых ног пин обновляется.
+                        finished = [
+                            mode for mode in MODES
+                            if (entry.get(mode) or {}).get("status") == "success"
+                        ]
+                        if finished:
+                            warning = (
+                                f"{pair['pair']}: seed {resolved_seed} не применён — "
+                                f"готовые ноги ({', '.join(finished)}) шли с seed "
+                                f"{entry.get('seed')}"
+                            )
+                            log(f"WARN: {warning}")
+                            self.report.setdefault("warnings", []).append(warning)
+                            resolved_seed = entry.get("seed")
+                        entry["seed"] = resolved_seed
                     processed += 1
                     # base_sha — текущий main target'а на старте пары (общий для обоих режимов)
                     target_repo = self.pair_target(pair)[1]

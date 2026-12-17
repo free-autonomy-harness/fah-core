@@ -9,6 +9,7 @@ scripts.ab_quality (бывший ab_report) + BatchQualityTest из #297 как 
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -86,6 +87,40 @@ class PatchStatsTest(unittest.TestCase):
             self.assertEqual(ab_quality.patch_stats_from_dir(run),
                              (3, ["src/a.py"]))
 
+    def test_patch_partial_fallback_and_header_like_content(self) -> None:
+        # Контентная строка "-- old comment" рендерится как "--- old comment",
+        # "++ new comment" — как "+++ new comment": это не заголовки файлов.
+        partial = (
+            "diff --git a/src/p.py b/src/p.py\n"
+            "--- a/src/p.py\n"
+            "+++ b/src/p.py\n"
+            "@@ -1,2 +1,2 @@\n"
+            "--- old comment\n"
+            "+++ new comment\n"
+            " keep\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            (run / "patch-partial-glm.patch").write_text(partial, encoding="utf-8")
+            self.assertEqual(ab_quality.patch_stats_from_dir(run),
+                             (2, ["src/p.py"]))
+
+    def test_patch_partial_prefers_newest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            old = run / "patch-partial-a.patch"
+            new = run / "patch-partial-b.patch"
+            old.write_text(
+                "diff --git a/old.py b/old.py\n--- a/old.py\n+++ b/old.py\n"
+                "@@ -1 +1 @@\n-x\n+y\n", encoding="utf-8")
+            new.write_text(
+                "diff --git a/new.py b/new.py\n--- a/new.py\n+++ b/new.py\n"
+                "@@ -1 +1 @@\n-x\n+y\n", encoding="utf-8")
+            os.utime(old, (1000, 1000))
+            os.utime(new, (2000, 2000))
+            self.assertEqual(ab_quality.patch_stats_from_dir(run),
+                             (2, ["new.py"]))
+
 
 class VerifyReviewHelpersTest(unittest.TestCase):
     def test_verify_last_attempt_wins_and_failures(self) -> None:
@@ -117,6 +152,30 @@ class VerifyReviewHelpersTest(unittest.TestCase):
             [{"review_passed": False}]), False)
         self.assertIsNone(ab_quality.review_passed_from_sources([{"review": "???"}]))
         self.assertIsNone(ab_quality.review_passed_from_sources([{}]))
+
+    def test_review_from_agent_attempt_dict(self) -> None:
+        # Реальный meta: attempts[-1]["review"] = dict субагента run_chain.
+        passed = {"attempts": [
+            {"review": {"status": "completed", "result": "FAIL: nope"}},
+            {"review": {"status": "completed", "result": "PASS: looks good"}},
+        ]}
+        failed = {"attempts": [
+            {"review": {"status": "completed", "result": "PASS"}},
+            {"review": {"status": "completed", "result": "FAIL: broken"}},
+        ]}
+        errored = {"attempts": [
+            {"review": {"status": "failed", "result": "", "error": "deadline"}},
+        ]}
+        unknown = {"attempts": [
+            {"review": {"status": "completed", "result": "LGTM"}},
+        ]}
+        self.assertIs(ab_quality.review_passed_from_sources([passed]), True)
+        self.assertIs(ab_quality.review_passed_from_sources([failed]), False)
+        self.assertIs(ab_quality.review_passed_from_sources([errored]), False)
+        self.assertIsNone(ab_quality.review_passed_from_sources([unknown]))
+        # Явный verdict внутри dict важнее текста.
+        self.assertIs(ab_quality.review_passed_from_sources(
+            [{"review": {"verdict": "approve", "result": "FAIL"}}]), True)
 
 
 class ScalarHelpersTest(unittest.TestCase):
@@ -237,6 +296,68 @@ class BatchQualityTest(unittest.TestCase):
         self.assertIsNone(metrics["patch_size"])
         self.assertIsNone(metrics["verify_passed"])
 
+    def test_collect_metrics_cost_without_price_is_unknown(self) -> None:
+        # usage есть, но цены в файле нет: aggregate дал бы 0.0 — это не known.
+        self.fake.artifacts[557] = {
+            "meta.json": json.dumps({"status": "success"}),
+            "usage-x.json": json.dumps(
+                {"api_calls": 2, "input_tokens": 10, "output_tokens": 5}),
+        }
+        self.assertEqual(self.batch.collect_metrics(557)["cost_usd"], "unknown")
+        # Одна строка с ценой, другая без — сумма неполная, значит unknown.
+        self.fake.artifacts[558] = {
+            "meta.json": json.dumps({"status": "success"}),
+            "usage-a.json": json.dumps({"estimated_cost_usd": 0.25}),
+            "usage-b.json": json.dumps({"api_calls": 1}),
+        }
+        self.assertEqual(self.batch.collect_metrics(558)["cost_usd"], "unknown")
+        # Явная нулевая цена остаётся known.
+        self.fake.artifacts[559] = {
+            "meta.json": json.dumps({"status": "success"}),
+            "usage-x.json": json.dumps({"api_calls": 1, "estimated_cost_usd": 0}),
+        }
+        self.assertEqual(self.batch.collect_metrics(559)["cost_usd"], 0.0)
+
+    def test_collect_metrics_meta_fallbacks(self) -> None:
+        self.fake.artifacts[560] = {"meta.json": json.dumps({
+            "status": "success",
+            "patch_size": 7,
+            "files": ["src/m.py", {"path": "src/n.py"}],
+            "merge_commit_sha": "c" * 40,
+            "retry_count": 2,
+            "retry_reason": "429",
+        })}
+        metrics = self.batch.collect_metrics(560)
+        self.assertEqual(metrics["patch_size"], 7)
+        self.assertEqual(metrics["patch_files"], ["src/m.py", "src/n.py"])
+        self.assertEqual(metrics["merge_sha"], "c" * 40)
+        self.assertEqual(metrics["retries"], 2)
+        self.assertEqual(metrics["retry_reason"], "429")
+
+        self.fake.artifacts[561] = {"meta.json": json.dumps({
+            "status": "success",
+            "patch_files": ["src/o.py"],
+            "retries": 0,
+            "retry_reason": "stale",
+        })}
+        metrics = self.batch.collect_metrics(561)
+        self.assertEqual(metrics["patch_files"], ["src/o.py"])
+        self.assertEqual(metrics["retries"], 0)
+        self.assertIsNone(metrics["retry_reason"])  # 0 retries → причина не выводится
+
+    def test_collect_metrics_review_attempt_evidence(self) -> None:
+        self.fake.artifacts[562] = {"meta.json": json.dumps({
+            "status": "success",
+            "attempts": [
+                {"kind": "preflight", "duration_s": 1.0},
+                {"kind": "route", "duration_s": 2.0,
+                 "review": {"status": "completed", "result": "PASS: ok"}},
+            ],
+        })}
+        metrics = self.batch.collect_metrics(562)
+        self.assertIs(metrics["review_passed"], True)
+        self.assertEqual(metrics["attempts"], 1)  # preflight не считается
+
     def _run_leg(self, pr_number):
         self.batch.dispatch_and_wait = lambda *a, **k: {
             "id": 900, "conclusion": "success",
@@ -268,6 +389,59 @@ class BatchQualityTest(unittest.TestCase):
         result = self._run_leg(None)
         self.assertIsNone(result["pr"])
         self.assertIs(result["valid_pr"], False)
+
+
+class SourcesHelpersTest(unittest.TestCase):
+    def test_pr_from_sources(self) -> None:
+        self.assertEqual(ab_quality.pr_from_sources([{"pr": 42}]), (42, True))
+        self.assertEqual(ab_quality.pr_from_sources([{"pr": 0}]), (None, False))
+        self.assertEqual(ab_quality.pr_from_sources([{"pr": True}]), (None, True))
+        self.assertEqual(ab_quality.pr_from_sources(
+            [{"pr": {"number": 7}}]), (7, True))
+        self.assertEqual(ab_quality.pr_from_sources(
+            [{"pr_url": "https://github.com/o/r/pull/9"}]), (9, True))
+        self.assertEqual(ab_quality.pr_from_sources(
+            [{"url": "https://github.com/o/r/pull/10/files?x=1"}]), (10, True))
+        self.assertEqual(ab_quality.pr_from_sources([{}]), (None, None))
+
+    def test_list_from_sources_priority_and_known_empty(self) -> None:
+        self.assertEqual(
+            ab_quality.list_from_sources(
+                [{"files": ["a.py", {"path": "b.py"}, "a.py"]}], "patch_files", "files"),
+            ["a.py", "b.py"],
+        )
+        # Пустой список — известное [], дальше по ключам/источникам не идём.
+        self.assertEqual(
+            ab_quality.list_from_sources([{"files": []}, {"files": ["x.py"]}], "files"),
+            [],
+        )
+        # Мусор в первом источнике пропускается, берётся следующий.
+        self.assertEqual(
+            ab_quality.list_from_sources(
+                [{"files": [123]}, {"scope_files": ["s.py"]}], "files", "scope_files"),
+            ["s.py"],
+        )
+        self.assertIsNone(ab_quality.list_from_sources([{}], "files"))
+
+    def test_load_dry_run_entries_forms(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(ab_quality.load_dry_run_entries(root), {})
+            path = root / "dry_run_prs.json"
+            path.write_text(json.dumps(
+                {"pair1": {"pr": 1}, "pair2": {"pr": 2}}), encoding="utf-8")
+            self.assertEqual(ab_quality.load_dry_run_entries(root),
+                             {"pair1": {"pr": 1}, "pair2": {"pr": 2}})
+            path.write_text(json.dumps(
+                {"run": "pair3", "patch_size": 3}), encoding="utf-8")
+            self.assertEqual(ab_quality.load_dry_run_entries(root),
+                             {"pair3": {"run": "pair3", "patch_size": 3}})
+            path.write_text(json.dumps(
+                [{"run": "pair4", "pr": 4}, {"pr": 5}]), encoding="utf-8")
+            self.assertEqual(ab_quality.load_dry_run_entries(root),
+                             {"pair4": {"run": "pair4", "pr": 4}})
+            path.write_text("not json", encoding="utf-8")
+            self.assertEqual(ab_quality.load_dry_run_entries(root), {})
 
 
 

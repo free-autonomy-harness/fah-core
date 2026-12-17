@@ -459,6 +459,65 @@ class BatchTest(unittest.TestCase):
         self.assertEqual(pair["baseline"]["seed"], 9)
         self.assertEqual(pair["retrieved"]["seed"], 9)
 
+    def _seed_report(self, entry):
+        report_path = Path(self.tmp.name) / "ab_batch_report.json"
+        report_path.write_text(json.dumps({
+            "version": 1,
+            "pairs": [entry],
+        }), encoding="utf-8")
+
+    def test_resume_with_new_seed_keeps_finished_leg_seed(self):
+        self._seed_report({
+            "pair": "pair11", "status": "pending", "seed": 42,
+            "baseline": {"status": "success", "run_id": 555, "seed": 42},
+            "retrieved": None,
+        })
+        self.good_artifacts()
+        report = run_batch(self.fake, make_config(self.tmp.name, [PAIRS[0]], seed=43))
+        pair11 = report["pairs"][0]
+        self.assertEqual(pair11["status"], "done")
+        self.assertEqual(pair11["seed"], 42)  # новый пин не перетёр старый
+        self.assertEqual(pair11["baseline"]["seed"], 42)
+        self.assertEqual(pair11["retrieved"]["seed"], 42)
+        self.assertTrue(any("seed 43 не применён" in w for w in report.get("warnings", [])))
+
+    def test_resume_without_seed_keeps_finished_leg_seed(self):
+        self._seed_report({
+            "pair": "pair11", "status": "pending", "seed": 42,
+            "baseline": {"status": "success", "run_id": 555, "seed": 42},
+            "retrieved": None,
+        })
+        self.good_artifacts()
+        report = run_batch(self.fake, make_config(self.tmp.name, [PAIRS[0]]))
+        pair11 = report["pairs"][0]
+        self.assertEqual(pair11["seed"], 42)  # снятый пин не стирает историю
+        self.assertEqual(pair11["retrieved"]["seed"], 42)
+        self.assertTrue(any("не применён" in w for w in report.get("warnings", [])))
+
+    def test_resume_with_new_seed_updates_when_no_leg_finished(self):
+        self._seed_report({
+            "pair": "pair11", "status": "pending", "seed": 42,
+            "baseline": {"status": "failed", "run_id": 555, "seed": 42},
+            "retrieved": None,
+        })
+        self.good_artifacts()
+        report = run_batch(self.fake, make_config(self.tmp.name, [PAIRS[0]], seed=43))
+        pair11 = report["pairs"][0]
+        self.assertEqual(pair11["seed"], 43)
+        self.assertEqual(pair11["baseline"]["seed"], 43)
+        self.assertEqual(pair11["retrieved"]["seed"], 43)
+        self.assertFalse(report.get("warnings"))
+
+    def test_done_pair_seed_not_rewritten_on_resume(self):
+        self._seed_report({
+            "pair": "pair11", "status": "done", "seed": 42,
+            "baseline": {"status": "success", "run_id": 555, "seed": 42},
+            "retrieved": {"status": "success", "run_id": 556, "seed": 42},
+        })
+        report = run_batch(self.fake, make_config(self.tmp.name, [PAIRS[0]], seed=43))
+        self.assertEqual(report["pairs"][0]["seed"], 42)
+        self.assertFalse(report.get("warnings"))
+
     def test_variables_restored_on_dispatch_error(self):
         self.fake.variables[(CORE, "HARNESS_DRY_RUN")] = "false"
         self.fake.variables[(WORK, "HERMES_DISABLED_ROUTES")] = "kimi-k31-pro-nvidia"
