@@ -260,11 +260,32 @@ def revert_merge(
 
         def recheck_after_head_change(new_head: str) -> tuple[bool, str]:
             """Gate на новый HEAD: revert-патч не менялся, base мог уехать."""
+            nonlocal external_since
             set_status(
                 api, repo, new_head, "success",
                 "revert to last known good (base updated)", run_url,
             )
             if external_enabled:
+                # Как и в publish/run.py: pending-маркер обновляется ДО
+                # dispatch.  Без него wait_for_checks не докажет свежесть
+                # external/verify на новом head и гарантированно уйдёт в
+                # timeout («cannot be proven fresh: no pending marker»).
+                try:
+                    pending = set_status(
+                        api,
+                        repo,
+                        new_head,
+                        "pending",
+                        "external verify dispatched",
+                        run_url,
+                        context=EXTERNAL_CONTEXT,
+                    )
+                except HarnessError as exc:
+                    raise HarnessError(
+                        f"cannot set {EXTERNAL_CONTEXT}=pending before dispatch: {exc}; "
+                        "merge is not allowed without a fresh external check"
+                    ) from exc
+                external_since = status_marker(pending)
                 GitHub(verify_token).post(
                     f"/repos/{verify_repo}/dispatches",
                     {
@@ -283,6 +304,7 @@ def revert_merge(
                 new_head,
                 require_native_ci=bool(manifest.get("require_native_ci", True)),
                 require_external=external_enabled,
+                external_since=external_since,
                 allow_skipped=truthy(env("HARNESS_ALLOW_SKIPPED", "1")),
                 pr_number=int(pr["number"]),
                 timeout=int(env("REVERT_WAIT_SECONDS", "600")),

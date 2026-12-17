@@ -189,28 +189,6 @@ def is_harness_check_run(check: dict[str, Any]) -> bool:
     return check_run_app_identity(check) in HARNESS_APP_IDENTITIES
 
 
-def latest_status(
-    statuses: list[dict[str, Any]],
-    context: str,
-    *,
-    harness_only: bool = False,
-) -> dict[str, Any] | None:
-    """Самый новый статус контекста: max по created_at/id, не first-match.
-
-    ``harness_only`` оставляет только статусы нашего App (creator.login):
-    чужой статус с тем же context не должен подменять наш.
-    """
-    candidates = [
-        status
-        for status in statuses
-        if status.get("context") == context
-        and (not harness_only or is_harness_status(status))
-    ]
-    if not candidates:
-        return None
-    return max(candidates, key=status_sort_key)
-
-
 def is_transient_error(exc: BaseException) -> bool:
     if isinstance(exc, GitHubError):
         return exc.status in TRANSIENT_HTTP
