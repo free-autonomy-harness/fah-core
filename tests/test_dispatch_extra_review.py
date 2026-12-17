@@ -100,6 +100,12 @@ def run_main(
     api.get_variable.side_effect = get_variable
     api.set_variable.side_effect = set_variable
     api.variable_store = variables
+    if api.get_issue.side_effect is None and isinstance(api.get_issue.return_value, mock.Mock):
+        # #298: live-read лейблов перед мутациями. Обычный issue, если тест не
+        # задал свой ответ; тесты гонок переопределяют get_issue явно.
+        api.get_issue.side_effect = lambda repo, number: make_issue(
+            number, ["harness:task"]
+        )
     api.issue_comments.side_effect = lambda repo, number: list(comments.get(number, []))
     api.default_branch.return_value = "main"
     api.branch_sha.return_value = "a" * 40
@@ -429,6 +435,11 @@ class AutocreateReservationTest(unittest.TestCase):
         }.get(name)
         self.api.default_branch.return_value = "main"
         self.api.get_repo.side_effect = GitHubError(404, "Not Found", "u")
+        # #298: live re-check лейблов перед repo-new.
+        self.api.get_issue.return_value = {
+            "number": 7,
+            "labels": [{"name": "harness:task"}],
+        }
         self.decision = {
             "action": "create_repo",
             "target": "",
@@ -518,7 +529,12 @@ class RepoReadyAndBranchTest(unittest.TestCase):
     """(8)/(9) repo готов и ветка есть; поведение одинаково для bridge и file."""
 
     def _api(self) -> mock.Mock:
-        return mock.Mock()
+        api = mock.Mock()
+        # #298: live-read лейблов в fail_issue/dispatch.
+        api.get_issue.side_effect = lambda repo, number: make_issue(
+            number, ["harness:task"]
+        )
+        return api
 
     def _run_file(self, api: mock.Mock):
         task = make_issue(5, ["harness:task", "target:sandbox"])
@@ -582,6 +598,10 @@ class ResumePublishBridgeTest(unittest.TestCase):
             {"number": 12, "head": {"ref": "harness/issue-5-777"}, "created_at": "2026-12-01"}
         ]
         api.default_branch.return_value = "main"
+        # #298: resume_publish перед мутациями перечитывает live-лейблы.
+        api.get_issue.side_effect = lambda repo, number: make_issue(
+            number, ["harness:publish", "target:notes"]
+        )
 
         calls: list[str] = []
 
@@ -707,6 +727,10 @@ class WatchdogPerIssueTest(unittest.TestCase):
             ]
 
         api.issue_comments.side_effect = issue_comments
+        # #298: watchdog перечитывает live-лейблы issue.
+        api.get_issue.side_effect = lambda repo, number: make_issue(
+            number, ["harness:active"]
+        )
         reset = dispatch.watchdog(
             api, "o/r", [make_issue(1, ["harness:active"]), make_issue(2, ["harness:active"])]
         )
@@ -876,6 +900,10 @@ class ActiveWindowTest(unittest.TestCase):
         api.default_branch.return_value = "main"
         api.branch_sha.return_value = "a" * 40
         api.get_repo.return_value = {"default_branch": "main"}
+        # #298: live-read лейблов перед lease/fail_issue.
+        api.get_issue.side_effect = lambda repo, number: make_issue(
+            number, ["harness:task", "target:sandbox"]
+        )
 
         events: list[str] = []
 

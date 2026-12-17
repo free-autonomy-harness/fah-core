@@ -26,6 +26,8 @@ if str(ROOT) not in sys.path:
 from scripts.common import (  # noqa: E402
     AB_PAIR_MARK,
     DEFAULT_BOT_LOGIN,
+    GIVE_UP_DETAIL,
+    GIVE_UP_LABEL,
     GitHub,
     GitHubError,
     HarnessError,
@@ -35,6 +37,7 @@ from scripts.common import (  # noqa: E402
     auto_grant_labels,
     env,
     issue_labels,
+    live_issue_labels,
     load_progress,
     load_target,
     parse_state_comment,
@@ -253,6 +256,18 @@ def apply_issue_command(api: GitHub, repo: str, number: int, label: str) -> bool
     """Применить разобранную команду: общий путь event-прогона и rescue-скана."""
     issue = api.get_issue(repo, number)
     labels = set(issue_labels(issue))
+    if GIVE_UP_LABEL in labels:
+        # Терминальный give-up не обходится командой retry/continue/publish.
+        # Сначала оператор должен явно снять harness:give-up, затем задать
+        # harness:task или harness:continue.
+        upsert_progress(
+            api,
+            repo,
+            number,
+            queued={"state": "done", "detail": GIVE_UP_DETAIL},
+        )
+        log(f"issue #{number}: {label} command ignored in give-up state")
+        return True
     if label in QUEUE_LABELS and DRY_RUN_LABEL in labels:
         # dry-run задача A/B-эксперимента: команда не должна ни ретраить её
         # (снимать harness:failed), ни ставить queued=running. Возврат в
@@ -499,8 +514,29 @@ def _release_slot_lease(
         log(f"{context}: slot lease #{number} не освобождён ({exc}) — освободит TTL")
 
 
+def _live_labels(
+    api: GitHub, repo: str, number: int, context: str
+) -> set[str] | None:
+    """Fresh-read лейблов; ``None`` означает fail-closed API error."""
+    try:
+        return live_issue_labels(api, repo, number)
+    except Exception as exc:  # noqa: BLE001 — stale snapshot не заменяет live-read
+        log(f"{context}: issue #{number} live labels unavailable ({exc})")
+        return None
+
+
 def fail_issue(api: GitHub, repo: str, number: int, reason: str, *, stage: str = "dispatch") -> None:
     """Перейти в failed без одновременно живого queue-label."""
+    # Give-up — более строгий terminal, чем transient failed. Live-read ошибка
+    # тоже запрещает mutation: неизвестное состояние не должно перезаписать
+    # terminal-остановку обычной ошибкой dispatch.
+    live = _live_labels(api, repo, number, "fail_issue")
+    if live is None:
+        log(f"issue #{number}: failed transition deferred because live labels unavailable")
+        return
+    if GIVE_UP_LABEL in live:
+        log(f"issue #{number}: failed transition skipped because give-up is terminal")
+        return
     for label in ("harness:active", "harness:task", "harness:continue"):
         api.remove_label(repo, number, label)
     _release_slot_lease(api, repo, number, "fail_issue")
@@ -618,7 +654,11 @@ def acknowledge_manual_retry(
     """Явный `harness:task` снимает terminal failed и возвращает issue в очередь.
 
     `harness:blocked` по-прежнему обрабатывается отдельно и не обходится retry.
+    `harness:give-up` — ещё более строгий terminal: retry не снимает failure и
+    не меняет состояние, пока оператор явно не снимет give-up.
     """
+    if GIVE_UP_LABEL in labels:
+        return labels
     if "harness:failed" not in labels or "harness:task" not in labels:
         return labels
     api.remove_label(repo, issue, "harness:failed")
@@ -654,6 +694,21 @@ def watchdog(api: GitHub, repo: str, active: list[dict]) -> bool:
     for issue in active:
         try:
             number = int(issue["number"])
+            # Stale active рядом с give-up нельзя превращать в harness:failed.
+            # Убираем только lifecycle-остаток и lease; terminal state остаётся.
+            live = _live_labels(api, repo, number, "watchdog")
+            if live is None:
+                log(f"watchdog: issue #{number} skipped because live labels unavailable")
+                continue
+            if GIVE_UP_LABEL in live:
+                try:
+                    api.remove_label(repo, number, "harness:active")
+                except (GitHubError, HarnessError) as exc:
+                    log(f"watchdog: cannot remove active from give-up issue #{number}: {exc}")
+                _release_slot_lease(api, repo, number, "watchdog give-up")
+                log(f"watchdog: give-up issue #{number} left terminal")
+                reset = True
+                continue
             progress = load_progress(api.issue_comments(repo, number), bot)
             minutes = run_age_minutes(issue, progress)
             idle_minutes = active_idle_minutes(issue, progress)
@@ -693,7 +748,6 @@ def watchdog(api: GitHub, repo: str, active: list[dict]) -> bool:
         except (GitHubError, HarnessError, KeyError, TypeError, ValueError) as exc:
             # Один сломанный active не должен мешать снять остальные.
             log(f"watchdog: issue {issue!r} не обработан ({str(exc)[:160]}) — continue")
-            continue
     return reset
 
 
@@ -799,13 +853,29 @@ def resume_publish(api: GitHub, core_repo: str, work_repo: str) -> int:
     resumed = 0
     for issue in api.list_issues(core_repo, labels="harness:publish"):
         number = int(issue["number"])
+        # list_issues — stale snapshot.  Повтор publish способен прийти по
+        # старому лейблу уже после terminal give-up, поэтому читаем issue live.
+        live = _live_labels(api, core_repo, number, "resume_publish")
+        if live is None:
+            # Fail-closed: неизвестное состояние не разрешает force_merge.
+            continue
+        if GIVE_UP_LABEL in live:
+            log(f"issue #{number}: harness:publish ignored because give-up is terminal")
+            try:
+                api.remove_label(core_repo, number, "harness:publish")
+            except Exception as exc:  # noqa: BLE001 — cleanup fail-soft
+                log(f"issue #{number}: cannot remove harness:publish ({exc})")
+            continue
+        if "harness:publish" not in live:
+            # Оператор снял request-label после snapshot — повтор не запускаем.
+            continue
         # Повтор publish с force_merge — тоже запись в main: тот же gate.
         association = str(issue.get("author_association") or "").upper()
         if not author_allowed(association, (issue.get("user") or {}).get("login", "")):
             api.remove_label(core_repo, number, "harness:publish")
             api.comment(core_repo, number, "Publish отклонён: автор не доверен.")
             continue
-        target = target_alias(issue_labels(issue))
+        target = target_alias(live)
         if not target:
             api.comment(core_repo, number, "Нет label `target:<alias>` для повтора publish.")
             api.remove_label(core_repo, number, "harness:publish")
@@ -848,6 +918,22 @@ def resume_publish(api: GitHub, core_repo: str, work_repo: str) -> int:
                 "Перезапустите `core / publish` вручную с явным run_id.",
             )
             api.remove_label(core_repo, number, "harness:publish")
+            continue
+
+        # Последний live-guard непосредственно перед dispatch: give-up мог
+        # появиться во время поиска PR/state-run_id.
+        live = _live_labels(api, core_repo, number, "resume_publish dispatch")
+        if live is None:
+            log(f"issue #{number}: publish resume deferred because live labels unavailable")
+            continue
+        if GIVE_UP_LABEL in live:
+            log(f"issue #{number}: publish resume stopped because give-up is terminal")
+            try:
+                api.remove_label(core_repo, number, "harness:publish")
+            except Exception as exc:  # noqa: BLE001 — cleanup fail-soft
+                log(f"issue #{number}: cannot remove harness:publish ({exc})")
+            continue
+        if "harness:publish" not in live:
             continue
 
         api.dispatch_workflow(
@@ -908,6 +994,7 @@ def promote_subissues(api: GitHub, repo: str, *, paused: bool = False) -> list[i
         "harness:blocked",
         DRY_RUN_LABEL,
         PROJECT_LABEL,
+        GIVE_UP_LABEL,
     }
     for issue in api.list_issues(repo, labels="harness:backlog"):
         try:
@@ -2229,6 +2316,35 @@ def _finish_created_repo(
     return alias
 
 
+def _repo_new_live_block(api: GitHub, core_repo: str, number: int) -> str | None:
+    """Live re-check перед dispatch repo-new (#200 slice 2).
+
+    Снимок лейблов triage может устареть за время гейтов: оператор/safe-exit
+    мог поставить ``harness:give-up`` уже после triage-решения.  Поэтому
+    непосредственно перед dispatch лейблы перечитываются live:
+
+    - ``"give-up"`` — терминальный лейбл уже стоит: repo-new не запускаем;
+    - ``"unverified"`` — live-чтение упало/невалидно: fail-closed, repo-new
+      не запускаем (отсутствует доказательство, что issue не terminal);
+    - ``None`` — terminal не подтверждён, dispatch разрешён.
+    """
+    try:
+        live = live_issue_labels(api, core_repo, number)
+    except Exception as exc:  # noqa: BLE001 — fail-closed без dispatch
+        log(
+            f"issue #{number}: live-лейблы перед repo-new не прочитаны ({exc}) — "
+            "fail-closed, dispatch не выполняем"
+        )
+        return "unverified"
+    if GIVE_UP_LABEL in live:
+        log(
+            f"issue #{number}: {GIVE_UP_LABEL} уже установлен (live) — "
+            "repo-new не запускаем"
+        )
+        return "give-up"
+    return None
+
+
 def _dispatch_repo_new(
     api: GitHub,
     core_repo: str,
@@ -2243,8 +2359,16 @@ def _dispatch_repo_new(
 
     (True, "") — dispatch прошёл; (False, причина) — не запустили:
     «busy: ...» — есть активный прогон repo-new (перебивать нельзя:
-    concurrency отменяет ожидающие прогоны), «error: ...» — API отказал.
+    concurrency отменяет ожидающие прогоны), «error: ...» — API отказал,
+    «give-up: ...»/«unverified: ...» — live re-check перед dispatch
+    запретил запуск (#200 slice 2: терминальный issue или непроверяемое
+    состояние не должны порождать создание репозитория).
     """
+    blocked = _repo_new_live_block(api, core_repo, number)
+    if blocked == "give-up":
+        return False, f"give-up: {GIVE_UP_LABEL} уже установлен (live)"
+    if blocked == "unverified":
+        return False, "unverified: live-лейблы issue недоступны (fail-closed)"
     active = _repo_new_active_run(api, core_repo, manage_repo)
     if active is not None:
         log(
@@ -2319,6 +2443,16 @@ def _repo_create_failed_attempt(
         if dispatch_reason.startswith("busy"):
             # Живой прогон repo-new: не перебиваем, следующий dispatch продолжит.
             return TRIAGE_DEFERRED
+        if dispatch_reason.startswith(("give-up", "unverified")):
+            # Slice 2: live re-check запретил повторный dispatch. Не пишем
+            # failed-marker (попытка не израсходована) и не clarify'им
+            # терминальный/непроверенный issue — следующий dispatch
+            # перечитает состояние заново.
+            log(
+                f"issue #{number}: repo-new повтор отложен ({dispatch_reason}) — "
+                "deferred to a later dispatch"
+            )
+            return TRIAGE_DEFERRED
         _write_repo_create_marker(
             api, core_repo, number, target_repo, attempt, "failed", detail=reason
         )
@@ -2332,6 +2466,16 @@ def _repo_create_failed_attempt(
         )
         return None
     _release_autocreate_reservation(api, core_repo, number)
+    # Попытки исчерпаны, но dispatch здесь и не нужен: всё же не пишем
+    # терминальному/непроверенному issue failed-marker и clarify — live
+    # re-check (#200 slice 2), следующий dispatch разберётся после снятия
+    # give-up оператором или восстановления чтения.
+    if _repo_new_live_block(api, core_repo, number) is not None:
+        log(
+            f"issue #{number}: repo-new исчерпан, но live-лейблы запрещают "
+            "clarify — deferred to a later dispatch"
+        )
+        return TRIAGE_DEFERRED
     _write_repo_create_marker(
         api,
         core_repo,
@@ -2660,6 +2804,31 @@ def _triage_create_repo(
                 f"issue #{number}: {dispatch_reason} — deferred to a later dispatch"
             )
             return TRIAGE_DEFERRED
+        if dispatch_reason.startswith("give-up"):
+            # Slice 2: give-up появился между triage и dispatch. Терминальный
+            # issue не clarify'им и не помечаем pending repo-new — следующий
+            # dispatch увидит terminal в снимке очереди и пропустит issue.
+            log(
+                f"issue #{number}: repo-new не запущен ({dispatch_reason}) — "
+                "issue terminal, deferred to a later dispatch"
+            )
+            return TRIAGE_DEFERRED
+        if dispatch_reason.startswith("unverified"):
+            # Fail-closed: live-лейблы не прочитаны — оставляем pending,
+            # следующий dispatch перечитает и решит заново.
+            upsert_progress(
+                api,
+                core_repo,
+                number,
+                queued={
+                    "state": "pending",
+                    "detail": f"repo-new отложен: {dispatch_reason}",
+                },
+            )
+            log(
+                f"issue #{number}: {dispatch_reason} — deferred to a later dispatch"
+            )
+            return TRIAGE_DEFERRED
         clarify_issue(
             api,
             core_repo,
@@ -2821,6 +2990,9 @@ def main() -> int:
     api.ensure_label(core_repo, "harness:publish", "0e8a16", "replay publish для открытого PR")
     api.ensure_label(core_repo, "harness:continue", "fbca04", "продолжить многошаговую задачу")
     api.ensure_label(
+        core_repo, GIVE_UP_LABEL, "b60205", "терминальная остановка; снимает оператор"
+    )
+    api.ensure_label(
         core_repo, "harness:needs-labels", "fbca04", "guard ждёт allow-deps / allow-tests"
     )
     # Umbrella-родители проектов (founding_issue target'ов) получают лейбл
@@ -2879,6 +3051,18 @@ def main() -> int:
         if "harness:project" in labels:
             # Umbrella-родитель проекта вне очереди: он не задача, а точка
             # обзора проекта (daily/хроника). Никаких queued-статусов.
+            continue
+        if GIVE_UP_LABEL in labels:
+            # Терминальный give-up не ждёт свободный слот и не является
+            # ручным retry. Оставляем явный terminal-статус в progress.
+            # Эта ветка идёт перед harness:active (main, #180): give-up+active
+            # — terminal, а не «dispatch выполнен, issue в работе».
+            upsert_progress(
+                api,
+                core_repo,
+                number,
+                queued={"state": "done", "detail": GIVE_UP_DETAIL},
+            )
             continue
         if "harness:active" in labels:
             # Dispatch уже выполнен: активный агент не может одновременно
@@ -2985,6 +3169,12 @@ def main() -> int:
             # Завершённая задача с оставшимся queue-лейблом не запускается
             # повторно: терминальный done сильнее случайного task.
             log(f"issue #{number}: harness:done — завершённая задача, skip")
+            continue
+        if GIVE_UP_LABEL in labels:
+            # Даже task+failed+give-up не является ручным retry: terminal
+            # снимается только оператором, после чего задача снова попадёт
+            # в очередь через task/continue.
+            log(f"issue #{number}: harness:give-up — terminal state, skip")
             continue
         if DRY_RUN_LABEL in labels:
             # Задача A/B-эксперимента: PR существует, обычный прогон создал бы
@@ -3159,6 +3349,24 @@ def main() -> int:
                     "Проверьте манифест/репозиторий, затем верните `harness:task`.",
                 )
                 continue
+        # Fresh-read перед lease: очередной snapshot мог устареть после
+        # give-up.  Ошибка чтения — fail-closed defer, а не dispatch по stale
+        # данным.
+        live = _live_labels(api, core_repo, number, "dispatch before lease")
+        if live is None:
+            log(f"issue #{number}: dispatch deferred because live labels unavailable")
+            continue
+        if GIVE_UP_LABEL in live:
+            log(f"issue #{number}: harness:give-up — terminal state wins before lease")
+            upsert_progress(
+                api,
+                core_repo,
+                number,
+                queued={"state": "done", "detail": GIVE_UP_DETAIL},
+            )
+            continue
+        labels = list(live)
+        iterative = "harness:continue" in labels
         # Single-flight gate: dispatch and the A/B batch may both have seen the
         # same free slot. Acquire the shared lease immediately before the
         # non-atomic active-label mutation, and verify ownership once more just
@@ -3191,6 +3399,17 @@ def main() -> int:
             log(f"issue #{number}: slot lease перехвачен другим holder, deferred")
             _release_slot_lease(api, core_repo, number, "dispatch", holder=dispatch_holder)
             continue
+        # Второй fresh-read: give-up мог появиться после acquire, пока lease
+        # ещё не был занят issue-ом.
+        live = _live_labels(api, core_repo, number, "dispatch before active")
+        if live is None:
+            log(f"issue #{number}: dispatch deferred before active because live labels unavailable")
+            _release_slot_lease(api, core_repo, number, "dispatch", holder=dispatch_holder)
+            continue
+        if GIVE_UP_LABEL in live:
+            log(f"issue #{number}: harness:give-up — terminal state wins before active")
+            _release_slot_lease(api, core_repo, number, "dispatch", holder=dispatch_holder)
+            continue
         try:
             api.add_labels(core_repo, number, ["harness:active"])
         except Exception:
@@ -3213,6 +3432,35 @@ def main() -> int:
             api.remove_label(core_repo, number, "harness:task")
             if iterative:
                 api.remove_label(core_repo, number, "harness:continue")
+
+            # Третий fresh-read после active mutation: если give-up успел появиться,
+            # откатываем active/lease до любых progress/state-обновлений.
+            live = _live_labels(api, core_repo, number, "dispatch after active")
+            if live is None or GIVE_UP_LABEL in live:
+                if live is None:
+                    # Fail-closed defer, НЕ terminal (#200): без подтверждённого
+                    # лейбла нельзя писать done=give-up, а issue уже лишилась
+                    # task/continue выше — возвращаем queue-лейбл, иначе задача
+                    # молча теряется из очереди. Следующий dispatch перечитает
+                    # live-labels; подтверждённый give-up там всё равно победит.
+                    log(f"issue #{number}: dispatch rolled back to queue because live labels unavailable (fail-closed, not give-up)")
+                    try:
+                        api.add_labels(
+                            core_repo, number,
+                            ["harness:continue" if iterative else "harness:task"],
+                        )
+                    except Exception as exc:  # noqa: BLE001 — rollback fail-soft
+                        log(f"issue #{number}: cannot restore queue label after live-read failure ({exc})")
+                else:
+                    log(f"issue #{number}: harness:give-up — terminal state wins after active")
+                try:
+                    api.remove_label(core_repo, number, "harness:active")
+                except Exception as exc:  # noqa: BLE001 — cleanup fail-soft
+                    log(f"issue #{number}: cannot remove active after terminal race ({exc})")
+                _release_slot_lease(
+                    api, core_repo, number, "dispatch", holder=dispatch_holder
+                )
+                continue
 
             # Архив прошлого прогона уходит в тот же комментарий, чтобы в issue
             # был один живой отчёт со ссылками, а не отдельное «старое» сообщение.
@@ -3263,6 +3511,60 @@ def main() -> int:
                 deploy={"state": "pending" if manifest.get("deployment") else "skipped"},
                 done={"state": "pending"},
             )
+
+            # Финальный fresh-read стоит непосредственно перед dispatch_workflow.
+            # Это последняя точка, где give-up может выиграть гонку без запуска
+            # агента; после неё terminal всё равно защищает publish-side merge.
+            live = _live_labels(api, core_repo, number, "dispatch before workflow")
+            if live is None or GIVE_UP_LABEL in live:
+                confirmed_give_up = live is not None and GIVE_UP_LABEL in live
+                if live is None:
+                    # Ядро гонки #200: failed live-read НЕ означает give-up.
+                    # Писать done=give-up без лейбла нельзя; задачу возвращаем в
+                    # очередь (task/continue), progress помечаем только отложенной
+                    # — следующий dispatch повторит live-read fail-closed.
+                    log(
+                        f"issue #{number}: dispatch rolled back before workflow "
+                        "because live labels unavailable (fail-closed error, "
+                        "not give-up); queue label restored"
+                    )
+                    try:
+                        api.add_labels(
+                            core_repo, number,
+                            ["harness:continue" if iterative else "harness:task"],
+                        )
+                    except Exception as exc:  # noqa: BLE001 — rollback fail-soft
+                        log(f"issue #{number}: cannot restore queue label before workflow ({exc})")
+                else:
+                    log(f"issue #{number}: harness:give-up — terminal state wins before workflow")
+                try:
+                    api.remove_label(core_repo, number, "harness:active")
+                except Exception as exc:  # noqa: BLE001 — cleanup fail-soft
+                    log(f"issue #{number}: cannot remove active before workflow ({exc})")
+                _release_slot_lease(
+                    api, core_repo, number, "dispatch", holder=dispatch_holder
+                )
+                if confirmed_give_up:
+                    # Лейбл подтверждён live-read — только тогда terminal-progress
+                    # законен (чинит и возможную перезапись done=pending выше).
+                    upsert_progress(
+                        api,
+                        core_repo,
+                        number,
+                        queued={"state": "done", "detail": GIVE_UP_DETAIL},
+                        done={"state": "give-up", "detail": GIVE_UP_DETAIL},
+                    )
+                else:
+                    upsert_progress(
+                        api,
+                        core_repo,
+                        number,
+                        queued={
+                            "state": "pending",
+                            "detail": "dispatch отложен: live labels unavailable (fail-closed)",
+                        },
+                    )
+                continue
 
             try:
                 api.dispatch_workflow(

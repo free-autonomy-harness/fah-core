@@ -37,6 +37,11 @@ class ResumeReviewFixesTest(unittest.TestCase):
         api.issue_comments.side_effect = lambda repo, number: list(
             comments.get(number, [])
         )
+        # #298: live-read лейблов (give-up guard) перед мутациями resume.
+        api.get_issue.side_effect = lambda repo, number: {
+            "number": number,
+            "labels": [],
+        }
         return api
 
     def run_resume(self, api: mock.Mock):
