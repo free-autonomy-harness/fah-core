@@ -22,7 +22,7 @@ if str(ROOT) not in sys.path:
 from datetime import datetime, timedelta, timezone
 
 from scripts import common, dispatch  # noqa: E402
-from scripts.common import PROGRESS_MARKER, GitHubError, HarnessError  # noqa: E402
+from scripts.common import GIVE_UP_LABEL, PROGRESS_MARKER, GitHubError, HarnessError  # noqa: E402
 
 BOT = "free-autonomy-harness-bot[bot]"
 
@@ -235,6 +235,8 @@ class ParseTriageResponseTest(unittest.TestCase):
 class TriageIssueBranchTest(unittest.TestCase):
     def setUp(self) -> None:
         self.api = mock.MagicMock()
+        # Slice 2: live re-check перед repo-new читает лейблы через get_issue.
+        self.api.get_issue.return_value = {"number": 7, "labels": []}
 
     def test_label_branch_existing_target(self) -> None:
         with mock.patch.object(dispatch, "_llm_triage", return_value={
@@ -383,6 +385,7 @@ class LlmTriageTest(unittest.TestCase):
 class TriageCreateRepoGatesTest(unittest.TestCase):
     def setUp(self) -> None:
         self.api = mock.MagicMock()
+        self.api.get_issue.return_value = {"number": 7, "labels": []}
         self.api.list_issues.return_value = []
         self.decision = {
             "action": "create_repo", "target": "",
@@ -513,6 +516,7 @@ class RepoTemplateGateTest(unittest.TestCase):
 
     def setUp(self) -> None:
         self.api = mock.MagicMock()
+        self.api.get_issue.return_value = {"number": 7, "labels": []}
         self.api.list_issues.return_value = []
         self.decision = {
             "action": "create_repo", "target": "",
@@ -615,6 +619,7 @@ class TriageCreateRepoPendingTest(unittest.TestCase):
 
     def setUp(self) -> None:
         self.api = mock.MagicMock()
+        self.api.get_issue.return_value = {"number": 7, "labels": []}
         self.api.list_issues.return_value = []
         self.api.issue_comments.return_value = []
         self.decision = {
@@ -803,6 +808,7 @@ class TriageCreateRepoRunStateTest(unittest.TestCase):
 
     def setUp(self) -> None:
         self.api = mock.MagicMock()
+        self.api.get_issue.return_value = {"number": 7, "labels": []}
         self.api.list_issues.return_value = []
         self.api.issue_comments.return_value = []
         self.api.default_branch.return_value = "main"
@@ -939,6 +945,139 @@ class TriageCreateRepoRunStateTest(unittest.TestCase):
         self.assertIs(result, dispatch.TRIAGE_DEFERRED)
         self.assertEqual(self._workflows(), [])
         self.assertFalse(any("репозиторий создан" in b for b in self._comment_bodies()))
+
+
+class RepoNewGiveUpRaceTest(unittest.TestCase):
+    """Slice 2: give-up между triage и dispatch repo-new — dispatch запрещён.
+
+    Live re-check лейблов стоит непосредственно перед dispatch (первая
+    попытка и retry), чтение упало — fail-closed без dispatch, failed-marker
+    не расходуется, терминальный issue не clarify'ится.
+    """
+
+    def setUp(self) -> None:
+        self.api = mock.MagicMock()
+        self.api.list_issues.return_value = []
+        self.api.issue_comments.return_value = []
+        self.api.default_branch.return_value = "main"
+        self.api.get_repo.side_effect = GitHubError(404, "Not Found", "u")
+        self.api.get.return_value = {}
+        self.decision = {
+            "action": "create_repo", "target": "",
+            "repo_name": "harness-notes", "labels": ["allow-deps"],
+        }
+        values = {
+            dispatch.AUTO_CREATE_SWITCH: "1",
+            dispatch.AUTO_CREATE_DAILY: "2",
+        }
+        self.api.get_variable.side_effect = lambda repo, name: values.get(name)
+        self.env = mock.patch.dict(
+            os.environ, {"HARNESS_MANAGE_REPO": "o/fah-manage-settings"}
+        )
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def _create(self):
+        return dispatch._triage_create_repo(
+            self.api, "o/core", 7, self.decision, "LLM",
+            issue_body="template: vite\nЗадача.",
+        )
+
+    def _failed_attempt(self, attempts: int):
+        return dispatch._repo_create_failed_attempt(
+            self.api, "o/core", 7, "harness-notes", "o/harness-notes",
+            "o/fah-manage-settings", attempts, "прогон отменён", "vite",
+        )
+
+    def _bodies(self) -> list[str]:
+        return [call.args[2] for call in self.api.comment.call_args_list]
+
+    def test_give_up_at_first_dispatch_blocks_repo_new(self) -> None:
+        self.api.get_issue.return_value = {
+            "number": 7,
+            "labels": [{"name": "harness:task"}, {"name": GIVE_UP_LABEL}],
+        }
+        result = self._create()
+        self.assertIs(result, dispatch.TRIAGE_DEFERRED)
+        self.api.dispatch_workflow.assert_not_called()
+        # main (#276): резерв дневного капа ставится ДО repo-new и снимается,
+        # когда live re-check запретил dispatch (give-up не тратит попытку).
+        self.api.add_labels.assert_called_once_with(
+            "o/core", 7, [dispatch.AUTO_CREATED_RESERVED_LABEL]
+        )
+        self.api.remove_label.assert_any_call(
+            "o/core", 7, dispatch.AUTO_CREATED_RESERVED_LABEL
+        )
+        self.assertFalse(any("не удалось запустить" in b for b in self._bodies()))
+
+    def test_live_read_failure_blocks_first_repo_new_fail_closed(self) -> None:
+        self.api.get_issue.side_effect = HarnessError("network down")
+        with mock.patch.object(dispatch, "upsert_progress") as progress:
+            result = self._create()
+        self.assertIs(result, dispatch.TRIAGE_DEFERRED)
+        self.api.dispatch_workflow.assert_not_called()
+        self.assertFalse(any("не удалось запустить" in b for b in self._bodies()))
+        self.assertFalse(any("triage — нужен оператор" in b for b in self._bodies()))
+        # Остаёмся pending: следующий dispatch перечитает live-лейблы.
+        queued = [c.kwargs.get("queued") for c in progress.call_args_list]
+        self.assertTrue(
+            any(isinstance(q, dict) and q.get("state") == "pending" for q in queued),
+            queued,
+        )
+
+    def test_give_up_blocks_retry_without_marker_or_clarify(self) -> None:
+        self.api.get_issue.return_value = {
+            "number": 7,
+            "labels": [{"name": GIVE_UP_LABEL}],
+        }
+        with mock.patch.object(dispatch, "upsert_progress") as progress:
+            result = self._failed_attempt(attempts=1)
+        self.assertIs(result, dispatch.TRIAGE_DEFERRED)
+        self.api.dispatch_workflow.assert_not_called()
+        self.api.comment.assert_not_called()
+        progress.assert_not_called()
+
+    def test_live_read_failure_blocks_retry_without_marker_or_clarify(self) -> None:
+        self.api.get_issue.side_effect = HarnessError("network down")
+        with mock.patch.object(dispatch, "upsert_progress") as progress:
+            result = self._failed_attempt(attempts=1)
+        self.assertIs(result, dispatch.TRIAGE_DEFERRED)
+        self.api.dispatch_workflow.assert_not_called()
+        self.api.comment.assert_not_called()
+        progress.assert_not_called()
+
+    def test_give_up_at_exhausted_attempts_no_clarify(self) -> None:
+        self.api.get_issue.return_value = {
+            "number": 7,
+            "labels": [{"name": GIVE_UP_LABEL}],
+        }
+        with mock.patch.object(dispatch, "upsert_progress") as progress:
+            result = self._failed_attempt(attempts=3)
+        self.assertIs(result, dispatch.TRIAGE_DEFERRED)
+        self.api.dispatch_workflow.assert_not_called()
+        self.api.comment.assert_not_called()
+        progress.assert_not_called()
+
+    def test_direct_dispatch_live_block_reasons(self) -> None:
+        self.api.get_issue.return_value = {
+            "number": 7,
+            "labels": [{"name": GIVE_UP_LABEL}],
+        }
+        ok, reason = dispatch._dispatch_repo_new(
+            self.api, "o/core", 7, "harness-notes", "o/harness-notes",
+            "o/fah-manage-settings", 1, "vite",
+        )
+        self.assertFalse(ok)
+        self.assertTrue(reason.startswith("give-up"), reason)
+
+        self.api.get_issue.side_effect = HarnessError("network down")
+        ok, reason = dispatch._dispatch_repo_new(
+            self.api, "o/core", 7, "harness-notes", "o/harness-notes",
+            "o/fah-manage-settings", 1, "vite",
+        )
+        self.assertFalse(ok)
+        self.assertTrue(reason.startswith("unverified"), reason)
+        self.api.dispatch_workflow.assert_not_called()
 
 
 class FakeRepoCreateApi:
@@ -1193,6 +1332,8 @@ class TriageRepoExistsBootstrapIncompleteTest(unittest.TestCase):
 
     def setUp(self) -> None:
         self.api = mock.MagicMock()
+        # Slice 2: live re-check перед repo-new читает лейблы через get_issue.
+        self.api.get_issue.return_value = {"number": 7, "labels": []}
         self.api.list_issues.return_value = []
         self.api.default_branch.return_value = "main"
         self.api.get_repo.return_value = {"default_branch": "main"}

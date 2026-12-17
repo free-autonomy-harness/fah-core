@@ -66,6 +66,15 @@ class DispatchDryRunTest(unittest.TestCase):
             issues_by_label.get(labels, [])
         )
         api.issue_comments.return_value = []
+
+        def get_issue(repo: str, number: int) -> dict:
+            for items in issues_by_label.values():
+                for item in items:
+                    if int(item["number"]) == number:
+                        return item
+            return make_issue(number, ["harness:task", "target:sandbox"])
+
+        api.get_issue.side_effect = get_issue
         api.default_branch.return_value = "main"
         api.branch_sha.return_value = "a" * 40
         return api
@@ -299,6 +308,10 @@ class ResumeDryRunTest(unittest.TestCase):
             issues_by_label.get(labels, [])
         )
         api.issue_comments.return_value = []
+        api.get_issue.side_effect = lambda repo, number: {
+            "number": number,
+            "labels": [],
+        }
         return api
 
     def _run_resume(self, api: mock.Mock) -> int:

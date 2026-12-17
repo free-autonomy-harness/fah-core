@@ -35,6 +35,10 @@ DEFAULT_BOT_LOGIN = "free-autonomy-harness-bot[bot]"
 # `Родитель: owner/repo#N` (его же ищет promote_subissues) и линкуются
 # нативным sub_issues API. A/B-пары (ab_batch) к родителю не привязываются.
 PROJECT_LABEL = "harness:project"
+# Терминальная остановка задачи. Снимать этот лейбл может только оператор;
+# автоматические retry/resume не возвращают такую задачу в очередь.
+GIVE_UP_LABEL = "harness:give-up"
+GIVE_UP_DETAIL = "give-up: задача остановлена; вернуть в очередь может только оператор"
 PARENT_MARK = "Родитель: "
 AB_PAIR_MARK = "<!-- ab-pair:"
 # A2/A4: итерации как концепция уходят — закрытие задачи решает тестирующий
@@ -1521,6 +1525,23 @@ def redact_obj(obj: Any) -> Any:
 
 def issue_labels(issue: dict[str, Any]) -> list[str]:
     return [x["name"] if isinstance(x, dict) else str(x) for x in issue.get("labels", [])]
+
+
+def live_issue_labels(api: Any, repo: str, issue: int) -> set[str]:
+    """Прочитать **живые** лейблы issue или выбросить ``HarnessError``.
+
+    Снимок очереди может устареть: пока dispatch разбирает issue, оператор или
+    safe-exit может поставить терминальный лейбл.  Все guard'ы перед lease,
+    active-label и workflow-dispatch обязаны использовать этот fresh-read.
+    Невалидный ответ API считается ошибкой, а не «лейблов нет».
+    """
+    data = api.get_issue(repo, int(issue))
+    if not isinstance(data, dict):
+        raise HarnessError(f"invalid issue response for {repo}#{issue}")
+    try:
+        return set(issue_labels(data))
+    except (KeyError, TypeError) as exc:
+        raise HarnessError(f"invalid issue labels for {repo}#{issue}: {exc}") from exc
 
 
 def target_alias(labels: Iterable[str]) -> str | None:

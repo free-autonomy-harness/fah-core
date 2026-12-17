@@ -113,6 +113,10 @@ class CommonTest(unittest.TestCase):
         bot = "free-autonomy-harness-bot[bot]"
         started = datetime.now(timezone.utc) - timedelta(minutes=200)
         api = mock.Mock()
+        api.get_issue.return_value = {
+            "number": 10,
+            "labels": [{"name": "harness:active"}],
+        }
         api.issue_comments.return_value = [
             {
                 "id": 5,
