@@ -33,7 +33,13 @@ class PublishDeployGateTest(unittest.TestCase):
             "TARGET_TOKEN": "target-token",
             "CORE_TOKEN": "core-token",
         }
-        pr = {"number": 11, "html_url": "https://github.com/o/t/pull/11"}
+        pr = {
+            "number": 11,
+            "html_url": "https://github.com/o/t/pull/11",
+            "state": "open",
+            "head": {"sha": "b" * 40, "ref": "harness/issue-9-123"},
+        }
+        target.get_pull.return_value = pr
         with ExitStack() as stack:
             stack.enter_context(mock.patch.dict(os.environ, env, clear=True))
             stack.enter_context(
