@@ -32,8 +32,9 @@
    - не запускает второй прогон, если есть `harness:active`;
    - берёт старейшую (по `created_at`) `harness:task` или `harness:continue`, ставит `harness:active`; саб-ишью тест-юзера продвигаются в `harness:task` немедленно (P4.8, CV135), дневной кап — только для новых идей daily;
    - явный retry лейблом `harness:task` снимает `harness:failed`, но не обходит
-     `harness:blocked`; обычная ошибка оставляет только `harness:failed`, без
-     неоднозначной пары queue-label + failed;
+     `harness:blocked` и `harness:give-up` (safe exit: нетранзиентная причина в
+     issue, слот освобождён, PR не мержится); обычная ошибка оставляет только
+     `harness:failed`, без неоднозначной пары queue-label + failed;
    - для continue берёт base SHA ветки `harness/issue-N-continue`, иначе
      `harness/issue-N` / `main`;
    - читает `targets/<alias>.yml`, dispatch `work/agent`.
