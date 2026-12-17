@@ -433,6 +433,49 @@ class MergeLifecycleTest(unittest.TestCase):
         self.assertIn("PR", kinds)
         self.assertNotIn("merge", kinds)
 
+    def test_cross_referenced_yesterday_merges_today(self) -> None:
+        """PR сослан вчера, смержен сегодня: merge не теряется (день merge)."""
+        pull = {
+            "html_url": "https://github.com/o/fain/pull/4",
+            "title": "Лента новостей",
+            "pull_request": {
+                "url": "https://api.github.com/pulls/4",
+                "merged_at": "2026-12-07T12:30:00Z",
+            },
+        }
+        events = [make_event("cross-referenced", "2026-12-05T08:30:00Z", pull=pull)]
+        # День PR-ссылки: PR виден, merge-факта ещё нет.
+        yesterday = self._facts(events, day="2026-12-05")
+        y_kinds = self._kinds(yesterday)
+        self.assertIn("PR", y_kinds)
+        self.assertNotIn("merge", y_kinds)
+        # День merge: событие cross-reference старое, но merge попадает сюда.
+        today = self._facts(events, day=DAY)
+        t_kinds = self._kinds(today)
+        self.assertIn("merge", t_kinds)
+        self.assertNotIn("PR", t_kinds)
+        self.assertEqual(repo_of(today, "fain")["tasks"][0]["status"], "смержена")
+
+    def test_merge_is_not_duplicated(self) -> None:
+        """Cross-reference merged_at и merged-событие дают одну merge-строку."""
+        merged_at = "2026-12-07T12:30:00Z"
+        pull = {
+            "html_url": "https://github.com/o/fain/pull/4",
+            "title": "Лента новостей",
+            "pull_request": {
+                "url": "https://api.github.com/pulls/4",
+                "merged_at": merged_at,
+            },
+        }
+        facts = self._facts([
+            make_event("cross-referenced", "2026-12-05T08:30:00Z", pull=pull),
+            make_event("cross-referenced", "2026-12-07T09:00:00Z", pull=pull),
+            make_event("merged", merged_at),
+        ])
+        kinds = self._kinds(facts)
+        self.assertEqual(kinds.count("merge"), 1)
+        self.assertEqual(kinds.count("PR"), 1)
+
     def test_merge_is_in_markdown_trail(self) -> None:
         facts = self._facts([make_event("merged", "2026-12-07T12:00:00Z")])
         self.assertIn("merge", chronicle.render_day_markdown(facts))

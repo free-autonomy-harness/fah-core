@@ -461,19 +461,53 @@ def _event_rows(
 
     Отбрасывается весь фоновый шум: heartbeat прогресса, служебные
     комментарии, повторные пины диспетчера. Остаются только факты
-    жизненного цикла: создана, взята в работу, PR, закрытие.
+    жизненного цикла: создана, взята в работу, PR, merge, закрытие.
     """
     labels = set(issue_labels(issue))
     rows: list[dict[str, Any]] = []
+    merges: dict[str, dict[str, Any]] = {}
+
+    def add_merge(at: str, url: str, title: str) -> None:
+        """Merge-строка дня с дедупом по времени и PR-ссылке.
+
+        Один и тот же PR может быть виден и как ``merged``-событие, и как
+        ``merged_at`` cross-reference'а, и сослаться несколько раз — в
+        хронике merge должен быть одной строкой.
+        """
+        if at[:10] != day:
+            return
+        if url and any(str(item.get("url") or "") == url for item in merges.values()):
+            return
+        for existing in merges.values():
+            if str(existing.get("at") or "") != at:
+                continue
+            if url and not existing.get("url"):
+                existing["url"] = url
+                existing["title"] = title
+            return
+        merges[url or at] = {"kind": "merge", "at": at, "url": url, "title": title}
+
     created_at = str(issue.get("created_at") or "")
     if created_at[:10] == day:
         rows.append({"kind": "создана", "at": created_at, "url": str(issue.get("html_url") or "")})
     for event in events:
         at = str(event.get("created_at") or "")
-        if at[:10] != day:
-            continue
         name = str(event.get("event") or "")
         label = str((event.get("label") or {}).get("name") or "")
+        source = (event.get("source") or {}).get("issue") or {}
+        pull = source.get("pull_request") if name == "cross-referenced" else None
+        title = redact_text(str(source.get("title") or "")) if pull else ""
+        url = str(source.get("html_url") or "") if pull else ""
+        # Merge датируется ``merged_at``, а не днём cross-reference: PR мог
+        # быть сослан вчера, а смержен сегодня. Поэтому merge проверяется
+        # до фильтра по дню самого события.
+        if pull:
+            merged_at = str(
+                (pull if isinstance(pull, dict) else {}).get("merged_at") or ""
+            )
+            add_merge(merged_at, url, title)
+        if at[:10] != day:
+            continue
         if name == "labeled":
             if label == "harness:active":
                 rows.append({"kind": "взята в работу", "at": at, "url": ""})
@@ -487,23 +521,13 @@ def _event_rows(
             kind = "закрыта" if "harness:done" in labels else "закрыта"
             rows.append({"kind": kind, "at": at, "url": ""})
         elif name == "cross-referenced":
-            source = (event.get("source") or {}).get("issue") or {}
-            pull = source.get("pull_request")
             if not pull:
                 continue
-            title = redact_text(str(source.get("title") or ""))
-            url = str(source.get("html_url") or "")
             rows.append({"kind": "PR", "at": at, "url": url, "title": title})
-            # Merge того же PR: дата берётся из ``merged_at``, а не из даты
-            # cross-reference, поэтому merge попадает в свой день.
-            merged_at = str((pull if isinstance(pull, dict) else {}).get("merged_at") or "")
-            if merged_at[:10] == day:
-                rows.append({
-                    "kind": "merge", "at": merged_at, "url": url, "title": title,
-                })
         elif name == "merged":
             # Timeline issue может содержать merged-событие PR напрямую.
-            rows.append({"kind": "merge", "at": at, "url": ""})
+            add_merge(at, "", "")
+    rows.extend(merges.values())
     rows.sort(key=lambda item: (str(item.get("at") or ""), str(item.get("kind") or "")))
     return rows
 
