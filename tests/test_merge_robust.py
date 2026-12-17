@@ -21,8 +21,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from publish.merge import (  # noqa: E402
+    MAIN_OWNED_JSON_PATHS,
     MergeConflictError,
     _merge_json_lists,
+    can_discard_pr_news_snapshot,
+    is_main_owned_json,
     merge_json_three_way,
     merge_pr,
     rebase_pr_branch,
@@ -304,7 +307,13 @@ def git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 class LocalRebaseTest(unittest.TestCase):
-    """Настоящий git: конфликт data/news.json разрешается из main + дельты PR."""
+    """Настоящий git: PR-снимок data/news.json — устаревшая генерация base.
+
+    data/news.json main-owned: при конфликте снимок PR выбрасывается
+    целиком в пользу main (старый three-way [1,2,3] для неповторяющегося
+    PR-item id=3 больше не применяется — это ручная дельта, см.
+    MainOwnedNewsRebaseTest).
+    """
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -317,7 +326,12 @@ class LocalRebaseTest(unittest.TestCase):
         git(self.seed, "config", "user.email", "test@local")
         git(self.seed, "checkout", "-q", "-b", "main")
         (self.seed / "data").mkdir()
-        self._write_news([{"id": 1, "title": "one"}])
+        self.base_news = {
+            "updated_at": "2026-12-15T00:00:00Z",
+            "sources": ["rss-a", "rss-b"],
+            "items": [{"id": 1, "title": "one"}, {"id": 2, "title": "two"}],
+        }
+        self._write_news(self.base_news)
         (self.seed / "app.js").write_text("console.log(1)\n", encoding="utf-8")
         git(self.seed, "add", "-A")
         git(self.seed, "commit", "-qm", "base")
@@ -325,13 +339,29 @@ class LocalRebaseTest(unittest.TestCase):
 
         self.branch = "harness/issue-1-777"
         git(self.seed, "checkout", "-q", "-b", self.branch)
-        self._write_news([{"id": 1, "title": "one"}, {"id": 3, "title": "pr"}])
+        # PR-снимок: та же генерация base, но с другим updated_at и
+        # обратным порядком sources/items; настоящая дельта PR — app.js.
+        self._write_news({
+            "updated_at": "2026-12-15T01:00:00Z",
+            "sources": ["rss-b", "rss-a"],
+            "items": [{"id": 2, "title": "two"}, {"id": 1, "title": "one"}],
+        })
+        (self.seed / "app.js").write_text("console.log(2)\n", encoding="utf-8")
         git(self.seed, "add", "-A")
         git(self.seed, "commit", "-qm", "pr news")
         git(self.seed, "push", "-q", "origin", self.branch)
 
         git(self.seed, "checkout", "-q", "main")
-        self._write_news([{"id": 1, "title": "one"}, {"id": 2, "title": "main"}])
+        self.main_news = {
+            "updated_at": "2026-12-15T02:00:00Z",
+            "sources": ["rss-a", "rss-b", "rss-c"],
+            "items": [
+                {"id": 1, "title": "one"},
+                {"id": 2, "title": "two"},
+                {"id": 3, "title": "main"},
+            ],
+        }
+        self._write_news(self.main_news)
         git(self.seed, "add", "-A")
         git(self.seed, "commit", "-qm", "main news")
         git(self.seed, "push", "-q", "origin", "main")
@@ -348,9 +378,9 @@ class LocalRebaseTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def _write_news(self, items: list[dict]) -> None:
+    def _write_news(self, snapshot: dict) -> None:
         (self.seed / "data" / "news.json").write_text(
-            json.dumps({"items": items}, indent=2) + "\n", encoding="utf-8"
+            json.dumps(snapshot, indent=2) + "\n", encoding="utf-8"
         )
 
     def _branch_news(self) -> dict:
@@ -364,17 +394,27 @@ class LocalRebaseTest(unittest.TestCase):
         new_head = rebase_pr_branch(self.work, self.branch, "main", "")
         self.assertIsNotNone(new_head)
         self.assertEqual(len(new_head or ""), 40)
+        # Main-owned: итоговый снимок целиком равен main-снимку.
+        self.assertEqual(self._branch_news(), self.main_news)
         self.assertEqual(
             [item["id"] for item in self._branch_news()["items"]], [1, 2, 3]
         )
-        # main не переписан: в нём нет PR-элемента.
-        main_news = json.loads(subprocess.run(
-            ["git", "-C", str(self.origin), "show", "main:data/news.json"],
+        # Настоящая дельта PR (app.js) после rebase сохранена.
+        app_js = subprocess.run(
+            ["git", "-C", str(self.origin), "show", f"{self.branch}:app.js"],
             text=True, capture_output=True, check=True,
-        ).stdout)
-        self.assertEqual([item["id"] for item in main_news["items"]], [1, 2])
+        ).stdout
+        self.assertEqual(app_js, "console.log(2)\n")
+        # main не переписан.
         self.assertEqual(
             git(self.seed, "rev-parse", "main").stdout.strip(), self.main_sha
+        )
+        self.assertEqual(
+            subprocess.run(
+                ["git", "-C", str(self.origin), "rev-parse", "main"],
+                text=True, capture_output=True, check=True,
+            ).stdout.strip(),
+            self.main_sha,
         )
 
     def test_unresolvable_conflict_returns_none_and_keeps_branch(self) -> None:
@@ -407,6 +447,316 @@ class LocalRebaseTest(unittest.TestCase):
         self.assertEqual(
             git(self.seed, "rev-parse", self.branch).stdout.strip(), branch_before
         )
+
+
+class MainOwnedNewsAllowlistTest(unittest.TestCase):
+    def test_exact_allowlist_only_data_news_json(self) -> None:
+        self.assertEqual(
+            MAIN_OWNED_JSON_PATHS, frozenset({"data/news.json"})
+        )
+        self.assertTrue(is_main_owned_json("data/news.json"))
+        self.assertTrue(is_main_owned_json("./data/news.json"))
+        for path in (
+            "data/tg_state.json",
+            "data/news.json.bak",
+            "news.json",
+            "data/News.json",
+        ):
+            with self.subTest(path=path):
+                self.assertFalse(is_main_owned_json(path))
+
+    def test_can_discard_stale_snapshot_but_not_manual_deltas(self) -> None:
+        base = {
+            "updated_at": "t0",
+            "sources": ["a", "b"],
+            "items": [{"id": 1, "title": "one"}, {"id": 2, "title": "two"}],
+        }
+        main = {
+            "updated_at": "t2",
+            "sources": ["a", "b", "c"],
+            "items": [
+                {"id": 1, "title": "one"},
+                {"id": 2, "title": "two"},
+                {"id": 3, "title": "three"},
+            ],
+        }
+        # Устаревшая генерация base: другой updated_at, обратный порядок
+        # sources/items, но ни одного значения вне base/main.
+        stale = {
+            "updated_at": "t1",
+            "sources": ["b", "a"],
+            "items": [{"id": 2, "title": "two"}, {"id": 1, "title": "one"}],
+        }
+        self.assertTrue(can_discard_pr_news_snapshot(base, main, stale))
+        self.assertTrue(can_discard_pr_news_snapshot(base, main, main))
+        manual_variants = {
+            "new item": {
+                **stale,
+                "items": [*stale["items"], {"id": 99, "title": "manual"}],
+            },
+            "new source": {**stale, "sources": ["a", "manual-source"]},
+            "item new field": {
+                **stale,
+                "items": [{"id": 1, "title": "one", "manual": True}],
+            },
+            "top-level new field": {**stale, "manual": True},
+            "modified item value": {
+                **stale,
+                "items": [{"id": 1, "title": "changed"}],
+            },
+        }
+        for name, pr_snapshot in manual_variants.items():
+            with self.subTest(name=name):
+                self.assertFalse(
+                    can_discard_pr_news_snapshot(base, main, pr_snapshot)
+                )
+
+
+class MainOwnedNewsRebaseTest(unittest.TestCase):
+    """Настоящий git по сценариям main-owned data/news.json."""
+
+    @staticmethod
+    def _news_text(updated_at: str, sources: list, items: list) -> str:
+        return json.dumps(
+            {"updated_at": updated_at, "sources": sources, "items": items},
+            indent=2,
+        ) + "\n"
+
+    def _build(self, *, base_files: dict, pr_files: dict, main_files: dict):
+        from types import SimpleNamespace
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        origin = root / "origin.git"
+        seed = root / "seed"
+        subprocess.run(
+            ["git", "init", "--quiet", "--bare", str(origin)], check=True
+        )
+        subprocess.run(
+            ["git", "clone", "--quiet", str(origin), str(seed)], check=True
+        )
+        git(seed, "config", "user.name", "test")
+        git(seed, "config", "user.email", "test@local")
+        git(seed, "checkout", "-q", "-b", "main")
+
+        def write(files: dict) -> None:
+            for rel_path, text in files.items():
+                target = seed / rel_path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text, encoding="utf-8")
+
+        def commit_push(ref: str, message: str) -> None:
+            git(seed, "add", "-A")
+            git(seed, "commit", "-qm", message)
+            git(seed, "push", "-q", "origin", ref)
+
+        write(base_files)
+        commit_push("main", "base")
+        branch = "harness/issue-247-fixture"
+        git(seed, "checkout", "-q", "-b", branch)
+        write(pr_files)
+        commit_push(branch, "pr")
+        pr_before = git(seed, "rev-parse", branch).stdout.strip()
+        git(seed, "checkout", "-q", "main")
+        write(main_files)
+        commit_push("main", "main")
+        main_ref = git(origin, "rev-parse", "main").stdout.strip()
+
+        work = root / "work"
+        subprocess.run(
+            ["git", "clone", "--quiet", "--depth=1", str(origin), str(work)],
+            check=True,
+        )
+        git(work, "config", "user.name", "test")
+        git(work, "config", "user.email", "test@local")
+        return SimpleNamespace(
+            origin=origin, work=work, branch=branch,
+            pr_before=pr_before, main_ref=main_ref,
+        )
+
+    @staticmethod
+    def _origin_show(sc, ref_path: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(sc.origin), "show", ref_path],
+            text=True, capture_output=True, check=True,
+        ).stdout
+
+    def _origin_ref(self, sc, ref: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(sc.origin), "rev-parse", ref],
+            text=True, capture_output=True, check=True,
+        ).stdout.strip()
+
+    def _build_247_like(self):
+        base_news = self._news_text(
+            "t0", ["a", "b"],
+            [{"id": 1, "title": "one"}, {"id": 2, "title": "two"}],
+        )
+        pr_news = self._news_text(
+            "t1", ["b", "a"],
+            [{"id": 2, "title": "two"}, {"id": 1, "title": "one"}],
+        )
+        main_news = self._news_text(
+            "t2", ["a", "b", "c"],
+            [
+                {"id": 1, "title": "one"},
+                {"id": 2, "title": "two"},
+                {"id": 3, "title": "three"},
+            ],
+        )
+        sc = self._build(
+            base_files={
+                "data/news.json": base_news,
+                "app.js": "console.log(1)\n",
+            },
+            pr_files={
+                "data/news.json": pr_news,
+                "app.js": "console.log(2)\n",
+            },
+            main_files={"data/news.json": main_news},
+        )
+        return sc, main_news
+
+    def test_247_like_conflict_rebases_to_main_blob(self) -> None:
+        sc, main_news = self._build_247_like()
+        new_head = rebase_pr_branch(sc.work, sc.branch, "main", "")
+        self.assertIsNotNone(new_head)
+        branch_text = self._origin_show(sc, f"{sc.branch}:data/news.json")
+        main_text = self._origin_show(sc, "main:data/news.json")
+        # Blob взят из pinned base_head без переформатирования.
+        self.assertEqual(branch_text, main_text)
+        self.assertEqual(branch_text, main_news)
+        self.assertEqual(
+            [item["id"] for item in json.loads(branch_text)["items"]],
+            [1, 2, 3],
+        )
+        self.assertEqual(
+            self._origin_show(sc, f"{sc.branch}:app.js"), "console.log(2)\n"
+        )
+        self.assertEqual(self._origin_ref(sc, "main"), sc.main_ref)
+        self.assertEqual(self._origin_ref(sc, sc.branch), new_head)
+        self.assertNotEqual(new_head, sc.pr_before)
+
+    def test_manual_new_item_source_or_field_is_refused(self) -> None:
+        base_items = [{"id": 1, "title": "one"}, {"id": 2, "title": "two"}]
+        main_items = [*base_items, {"id": 3, "title": "three"}]
+        variants = {
+            "new item": self._news_text(
+                "t1", ["b", "a"],
+                [*base_items, {"id": 99, "title": "manual"}],
+            ),
+            "new source": self._news_text(
+                "t1", ["a", "b", "manual-source"], base_items
+            ),
+            "new field": self._news_text(
+                "t1", ["b", "a"],
+                [{"id": 1, "title": "one", "manual": True}, base_items[1]],
+            ),
+        }
+        for name, pr_news in variants.items():
+            with self.subTest(name=name):
+                sc = self._build(
+                    base_files={
+                        "data/news.json": self._news_text(
+                            "t0", ["a", "b"], base_items
+                        ),
+                        "app.js": "console.log(1)\n",
+                    },
+                    pr_files={
+                        "data/news.json": pr_news,
+                        "app.js": "console.log(2)\n",
+                    },
+                    main_files={
+                        "data/news.json": self._news_text(
+                            "t2", ["a", "b", "c"], main_items
+                        )
+                    },
+                )
+                self.assertIsNone(
+                    rebase_pr_branch(sc.work, sc.branch, "main", "")
+                )
+                # Ветка PR не переписана, main не тронут.
+                self.assertEqual(
+                    self._origin_ref(sc, sc.branch), sc.pr_before
+                )
+                self.assertEqual(self._origin_ref(sc, "main"), sc.main_ref)
+
+    def test_news_without_conflict_is_still_main_owned(self) -> None:
+        # updated_at в начале файла, main добавляет item в конец длинного
+        # списка: ханки далеки, git авто-мержит без конфликта. Итог после
+        # rebase всё равно обязан быть main-снимком целиком.
+        base_items = [
+            {"id": i, "title": f"item-{i}", "link": f"https://example.test/{i}"}
+            for i in range(1, 7)
+        ]
+        main_items = [
+            *base_items,
+            {"id": 7, "title": "item-7", "link": "https://example.test/7"},
+        ]
+        main_news = self._news_text("t0", ["a", "b"], main_items)
+        sc = self._build(
+            base_files={
+                "data/news.json": self._news_text("t0", ["a", "b"], base_items),
+                "app.js": "console.log(1)\n",
+            },
+            pr_files={
+                "data/news.json": self._news_text("t1", ["a", "b"], base_items),
+                "app.js": "console.log(2)\n",
+            },
+            main_files={"data/news.json": main_news},
+        )
+        new_head = rebase_pr_branch(sc.work, sc.branch, "main", "")
+        self.assertIsNotNone(new_head)
+        branch_text = self._origin_show(sc, f"{sc.branch}:data/news.json")
+        self.assertEqual(branch_text, main_news)
+        self.assertEqual(json.loads(branch_text)["items"], main_items)
+        self.assertEqual(
+            self._origin_show(sc, f"{sc.branch}:app.js"), "console.log(2)\n"
+        )
+        self.assertEqual(self._origin_ref(sc, "main"), sc.main_ref)
+
+    def test_repeated_rebase_is_idempotent(self) -> None:
+        sc, main_news = self._build_247_like()
+        first = rebase_pr_branch(sc.work, sc.branch, "main", "")
+        self.assertIsNotNone(first)
+        self.assertEqual(self._origin_ref(sc, sc.branch), first)
+        second = rebase_pr_branch(sc.work, sc.branch, "main", "")
+        self.assertEqual(second, first)
+        self.assertEqual(self._origin_ref(sc, sc.branch), first)
+        self.assertEqual(
+            self._origin_show(sc, f"{sc.branch}:data/news.json"), main_news
+        )
+        self.assertEqual(self._origin_ref(sc, "main"), sc.main_ref)
+
+    def test_tg_state_still_uses_three_way_merge(self) -> None:
+        # data/tg_state.json не main-owned: прежний three-way путь.
+        # Компактный однострочный JSON обе стороны правят на той же строке.
+        news = self._news_text("t0", ["a"], [{"id": 1, "title": "one"}])
+        sc = self._build(
+            base_files={
+                "data/news.json": news,
+                "data/tg_state.json": json.dumps({"last_id": 10, "offset": 5}) + "\n",
+                "app.js": "console.log(1)\n",
+            },
+            pr_files={
+                "data/tg_state.json": json.dumps({"last_id": 10, "offset": 9}) + "\n",
+                "app.js": "console.log(2)\n",
+            },
+            main_files={
+                "data/tg_state.json": json.dumps({"last_id": 11, "offset": 5}) + "\n",
+            },
+        )
+        new_head = rebase_pr_branch(sc.work, sc.branch, "main", "")
+        self.assertIsNotNone(new_head)
+        tg_state = json.loads(
+            self._origin_show(sc, f"{sc.branch}:data/tg_state.json")
+        )
+        self.assertEqual(tg_state, {"last_id": 11, "offset": 9})
+        self.assertEqual(
+            self._origin_show(sc, f"{sc.branch}:app.js"), "console.log(2)\n"
+        )
+        self.assertEqual(self._origin_ref(sc, "main"), sc.main_ref)
 
 
 class KeepPrOnConflictTest(unittest.TestCase):
