@@ -244,7 +244,16 @@ def resolve_authoritative_head(
     :class:`HeadSyncError` and never trigger a write to the branch.
     """
     del base  # Base updates are orchestrated separately; head sync never rebases.
-    number = int(pr["number"])
+    try:
+        number = int(pr["number"])
+    except (KeyError, TypeError, ValueError) as exc:
+        # A caller may hand over an empty PR payload.  That is a transient API
+        # problem, not a task failure: never let it escape as KeyError.
+        raise HeadSyncError(
+            f"PR {repo}: PR payload has no usable number for head sync: {exc}",
+            classification="api_error",
+            head=pushed_sha,
+        ) from exc
     pushed = str(pushed_sha or "").strip()
     if not pushed:
         raise HeadSyncError(
@@ -486,8 +495,32 @@ def ensure_up_to_date_branch(
     with a real checkout inject ``ls_remote`` so a 202-produced head receives
     the same exact remote-tip verification before checks are redispatched.
     """
-    number = int(pr["number"])
-    current = api.get_pull(repo, number) or {}
+    try:
+        number = int(pr["number"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HeadSyncError(
+            f"PR {repo}: PR payload has no usable number for head sync: {exc}",
+            classification="api_error",
+            head=head,
+        ) from exc
+    try:
+        current = api.get_pull(repo, number)
+    except Exception as exc:  # noqa: BLE001 — API failure is transient, not task failure
+        raise HeadSyncError(
+            f"cannot read PR {repo}#{number} for head sync: {exc}",
+            classification="api_error",
+            head=head,
+        ) from exc
+    if not isinstance(current, Mapping) or not pull_head_sha(current):
+        # `{}`/`None` must not fall through to the resolver, which used to
+        # raise KeyError on the missing "number" and end as record_failure
+        # (PR closed) instead of a transient head-sync pause.
+        raise HeadSyncError(
+            f"PR {repo}#{number}: GitHub returned a malformed PR payload for head sync",
+            classification="api_error",
+            head=head,
+        )
+    current = dict(current)
     branch = branch or str((current.get("head") or {}).get("ref") or (pr.get("head") or {}).get("ref") or "")
     if not branch:
         raise HeadSyncError(

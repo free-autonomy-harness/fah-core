@@ -24,13 +24,20 @@ from types import SimpleNamespace
 from unittest import mock
 
 from publish import run as publish_run
+from publish.merge import merge_pr
 from publish.pr import (
     HeadSyncError,
     TransientHeadError,
     classify_head,
+    ensure_up_to_date_branch,
     resolve_authoritative_head,
 )
-from scripts.common import HarnessError
+from scripts.common import (
+    DEFAULT_BOT_LOGIN,
+    GitHubError,
+    HarnessError,
+    state_comment,
+)
 from scripts.premerge_gate import (
     ReviewerUnavailableError,
     dispatch_and_wait_meta_review,
@@ -646,6 +653,48 @@ class PublishHeadSyncFlowTest(unittest.TestCase):
         self.assertEqual(mocks["merge"].call_args.args[3], TIP)
         target.update_pull.assert_not_called()
 
+    def test_verify_budget_is_fresh_after_head_change_between_rounds(self) -> None:
+        # Нить 1: первый раунд съел почти весь verify-бюджет, затем head
+        # сдвинулся (post-checks sync).  Второй раунд обязан получить свежий
+        # бюджет, иначе checks падают по таймауту -> record_failure -> PR
+        # закрыт, ровно исход, который фикс должен предотвращать.
+        clock = SimpleNamespace(now=1000.0)
+
+        def monotonic() -> float:
+            return clock.now
+
+        fake_time = mock.Mock()
+        fake_time.monotonic.side_effect = monotonic
+        timeouts: list[int] = []
+
+        def wait_checks(api, repo, sha, **kwargs):
+            timeouts.append(kwargs["timeout"])
+            if len(timeouts) == 1:
+                clock.now += max(1, kwargs["timeout"] - 10)  # почти весь бюджет
+            return True, "ok"
+
+        target = self._target([PUSHED, PUSHED, PUSHED, TIP, TIP, TIP, TIP, TIP, TIP])
+        target.get.return_value = {"status": "ahead"}
+        existing = pull(24, PUSHED, PUBLISH_BRANCH)
+        mocks = self._publish(
+            target,
+            existing_pr=existing,
+            extra={
+                "publish.run.time": fake_time,
+                "publish.run.wait_for_checks": mock.Mock(side_effect=wait_checks),
+                "publish.pr.git_ls_remote": mock.Mock(return_value=TIP),
+            },
+        )
+
+        self.assertEqual(mocks["rc"], 0)
+        self.assertEqual(len(timeouts), 2)
+        self.assertGreaterEqual(timeouts[0], 1000)
+        # Свежий бюджет, а не остаток съеденного первым раундом.
+        self.assertGreaterEqual(timeouts[1], timeouts[0] - 1)
+        mocks["record_failure"].assert_not_called()
+        mocks["record_transient"].assert_not_called()
+        target.update_pull.assert_not_called()
+
     def test_tc3_publish_head_sync_error_keeps_pr_and_returns_zero(self) -> None:
         target = self._target([STALE])
         existing = pull(24, STALE, PUBLISH_BRANCH)
@@ -735,6 +784,112 @@ class RecordTransientTest(unittest.TestCase):
         # PR-комментарий с объяснением, без force/rebase.
         target.post.assert_called_once()
         self.assertIn("остаётся открытым", target.post.call_args.args[1]["body"])
+
+    def test_record_transient_preserves_published_failure_counter(self) -> None:
+        # Нить 2: post_state заменяет state-комментарий целиком, поэтому
+        # failures из опубликованного state обязан пережить transient-запись
+        # (иначе счётчик ошибок молча сбрасывается) и не инкрементироваться.
+        core = mock.Mock()
+        published = state_comment({"iteration": 2, "finished": False, "failures": 1})
+        core.issue_comments.return_value = [
+            {"user": {"login": DEFAULT_BOT_LOGIN}, "body": published}
+        ]
+        with (
+            mock.patch("publish.run.upsert_progress"),
+            mock.patch("publish.run.post_state") as post_state,
+            mock.patch("publish.run.increment_failure") as increment,
+            mock.patch("publish.run.log"),
+        ):
+            code = publish_run.record_transient(
+                core,
+                "o/core",
+                9,
+                "HeadSyncError: reviewer unavailable",
+                state={"iteration": 3, "finished": False, "plan": ["fix"]},
+                iteration=3,
+                run_id="777",
+            )
+
+        self.assertEqual(code, 0)
+        increment.assert_not_called()
+        saved = post_state.call_args.args[3]
+        self.assertEqual(saved.get("failures"), 1)
+        self.assertEqual(saved.get("iteration"), 3)
+
+
+class FirstPrReadTest(unittest.TestCase):
+    """Нить 4: пустой payload/сбой API первого чтения PR = transient HeadSyncError."""
+
+    def test_empty_or_none_pull_payload_is_api_error_not_key_error(self) -> None:
+        for payload in ({}, None):
+            with self.subTest(payload=payload):
+                api = mock.Mock()
+                api.get_pull.return_value = payload
+                with self.assertRaises(HeadSyncError) as ctx:
+                    ensure_up_to_date_branch(
+                        api,
+                        "o/target",
+                        {"number": 24, "head": {"ref": BRANCH, "sha": PUSHED}},
+                        head=PUSHED,
+                        timeout=1,
+                        poll=0,
+                    )
+                self.assertEqual(ctx.exception.classification, "api_error")
+
+    def test_pull_read_github_error_is_api_error(self) -> None:
+        api = mock.Mock()
+        api.get_pull.side_effect = GitHubError(
+            502, "bad gateway", "/repos/o/target/pulls/24"
+        )
+        with self.assertRaises(HeadSyncError) as ctx:
+            ensure_up_to_date_branch(
+                api,
+                "o/target",
+                {"number": 24, "head": {"ref": BRANCH, "sha": PUSHED}},
+                head=PUSHED,
+                timeout=1,
+                poll=0,
+            )
+        self.assertEqual(ctx.exception.classification, "api_error")
+
+    def test_resolve_with_empty_pr_payload_is_api_error(self) -> None:
+        with self.assertRaises(HeadSyncError) as ctx:
+            resolve_authoritative_head(
+                mock.Mock(),
+                "o/target",
+                {},
+                pushed_sha=PUSHED,
+                branch=BRANCH,
+                timeout=1,
+                poll=0,
+                ls_remote=mock.Mock(return_value=PUSHED),
+            )
+        self.assertEqual(ctx.exception.classification, "api_error")
+
+
+class MergeAlreadyMergedTest(unittest.TestCase):
+    """Нить 3: уже смерженный PR в merge_pr = успех, а не transient pr_closed."""
+
+    def test_closed_and_merged_pr_returns_success(self) -> None:
+        api = mock.Mock()
+        api.get_pull.return_value = {
+            **pull(24, PUSHED, BRANCH, state="closed"),
+            "merged": True,
+            "merge_commit_sha": "d" * 40,
+        }
+        result = merge_pr(api, "o/target", 24, PUSHED, branch=BRANCH)
+        self.assertTrue(result.get("merged"))
+        self.assertTrue(result.get("already_merged"))
+        self.assertEqual(result.get("sha"), "d" * 40)
+        api.merge_pull.assert_not_called()
+
+    def test_closed_unmerged_pr_still_raises_head_sync(self) -> None:
+        api = mock.Mock()
+        api.get_pull.return_value = pull(24, PUSHED, BRANCH, state="closed")
+        with self.assertRaises(HeadSyncError) as ctx:
+            merge_pr(api, "o/target", 24, PUSHED, branch=BRANCH)
+        self.assertEqual(ctx.exception.classification, "pr_closed")
+        api.merge_pull.assert_not_called()
 
 
 if __name__ == "__main__":

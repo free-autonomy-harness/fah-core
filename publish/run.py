@@ -498,6 +498,13 @@ def record_transient(
             "plan": [],
         }
     )
+    # The per-issue failure counter lives in the same single state comment that
+    # post_state replaces wholesale.  Dropping it here would silently reset the
+    # counter (two transient outages would never block a broken task).  Keep
+    # the published value; the artifact cannot be more authoritative than it.
+    published = latest_published_state(core, issue_repo, issue_number) or {}
+    if published.get("failures") is not None:
+        transient_state["failures"] = published["failures"]
     transient_state["next"] = (
         "Retry publish: resolve authoritative PR head and rerun exact-SHA checks/review."
     )
@@ -2341,11 +2348,24 @@ def publish(args: argparse.Namespace) -> int:
         ).strip().lower()
         verify_budget = publish_wait_budgets()["verify"]
         # The verify budget starts when checks are first awaited (after the
-        # independent review, as before) and is then shared by every recheck
-        # round, including a fast-forward redispatched on a new tip.  Starting
-        # it before meta-review would let a long review eat the checks budget
-        # and fail a healthy PR.
+        # independent review, as before).  It is scoped to one head: when the
+        # tip moves (ff advance, post-review/post-checks sync, merge recheck)
+        # the next round starts a fresh budget.  A shared deadline let the
+        # second round inherit the already-consumed budget, so checks timed
+        # out, `checks failed` became record_failure and the PR was closed --
+        # exactly the outcome this fix must prevent.  Starting the deadline
+        # before meta-review would instead let a long review eat the checks
+        # budget and fail a healthy PR.
         verify_deadline: float | None = None
+        verify_deadline_head = ""
+
+        def verify_timeout(for_head: str) -> int:
+            """Seconds left for checks on ``for_head`` (fresh on head change)."""
+            nonlocal verify_deadline, verify_deadline_head
+            if verify_deadline is None or verify_deadline_head != for_head:
+                verify_deadline = time.monotonic() + verify_budget
+                verify_deadline_head = for_head
+            return max(1, int(verify_deadline - time.monotonic()))
         review_run = None
         review_sync_retries = 0
         reviewer_unavailable_retries = 0
@@ -2430,8 +2450,6 @@ def publish(args: argparse.Namespace) -> int:
                     dispatch_external_synced()
                 continue
 
-            if verify_deadline is None:
-                verify_deadline = time.monotonic() + verify_budget
             ok, message_checks = wait_for_checks(
                 target_api,
                 target_repo,
@@ -2439,7 +2457,7 @@ def publish(args: argparse.Namespace) -> int:
                 require_native_ci=bool(manifest.get("require_native_ci", True)),
                 require_external=external_enabled,
                 external_since=external_since,
-                timeout=max(1, int(verify_deadline - time.monotonic())),
+                timeout=verify_timeout(head),
             )
             if not ok:
                 raise HarnessError(f"checks failed: {message_checks}")
@@ -2519,13 +2537,7 @@ def publish(args: argparse.Namespace) -> int:
                 require_native_ci=bool(manifest.get("require_native_ci", True)),
                 require_external=external_enabled,
                 external_since=external_since,
-                timeout=max(
-                    1,
-                    int(
-                        (verify_deadline or time.monotonic() + verify_budget)
-                        - time.monotonic()
-                    ),
-                ),
+                timeout=verify_timeout(new_head),
             )
             if not ok:
                 return False, reason

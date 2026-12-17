@@ -18,6 +18,7 @@ if str(ROOT) not in sys.path:
 
 from publish.apply import clone_target  # noqa: E402
 from publish.pr import (  # noqa: E402
+    HeadSyncError,
     MergeConflictError,
     assert_pr_head,
     ensure_up_to_date_branch,
@@ -444,7 +445,19 @@ def merge_pr(
                 # The merge API expected_head_sha is necessary but not
                 # sufficient: re-read the PR immediately before the write so a
                 # late concurrent advance cannot reuse earlier review evidence.
-                assert_pr_head(api, repo, number, head, branch=branch)
+                try:
+                    assert_pr_head(api, repo, number, head, branch=branch)
+                except HeadSyncError as exc:
+                    # A PR closed under us is usually a concurrent run that
+                    # already merged it.  That is a success, not a transient
+                    # head-sync pause: ask for the merge result before
+                    # propagating pr_closed to the caller.
+                    if exc.classification != "pr_closed":
+                        raise
+                    merged = _merged_pull(api, repo, number)
+                    if merged:
+                        return merged
+                    raise
             result = api.merge_pull(
                 repo, number, head, method="squash", title=title, message=message
             )
