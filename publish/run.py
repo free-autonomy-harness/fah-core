@@ -2295,6 +2295,9 @@ def publish(args: argparse.Namespace) -> int:
 
     issue = core.get_issue(issue_repo, args.issue)
     labels = set(issue_labels(issue))
+    if give_up_is_active(core, issue_repo, args.issue, labels=labels):
+        log(f"issue #{args.issue}: publish skipped because give-up is terminal")
+        return 0
     # Авто-выдача allow-deps по телу задачи (явное намерение оператора):
     # publish больше не встаёт в needs-labels там, где задача сама просит
     # правки dependency-файлов. allow-tests остаётся ручным (анти-чит).
@@ -2398,8 +2401,11 @@ def publish(args: argparse.Namespace) -> int:
             message = f"harness [partial]: {title} (#{args.issue})"
 
         # Перечитываем labels: пользователь мог добавить allow-tests/allow-deps
-        # уже после dispatch.
+        # уже после dispatch; give-up здесь уже означает запрет verify/merge.
         labels = set(issue_labels(core.get_issue(issue_repo, args.issue)))
+        if give_up_is_active(core, issue_repo, args.issue, labels=labels):
+            log(f"issue #{args.issue}: publish stopped before verify because give-up is terminal")
+            return 0
         # Политика target: sandbox одобряет deps/ассеты сам, core — только вручную.
         labels |= {
             str(name).strip()
@@ -2434,6 +2440,12 @@ def publish(args: argparse.Namespace) -> int:
             reason = "guard failed:\n" + "\n".join(guard_report["violations"])
             needed = label_only_violations(list(guard_report["violations"]))
             if needed:
+                if give_up_is_active(core, issue_repo, args.issue):
+                    log(
+                        f"issue #{args.issue}: needs-labels transition skipped "
+                        "because give-up is terminal"
+                    )
+                    return 0
                 return record_needs_labels(
                     core,
                     issue_repo,
@@ -2445,8 +2457,16 @@ def publish(args: argparse.Namespace) -> int:
                 )
             raise HarnessError(reason)
 
+        # Последний guard непосредственно перед verify: terminal не должен
+        # запускать даже проверки, не говоря о merge.
+        if give_up_is_active(core, issue_repo, args.issue):
+            log(f"issue #{args.issue}: verify skipped because give-up is terminal")
+            return 0
         verify_report = verify_in_copy(target_dir, manifest)
         write_json(workdir / "verify.json", verify_report)
+        if give_up_is_active(core, issue_repo, args.issue):
+            log(f"issue #{args.issue}: publish stopped after verify because give-up is terminal")
+            return 0
         checks_short = ", ".join(
             f"{c['name']}={'ok' if c['ok'] else 'fail'}"
             for c in verify_report.get("checks", [])
@@ -2493,9 +2513,21 @@ def publish(args: argparse.Namespace) -> int:
                         verify={"state": "running",
                                 "detail": f"финальные тесты на PR head {head[:12]}"},
                     )
+                    if give_up_is_active(core, issue_repo, args.issue):
+                        log(
+                            f"issue #{args.issue}: final PR-head verify skipped "
+                            "because give-up is terminal"
+                        )
+                        return 0
                     checkout_ref(target_dir, head, target_token)
                     final_verify = verify_in_copy(target_dir, manifest)
                     write_json(workdir / "verify-final.json", final_verify)
+                    if give_up_is_active(core, issue_repo, args.issue):
+                        log(
+                            f"issue #{args.issue}: publish stopped after final verify "
+                            "because give-up is terminal"
+                        )
+                        return 0
                     final_short = ", ".join(
                         f"{c['name']}={'ok' if c['ok'] else 'fail'}"
                         for c in final_verify.get("checks", [])
@@ -2643,8 +2675,23 @@ def publish(args: argparse.Namespace) -> int:
                     return record_stagnation(
                         core, issue_repo, args.issue, iteration, streak,
                         next_step, run_url,
+                        cancel_clients=build_give_up_cancel_clients(
+                            issue_repo, target_repo
+                        ),
                     )
+                if give_up_is_active(core, issue_repo, args.issue):
+                    log(
+                        f"issue #{args.issue}: continue transition skipped "
+                        "because give-up is terminal"
+                    )
+                    return 0
                 transition_to_continue(core, issue_repo, args.issue)
+                if give_up_is_active(core, issue_repo, args.issue):
+                    log(
+                        f"issue #{args.issue}: publish stopped after continue "
+                        "transition because give-up is terminal"
+                    )
+                    return 0
                 post_state(
                     core, issue_repo, args.issue, state, iteration,
                     pr_url=state.get("pr"), head=head or None, run_id=str(args.run_id),
@@ -2817,6 +2864,9 @@ def publish(args: argparse.Namespace) -> int:
         except HarnessError as exc:
             log(f"cannot post verify report to PR: {exc}")
 
+        if give_up_is_active(core, issue_repo, args.issue):
+            log(f"issue #{args.issue}: external verify skipped because give-up is terminal")
+            return 0
         verify_repo = env("VERIFY_REPO") or ""
         external_since = None
 
@@ -2899,7 +2949,19 @@ def publish(args: argparse.Namespace) -> int:
                     "и добиться полного успеха маршрута."
                 ),
             }
+            if give_up_is_active(core, issue_repo, args.issue):
+                log(
+                    f"issue #{args.issue}: partial transition skipped because "
+                    "give-up is terminal"
+                )
+                return 0
             transition_to_continue(core, issue_repo, args.issue)
+            if give_up_is_active(core, issue_repo, args.issue):
+                log(
+                    f"issue #{args.issue}: publish stopped after partial "
+                    "transition because give-up is terminal"
+                )
+                return 0
             post_state(
                 core, issue_repo, args.issue, state, iteration,
                 pr_url=pr.get("html_url"), head=head, run_id=str(args.run_id),
@@ -2939,7 +3001,19 @@ def publish(args: argparse.Namespace) -> int:
         # Многошаговая задача: PR остаётся открытым, состояние уходит в issue,
         # а после ближайшего прогона с finished=true пройдёт обычный merge.
         if state and not truthy(str(state.get("finished"))):
+            if give_up_is_active(core, issue_repo, args.issue):
+                log(
+                    f"issue #{args.issue}: continue transition skipped "
+                    "because give-up is terminal"
+                )
+                return 0
             transition_to_continue(core, issue_repo, args.issue)
+            if give_up_is_active(core, issue_repo, args.issue):
+                log(
+                    f"issue #{args.issue}: publish stopped after continue "
+                    "transition because give-up is terminal"
+                )
+                return 0
             post_state(
                 core, issue_repo, args.issue, state, iteration,
                 pr_url=pr.get("html_url"), head=head, run_id=str(args.run_id),
@@ -2965,6 +3039,11 @@ def publish(args: argparse.Namespace) -> int:
             dry_run_all_var=truthy(env("HARNESS_DRY_RUN_ALL")),
             force_merge=force_merge,
         )
+        # Guard перед любым merge-путём: dry-run, kernel trusted merge и
+        # обычный merge ниже не должны запускаться после give-up.
+        if give_up_is_active(core, issue_repo, args.issue):
+            log(f"issue #{args.issue}: merge path skipped because give-up is terminal")
+            return 0
         if dry_run:
             apply_dry_run_labels(core, issue_repo, args.issue)
             upsert_progress(
@@ -2982,6 +3061,14 @@ def publish(args: argparse.Namespace) -> int:
             return 0
 
         if guard_report.get("requires_approval"):
+            # Trusted kernel-merge — отдельный путь записи в main, поэтому
+            # terminal проверяется непосредственно перед его dispatch.
+            if give_up_is_active(core, issue_repo, args.issue):
+                log(
+                    f"issue #{args.issue}: kernel merge skipped because "
+                    "give-up is terminal"
+                )
+                return 0
             if kernel_auto_merge_enabled() and dispatch_kernel_merge(
                 core,
                 target_api,
@@ -2995,7 +3082,14 @@ def publish(args: argparse.Namespace) -> int:
             ):
                 return 0
             # Fallback: kernel auto-merge отключён или dispatch не удался —
-            # контур не должен зависать молча.
+            # контур не должен зависать молча. Но give-up остаётся terminal:
+            # needs-approval/progress поверх него не записываем.
+            if give_up_is_active(core, issue_repo, args.issue):
+                log(
+                    f"issue #{args.issue}: approval fallback skipped because "
+                    "give-up is terminal"
+                )
+                return 0
             record_approval(
                 core,
                 issue_repo,
@@ -3159,6 +3253,11 @@ def publish(args: argparse.Namespace) -> int:
                 classification="ff_advance",
                 head=head,
             )
+        # wait_for_checks может длиться минуты.  Финальный live-guard стоит
+        # непосредственно перед записью в main.
+        if give_up_is_active(core, issue_repo, args.issue):
+            log(f"issue #{args.issue}: merge skipped because give-up is terminal")
+            return 0
 
         def recheck_after_head_change(new_head: str) -> tuple[bool, str]:
             """Full external + fresh-review + gate recheck on an updated tip."""
