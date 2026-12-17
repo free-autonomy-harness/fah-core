@@ -146,6 +146,16 @@ class StreamPayloadFieldsTest(unittest.TestCase):
 class DispatchKernelMergeStreamTest(unittest.TestCase):
     """Интеграция выбора потока в kernel auto-merge dispatch."""
 
+    @staticmethod
+    def _target_api(head_sha: str) -> mock.Mock:
+        """target_api с валидным PR payload для pre-dispatch head-sync guard."""
+        api = mock.Mock()
+        api.get_pull.return_value = {
+            "state": "open",
+            "head": {"ref": "harness/issue-7", "sha": head_sha},
+        }
+        return api
+
     def test_payload_carries_stream_metadata_when_selection_works(self) -> None:
         class VerifyClient:
             def __init__(self) -> None:
@@ -181,7 +191,7 @@ class DispatchKernelMergeStreamTest(unittest.TestCase):
         ):
             ok = publish_run.dispatch_kernel_merge(
                 mock.Mock(),
-                mock.Mock(),
+                self._target_api("a" * 40),
                 "o/fah-core",
                 7,
                 target_repo="o/fah-core",
@@ -224,7 +234,7 @@ class DispatchKernelMergeStreamTest(unittest.TestCase):
         ):
             ok = publish_run.dispatch_kernel_merge(
                 mock.Mock(),
-                mock.Mock(),
+                self._target_api("a" * 40),
                 "o/fah-core",
                 7,
                 target_repo="o/fah-core",
