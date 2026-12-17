@@ -131,6 +131,13 @@ ALIAS_DRIFT = {
 # (прогоны Actions, «дневной дайджест») на сайте больше не показывается.
 DAY_MARKER = "<!-- chronicle-day v2 -->"
 LEGACY_DAY_MARKER = "<!-- chronicle-day v1 -->"
+# Маркер валиден только отдельной строкой: тот же текст внутри JSON-строки
+# (например, в заголовке задачи) не должен разрезать машинный блок.
+DAY_MARKER_RE = re.compile(
+    r"^[^\S\n]*(?:%s|%s)[^\S\n]*$"
+    % (re.escape(DAY_MARKER), re.escape(LEGACY_DAY_MARKER)),
+    re.MULTILINE,
+)
 FACTS_VERSION = 2
 
 DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -481,14 +488,22 @@ def _event_rows(
             rows.append({"kind": kind, "at": at, "url": ""})
         elif name == "cross-referenced":
             source = (event.get("source") or {}).get("issue") or {}
-            if not source.get("pull_request"):
+            pull = source.get("pull_request")
+            if not pull:
                 continue
-            rows.append({
-                "kind": "PR",
-                "at": at,
-                "url": str(source.get("html_url") or ""),
-                "title": redact_text(str(source.get("title") or "")),
-            })
+            title = redact_text(str(source.get("title") or ""))
+            url = str(source.get("html_url") or "")
+            rows.append({"kind": "PR", "at": at, "url": url, "title": title})
+            # Merge того же PR: дата берётся из ``merged_at``, а не из даты
+            # cross-reference, поэтому merge попадает в свой день.
+            merged_at = str((pull if isinstance(pull, dict) else {}).get("merged_at") or "")
+            if merged_at[:10] == day:
+                rows.append({
+                    "kind": "merge", "at": merged_at, "url": url, "title": title,
+                })
+        elif name == "merged":
+            # Timeline issue может содержать merged-событие PR напрямую.
+            rows.append({"kind": "merge", "at": at, "url": ""})
     rows.sort(key=lambda item: (str(item.get("at") or ""), str(item.get("kind") or "")))
     return rows
 
@@ -505,6 +520,8 @@ def _task_status(rows: list[dict[str, Any]], issue: dict[str, Any]) -> str:
         return "закрыта"
     if "harness:failed" in labels:
         return "провал"
+    if "merge" in kinds:
+        return "смержена"
     if "PR" in kinds:
         return "PR"
     if "взята в работу" in kinds:
@@ -685,7 +702,10 @@ def collect_day_facts(
             created_at = str(comment.get("created_at") or "")
             if created_at[:10] != day or TEST_USER_MARKER not in body:
                 continue
-            fields = parse_test_user_fields(body)
+            fields = {
+                key: redact_text(value)
+                for key, value in parse_test_user_fields(body).items()
+            }
             project = str(fields.get("project") or "").strip()
             alias = canonical_alias(project or TARGET_CORE_ALIAS, known_aliases)
             group = groups.setdefault(alias, {
@@ -953,15 +973,13 @@ def parse_day_file(path: Path) -> tuple[str, dict[str, Any] | None, str]:
     """
     raw = Path(path).read_text(encoding="utf-8")
     day = Path(path).stem
-    marker = ""
-    for candidate in (DAY_MARKER, LEGACY_DAY_MARKER):
-        if candidate in raw:
-            marker = candidate
-            break
+    marker = DAY_MARKER_RE.search(raw)
     if not marker:
         return day, None, raw
-    payload = raw.split(marker, 1)[1]
-    match = re.search(r"```json\s*(.*?)\s*```", payload, re.DOTALL)
+    payload = raw[marker.end():]
+    # Жадно: JSON-блок в файле дня последний, а внутри строк может быть
+    # ``` (например, лог в блоке «Сделано») — нежадный матч обрезал бы JSON.
+    match = re.search(r"```json\s*(.*)\s*```", payload, re.DOTALL)
     if not match:
         return day, None, raw
     try:
@@ -1180,6 +1198,8 @@ main {{ padding: 1.25rem; max-width: 62rem; margin: 0 auto; }}
 .day-card h3 {{ margin: 0 0 .5rem; font-size: 1.12rem; }}
 .day-card h4 {{ margin: .8rem 0 .3rem; font-size: .95rem; opacity: .8; }}
 .day-card ul {{ margin: .2rem 0 .5rem; padding-left: 1.2rem; }}
+.day-card details {{ margin: .35rem 0; }}
+.day-card summary {{ cursor: pointer; opacity: .85; }}
 .day-card .empty {{ opacity: .6; }}
 .counts {{ display: flex; flex-wrap: wrap; gap: .5rem; margin: .2rem 0 .6rem; font-size: .85rem; }}
 .counts span {{ border: 1px solid #8884; border-radius: 999px; padding: .05rem .6rem; opacity: .8; }}
@@ -1226,6 +1246,41 @@ code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 
 """
 
 
+def _task_done(task: dict[str, Any]) -> bool:
+    """Задача выполнена: закрыта с ``harness:done`` или уже смержена."""
+    if task.get("is_done"):
+        return True
+    return str(task.get("status") or "") in ("закрыта", "смержена")
+
+
+def _task_details_html(task: dict[str, Any]) -> str:
+    """Свёрнутый блок задачи: PR/merge SHA и «Сделано/Проверено/Осталось»."""
+    pr_url = str(task.get("pr_url") or "")
+    merge_sha = str(task.get("merge_sha") or "")
+    sections = (
+        ("Сделано", list(task.get("done") or [])),
+        ("Проверено", list(task.get("verified") or [])),
+        ("Осталось", list(task.get("remaining") or [])),
+    )
+    body: list[str] = []
+    if pr_url:
+        sha = f" (<code>{_esc(merge_sha)}</code>)" if merge_sha else ""
+        body.append(f"<p>PR: {_link(pr_url, pr_url)}{sha}</p>")
+    for title, items in sections:
+        if not items:
+            continue
+        body.append(f"<p><strong>{title}</strong></p><ul>")
+        body.extend(f"<li>{_esc(item)}</li>" for item in items)
+        body.append("</ul>")
+    if not body:
+        return ""
+    label = (
+        "Сделано/Проверено/Осталось"
+        if any(items for _, items in sections) else "PR"
+    )
+    return f"<details><summary>{label}</summary>{''.join(body)}</details>"
+
+
 def _render_day_card(
     alias: str, item: dict[str, Any], show_audit: bool = True
 ) -> list[str]:
@@ -1240,6 +1295,8 @@ def _render_day_card(
     tasks = list(group.get("tasks") or [])
     failures = list(group.get("failures") or [])
     verdicts = list(group.get("verdicts") or [])
+    done_count = sum(1 for task in tasks if _task_done(task))
+    active_count = len(tasks) - done_count
 
     haystack = " ".join(
         [day, alias]
@@ -1255,6 +1312,8 @@ def _render_day_card(
         f"<h3>{_esc(day)}</h3>",
         '<div class="counts">'
         f"<span>задач: {len(tasks)}</span>"
+        f"<span>выполнено: {done_count}</span>"
+        f"<span>в работе: {active_count}</span>"
         f"<span>провалов: {len(failures)}</span>"
         f"<span>вердиктов: {len(verdicts)}</span>"
         "</div>",
@@ -1279,7 +1338,10 @@ def _render_day_card(
             title = f"#{task.get('number')} {task.get('title') or ''}".strip()
             link = _link(str(task.get("url") or ""), title)
             status = f" — {_esc(task.get('status') or '')}" if task.get("status") else ""
-            parts.append(f"<li>{link}{status} — {_esc(task.get('summary') or '')}</li>")
+            parts.append(
+                f"<li>{link}{status} — {_esc(task.get('summary') or '')}"
+                f"{_task_details_html(task)}</li>"
+            )
         parts.append("</ul>")
     if failures:
         parts.append("<h4>Провалы и найденные баги</h4><ul>")
