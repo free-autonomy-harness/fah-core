@@ -161,6 +161,31 @@ def latest_by_context(statuses: list[dict[str, Any]]) -> dict[str, dict[str, Any
     return latest
 
 
+def check_run_sort_key(check: dict[str, Any]) -> tuple[float, int]:
+    """Порядок check-runs: completed_at/started_at, затем id (больший = новее)."""
+    created = parse_timestamp(check.get("completed_at") or check.get("started_at"))
+    return (created.timestamp() if created else float("-inf"), status_id(check))
+
+
+def latest_check_run(
+    checks: list[dict[str, Any]], name: str
+) -> dict[str, Any] | None:
+    """Последний check-run имени ``name``: max(completed_at/started_at, id).
+
+    Retry ревью оставляет несколько check-runs с одним именем: старый failure
+    не должен блокировать, если более новый прогон успешен.
+    """
+    latest: dict[str, Any] | None = None
+    for check in checks:
+        if not isinstance(check, dict):
+            continue
+        if str(check.get("name") or "").strip() != name:
+            continue
+        if latest is None or check_run_sort_key(check) > check_run_sort_key(latest):
+            latest = check
+    return latest
+
+
 def creator_login(status: dict[str, Any]) -> str:
     node = status.get("creator")
     if isinstance(node, dict) and node.get("login"):
@@ -184,9 +209,18 @@ def check_run_app_identity(check: dict[str, Any]) -> str:
 
 
 def is_harness_check_run(check: dict[str, Any]) -> bool:
-    # Точное совпадение: App ревьюера (free-autonomy-harness-verify и т.п.) —
-    # независимый гейт, его check-run исключать нельзя.
-    return check_run_app_identity(check) in HARNESS_APP_IDENTITIES
+    """Наш channel check-run (harness/verify, external/verify) от нашего App.
+
+    Исключаются только каналы, а не все check-runs App целиком: ``meta-review``
+    публикует тот же App, и его failure обязан блокировать merge (см.
+    :func:`latest_check_run` в ``wait_for_checks``). App ревьюера
+    (free-autonomy-harness-verify и т.п.) тоже не «наш»: это независимый гейт.
+    """
+    name = str(check.get("name") or "").strip()
+    return (
+        name in (CONTEXT, EXTERNAL_CONTEXT)
+        and check_run_app_identity(check) in HARNESS_APP_IDENTITIES
+    )
 
 
 def is_transient_error(exc: BaseException) -> bool:
@@ -953,6 +987,22 @@ def wait_for_checks(
         # Один context может прийти многократно: берём последний по
         # (created_at, id), а не первый попавшийся.
         statuses = latest_by_context(raw_statuses)
+
+        # meta-review - независимый гейт: failure блокирует merge, даже если
+        # формально это не native-тест. Решает последний прогон: retry после
+        # failure не должен навсегда закрывать merge.
+        review = latest_check_run(checks, REVIEW_CHECK_NAME)
+        if (
+            review is not None
+            and str(review.get("status") or "").strip().lower() == "completed"
+        ):
+            conclusion = str(review.get("conclusion") or "").strip().lower()
+            if conclusion in FAIL_CONCLUSIONS or conclusion not in (
+                NATIVE_OK_CONCLUSIONS | {"skipped"}
+            ):
+                return False, (
+                    f"{REVIEW_CHECK_NAME} failed: {conclusion or 'missing-conclusion'}"
+                )
 
         def channel_evidence(name: str) -> dict[str, Any] | None:
             status = statuses.get(name)

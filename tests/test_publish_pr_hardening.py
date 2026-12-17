@@ -58,6 +58,8 @@ def check_run(
     status_: str = "completed",
     conclusion: str | None = "success",
     app: dict | None = None,
+    cid: int | None = None,
+    completed_at: str | None = None,
 ) -> dict:
     item: dict = {
         "name": name,
@@ -66,6 +68,10 @@ def check_run(
         "head_sha": "a" * 40,
         "details_url": "https://github.com/o/r/actions/runs/1/job/2",
     }
+    if cid is not None:
+        item["id"] = cid
+    if completed_at is not None:
+        item["completed_at"] = completed_at
     item["app"] = app if app is not None else {"id": 15368, "slug": "github-actions", "name": "GitHub Actions"}
     return item
 
@@ -412,11 +418,54 @@ class NativeAllowlistTest(unittest.TestCase):
         self.assertTrue(
             is_harness_check_run(
                 check_run(
-                    "harness/verify-internal",
+                    "harness/verify",
                     app={"slug": "free-autonomy-harness-bot"},
                 )
             )
         )
+
+    def test_meta_review_failure_blocks_even_from_harness_app(self) -> None:
+        # Исключение «своих» check-runs ограничено каналами: meta-review
+        # публикует тот же App (free-autonomy-harness-bot), но его failure -
+        # независимый гейт и обязан блокировать merge.
+        api = FakeChecksApi(
+            statuses=[harness_success()],
+            checks=[
+                check_run(
+                    "meta-review",
+                    conclusion="failure",
+                    app={"slug": "free-autonomy-harness-bot"},
+                ),
+            ],
+        )
+        ok, message = self._wait(api)
+        self.assertFalse(ok)
+        self.assertIn("meta-review", message)
+
+    def test_meta_review_latest_run_wins(self) -> None:
+        # Старый failure не блокирует, если последний review успешен (retry).
+        api = FakeChecksApi(
+            statuses=[harness_success()],
+            checks=[
+                check_run("unit-test", conclusion="success"),
+                check_run(
+                    "meta-review",
+                    conclusion="failure",
+                    app={"slug": "free-autonomy-harness-bot"},
+                    cid=1,
+                    completed_at="2026-12-05T12:00:00Z",
+                ),
+                check_run(
+                    "meta-review",
+                    conclusion="success",
+                    app={"slug": "free-autonomy-harness-bot"},
+                    cid=2,
+                    completed_at="2026-12-05T12:05:00Z",
+                ),
+            ],
+        )
+        ok, message = self._wait(api)
+        self.assertTrue(ok, message)
 
 
 # --------------------------------------------------------- (3) pagination in GH
@@ -660,6 +709,25 @@ class MergeErrorsTest(unittest.TestCase):
         exc, _ = self._merge(api)
         self.assertEqual(exc.status, 409)
         self.assertIn("head branch was modified", exc.reason)
+
+    def test_405_after_partial_merge_returns_merged(self) -> None:
+        # GitHub отвечает 405 и на уже смерженный PR (параллельный прогон):
+        # _merged_pull обязан вернуть merge-результат, а не MergeError.
+        api = _MergeApi([GitHubError(405, "Merge not allowed", "url")])
+        api.get_pull = lambda repo, number: {
+            "number": number,
+            "state": "closed",
+            "merged": True,
+            "merge_commit_sha": "c" * 40,
+            "head": {"sha": "a" * 40, "ref": "harness/issue-1-777"},
+            "base": {"ref": "main"},
+            "mergeable_state": "clean",
+        }
+        with mock.patch("publish.merge.time.sleep"):
+            result = merge_pr(api, "o/r", 7, "a" * 40)
+        self.assertTrue(result["merged"])
+        self.assertTrue(result["already_merged"])
+        self.assertEqual(result["sha"], "c" * 40)
 
     def test_422_is_fatal_without_retry(self) -> None:
         api = _MergeApi([GitHubError(422, "Validation failed", "url")])
