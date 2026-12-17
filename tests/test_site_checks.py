@@ -1,0 +1,210 @@
+"""Unit-тесты для verify/site_checks.py (T98)."""
+from __future__ import annotations
+
+import contextlib
+import io
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+from verify.site_checks import entry_pages, link_problems, main, structure_problems
+
+
+class EntryPagesTests(unittest.TestCase):
+    def test_missing_directory_returns_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "does-not-exist"
+            self.assertEqual(entry_pages(missing), [])
+
+    def test_empty_directory_returns_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(entry_pages(Path(tmp)), [])
+
+    def test_filters_html_htm_and_sorts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "z.htm").write_text("<html><body>z</body></html>", encoding="utf-8")
+            (root / "index.html").write_text("<html><body>i</body></html>", encoding="utf-8")
+            (root / "ABOUT.HTML").write_text("<html><body>a</body></html>", encoding="utf-8")
+            (root / "style.css").write_text("body{}", encoding="utf-8")
+            (root / "sub.html").mkdir()  # directory, not a file
+            sub = root / "nested"
+            sub.mkdir()
+            (sub / "inner.html").write_text("<html><body>n</body></html>", encoding="utf-8")
+
+            names = [p.name for p in entry_pages(root)]
+            self.assertEqual(names, ["ABOUT.HTML", "index.html", "z.htm"])
+
+
+class StructureProblemsTests(unittest.TestCase):
+    def test_no_entry_pages_strict_vs_non_strict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(structure_problems(root, strict=False), [])
+            self.assertEqual(
+                structure_problems(root, strict=True),
+                ["no HTML entry page in repo root (expected index.html)"],
+            )
+
+    def test_empty_file_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.html").write_text("   \n\t ", encoding="utf-8")
+            self.assertEqual(structure_problems(root), ["index.html: empty file"])
+
+    def test_missing_html_and_body_tags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "no_html.html").write_text("<body>hello</body>", encoding="utf-8")
+            (root / "no_body.html").write_text("<html><head></head></html>", encoding="utf-8")
+            (root / "neither.html").write_text("<div>plain</div>", encoding="utf-8")
+
+            problems = structure_problems(root)
+            self.assertEqual(
+                problems,
+                [
+                    "neither.html: no <html> tag",
+                    "neither.html: no <body> tag",
+                    "no_body.html: no <body> tag",
+                    "no_html.html: no <html> tag",
+                ],
+            )
+
+    def test_valid_html_case_insensitive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.html").write_text(
+                '<!DOCTYPE html><HTML lang="en"><BODY>ok</BODY></HTML>',
+                encoding="utf-8",
+            )
+            self.assertEqual(structure_problems(root, strict=True), [])
+
+
+class LinkProblemsTests(unittest.TestCase):
+    def test_valid_relative_links_and_ignored_schemes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "about.html").write_text("<html><body>about</body></html>", encoding="utf-8")
+            assets = root / "assets"
+            assets.mkdir()
+            (assets / "app.js").write_text("console.log(1);", encoding="utf-8")
+            (root / "index.html").write_text(
+                """<html><body>
+                <a href="about.html?v=1#top">about</a>
+                <script src="assets/app.js#hash"></script>
+                <a href="https://example.com">ext</a>
+                <a href="http://example.com">http</a>
+                <a href="mailto:user@example.com">mail</a>
+                <a href="//cdn.example.com/lib.js">proto-rel</a>
+                <a href="#section">anchor</a>
+                <a href="/repo-base/page.html">abs</a>
+                </body></html>""",
+                encoding="utf-8",
+            )
+            self.assertEqual(link_problems(root), [])
+
+    def test_broken_local_link_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.html").write_text(
+                '<html><body><a href="missing.html">x</a><img src="img/pic.png"></body></html>',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                link_problems(root),
+                [
+                    "index.html: broken local link missing.html",
+                    "index.html: broken local link img/pic.png",
+                ],
+            )
+
+    def test_traversal_outside_repository_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "site"
+            root.mkdir()
+            (Path(tmp) / "secret.txt").write_text("secret", encoding="utf-8")
+            (root / "index.html").write_text(
+                '<html><body><a href="../secret.txt">leak</a></body></html>',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                link_problems(root),
+                ["index.html: link leaves the repository: ../secret.txt"],
+            )
+
+    def test_directory_link_resolves_to_index_html(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            docs = root / "docs"
+            docs.mkdir()
+            (docs / "index.html").write_text("<html><body>docs</body></html>", encoding="utf-8")
+            empty_dir = root / "empty"
+            empty_dir.mkdir()
+            (root / "index.html").write_text(
+                '<html><body><a href="docs">ok</a><a href="empty/">broken</a></body></html>',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                link_problems(root),
+                ["index.html: broken local link empty/"],
+            )
+
+    def test_relative_root_dot_does_not_false_positive_outside_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "about.html").write_text("<html><body>about</body></html>", encoding="utf-8")
+            (root / "index.html").write_text(
+                '<html><body><a href="about.html">about</a><a href="../out">out</a></body></html>',
+                encoding="utf-8",
+            )
+            prev_cwd = Path.cwd()
+            os.chdir(root)
+            try:
+                self.assertEqual(
+                    link_problems(Path(".")),
+                    ["index.html: link leaves the repository: ../out"],
+                )
+            finally:
+                os.chdir(prev_cwd)
+
+
+class MainCliTests(unittest.TestCase):
+    def test_cli_structure_and_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Empty dir with --strict -> fails
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc = main(["--workdir", str(root), "--check", "structure", "--strict"])
+            self.assertEqual(rc, 1)
+            self.assertIn("static-site: no HTML entry page", stderr.getvalue())
+
+            # Valid structure + broken link
+            (root / "index.html").write_text(
+                '<html><body><a href="nope.html">nope</a></body></html>',
+                encoding="utf-8",
+            )
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc_struct = main(["--workdir", str(root), "--check", "structure", "--strict"])
+            self.assertEqual(rc_struct, 0)
+            self.assertEqual(stderr.getvalue(), "")
+
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc_links = main(["--workdir", str(root), "--check", "links"])
+            self.assertEqual(rc_links, 1)
+            self.assertIn("static-site: index.html: broken local link nope.html", stderr.getvalue())
+
+            # Fix link -> links check passes
+            (root / "nope.html").write_text("<html><body>ok</body></html>", encoding="utf-8")
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc_links_ok = main(["--workdir", str(root), "--check", "links"])
+            self.assertEqual(rc_links_ok, 0)
+            self.assertEqual(stderr.getvalue(), "")
+
+
+if __name__ == "__main__":
+    unittest.main()
