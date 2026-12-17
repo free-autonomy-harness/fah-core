@@ -277,6 +277,7 @@ def review_run(
     conclusion: str = "success",
     head_sha: str = "a" * 40,
     summary: str = "",
+    title: str = "meta-review",
 ) -> dict:
     return {
         "id": run_id,
@@ -286,7 +287,7 @@ def review_run(
         "head_sha": head_sha,
         "details_url": f"https://github.com/o/verify/actions/runs/{run_id}",
         "app": {"id": int(REVIEW_APP), "slug": "reviewer"},
-        "output": {"title": "meta-review", "summary": summary},
+        "output": {"title": title, "summary": summary},
     }
 
 
@@ -383,14 +384,62 @@ class GateHeadGuardTest(unittest.TestCase):
             self._dispatch(target, verify, timeout=0)
 
     def test_tc9_verdict_unavailable_output_is_not_a_reject(self) -> None:
+        # Реальный формат fah-verify@main: title "meta-review: reviewer
+        # unavailable" и summary с markdown-backticks вокруг вердикта.
         unavailable = review_run(
-            11, conclusion="failure", summary="verdict=unavailable: no model"
+            11,
+            conclusion="failure",
+            title="meta-review: reviewer unavailable",
+            summary="Verdict: `unavailable` ",
         )
         target = GuardTarget([[], [unavailable]])
         verify = FakeVerify()
         with self.assertRaises(ReviewerUnavailableError):
             self._dispatch(target, verify)
         self.assertEqual(len(verify.posts), 1)
+
+    def test_tc9_title_only_reviewer_unavailable_is_not_a_reject(self) -> None:
+        unavailable = review_run(
+            11,
+            conclusion="failure",
+            title="meta-review: reviewer unavailable",
+        )
+        target = GuardTarget([[], [unavailable]])
+        verify = FakeVerify()
+        with self.assertRaises(ReviewerUnavailableError):
+            self._dispatch(target, verify)
+        self.assertEqual(len(verify.posts), 1)
+
+    def test_tc9_legacy_unavailable_spellings_still_match(self) -> None:
+        for summary in ("verdict=unavailable: no model", "verdict: unavailable"):
+            with self.subTest(summary=summary):
+                unavailable = review_run(
+                    11, conclusion="failure", summary=summary
+                )
+                target = GuardTarget([[], [unavailable]])
+                verify = FakeVerify()
+                with self.assertRaises(ReviewerUnavailableError):
+                    self._dispatch(target, verify)
+
+    def test_tc9_non_unavailable_output_still_fails(self) -> None:
+        # reject/auth/error не становятся transient: PR не должен переживать
+        # настоящий отказ ревьюера как "unavailable".
+        for summary in (
+            "verdict: reject; reasons: bad diff",
+            "auth error: bad credentials",
+            "reviewer error: model returned 500",
+        ):
+            with self.subTest(summary=summary):
+                failed = review_run(11, conclusion="failure", summary=summary)
+                target = GuardTarget([[], [failed]])
+                verify = FakeVerify()
+                with self.assertRaises(HarnessError) as ctx:
+                    self._dispatch(target, verify)
+                self.assertNotIsInstance(
+                    ctx.exception, ReviewerUnavailableError
+                )
+                self.assertIn("meta-review failed", str(ctx.exception))
+                self.assertEqual(len(verify.posts), 1)
 
     def test_tc10_reject_on_exact_sha_is_not_retried(self) -> None:
         rejected = review_run(

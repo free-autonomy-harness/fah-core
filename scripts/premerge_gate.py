@@ -65,6 +65,14 @@ _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _MANUAL_CHANNEL_ID_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$"
 )
+# Meta-review unavailable spellings: the deployed fah-verify writes
+# ``meta-review: reviewer unavailable`` as the title and ``Verdict:
+# `unavailable` `` as the summary; older runs used ``verdict=unavailable`` or
+# ``verdict: unavailable``.  Markdown emphasis is stripped before matching.
+_MARKDOWN_EMPHASIS = str.maketrans("", "", "`*_")
+_REVIEW_UNAVAILABLE_RE = re.compile(
+    r"reviewer\s+unavailable|verdict\s*[:=]?\s*unavailable"
+)
 
 # Mandatory named check channels (single source of truth for publish/pr.py,
 # deploy/scaffold.py and every other merge path).
@@ -116,6 +124,18 @@ def _review_output_text(run: Mapping[str, Any]) -> str:
         fields.extend(str(output.get(key) or "") for key in ("title", "summary", "text"))
     fields.extend(str(run.get(key) or "") for key in ("conclusion", "description"))
     return "\n".join(fields).strip()
+
+
+def _review_unavailable_text(text: str) -> bool:
+    """Whether review output reports an unavailable reviewer.
+
+    This is a transient infrastructure outcome, never a task rejection.  The
+    markdown emphasis the verifier emits around the verdict is stripped first,
+    so ``Verdict: `unavailable` `` and ``meta-review: reviewer unavailable``
+    classify exactly like the legacy ``verdict=unavailable`` spellings.
+    """
+    normalized = str(text or "").casefold().translate(_MARKDOWN_EMPHASIS)
+    return bool(_REVIEW_UNAVAILABLE_RE.search(normalized))
 
 
 def select_review_mode(
@@ -923,7 +943,7 @@ def dispatch_and_wait_meta_review(
                         classification="stale_api",
                         head=head_sha,
                     )
-                if "verdict=unavailable" in lowered or "verdict: unavailable" in lowered:
+                if _review_unavailable_text(review_text):
                     raise ReviewerUnavailableError(
                         f"meta-review unavailable for {repo}#{pr_number} @ "
                         f"{head_sha[:12]} (run {run_id}): {review_text[:800]}"
