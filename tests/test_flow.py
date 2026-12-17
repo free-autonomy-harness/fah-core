@@ -750,6 +750,7 @@ class ParentClosureTest(unittest.TestCase):
         # Вторая точка интеграции: обычное закрытие после merge (record_success).
         core = mock.Mock()
         core.issue_comments.return_value = []
+        core.get_issue.return_value = {"number": 9, "labels": []}
         with mock.patch("scripts.subissues.sync_parent_closure") as sync_parent:
             publish_run.record_success(
                 core,

@@ -54,12 +54,23 @@ class CommonTest(unittest.TestCase):
             },
         ]
         with mock.patch.dict(os.environ, {"HARNESS_BOT_LOGIN": bot}, clear=False):
-            upsert_progress(api, "o/r", 10, agent={"state": "done"})
+            persisted = upsert_progress(api, "o/r", 10, agent={"state": "done"})
+        self.assertTrue(persisted)
         api.update_comment.assert_called_once()
         self.assertEqual(api.update_comment.call_args.args[1], 2)
         body = api.update_comment.call_args.args[2]
         self.assertIn("## Harness: что происходит\n", body)
         self.assertIn("_Обновлено:", body)
+        api.comment.assert_not_called()
+
+    def test_upsert_progress_reports_api_failure(self) -> None:
+        api = mock.Mock()
+        api.issue_comments.side_effect = HarnessError("network down")
+
+        persisted = upsert_progress(api, "o/r", 10, agent={"state": "done"})
+
+        self.assertFalse(persisted)
+        api.update_comment.assert_not_called()
         api.comment.assert_not_called()
 
     def test_upsert_state_edits_existing_state_comment(self) -> None:

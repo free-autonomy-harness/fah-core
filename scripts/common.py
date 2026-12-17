@@ -313,6 +313,7 @@ def render_progress(progress: dict[str, Any]) -> str:
         "running": "🔄",
         "failed": "❌",
         "skipped": "⏭️",
+        "give-up": "⏹️",
         "pending": "⏳",
     }
     lines = ["## Harness: что происходит", ""]
@@ -442,6 +443,11 @@ def upsert_progress(
     в свежем progress-блоке всё ещё ожидаемое состояние. Иначе запись
     пропускается (не воскрешаем ``running`` поверх уже завершённого этапа) и
     возвращается False.
+
+    Возвращает ``True`` при успешной записи и ``False`` при ошибке API.  Большинство
+    вызывающих путей намеренно fail-soft и игнорирует результат, но терминальные
+    переходы (например ``harness:give-up``) обязаны отличать успешно записанную
+    причину от молча проглоченной ошибки.
     """
     try:
         # Installation token не имеет права GET /user (403). Логин бота фиксирован.
@@ -1155,6 +1161,19 @@ class GitHub:
 
     def get_workflow_run(self, repo: str, run_id: int | str) -> dict[str, Any]:
         return self.get(f"/repos/{repo}/actions/runs/{run_id}")
+
+    def list_workflow_runs(
+        self, repo: str, *, per_page: int = 100
+    ) -> list[dict[str, Any]]:
+        """Последние workflow runs репозитория (GET /repos/{repo}/actions/runs)."""
+        per_page = max(1, min(int(per_page or 100), 100))
+        data = self.get(f"/repos/{repo}/actions/runs?per_page={per_page}") or {}
+        runs = data.get("workflow_runs") if isinstance(data, dict) else []
+        return [run for run in (runs or []) if isinstance(run, dict)]
+
+    def cancel_workflow_run(self, repo: str, run_id: int | str) -> None:
+        """Запросить отмену workflow run (POST .../actions/runs/{id}/cancel)."""
+        self.post(f"/repos/{repo}/actions/runs/{run_id}/cancel", None)
 
     def list_run_artifacts(self, repo: str, run_id: int | str) -> list[dict[str, Any]]:
         data = self.get(f"/repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100") or {}
@@ -1884,6 +1903,7 @@ def label_color(name: str) -> str:
         "harness:active": "FBCA04",
         "harness:failed": "D93F0B",
         "harness:blocked": "B60205",
+        "harness:give-up": "B60205",
         "harness:done": "0E8A16",
         "harness:needs-approval": "5319E7",
         "harness:needs-labels": "FBCA04",

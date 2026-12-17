@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -67,6 +67,9 @@ from publish.pr import (  # noqa: E402
 from publish.prepare import load_meta, load_patch, validate_meta  # noqa: E402
 from publish.revert import revert_merge  # noqa: E402
 from scripts.common import (  # noqa: E402
+    DEFAULT_BOT_LOGIN,
+    GIVE_UP_DETAIL,
+    GIVE_UP_LABEL,
     MAX_ITERATIONS,
     GitHub,
     HarnessError,
@@ -74,6 +77,8 @@ from scripts.common import (  # noqa: E402
     env,
     git,
     issue_labels,
+    live_issue_labels,
+    load_progress,
     load_target,
     normalize_state,
     parse_state_comment,
@@ -107,6 +112,7 @@ from scripts.premerge_gate import (  # noqa: E402
     premerge_gate,
     select_review_mode,
 )
+from scripts.slot_lease import release_slot_lease  # noqa: E402
 from verify.run import verify  # noqa: E402
 
 FAILURE_VAR = "HARNESS_FAILURES"
@@ -203,6 +209,41 @@ def merge_pr_with_gate(
     return result
 
 
+def give_up_is_active(
+    core: GitHub,
+    repo: str,
+    issue: int,
+    *,
+    labels: set[str] | None = None,
+) -> bool:
+    """Проверить terminal give-up по live-labels; ошибка чтения — fail-closed.
+
+    Проверка кэшированного snapshot недостаточна: give-up может появиться,
+    пока publish уже выполняет verify или ждёт checks.  Если live-read не
+    удался, merge/dispatch запрещаются — отсутствие доказательства не должно
+    превращаться в разрешение на запись в main.
+    """
+    if labels is not None:
+        return GIVE_UP_LABEL in labels
+    try:
+        live = live_issue_labels(core, repo, issue)
+    except Exception as exc:  # noqa: BLE001 — terminal guard обязан быть fail-closed
+        log(
+            f"issue #{issue}: cannot verify {GIVE_UP_LABEL} live labels "
+            f"({exc}); fail-closed"
+        )
+        return True
+    return GIVE_UP_LABEL in live
+
+
+def release_give_up_slot(core: GitHub, repo: str, issue: int) -> None:
+    """Fallback-освобождение lease, даже если снятие active-label упало."""
+    try:
+        release_slot_lease(core, repo, issue)
+    except Exception as exc:  # noqa: BLE001 — TTL останется последним страховочным
+        log(f"issue #{issue}: slot lease не освобождён ({exc}) — освободит TTL")
+
+
 def external_verify_enabled(manifest: dict[str, Any]) -> bool:
     """Внешняя проверка включается до первого upsert_progress с её статусом."""
     return bool(
@@ -295,16 +336,27 @@ def record_failure(
 
     stage_detail: str | None = None,
 ) -> int:
+    # Give-up — терминальный результат, а не transient failure.  In-flight
+    # publish не имеет права превращать его в failed/blocked, закрывать PR или
+    # удалять накопленную ветку.  Ошибка чтения live-labels также означает
+    # fail-closed: не трогаем issue, который не можем безопасно классифицировать.
+    if give_up_is_active(core, issue_repo, issue_number):
+        log(f"issue #{issue_number}: failure skipped because give-up is terminal")
+        return 1
     if target_api and target_repo and head:
         try:
             set_status(target_api, target_repo, head, "failure", "harness publish failed", run_url)
         except HarnessError as exc:
             log(f"cannot set failure status: {exc}")
-    if target_api and target_repo and pr and not keep_pr:
-        try:
-            close_pr(target_api, target_repo, int(pr["number"]))
-        except HarnessError as exc:
-            log(f"cannot close PR: {exc}")
+    if target_api and target_repo and pr:
+        if give_up_is_active(core, issue_repo, issue_number):
+            log(f"issue #{issue_number}: PR left open because give-up is terminal")
+            return 1
+        if not keep_pr:
+            try:
+                close_pr(target_api, target_repo, int(pr["number"]))
+            except HarnessError as exc:
+                log(f"cannot close PR: {exc}")
     if target_api and target_repo and pr and keep_pr:
         # Merge-конфликт: PR оставляем открытым для оператора/повторного
         # прогона, но диагностика должна быть видна в самом PR, а не только
@@ -325,14 +377,15 @@ def record_failure(
     # Ветку многошаговой задачи сохраняем: в ней лежит накопленный патч.
     # При merge-конфликте ветка тоже нужна: в ней диагностика и ручное
     # разрешение оператором.
-    if (
-        target_api and target_repo and branch
-        and not keep_pr and not branch.endswith("-continue")
-    ):
-        try:
-            target_api.delete_branch(target_repo, branch)
-        except HarnessError as exc:
-            log(f"cannot delete branch: {exc}")
+    if target_api and target_repo and branch and not branch.endswith("-continue"):
+        if give_up_is_active(core, issue_repo, issue_number):
+            log(f"issue #{issue_number}: branch left intact because give-up is terminal")
+            return 1
+        if not keep_pr:
+            try:
+                target_api.delete_branch(target_repo, branch)
+            except HarnessError as exc:
+                log(f"cannot delete branch: {exc}")
 
     failed_stage = "patch"
     lowered = reason.lower()
@@ -344,6 +397,11 @@ def record_failure(
         failed_stage = "merge"
     elif "verify failed" in lowered:
         failed_stage = "verify"
+    # Повторная live-проверка непосредственно перед записью failed-state:
+    # give-up мог появиться во время закрытия PR/удаления ветки.
+    if give_up_is_active(core, issue_repo, issue_number):
+        log(f"issue #{issue_number}: failed progress skipped because give-up is terminal")
+        return 1
     upsert_progress(
         core,
         issue_repo,
@@ -363,6 +421,9 @@ def record_failure(
         )
     if run_url:
         body += f"\nRun: {run_url}\n"
+    if give_up_is_active(core, issue_repo, issue_number):
+        log(f"issue #{issue_number}: failed labels skipped because give-up is terminal")
+        return 1
     try:
         core.add_labels(issue_repo, issue_number, ["harness:failed"])
         for label in ("harness:active", "harness:task", "harness:continue", "harness:dry-run", "harness:needs-labels"):
@@ -374,6 +435,9 @@ def record_failure(
     try:
         # P2.1: счётчик ошибок — per issue (в её state-комментарии).
         # Ошибка в issue A больше не двигает счётчик issue B.
+        if give_up_is_active(core, issue_repo, issue_number):
+            log(f"issue #{issue_number}: failure counter skipped because give-up is terminal")
+            return 1
         failures = increment_failure(core, issue_repo, issue_number)
         # Глобальная переменная — агрегат для health, не триггер блокировки.
         # Значение переменной оператор мог испортить вручную: мусор в ней не
@@ -560,6 +624,9 @@ def record_needs_labels(
     Не увеличивает HARNESS_FAILURES и не ставит harness:failed/harness:blocked:
     две такие задачи подряд не должны останавливать весь харнес.
     """
+    if give_up_is_active(core, issue_repo, issue_number):
+        log(f"issue #{issue_number}: needs-labels skipped because give-up is terminal")
+        return 0
     upsert_progress(
         core,
         issue_repo,
@@ -855,6 +922,11 @@ def record_success(
     if forced:
         # Bypass FORCE_MERGE обязан быть виден и в progress-блоке issue.
         merge_detail += " (FORCE_MERGE: premerge gate обойдён)"
+    # Даже если give-up появился буквально после merge, issue не должна быть
+    # переведена в done/closed поверх терминального состояния.
+    if give_up_is_active(core, issue_repo, issue_number):
+        log(f"issue #{issue_number}: success finalization skipped because give-up is terminal")
+        return
     success_updates: dict[str, Any] = {
         "merge": {"state": "done", "detail": merge_detail},
     }
@@ -941,6 +1013,9 @@ def record_approval(
     approval_paths: list[str],
     run_url: str | None,
 ) -> None:
+    if give_up_is_active(core, issue_repo, issue_number):
+        log(f"issue #{issue_number}: approval skipped because give-up is terminal")
+        return
     body = (
         "## Harness: нужен approve\n\n"
         f"PR: {pr.get('html_url')}\n\n"
@@ -1031,6 +1106,9 @@ def dispatch_kernel_merge(
     # Both kernel dispatches are independent writes; each needs its own fresh
     # exact-head proof rather than reusing a check from the previous dispatch.
     assert_pr_head(target_api, target_repo, pr_number, head_sha, branch=branch)
+    if give_up_is_active(core, issue_repo, issue_number):
+        log(f"issue #{issue_number}: meta-review skipped because give-up is terminal")
+        return False
     try:
         GitHub(verify_token).post(
             f"/repos/{verify_repo}/dispatches",
@@ -1048,6 +1126,12 @@ def dispatch_kernel_merge(
         log(f"cannot dispatch meta-review for {target_repo}#{pr_number}: {exc}")
         return False
     assert_pr_head(target_api, target_repo, pr_number, head_sha, branch=branch)
+    # Trusted merge — запись в main. Между review и merge terminal мог
+    # появиться, поэтому проверяем live-labels ещё раз непосредственно перед
+    # kernel-merge dispatch.
+    if give_up_is_active(core, issue_repo, issue_number):
+        log(f"issue #{issue_number}: kernel-merge skipped because give-up is terminal")
+        return False
     try:
         GitHub(manage_token).post(
             f"/repos/{manage_repo}/dispatches",
@@ -1066,6 +1150,16 @@ def dispatch_kernel_merge(
     except Exception as exc:  # noqa: BLE001 — dispatch не должен ронять publish
         log(f"cannot dispatch kernel-merge for {target_repo}#{pr_number}: {exc}")
         return False
+
+    # Merge dispatch уже отправлен, но issue-level state нельзя переписывать
+    # поверх появившегося give-up. Возвращаем True: fallback в needs-approval
+    # не нужен, потому что trusted-merge contour уже запущен.
+    if give_up_is_active(core, issue_repo, issue_number):
+        log(
+            f"issue #{issue_number}: kernel merge comments skipped because "
+            "give-up is terminal"
+        )
+        return True
 
     paths = "\n".join(f"- `{p}`" for p in approval_paths) or "- (не определены)"
     body = (
@@ -1199,6 +1293,9 @@ def dispatch_next_iteration(core: GitHub, repo: str, issue: int, iteration: int)
 
 
 def record_iteration_limit(core: GitHub, repo: str, issue: int, iteration: int, run_url: str | None) -> int:
+    if give_up_is_active(core, repo, issue):
+        log(f"issue #{issue}: iteration limit skipped because give-up is terminal")
+        return 1
     body = (
         f"## Harness: запасной лимит продолжений\n\n"
         f"Задача не завершена за {MAX_ITERATIONS} продолжений (текущее: {iteration}). "
@@ -1296,6 +1393,496 @@ def next_nochange_streak(
     return previous + 1
 
 
+GIVE_UP_CLEANUP_LABELS = (
+    "harness:active",
+    "harness:task",
+    "harness:continue",
+    "harness:failed",
+    "harness:dry-run",
+    "harness:needs-labels",
+    "harness:publish",
+    "harness:blocked",
+    "harness:needs-approval",
+)
+
+
+def _rollback_give_up_label(core: GitHub, repo: str, issue: int) -> None:
+    """Убрать невалидный terminal, если обязательное объяснение не записалось."""
+    try:
+        core.remove_label(repo, issue, GIVE_UP_LABEL)
+    except Exception as exc:  # noqa: BLE001 — о невозможности rollback сообщаем в лог
+        log(f"cannot roll back invalid give-up label on issue #{issue}: {exc}")
+
+
+def _cleanup_give_up_issue(core: GitHub, repo: str, issue: int) -> None:
+    """Снять queue/lifecycle-лейблы и гарантированно попытаться освободить slot."""
+    for label in GIVE_UP_CLEANUP_LABELS:
+        try:
+            core.remove_label(repo, issue, label)
+        except Exception as exc:  # noqa: BLE001 — cleanup каждого label независим
+            log(f"cannot remove {label} from give-up issue #{issue}: {exc}")
+    # remove_label(active) уже пытается release_slot_lease, но его hook
+    # fail-soft.  Явный fallback гарантирует попытку даже после ошибки DELETE.
+    release_give_up_slot(core, repo, issue)
+
+
+# --- Отмена live runs при give-up (#200 slice 2) ---------------------------
+#
+# Терминальный лейбл останавливает *новые* dispatch, но уже запущенный
+# work/agent или publish run продолжает работу до своей следующей проверки
+# harness:give-up.  Поэтому после подтверждённого terminal здесь best-effort
+# запрашивается отмена активных runs, связанных с этим issue.  Отмена —
+# вспомогательный эффект: её ошибки/пропуски никогда не откатывают give-up,
+# а только записываются в лог и (кратко) в progress ``done.detail``.
+
+ACTIVE_RUN_STATUSES = frozenset(
+    {"queued", "in_progress", "waiting", "requested", "pending"}
+)
+_RUN_URL_RE = re.compile(r"([^/\s]+/[^/\s]+)/actions/runs/(\d+)")
+_ISSUE_BRANCH_RE = re.compile(r"^harness/issue-(\d+)(?:-(?:\d+|continue))?$")
+
+
+def _run_id_int(value: Any) -> int | None:
+    text = str(value or "").strip()
+    return int(text) if text.isdigit() else None
+
+
+def _is_issue_head_branch(branch: str, issue: int) -> bool:
+    match = _ISSUE_BRANCH_RE.match(str(branch or "").strip())
+    return bool(match and int(match.group(1)) == issue)
+
+
+def _foreign_issue_head_branch(branch: str, issue: int) -> bool:
+    match = _ISSUE_BRANCH_RE.match(str(branch or "").strip())
+    return bool(match and int(match.group(1)) != issue)
+
+
+def _self_run_refs(repo: str) -> set[tuple[str, int]]:
+    """Собственные run'ы текущего процесса — их отменять нельзя никогда."""
+    refs: set[tuple[str, int]] = set()
+    pairs = (
+        (env("GITHUB_REPOSITORY"), env("GITHUB_RUN_ID")),
+        (env("WORK_RUN_REPO"), env("WORK_RUN_ID")),
+        (repo, env("PUBLISH_RUN_ID")),
+    )
+    for run_repo, run_id_text in pairs:
+        run_id = _run_id_int(run_id_text)
+        if run_repo and run_id is not None:
+            refs.add((run_repo, run_id))
+    return refs
+
+
+def _cancel_client_for(
+    core: GitHub,
+    run_repo: str,
+    cancel_clients: Mapping[str, GitHub] | None,
+) -> GitHub:
+    """Клиент только для одного cancel-вызова в ``run_repo``.
+
+    Специализированный токен под конкретный репозиторий-кандидат
+    подмешивается лишь на list/get/cancel runs; основной ``core``-клиент
+    (issues/variables/confidential) этим не расширяется.  Нет записи для
+    репозитория — прежнее поведение slice 2: вызов идёт ``core``-клиентом
+    и возможный 403 честно пишется в лог/progress.
+    """
+    if cancel_clients:
+        client = cancel_clients.get(run_repo)
+        if client is not None:
+            return client
+    return core
+
+
+def build_give_up_cancel_clients(
+    issue_repo: str, target_repo: str = ""
+) -> dict[str, GitHub] | None:
+    """Cancel-клиенты publish-пути из env-токенов (slice 3), или ``None``.
+
+    Источники — только уже существующие/целевые токены publish job:
+    ``WORK_CANCEL_TOKEN`` (отдельный шаг, actions: write только на
+    work-репо) для ``WORK_RUN_REPO``/``WORK_REPO`` и ``MANAGE_TOKEN``
+    (actions: write только на manage-репо) для ``HARNESS_MANAGE_REPO``/
+    ``MANAGE_REPO``/``<owner>/fah-manage-settings``.  Пустой токен клиент
+    не создаёт: ``GitHub("")`` молча подхватил бы ``GH_TOKEN`` из env и
+    специализированный клиент превратился бы в основной.
+    """
+    clients: dict[str, GitHub] = {}
+    work_token = env("WORK_CANCEL_TOKEN").strip()
+    work_repo = env("WORK_RUN_REPO").strip() or env("WORK_REPO").strip()
+    if work_token and work_repo:
+        clients[work_repo] = GitHub(work_token)
+    manage_token = env("MANAGE_TOKEN").strip()
+    manage_repo = (
+        env("HARNESS_MANAGE_REPO").strip() or env("MANAGE_REPO").strip()
+    )
+    if not manage_repo:
+        owner_repo = target_repo or issue_repo
+        if "/" in owner_repo:
+            manage_repo = f"{owner_repo.split('/', 1)[0]}/fah-manage-settings"
+    if manage_token and manage_repo:
+        clients[manage_repo] = GitHub(manage_token)
+    return clients or None
+
+
+def _discover_issue_run_candidates(
+    core: GitHub,
+    repo: str,
+    issue: int,
+    *,
+    cancel_clients: Mapping[str, GitHub] | None = None,
+) -> tuple[dict[tuple[str, int], dict[str, Any] | None], set[tuple[str, int]], list[str]]:
+    """Кандидаты на отмену: (repo, run_id) -> уже известный run или None.
+
+    Источники (только привязка к этому issue, без широкого sweep'а):
+    - URL'ы стадий progress-комментария (dispatch/agent/verify/...);
+    - ``repo_create.run_id`` marker'а (run в manage-репо);
+    - ``run_id`` из state-комментариев бота (repo — из agent-URL того же
+      run'а, либо WORK_RUN_REPO, либо issue-репо);
+    - свежий список runs репозиториев выше, отфильтрованный по head branch
+      ``harness/issue-<n>[-...]`` этого issue или по явным id.
+    Второй результат — доверенные пары (URL/marker/branch-match): по голому
+    state ``run_id`` (без URL-привязки) repo угадывается, и такой кандидат
+    обязан дополнительно подтвердиться метаданными run'а при отмене.
+    Ошибки discovery собираются в список и возвращаются, а не бросаются:
+    отмена best-effort и не должна ломать состоявшийся give-up.
+    """
+    candidates: dict[tuple[str, int], dict[str, Any] | None] = {}
+    trusted: set[tuple[str, int]] = set()
+    errors: list[str] = []
+    explicit_pairs: set[tuple[str, int]] = set()
+    list_repos: list[str] = []
+
+    def note_repo(run_repo: str) -> None:
+        if run_repo and run_repo not in list_repos:
+            list_repos.append(run_repo)
+
+    def add_candidate(
+        run_repo: str,
+        run_id: int | None,
+        *,
+        is_trusted: bool = False,
+    ) -> None:
+        if not run_repo or run_id is None:
+            return
+        key = (run_repo, run_id)
+        explicit_pairs.add(key)
+        if is_trusted:
+            trusted.add(key)
+        note_repo(run_repo)
+        candidates.setdefault(key, None)
+
+    bot = env("HARNESS_BOT_LOGIN") or DEFAULT_BOT_LOGIN
+    url_repo_by_id: dict[int, str] = {}
+    try:
+        comments = core.issue_comments(repo, issue)
+    except Exception as exc:  # noqa: BLE001 — discovery best-effort
+        errors.append(f"комментарии issue не прочитаны: {exc}")
+        comments = []
+    if not isinstance(comments, list):
+        comments = []
+    try:
+        progress = load_progress(comments, bot) if comments else {}
+    except Exception as exc:  # noqa: BLE001 — discovery best-effort
+        errors.append(f"progress issue не разобран: {exc}")
+        progress = {}
+    if isinstance(progress, dict):
+        for stage in progress.values():
+            if not isinstance(stage, dict):
+                continue
+            url = str(stage.get("url") or "")
+            match = _RUN_URL_RE.search(url)
+            if match:
+                run_id = _run_id_int(match.group(2))
+                if run_id is not None:
+                    url_repo_by_id[run_id] = match.group(1)
+                add_candidate(match.group(1), run_id, is_trusted=True)
+        marker = progress.get("repo_create")
+        if isinstance(marker, dict):
+            manage_repo = env("HARNESS_MANAGE_REPO")
+            if not manage_repo and "/" in repo:
+                manage_repo = f"{repo.split('/', 1)[0]}/fah-manage-settings"
+            add_candidate(
+                manage_repo or "", _run_id_int(marker.get("run_id")), is_trusted=True
+            )
+    # state-комментарии: run_id последней итерации (repo восстанавливаем по
+    # тому же id в progress-URL'ах, иначе env/issue-репо).
+    for comment in reversed(comments):
+        if not isinstance(comment, dict):
+            continue
+        author = str((comment.get("user") or {}).get("login") or "")
+        if bot and author and author != bot:
+            continue
+        try:
+            parsed = parse_state_comment(str(comment.get("body") or ""))
+        except Exception:  # noqa: BLE001 — один битый комментарий не повод падать
+            continue
+        run_id = _run_id_int((parsed or {}).get("run_id"))
+        if run_id is None:
+            continue
+        run_repo = url_repo_by_id.get(run_id) or env("WORK_RUN_REPO") or repo
+        # Доверен только если repo взят из progress-URL того же id; угаданный
+        # repo дополнительно подтвердится метаданными run'а при отмене.
+        add_candidate(run_repo, run_id, is_trusted=run_id in url_repo_by_id)
+
+    note_repo(repo)
+    work_repo = env("WORK_RUN_REPO")
+    if work_repo:
+        note_repo(work_repo)
+    for run_repo in list_repos:
+        try:
+            runs = _cancel_client_for(core, run_repo, cancel_clients).list_workflow_runs(
+                run_repo
+            )
+        except Exception as exc:  # noqa: BLE001 — discovery best-effort
+            errors.append(f"runs {run_repo} не перечислены: {exc}")
+            continue
+        if not isinstance(runs, list):
+            continue
+        for run in runs:
+            if not isinstance(run, dict):
+                continue
+            run_id = _run_id_int(run.get("id"))
+            if run_id is None:
+                continue
+            branch = str(run.get("head_branch") or "")
+            if _is_issue_head_branch(branch, issue) or (run_repo, run_id) in explicit_pairs:
+                key = (run_repo, run_id)
+                explicit_pairs.add(key)
+                if _is_issue_head_branch(branch, issue):
+                    trusted.add(key)
+                if key not in candidates or candidates[key] is None:
+                    candidates[key] = run
+    return candidates, trusted, errors
+
+
+def _cancel_live_issue_runs(
+    core: GitHub,
+    repo: str,
+    issue: int,
+    *,
+    cancel_clients: Mapping[str, GitHub] | None = None,
+) -> dict[str, Any]:
+    """Best-effort отмена активных runs этого issue; никогда не бросает.
+
+    Идемпотентность: завершённые run'ы пропускаются (повторный вызов на уже
+    terminal issue вообще не доходит сюда — slice 1 no-op), собственный run
+    текущего процесса исключён, run чужого issue (head branch другого
+    ``harness/issue-<m>``) не трогается.  Ошибки отмены/чтения копятся в
+    summary для progress-детали, а не откатывают give-up.
+    """
+    summary: dict[str, Any] = {"cancelled": [], "skipped_completed": [], "errors": []}
+    try:
+        candidates, trusted, errors = _discover_issue_run_candidates(
+            core, repo, issue, cancel_clients=cancel_clients
+        )
+    except Exception as exc:  # noqa: BLE001 — отмена не повод откатывать terminal
+        log(f"issue #{issue}: поиск live runs для отмены упал ({exc})")
+        summary["errors"].append(f"поиск runs не выполнен: {exc}")
+        return summary
+    summary["errors"].extend(errors)
+    self_refs = _self_run_refs(repo)
+    for (run_repo, run_id), known_run in candidates.items():
+        label = f"run {run_id} ({run_repo})"
+        if (run_repo, run_id) in self_refs:
+            log(f"issue #{issue}: {label} — собственный run, отмену пропускаем")
+            continue
+        run = known_run
+        if run is None:
+            try:
+                fresh = _cancel_client_for(core, run_repo, cancel_clients).get_workflow_run(
+                    run_repo, run_id
+                )
+            except Exception as exc:  # noqa: BLE001 — пропуск, не отмена вслепую
+                log(f"issue #{issue}: {label}: статус не прочитан ({exc}) — пропускаем")
+                summary["errors"].append(f"{label}: статус не прочитан: {exc}")
+                continue
+            if not isinstance(fresh, dict) or not fresh:
+                log(f"issue #{issue}: {label}: пустой статус — пропускаем")
+                summary["errors"].append(f"{label}: пустой статус, отмена пропущена")
+                continue
+            run = fresh
+        status = str(run.get("status") or "").strip().lower()
+        conclusion = str(run.get("conclusion") or "").strip().lower()
+        if status == "completed" or conclusion:
+            summary["skipped_completed"].append((run_repo, run_id))
+            continue
+        if status not in ACTIVE_RUN_STATUSES:
+            log(f"issue #{issue}: {label}: статус {status or '<empty>'} — пропускаем")
+            summary["errors"].append(f"{label}: статус {status or 'неизвестен'}")
+            continue
+        if _foreign_issue_head_branch(str(run.get("head_branch") or ""), issue):
+            log(f"issue #{issue}: {label}: ветка другого issue — пропускаем")
+            continue
+        if (run_repo, run_id) not in trusted:
+            # Кандидат только по голому state run_id c угаданным repo: id
+            # может совпасть с чужим run в этом репо. Отменяем лишь когда
+            # метаданные подтверждают agent-run либо ветку этого issue.
+            branch = str(run.get("head_branch") or "")
+            workflow = (
+                f"{run.get('name') or ''} {run.get('path') or ''}".lower()
+            )
+            if "agent" not in workflow and not _is_issue_head_branch(branch, issue):
+                log(
+                    f"issue #{issue}: {label}: не подтверждён как run этого "
+                    "issue — пропускаем"
+                )
+                summary["errors"].append(
+                    f"{label}: не подтверждён как run этого issue"
+                )
+                continue
+        try:
+            _cancel_client_for(core, run_repo, cancel_clients).cancel_workflow_run(
+                run_repo, run_id
+            )
+        except Exception as exc:  # noqa: BLE001 — ошибка отмены не откатывает give-up
+            log(f"issue #{issue}: {label}: отмена не запрошена ({exc})")
+            summary["errors"].append(f"{label}: отмена не запрошена: {exc}")
+            continue
+        summary["cancelled"].append((run_repo, run_id))
+        log(f"issue #{issue}: запрошена отмена {label} (give-up)")
+    return summary
+
+
+def _cancel_summary_detail(summary: dict[str, Any]) -> str:
+    """Однострочный итог отмены для progress ``done.detail`` (без секретов)."""
+    parts: list[str] = []
+    cancelled = summary.get("cancelled") or []
+    if cancelled:
+        rendered = ", ".join(f"{rid} ({r})" for r, rid in cancelled[:5])
+        parts.append(f"запрошена отмена live runs: {rendered}")
+    skipped = summary.get("skipped_completed") or []
+    if skipped:
+        parts.append(f"завершённых runs пропущено: {len(skipped)}")
+    errors = summary.get("errors") or []
+    if errors:
+        rendered = redact_secrets("; ".join(str(e) for e in errors[:3]))
+        parts.append(f"ошибки отмены runs: {truncate(rendered, 200)}")
+    return "; ".join(parts)
+
+
+def give_up_issue(
+    core: GitHub,
+    repo: str,
+    issue: int,
+    reason: str,
+    *,
+    run_url: str | None = None,
+    cancel_clients: Mapping[str, GitHub] | None = None,
+) -> int:
+    """Перевести issue в терминальное состояние ``harness:give-up``.
+
+    Это управляемый safe exit, а не ошибка пайплайна.  Терминал валиден только
+    вместе с непустой причиной в issue и progress ``done.state="give-up"``.
+    Если обязательное объяснение записать не удалось, terminal-лейбл откатывается;
+    queue cleanup и освобождение slot всё равно выполняются (fail-closed).
+    Идемпотентно: если ``harness:give-up`` уже стоит, повторный вызов только
+    дочищает lifecycle-лейблы/slot и не пишет второй комментарий/progress.
+    ``cancel_clients`` (slice 3) — специализированные клиенты только под
+    list/get/cancel runs в своих репозиториях; основной ``core`` ими не
+    расширяется, а без записи для репозитория действует прежний fallback.
+    """
+    reason_text = str(reason or "").strip()
+    if not reason_text:
+        raise ValueError("give-up reason must not be blank")
+    reason_text = redact_secrets(truncate(reason_text, 6000)).strip()
+    if not reason_text:
+        raise ValueError("give-up reason is blank after redaction")
+
+    # Идемпотентность (#200 slice 1): повторный вызов (операторский trigger,
+    # повторный publish после стагнации) не плодит второй комментарий и не
+    # переписывает уже записанную причину. Live-read обязателен: без него
+    # нельзя отличить «уже terminal» от «ещё нет». Ошибка чтения — fail-closed:
+    # никаких мутаций вслепую.
+    try:
+        live = live_issue_labels(core, repo, issue)
+    except Exception as exc:  # noqa: BLE001 — fail-closed, без мутаций
+        log(
+            f"issue #{issue}: cannot verify existing give-up state ({exc}); "
+            "give-up aborted without mutation"
+        )
+        return 1
+    if GIVE_UP_LABEL in live:
+        log(f"issue #{issue}: harness:give-up already set; idempotent no-op")
+        _cleanup_give_up_issue(core, repo, issue)
+        return 1
+
+    body = (
+        "## Harness: give-up\n\n"
+        f"{reason_text}\n\n"
+        f"Добавлен `{GIVE_UP_LABEL}`; задача оставлена открытой, но следующий "
+        "dispatch её не возьмёт. Чтобы вернуть задачу в очередь, оператор должен "
+        f"снять `{GIVE_UP_LABEL}` и добавить `harness:task` или "
+        "`harness:continue`."
+    )
+    if run_url:
+        body += f"\n\nRun: {run_url}"
+
+    try:
+        # Terminal-лейбл ставится первым: он немедленно блокирует dispatch,
+        # publish и retry, пока причина/progress записываются.
+        core.add_labels(repo, issue, [GIVE_UP_LABEL])
+    except Exception as exc:  # noqa: BLE001 — без terminal safe exit не состоялся
+        log(f"cannot set give-up label on issue #{issue}: {exc}")
+        _cleanup_give_up_issue(core, repo, issue)
+        return 1
+
+    try:
+        core.comment(repo, issue, body)
+    except Exception as exc:  # noqa: BLE001 — без объяснения terminal невалиден
+        log(f"cannot comment give-up issue #{issue}: {exc}")
+        _rollback_give_up_label(core, repo, issue)
+        _cleanup_give_up_issue(core, repo, issue)
+        return 1
+
+    try:
+        persisted = upsert_progress(
+            core,
+            repo,
+            issue,
+            queued={"state": "done", "detail": GIVE_UP_DETAIL},
+            done={"state": "give-up", "detail": truncate(reason_text, 180)},
+        )
+    except Exception as exc:  # noqa: BLE001 — strict terminal transition
+        log(f"cannot persist give-up progress on issue #{issue}: {exc}")
+        persisted = False
+    if persisted is False:
+        # upsert_progress теперь сообщает об ошибке; старые mock/обёртки могли
+        # вернуть None — это считаем успехом, а явный False — отказом записи.
+        log(f"give-up progress was not persisted on issue #{issue}")
+        _rollback_give_up_label(core, repo, issue)
+        _cleanup_give_up_issue(core, repo, issue)
+        return 1
+
+    # Slice 2: terminal уже подтверждён (лейбл+причина+progress), поэтому
+    # отмена live runs — только вспомогательный эффект после него.  Ошибки
+    # отмены не откатывают give-up, а кратко дописываются в progress; если
+    # дописать не удалось — только лог (terminal остаётся валидным).
+    # Повторный вызов сюда не доходит (already-give-up no-op в slice 1),
+    # поэтому отмена не дублируется.
+    cancel_summary = _cancel_live_issue_runs(
+        core, repo, issue, cancel_clients=cancel_clients
+    )
+    cancel_note = _cancel_summary_detail(cancel_summary)
+    if cancel_note:
+        try:
+            noted = upsert_progress(
+                core,
+                repo,
+                issue,
+                done={
+                    "state": "give-up",
+                    "detail": truncate(f"{reason_text} {cancel_note}", 400),
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 — terminal уже валиден
+            log(f"issue #{issue}: cancel note not persisted ({exc})")
+            noted = False
+        if noted is False:
+            log(f"issue #{issue}: cancel note was not persisted")
+
+    _cleanup_give_up_issue(core, repo, issue)
+    return 1
+
+
 def record_stagnation(
     core: GitHub,
     repo: str,
@@ -1304,50 +1891,30 @@ def record_stagnation(
     streak: int,
     next_step: str,
     run_url: str | None,
+    *,
+    cancel_clients: Mapping[str, GitHub] | None = None,
 ) -> int:
-    """Остановить цикл без изменений кода, не закрывая issue.
+    """Остановить цикл без изменений кода через терминальный give-up.
 
     Это не ошибка агента и не auto-merge: внешние пункты (live-проверка после
     деплоя, merge, ручное подтверждение) решает оператор/test-user. Задача
     остаётся открытой, следующая итерация не диспатчится.
     """
     next_text = next_step or "внешние пункты Done when (см. issue)"
-    body = (
-        "## Harness: остановка по стагнации\n\n"
+    reason = (
         f"Код не менялся {streak} итерации подряд, verify зелёный, "
         "`finished=false`. Следующая итерация не запускается: повторная проверка "
         "без изменений кода не приближает задачу.\n\n"
-        f"Остались внешние пункты: {next_text}\n\n"
-        "Добавлен `harness:blocked`, issue оставлен открытым — закрытие и внешние "
-        "шаги решает оператор или test-user. Если пункт требует merge/деплоя, "
-        "выполните его и переформулируйте Done when так, чтобы проверка была "
-        "доступна до merge; затем снимите `harness:blocked` и продолжите "
-        "(`core / resume`)."
+        f"Остались внешние пункты: {next_text}"
     )
-    if run_url:
-        body += f"\n\nRun: {run_url}"
-    upsert_progress(
+    return give_up_issue(
         core,
         repo,
         issue,
-        done={
-            "state": "failed",
-            "detail": f"стагнация: нет изменений кода {streak} итерации подряд",
-        },
+        reason,
+        run_url=run_url,
+        cancel_clients=cancel_clients,
     )
-    try:
-        core.add_labels(repo, issue, ["harness:blocked"])
-        for label in (
-            "harness:active",
-            "harness:task",
-            "harness:continue",
-            "harness:dry-run",
-        ):
-            core.remove_label(repo, issue, label)
-        core.comment(repo, issue, body)
-    except HarnessError as exc:
-        log(f"cannot update issue on stagnation: {exc}")
-    return 0
 
 
 def verify_in_copy(target_dir: Path, manifest: dict[str, Any]) -> dict[str, Any]:

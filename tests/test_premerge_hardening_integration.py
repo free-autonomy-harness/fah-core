@@ -466,6 +466,11 @@ class ForceReportingTest(unittest.TestCase):
         reason = "\n".join([*issue_notes, "post-merge verify failed", "x" * 7000])
         core = mock.Mock()
         core.get_variable.return_value = "0"
+        # #298: record_failure перечитывает live-лейблы (give-up guard).
+        core.get_issue.return_value = {
+            "number": 5,
+            "labels": [{"name": "harness:publish"}],
+        }
         with mock.patch.object(publish_run, "upsert_progress") as progress, mock.patch.object(
             publish_run, "increment_failure", return_value=1
         ):
