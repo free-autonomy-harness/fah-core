@@ -312,6 +312,23 @@ class PlanClosuresTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     plan([], **kwargs)
 
+    def test_parked_publish_issue_is_never_archived(self) -> None:
+        # Запаркованный publish ждёт Depends-on: resume_publish повторит
+        # publish после выполнения зависимостей, закрывать его за давностью
+        # нельзя (T45: harness:publish добавлен в KEEP_LABELS).
+        parked_failed = issue(77, ["harness:publish", "harness:failed"],
+                              age_hours=500.0)
+        parked_dry = issue(78, ["harness:publish", "harness:dry-run"],
+                           age_hours=500.0)
+        plan = issues_cleanup.plan_closures(
+            [parked_failed, parked_dry], now=NOW, ab_age_hours=24,
+            failed_age_days=3, dry_age_days=3,
+        )
+        self.assertEqual(plan, [])
+
+    def test_publish_label_is_kept(self) -> None:
+        self.assertIn("harness:publish", issues_cleanup.KEEP_LABELS)
+
 
 class RunCleanupTest(unittest.TestCase):
     class FakeGH:
