@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 import json
+import contextlib
+import io
 import subprocess
 import sys
 import tempfile
@@ -511,6 +513,28 @@ class MainOwnedNewsAllowlistTest(unittest.TestCase):
                     can_discard_pr_news_snapshot(base, main, pr_snapshot)
                 )
 
+    def test_invalid_bytes_are_refused_not_raised(self) -> None:
+        # T4: невалидный UTF-8 в bytes-снимке → отказ (False), а не
+        # UnicodeDecodeError; валидные bytes обрабатываются как текст.
+        base = {"updated_at": "t0", "sources": ["a"], "items": [{"id": 1}]}
+        main = {"updated_at": "t2", "sources": ["a", "b"],
+                "items": [{"id": 1}, {"id": 2}]}
+        stale = {"updated_at": "t1", "sources": ["a"], "items": [{"id": 1}]}
+        self.assertTrue(can_discard_pr_news_snapshot(
+            json.dumps(base).encode(),
+            json.dumps(main).encode(),
+            json.dumps(stale).encode(),
+        ))
+        self.assertFalse(can_discard_pr_news_snapshot(
+            base, main, b"\xff\xfe\x00not-json"
+        ))
+        self.assertFalse(can_discard_pr_news_snapshot(
+            base, b"\xffnot-utf8", stale
+        ))
+        self.assertFalse(can_discard_pr_news_snapshot(
+            base, main, b'{"updated_at": "\xff"}'
+        ))
+
 
 class MainOwnedNewsRebaseTest(unittest.TestCase):
     """Настоящий git по сценариям main-owned data/news.json."""
@@ -522,7 +546,8 @@ class MainOwnedNewsRebaseTest(unittest.TestCase):
             indent=2,
         ) + "\n"
 
-    def _build(self, *, base_files: dict, pr_files: dict, main_files: dict):
+    def _build(self, *, base_files: dict, pr_files: dict, main_files: dict,
+               pr_files_after: dict | None = None):
         from types import SimpleNamespace
 
         tmp = tempfile.TemporaryDirectory()
@@ -557,6 +582,9 @@ class MainOwnedNewsRebaseTest(unittest.TestCase):
         git(seed, "checkout", "-q", "-b", branch)
         write(pr_files)
         commit_push(branch, "pr")
+        if pr_files_after:
+            write(pr_files_after)
+            commit_push(branch, "pr second")
         pr_before = git(seed, "rev-parse", branch).stdout.strip()
         git(seed, "checkout", "-q", "main")
         write(main_files)
@@ -728,6 +756,70 @@ class MainOwnedNewsRebaseTest(unittest.TestCase):
             self._origin_show(sc, f"{sc.branch}:data/news.json"), main_news
         )
         self.assertEqual(self._origin_ref(sc, "main"), sc.main_ref)
+
+    def test_empty_amended_commit_is_allowed_after_blob_replace(self) -> None:
+        # Последний коммит PR меняет только news.json. После замены blob на
+        # main-снимок он становится пустым относительно родителя (родитель
+        # уже несёт main-снимок) — amend обязан пройти с --allow-empty,
+        # rebase не должен отменяться.
+        base_items = [{"id": i, "title": f"item-{i}"} for i in range(1, 7)]
+        main_items = [*base_items, {"id": 7, "title": "item-7"}]
+        main_news = self._news_text("t0", ["a", "b"], main_items)
+        sc = self._build(
+            base_files={
+                "data/news.json": self._news_text("t0", ["a", "b"], base_items),
+                "app.js": "console.log(1)\n",
+            },
+            pr_files={"app.js": "console.log(2)\n"},
+            pr_files_after={
+                "data/news.json": self._news_text("t1", ["a", "b"], base_items),
+            },
+            main_files={"data/news.json": main_news},
+        )
+        new_head = rebase_pr_branch(sc.work, sc.branch, "main", "")
+        self.assertIsNotNone(new_head)
+        self.assertEqual(
+            self._origin_show(sc, f"{sc.branch}:data/news.json"), main_news
+        )
+        self.assertEqual(
+            self._origin_show(sc, f"{sc.branch}:app.js"), "console.log(2)\n"
+        )
+        self.assertEqual(self._origin_ref(sc, "main"), sc.main_ref)
+
+    def test_audit_discard_and_keep_decisions_in_stderr(self) -> None:
+        # T8: каждое решение main-owned news.json видно в stderr.
+        sc, _ = self._build_247_like()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            new_head = rebase_pr_branch(sc.work, sc.branch, "main", "")
+        self.assertIsNotNone(new_head)
+        audit = err.getvalue()
+        self.assertIn("news data/news.json: discard PR snapshot", audit)
+        self.assertIn("news data/news.json: keep PR snapshot", audit)
+
+    def test_audit_refuse_decision_in_stderr(self) -> None:
+        base_items = [{"id": 1, "title": "one"}]
+        sc = self._build(
+            base_files={
+                "data/news.json": self._news_text("t0", ["a"], base_items),
+                "app.js": "console.log(1)\n",
+            },
+            pr_files={
+                "data/news.json": self._news_text(
+                    "t1", ["a"], [*base_items, {"id": 99, "title": "manual"}]
+                ),
+                "app.js": "console.log(2)\n",
+            },
+            main_files={
+                "data/news.json": self._news_text(
+                    "t2", ["a", "b"], [*base_items, {"id": 2, "title": "two"}]
+                )
+            },
+        )
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNone(rebase_pr_branch(sc.work, sc.branch, "main", ""))
+        self.assertIn("news data/news.json: refuse PR snapshot", err.getvalue())
 
     def test_tg_state_still_uses_three_way_merge(self) -> None:
         # data/tg_state.json не main-owned: прежний three-way путь.

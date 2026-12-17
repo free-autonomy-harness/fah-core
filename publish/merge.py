@@ -210,10 +210,15 @@ def _coerce_news_snapshot(value: Any) -> tuple[Any, bool]:
     if value is None or value is _MISSING:
         return _MISSING, True
     if isinstance(value, (str, bytes)):
-        text = value.decode("utf-8", errors="strict") if isinstance(value, bytes) else value
-        if not text.strip():
-            return _MISSING, False
         try:
+            # decode внутри try: невалидные bytes (не UTF-8) — отказ, не падение.
+            text = (
+                value.decode("utf-8", errors="strict")
+                if isinstance(value, bytes)
+                else value
+            )
+            if not text.strip():
+                return _MISSING, False
             return json.loads(text), True
         except (json.JSONDecodeError, UnicodeDecodeError):
             return _MISSING, False
@@ -255,6 +260,43 @@ def _news_list_is_known(
     return True
 
 
+def _news_snapshot_decision(base: Any, main: Any, pr: Any) -> tuple[bool, str]:
+    """Решение по PR-снимку data/news.json: (выбрасывать ли, причина).
+
+    Причина короткая и без содержимого новостей: она идёт в stderr-аудит
+    (discard/keep/refuse), а не в лог с текстами ленты.
+    """
+    base_value, base_ok = _coerce_news_snapshot(base)
+    main_value, main_ok = _coerce_news_snapshot(main)
+    pr_value, pr_ok = _coerce_news_snapshot(pr)
+    if not (base_ok and main_ok and pr_ok):
+        return False, "invalid json snapshot"
+    if pr_value is _MISSING:
+        if base_value is _MISSING or main_value is _MISSING:
+            return True, "pr has no file, base/main has none"
+        return False, "pr deleted the file"
+    if not (
+        isinstance(base_value, dict) and isinstance(main_value, dict)
+        and isinstance(pr_value, dict)
+    ):
+        if pr_value == base_value or pr_value == main_value:
+            return True, "pr snapshot equals base or main"
+        return False, "pr snapshot differs from base and main"
+    for key in sorted(set(base_value) | set(main_value) | set(pr_value), key=str):
+        if key in ("items", "sources") or _is_volatile_news_key(key):
+            continue
+        pr_key_value = pr_value.get(key, _MISSING)
+        if pr_key_value == base_value.get(key, _MISSING):
+            continue
+        if pr_key_value == main_value.get(key, _MISSING):
+            continue
+        return False, f"top-level {key!r} is a manual delta"
+    for key in ("items", "sources"):
+        if not _news_list_is_known(pr_value, base_value, main_value, key):
+            return False, f"{key} contain unknown or changed entries"
+    return True, "pr snapshot explained by base/main"
+
+
 def can_discard_pr_news_snapshot(base: Any, main: Any, pr: Any) -> bool:
     """Можно ли выбросить PR-снимок data/news.json ради main-снимка.
 
@@ -266,31 +308,13 @@ def can_discard_pr_news_snapshot(base: Any, main: Any, pr: Any) -> bool:
     False (fail-closed: main-owned путь не применяется).
     Аргументы — parsed-значения, JSON-текст или _MISSING/None («нет файла»).
     """
-    base_value, base_ok = _coerce_news_snapshot(base)
-    main_value, main_ok = _coerce_news_snapshot(main)
-    pr_value, pr_ok = _coerce_news_snapshot(pr)
-    if not (base_ok and main_ok and pr_ok):
-        return False
-    if pr_value is _MISSING:
-        return base_value is _MISSING or main_value is _MISSING
-    if not (
-        isinstance(base_value, dict) and isinstance(main_value, dict)
-        and isinstance(pr_value, dict)
-    ):
-        return pr_value == base_value or pr_value == main_value
-    for key in set(base_value) | set(main_value) | set(pr_value):
-        if key in ("items", "sources") or _is_volatile_news_key(key):
-            continue
-        pr_key_value = pr_value.get(key, _MISSING)
-        if pr_key_value == base_value.get(key, _MISSING):
-            continue
-        if pr_key_value == main_value.get(key, _MISSING):
-            continue
-        return False
-    return (
-        _news_list_is_known(pr_value, base_value, main_value, "items")
-        and _news_list_is_known(pr_value, base_value, main_value, "sources")
-    )
+    return _news_snapshot_decision(base, main, pr)[0]
+
+
+def _audit_news_decision(path: str, decision: str, reason: str) -> None:
+    """stderr-аудит решения по main-owned news.json: discard/keep/refuse."""
+    print(f"[merge] news {path}: {decision} PR snapshot ({reason})",
+          file=sys.stderr)
 
 
 def _json_identity_key(items: list[Any]) -> str | None:
@@ -424,8 +448,13 @@ def resolve_generated_conflicts(
                 )
             except (json.JSONDecodeError, TypeError):
                 return False
-            if not can_discard_pr_news_snapshot(base_value, main_value, pr_value):
+            discard, reason = _news_snapshot_decision(
+                base_value, main_value, pr_value
+            )
+            if not discard:
+                _audit_news_decision(path, "refuse", reason)
                 return False
+            _audit_news_decision(path, "discard", reason)
             planned.append((path, main_text))
             continue
         if not is_regenerable_json(path, prefixes):
@@ -474,8 +503,10 @@ def _apply_main_owned_news_after_rebase(
         main_text = _show_blob(repo_dir, base_head, path)
         head_text = _show_blob(repo_dir, "HEAD", path)
         if head_text == main_text:
+            _audit_news_decision(path, "keep", "rebase result already equals main")
             continue
         if main_text is None:
+            _audit_news_decision(path, "refuse", "main has no file")
             return False
         base_text = _show_blob(repo_dir, merge_base, path)
         pr_text = _show_blob(repo_dir, pr_head, path)
@@ -484,18 +515,27 @@ def _apply_main_owned_news_after_rebase(
             main_value = json.loads(main_text)
             pr_value = json.loads(pr_text) if pr_text is not None else _MISSING
         except (json.JSONDecodeError, TypeError):
+            _audit_news_decision(path, "refuse", "invalid json snapshot")
             return False
-        if not can_discard_pr_news_snapshot(base_value, main_value, pr_value):
+        discard, reason = _news_snapshot_decision(
+            base_value, main_value, pr_value
+        )
+        if not discard:
+            _audit_news_decision(path, "refuse", reason)
             return False
+        _audit_news_decision(path, "discard", reason)
         target = repo_dir / path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(main_text, encoding="utf-8")
         git(repo_dir, "add", "--", path, check=False)
+        # --allow-empty: после замены blob коммит может стать пустым
+        # (родитель уже несёт main-снимок) — это no-op, а не ошибка.
         amend = git(
             repo_dir, "-c", "core.editor=true", "commit", "--amend", "--no-edit",
-            check=False,
+            "--allow-empty", check=False,
         )
         if amend.returncode != 0:
+            _audit_news_decision(path, "refuse", "amend failed")
             return False
     return True
 
