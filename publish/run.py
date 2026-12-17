@@ -1152,8 +1152,16 @@ def dispatch_kernel_merge(
                 f"meta-review stream selected: stream={stream} "
                 f"(assumed_active={assumed_active}, fallback={fallback_streams})"
             )
+        elif assumed_active is None:
+            log(
+                "meta-review stream selection failed (verify API unavailable); "
+                "dispatching without stream"
+            )
         else:
-            log("meta-review stream selection unavailable; dispatching without stream")
+            log(
+                f"meta-review streams exhausted (busy={assumed_active}); "
+                "dispatching without stream"
+            )
         log(f"meta-review dispatched: {verify_repo} for {target_repo}#{pr_number} @ {head_sha[:12]}")
     except Exception as exc:  # noqa: BLE001 — dispatch не должен ронять publish
         log(f"cannot dispatch meta-review for {target_repo}#{pr_number}: {exc}")

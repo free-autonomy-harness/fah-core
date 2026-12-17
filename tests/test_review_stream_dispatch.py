@@ -274,5 +274,120 @@ class HarnessEditStreamTest(unittest.TestCase):
         self.assertEqual(payload["fallback_streams"], "2,3")
 
 
+class PremergeGateStreamTest(unittest.TestCase):
+    """Интеграция выбора потока в premerge_gate.dispatch_and_wait_meta_review."""
+
+    HEAD = "c" * 40
+
+    def _fresh_run(self) -> dict:
+        return {
+            "id": 501,
+            "name": "meta-review",
+            "head_sha": self.HEAD,
+            "status": "completed",
+            "conclusion": "success",
+            "details_url": "https://github.com/o/fah-verify/actions/runs/1/job/2",
+            "app": {"id": 4242},
+        }
+
+    def _dispatch(self, verify) -> dict:
+        from scripts import premerge_gate
+
+        fresh = self._fresh_run()
+
+        class TargetAPI:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def check_runs(self, repo: str, head_sha: str) -> list[dict]:
+                self.calls += 1
+                return [] if self.calls == 1 else [fresh]
+
+        with mock.patch.object(premerge_gate, "GitHub", return_value=verify):
+            return premerge_gate.dispatch_and_wait_meta_review(
+                TargetAPI(),
+                "o/fah-verify",
+                "verify-token",
+                "o/fah-core",
+                309,
+                self.HEAD,
+                timeout=5,
+                poll=1,
+                reviewer_app_id=4242,
+                issue_repo="o/fah-core",
+                issue_number=309,
+                head_ref="harness/issue-309",
+            )
+
+    def test_payload_carries_stream_metadata(self) -> None:
+        class VerifyClient:
+            def __init__(self) -> None:
+                self.payloads: list[dict] = []
+
+            def get(self, path: str) -> dict:
+                # Активная lease на потоке 1 → dispatcher берёт поток 2.
+                return {"check_runs": [_lease_row(100, 1)], "total_count": 0}
+
+            def post(self, path: str, data: dict) -> None:
+                self.payloads.append(data)
+
+        verify = VerifyClient()
+        run = self._dispatch(verify)
+        self.assertEqual(run["id"], 501)
+        payload = verify.payloads[0]["client_payload"]
+        self.assertEqual(payload["stream"], 2)
+        self.assertEqual(payload["assumed_busy"], "1")
+        self.assertEqual(payload["fallback_streams"], "1,3")
+        self.assertEqual(payload["head_sha"], self.HEAD)
+
+    def test_payload_has_no_stream_fields_on_api_error(self) -> None:
+        class VerifyClient:
+            def __init__(self) -> None:
+                self.payloads: list[dict] = []
+
+            def get(self, path: str) -> dict:
+                raise RuntimeError("api down")
+
+            def post(self, path: str, data: dict) -> None:
+                self.payloads.append(data)
+
+        verify = VerifyClient()
+        run = self._dispatch(verify)
+        self.assertEqual(run["id"], 501)
+        payload = verify.payloads[0]["client_payload"]
+        for field in ("stream", "fallback_streams", "assumed_busy"):
+            self.assertNotIn(field, payload)
+
+    def test_unexpected_selection_error_is_fail_closed(self) -> None:
+        # Нит ревью: select_review_stream внутри try dispatch'а — неожиданное
+        # исключение обязано стать HarnessError, а dispatch не уйти.
+        from scripts import premerge_gate
+
+        class TargetAPI:
+            def check_runs(self, repo: str, head_sha: str) -> list[dict]:
+                return []
+
+        verify = mock.Mock()
+        with mock.patch.object(
+            premerge_gate, "select_review_stream", side_effect=RuntimeError("boom")
+        ), mock.patch.object(premerge_gate, "GitHub", return_value=verify):
+            with self.assertRaises(premerge_gate.HarnessError):
+                premerge_gate.dispatch_and_wait_meta_review(
+                    TargetAPI(),
+                    "o/fah-verify",
+                    "verify-token",
+                    "o/fah-core",
+                    309,
+                    self.HEAD,
+                    timeout=5,
+                    poll=1,
+                    reviewer_app_id=4242,
+                    issue_repo="o/fah-core",
+                    issue_number=309,
+                    head_ref="harness/issue-309",
+                )
+        verify.post.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
