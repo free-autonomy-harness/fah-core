@@ -112,6 +112,10 @@ from scripts.premerge_gate import (  # noqa: E402
     premerge_gate,
     select_review_mode,
 )
+from scripts.review_stream_dispatch import (  # noqa: E402
+    select_review_stream,
+    stream_payload_fields,
+)
 from scripts.slot_lease import release_slot_lease  # noqa: E402
 from verify.run import verify  # noqa: E402
 
@@ -1121,17 +1125,35 @@ def dispatch_kernel_merge(
         log(f"issue #{issue_number}: meta-review skipped because give-up is terminal")
         return False
     try:
-        GitHub(verify_token).post(
+        verify_gh = GitHub(verify_token)
+        # Выбор потока ревью (схема владельца 2026-12-17): свободный поток
+        # с наименьшим номером по live active meta-review runs. Сбой API —
+        # dispatch без stream-полей (ревьюер выберет поток сам).
+        stream, assumed_active, fallback_streams = select_review_stream(
+            verify_gh, verify_repo
+        )
+        client_payload: dict[str, Any] = {
+            "repo": target_repo,
+            "pr": pr_number,
+            "head_sha": head_sha,
+        }
+        client_payload.update(
+            stream_payload_fields(stream, assumed_active, fallback_streams)
+        )
+        verify_gh.post(
             f"/repos/{verify_repo}/dispatches",
             {
                 "event_type": "meta-review",
-                "client_payload": {
-                    "repo": target_repo,
-                    "pr": pr_number,
-                    "head_sha": head_sha,
-                },
+                "client_payload": client_payload,
             },
         )
+        if stream is not None:
+            log(
+                f"meta-review stream selected: stream={stream} "
+                f"(assumed_active={assumed_active}, fallback={fallback_streams})"
+            )
+        else:
+            log("meta-review stream selection unavailable; dispatching without stream")
         log(f"meta-review dispatched: {verify_repo} for {target_repo}#{pr_number} @ {head_sha[:12]}")
     except Exception as exc:  # noqa: BLE001 — dispatch не должен ронять publish
         log(f"cannot dispatch meta-review for {target_repo}#{pr_number}: {exc}")
