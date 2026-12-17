@@ -96,6 +96,7 @@ _UNKNOWN_WORDS = frozenset(
         "missing",
         "in_progress",
         "running",
+        "completed",
     }
 )
 
@@ -153,6 +154,9 @@ def _status_text(value: Any) -> str | None:
     if isinstance(value, (int, float)):
         return "pass" if value else "fail"
     if isinstance(value, Mapping):
+        # Идём по ключам до первого содержательного значения: у check-run
+        # ``{"status": "completed", "conclusion": "success"}`` решает
+        # conclusion, а сам status "completed" исхода не несёт.
         for key in (
             "status",
             "state",
@@ -164,7 +168,9 @@ def _status_text(value: Any) -> str | None:
             "ok",
         ):
             if key in value:
-                return _status_text(value[key])
+                text = _status_text(value[key])
+                if text is not None and text not in _UNKNOWN_WORDS:
+                    return text
         return None
     text = str(value).strip().lower()
     return text or None
@@ -192,7 +198,12 @@ def _pass_fail(
 
 
 def _truth(value: Any) -> bool | None:
-    """Тройственное значение: True/False/None (неизвестно)."""
+    """Тройственное значение: True/False/None (неизвестно).
+
+    Для dict идём по ключам до первого распознанного значения: check-run
+    ``{"status": "completed", "conclusion": "success"}`` -> True, а
+    ``status="completed"`` без conclusion остаётся неизвестным.
+    """
     if value is None:
         return None
     if isinstance(value, bool):
@@ -202,12 +213,38 @@ def _truth(value: Any) -> bool | None:
     if isinstance(value, Mapping):
         for key in ("value", "status", "state", "conclusion", "result", "merged"):
             if key in value:
-                return _truth(value[key])
+                result = _truth(value[key])
+                if result is not None:
+                    return result
         return None
     text = str(value).strip().lower()
-    if text in {"true", "yes", "1", "on"}:
+    if text in {
+        "true",
+        "yes",
+        "1",
+        "on",
+        "success",
+        "succeeded",
+        "passed",
+        "pass",
+        "ok",
+        "approved",
+        "green",
+    }:
         return True
-    if text in {"false", "no", "0", "off"}:
+    if text in {
+        "false",
+        "no",
+        "0",
+        "off",
+        "failure",
+        "failed",
+        "fail",
+        "error",
+        "rejected",
+        "cancelled",
+        "canceled",
+    }:
         return False
     return None
 
@@ -315,7 +352,11 @@ def _patch_component(value: Any) -> float | None:
 
 
 def _merged_component(value: Any) -> float | None:
-    """merged -> 1.0, не merged -> 0.0, неизвестно -> None."""
+    """merged -> 1.0, не merged -> 0.0, неизвестно -> None.
+
+    Для dict решают только ``merged``/``merged_at``: ``state="closed"`` сам по
+    себе не значит «не смержен» (закрытый PR мог быть смержен).
+    """
     if value is None:
         return None
     if isinstance(value, bool):
@@ -323,7 +364,9 @@ def _merged_component(value: Any) -> float | None:
     if isinstance(value, Mapping):
         if "merged" in value:
             return _merged_component(value["merged"])
-        return _merged_component(_status_text(value))
+        if value.get("merged_at"):
+            return 1.0
+        return None
     if isinstance(value, (int, float)):
         return 1.0 if value else 0.0
     text = str(value).strip().lower()
@@ -333,7 +376,6 @@ def _merged_component(value: Any) -> float | None:
         return 1.0
     if text in {
         "open",
-        "closed",
         "unmerged",
         "not_merged",
         "not-merged",
@@ -484,11 +526,15 @@ def aggregate_pairs(pairs: Iterable[Any] | None) -> dict[str, Any]:
     * все валидные равны -> ``tie``;
     * иначе -> ``inconclusive``.
 
+    ``excluded`` считает всё, что не попало в валидные: явный исход
+    ``excluded`` и нераспознанные элементы пар (молча их не выбрасываем).
     ``significant`` истинно только для решающих вердиктов: это решение по
     правилу, а не статистическая значимость.
     """
-    outcomes = [outcome for outcome in (_outcome_of(p) for p in pairs or []) if outcome]
-    valid = [outcome for outcome in outcomes if outcome != OUTCOME_EXCLUDED]
+    items = list(pairs or [])
+    outcomes = [_outcome_of(item) for item in items]
+    recognized = [outcome for outcome in outcomes if outcome is not None]
+    valid = [outcome for outcome in recognized if outcome != OUTCOME_EXCLUDED]
     better = valid.count(OUTCOME_BETTER)
     worse = valid.count(OUTCOME_WORSE)
     equal = valid.count(OUTCOME_EQUAL)
@@ -506,7 +552,7 @@ def aggregate_pairs(pairs: Iterable[Any] | None) -> dict[str, Any]:
 
     return {
         "pairs": len(valid),
-        "excluded": len(outcomes) - len(valid),
+        "excluded": len(items) - len(valid),
         "better": better,
         "worse": worse,
         "equal": equal,
@@ -563,6 +609,11 @@ def classify_retry_reason(reason: Any) -> str:
     Классификация детерминированная, по шаблонам в нижнем регистре; пустая
     или неизвестная причина -> ``unknown``. Сетевые и провайдерские сбои
     входят в ``RETRYABLE_REASONS``.
+
+    Порядок правил фиксирован и решает неоднозначные тексты: более
+    специфичные причины проверяются раньше общих, поэтому ``pytest timeout``
+    -> ``timeout`` (таймаут раньше тестов), а ``verify assertion failed`` ->
+    ``tests_failed`` (assert относится к тестам раньше, чем verify).
     """
     if reason is None:
         return RETRY_REASON_UNKNOWN

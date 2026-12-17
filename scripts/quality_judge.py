@@ -39,13 +39,33 @@ VERDICTS: tuple[str, ...] = ("A", "B", "tie")
 
 # ------------------------------------------------------------------- prompt
 def _clip(text: Any, limit: int) -> str:
-    """Обрезать до limit символов, оставив маркер с числом выброшенных."""
+    """Обрезать до limit символов, оставив маркер с числом выброшенных.
+
+    Результат никогда не длиннее ``limit``: если маркер не помещается,
+    отдаётся короткий индикатор; счётчик в маркере считает ровно
+    выброшенные символы (``len(value) - keep``), а не ``len(value) - limit``.
+    """
     value = "" if text is None else str(text)
+    limit = max(0, int(limit))
     if len(value) <= limit:
         return value
-    marker = f"\n…[обрезано {len(value) - limit} символов]"
-    keep = max(0, limit - len(marker))
-    return value[:keep] + marker
+    if limit == 0:
+        return ""
+    keep = limit
+    marker = ""
+    for _ in range(8):
+        marker = f"\n…[обрезано {len(value) - keep} символов]"
+        next_keep = max(0, limit - len(marker))
+        if next_keep == keep:
+            break
+        keep = next_keep
+    if keep + len(marker) <= limit:
+        return value[:keep] + marker
+    # Маркер не влезает: keep == 0, значит выброшено всё содержимое.
+    compact = f"…[{len(value)}]"
+    if len(compact) <= limit:
+        return compact
+    return "…"[:limit]
 
 
 def _issue_text(issue: Any) -> str:
@@ -271,6 +291,10 @@ def _response_text(raw: Any) -> str:
             message = choices[0].get("message")
             if isinstance(message, Mapping) and isinstance(message.get("content"), str):
                 return message["content"]
+            # Legacy completions: choices[0].text без message.
+            legacy = choices[0].get("text")
+            if isinstance(legacy, str):
+                return legacy
     return ""
 
 

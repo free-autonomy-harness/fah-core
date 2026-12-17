@@ -77,7 +77,6 @@ class BuildPromptTest(unittest.TestCase):
         self.assertIn('<patch label="B">', prompt)
         for leaked in ("sha", "branch", "baseline", "retrieved", "model"):
             self.assertNotIn(leaked, prompt.lower())
-
     def test_mentions_rubric_and_strict_json(self) -> None:
         prompt = build_prompt("i", "a", "b")
         for word in ("correctness", "scope", "tests", "verdict", "reasons"):
@@ -112,6 +111,35 @@ class BuildPromptTest(unittest.TestCase):
     def test_issue_dict_uses_body(self) -> None:
         prompt = build_prompt({"title": "T", "body": "BODY-TEXT"}, "", "")
         self.assertIn("BODY-TEXT", prompt)
+
+
+class ClipTest(unittest.TestCase):
+    def test_tiny_limit_never_overflows(self) -> None:
+        from scripts.quality_judge import _clip
+
+        for limit in (0, 1, 2, 3, 5, 10, 20, 23, 24):
+            clipped = _clip("x" * 100, limit)
+            self.assertLessEqual(len(clipped), limit, limit)
+
+    def test_marker_counts_dropped_characters(self) -> None:
+        import re
+
+        from scripts.quality_judge import _clip
+
+        text = "x" * 100
+        clipped = _clip(text, 30)
+        self.assertLessEqual(len(clipped), 30)
+        match = re.search(r"обрезано (\d+) символов", clipped)
+        self.assertIsNotNone(match)
+        kept = clipped.split("\n…[обрезано ", 1)[0]
+        self.assertEqual(int(match.group(1)), len(text) - len(kept))
+
+    def test_short_and_empty_inputs(self) -> None:
+        from scripts.quality_judge import _clip
+
+        self.assertEqual(_clip("abc", 10), "abc")
+        self.assertEqual(_clip(None, 5), "")
+        self.assertEqual(_clip("abc", 0), "")
 
 
 class ParseJudgeTest(unittest.TestCase):
@@ -369,6 +397,13 @@ class JudgePairTest(unittest.TestCase):
     def test_openai_style_wrapper(self) -> None:
         def llm(prompt: str) -> dict:
             return {"choices": [{"message": {"content": judge_json(verdict="tie")}}]}
+
+        aggregated = judge_pair("issue", "alpha", "beta", llm=llm)
+        self.assertEqual(aggregated["verdict"], "tie")
+
+    def test_openai_legacy_choices_text(self) -> None:
+        def llm(prompt: str) -> dict:
+            return {"choices": [{"text": judge_json(verdict="tie")}]}
 
         aggregated = judge_pair("issue", "alpha", "beta", llm=llm)
         self.assertEqual(aggregated["verdict"], "tie")

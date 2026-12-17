@@ -116,6 +116,40 @@ class ComponentTest(unittest.TestCase):
                 quality.quality_score({"verify": value})["components"]["verify"], value
             )
 
+    def test_verify_check_run_dict_uses_conclusion(self) -> None:
+        # Форма check-run: status "completed" сам по себе исхода не несёт.
+        cases = [
+            ({"status": "completed", "conclusion": "success"}, 1.0),
+            ({"status": "completed", "conclusion": "failure"}, 0.0),
+            ({"status": "completed", "conclusion": "cancelled"}, 0.0),
+        ]
+        for value, expected in cases:
+            self.assertEqual(
+                quality.quality_score({"verify": value})["components"]["verify"],
+                expected,
+                value,
+            )
+        for value in (
+            {"status": "completed"},
+            {"status": "completed", "conclusion": None},
+            {"status": "in_progress"},
+        ):
+            self.assertIsNone(
+                quality.quality_score({"verify": value})["components"]["verify"], value
+            )
+
+    def test_truth_check_run_dict_for_caps(self) -> None:
+        failed = quality.quality_score(
+            {"pr_valid": {"status": "completed", "conclusion": "failure"}}
+        )
+        self.assertEqual(failed["caps"], ["no_valid_pr"])
+        passed = quality.quality_score(
+            {"pr_valid": {"status": "completed", "conclusion": "success"}}
+        )
+        self.assertEqual(passed["caps"], [])
+        unknown = quality.quality_score({"pr_valid": {"status": "completed"}})
+        self.assertEqual(unknown["caps"], [])
+
     def test_meta_review(self) -> None:
         self.assertEqual(
             quality.quality_score({"meta_review": "approve"})["components"]["meta_review"], 1.0
@@ -213,6 +247,25 @@ class ComponentTest(unittest.TestCase):
             quality.quality_score({"merged": "open"})["components"]["merged"], 0.0
         )
         self.assertIsNone(quality.quality_score({"merged": None})["components"]["merged"])
+
+    def test_merged_mapping_needs_merged_or_merged_at(self) -> None:
+        # "closed" неоднозначен: закрытый PR мог быть смержен.
+        self.assertIsNone(
+            quality.quality_score({"merged": {"state": "closed"}})["components"]["merged"]
+        )
+        self.assertIsNone(quality.quality_score({"merged": "closed"})["components"]["merged"])
+        self.assertEqual(
+            quality.quality_score({"merged": {"state": "closed", "merged": False}})[
+                "components"
+            ]["merged"],
+            0.0,
+        )
+        self.assertEqual(
+            quality.quality_score(
+                {"merged": {"state": "closed", "merged_at": "2026-01-01T00:00:00Z"}}
+            )["components"]["merged"],
+            1.0,
+        )
 
     def test_merged_infers_verify(self) -> None:
         inferred = quality.quality_score({"merged": True})
@@ -458,11 +511,12 @@ class AggregatePairsTest(unittest.TestCase):
         )
         self.assertEqual(result["verdict"], "bare_better")
 
-    def test_unrecognized_outcome_is_ignored(self) -> None:
+    def test_unrecognized_outcome_counts_as_excluded(self) -> None:
         result = quality.aggregate_pairs(
             [{"outcome": "weird"}, {"outcome": "better"}, {"outcome": "equal"}]
         )
         self.assertEqual(result["pairs"], 2)
+        self.assertEqual(result["excluded"], 1)
         self.assertEqual(result["verdict"], "inconclusive")
 
     def test_empty_is_inconclusive(self) -> None:
@@ -486,6 +540,9 @@ class RetryReasonTest(unittest.TestCase):
             "merge conflict in scripts/x.py": "merge_conflict",
             "pytest failed: 3 assertions": "tests_failed",
             "verify rejected the PR": "verify_failed",
+            # Порядок правил фиксирован: таймаут раньше тестов, assert раньше verify.
+            "pytest timeout after 60s": "timeout",
+            "verify assertion failed": "tests_failed",
             "run cancelled by user": "cancelled",
             "latest attempt failed": "unknown",
             "something odd": "unknown",
@@ -654,6 +711,67 @@ class PatchStatsTest(unittest.TestCase):
         stats = quality.parse_patch_stats(diff)
         self.assertEqual(stats["additions"], 1)
         self.assertEqual(stats["deletions"], 1)
+
+    def test_git_binary_patch_payload_is_not_content(self) -> None:
+        diff = (
+            "diff --git a/img.png b/img.png\n"
+            "index 1111111..2222222 100644\n"
+            "GIT binary patch\n"
+            "literal 5\n"
+            "+fake-added-line\n"
+            "-fake-deleted-line\n"
+            "@@ -1 +1 @@\n"
+            "\n"
+            "diff --git a/x.py b/x.py\n"
+            "--- a/x.py\n"
+            "+++ b/x.py\n"
+            "@@ -1 +1 @@\n"
+            "-old\n"
+            "+new\n"
+        )
+        stats = quality.parse_patch_stats(diff)
+        # Строки payload бинарного блока не считаются содержимым диффа.
+        self.assertEqual(stats["additions"], 1)
+        self.assertEqual(stats["deletions"], 1)
+        self.assertEqual(stats["files"], 2)
+
+    def test_crlf_diff(self) -> None:
+        diff = (
+            "diff --git a/x.py b/x.py\r\n"
+            "--- a/x.py\r\n"
+            "+++ b/x.py\r\n"
+            "@@ -1,2 +1,2 @@\r\n"
+            "-old\r\n"
+            "+new\r\n"
+            " context\r\n"
+        )
+        stats = quality.parse_patch_stats(diff)
+        self.assertEqual(stats["additions"], 1)
+        self.assertEqual(stats["deletions"], 1)
+        self.assertEqual(stats["regression_files"], ["x.py"])
+        self.assertEqual(stats["paths"], ["x.py"])
+
+    def test_hunk_with_overstated_counters_recovers(self) -> None:
+        # Счётчики заголовка больше фактических строк: следующий файл не теряется.
+        diff = (
+            "diff --git a/x.py b/x.py\n"
+            "--- a/x.py\n"
+            "+++ b/x.py\n"
+            "@@ -1,5 +1,5 @@\n"
+            "-old\n"
+            "+new\n"
+            "diff --git a/y.py b/y.py\n"
+            "--- a/y.py\n"
+            "+++ b/y.py\n"
+            "@@ -1 +1 @@\n"
+            "-a\n"
+            "+b\n"
+        )
+        stats = quality.parse_patch_stats(diff)
+        self.assertEqual(stats["additions"], 2)
+        self.assertEqual(stats["deletions"], 2)
+        self.assertEqual(stats["files"], 2)
+        self.assertEqual(stats["regression_files"], ["x.py", "y.py"])
 
 
 if __name__ == "__main__":
