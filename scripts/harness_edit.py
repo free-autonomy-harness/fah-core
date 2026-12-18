@@ -34,6 +34,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.common import GitHub, HarnessError  # noqa: E402
+from scripts.review_stream_dispatch import (  # noqa: E402
+    select_review_stream,
+    stream_payload_fields,
+)
 
 # P-H2.5: карта адресуемых мета-редактору компонентов. Пути записаны от
 # корня workspace; checkout fah-work содержит их без префикса ``work/``.
@@ -392,7 +396,17 @@ def dispatch_meta_review(
         },
     }
     try:
-        GitHub(verify_token).post(f"/repos/{verify_repo}/dispatches", payload)
+        gh = GitHub(verify_token)
+        # Выбор потока ревью (схема владельца 2026-12-17): свободный поток
+        # с наименьшим номером по live active meta-review runs. Сбой API —
+        # dispatch без stream-полей (ревьюер выберет поток сам).
+        stream, assumed_active, fallback_streams = select_review_stream(
+            gh, verify_repo
+        )
+        payload["client_payload"].update(
+            stream_payload_fields(stream, assumed_active, fallback_streams)
+        )
+        gh.post(f"/repos/{verify_repo}/dispatches", payload)
         return "dispatched"
     except HarnessError as exc:
         return f"failed: {exc}"

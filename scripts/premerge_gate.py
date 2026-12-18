@@ -53,6 +53,10 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from scripts.common import GitHub, HarnessError, env, matches_any
+from scripts.review_stream_dispatch import (
+    select_review_stream,
+    stream_payload_fields,
+)
 
 _TRUE_VALUES = {"1", "true", "yes", "on", "success", "passed", "ok"}
 _TEST_NAME_RE = re.compile(
@@ -878,6 +882,16 @@ def dispatch_and_wait_meta_review(
 
     verify_api = GitHub(verify_token)
     try:
+        # Выбор потока ревью (схема владельца 2026-12-17): свободный поток с
+        # наименьшим номером по live active meta-review runs. Сбой API —
+        # dispatch без stream-полей (ревьюер выберет поток сам); на гейт это
+        # не влияет.
+        stream, assumed_active, fallback_streams = select_review_stream(
+            verify_api, verify_repo
+        )
+        client_payload.update(
+            stream_payload_fields(stream, assumed_active, fallback_streams)
+        )
         verify_api.post(
             f"/repos/{verify_repo}/dispatches",
             {
