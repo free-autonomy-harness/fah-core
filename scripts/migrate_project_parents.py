@@ -5,10 +5,19 @@
 Один родитель на target = `founding_issue` из `core/targets/<alias>.yml`
 (консоль #48, fain #25). Родитель — umbrella (`harness:project`), не задача.
 
-Идемпотентность: issue с маркером `Родитель: ` в body, A/B-пары
-(`<!-- ab-pair:`) и сам родитель пропускаются. Повторный прогон — no-op.
-По умолчанию **dry-run** (только отчёт, без мутаций); `--apply` — реальная
-линковка: native sub_issue + маркер в body + label на родителе.
+Идемпотентность: issue с точным маркером `Родитель: owner/repo#N` текущего
+родителя, A/B-пары (`<!-- ab-pair:`) и сам родитель пропускаются. Повторный
+прогон — no-op. По умолчанию **dry-run** (только отчёт, без мутаций);
+`--apply` — реальная линковка: native sub_issue + маркер в body + label
+на родителе.
+
+Маркер разбирается как **точная строка** `Родитель: owner/repo#N`
+(`parse_parent_markers`), а не подстрокой `PARENT_MARK in body`: упоминание
+внутри строки маркером не считается. Конфликтный маркер — чужой repo/issue,
+malformed-строка `Родитель: …` или несколько маркеров: dry-run показывает
+конфликт в плане без мутаций, `--apply` пропускает issue с fail-soft ошибкой
+(`error: conflict: …`) и продолжает остальные; никаких POST/PATCH/label для
+конфликтного issue (чужой маркер не переписывается и не удаляется).
 
 Порядок мутаций — сначала native-связь, потом маркер: сбой между шагами не
 оставляет issue «с маркером, но без связи»; дубль-POST страхует pre-check
@@ -20,7 +29,9 @@ target логируется, миграция продолжается.
 from __future__ import annotations
 
 import argparse
+import re
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -62,19 +73,95 @@ def project_parents(aliases: list[str] | None = None) -> dict[str, int]:
     return parents
 
 
-def should_attach(issue: dict[str, Any], alias: str, parent_number: int) -> str:
-    """Причина: 'attach' или 'skipped_*'. Не мутирует."""
+_PARENT_REF_RE = re.compile(
+    r"(?P<owner>[A-Za-z0-9][A-Za-z0-9_.-]*)/(?P<repo>[A-Za-z0-9][A-Za-z0-9_.-]*)"
+    r"#(?P<number>\d+)"
+)
+
+
+@dataclass(frozen=True)
+class ParentMarker:
+    """Разобранный маркер `Родитель: owner/repo#N` (точная строка body)."""
+
+    repo: str
+    number: int
+
+    @property
+    def ref(self) -> str:
+        return f"{self.repo}#{self.number}"
+
+
+def parse_parent_markers(body: str) -> tuple[list[ParentMarker], list[str]]:
+    """Маркеры родителя в body: (корректные, malformed-строки).
+
+    Маркер — строка, полностью равная `Родитель: owner/repo#N` (пробелы по
+    краям строки допустимы); подстрочный `PARENT_MARK in body` маркером не
+    считается — упоминание внутри другой строки игнорируется, а строка
+    `Родитель: …` с любым другим хвостом — malformed (конфликт).
+    """
+    markers: list[ParentMarker] = []
+    malformed: list[str] = []
+    for raw in str(body).splitlines():
+        line = raw.strip()
+        if not line.startswith(PARENT_MARK):
+            continue
+        match = _PARENT_REF_RE.fullmatch(line[len(PARENT_MARK) :].strip())
+        if match:
+            markers.append(
+                ParentMarker(
+                    f"{match['owner']}/{match['repo']}", int(match["number"])
+                )
+            )
+        else:
+            malformed.append(line)
+    return markers, malformed
+
+
+def should_attach(
+    issue: dict[str, Any], alias: str, parent_number: int, core_repo: str = ""
+) -> str:
+    """Причина: 'attach', 'skipped_*' или 'conflict_marker'. Не мутирует.
+
+    Точный маркер текущего родителя (`core_repo#parent_number`) —
+    'skipped_marker' (нет native-связи — миграция довяжет relink-ом).
+    Маркер другого repo/issue, malformed-маркер или несколько маркеров —
+    'conflict_marker'.
+    """
     number = int(issue["number"])
     if number == parent_number:
         return "skipped_parent"
     body = str(issue.get("body") or "")
-    if PARENT_MARK in body:
+    markers, malformed = parse_parent_markers(body)
+    if malformed or len(markers) > 1:
+        return "conflict_marker"
+    if markers:
+        marker = markers[0]
+        if not core_repo or marker.repo != core_repo or marker.number != parent_number:
+            return "conflict_marker"
         return "skipped_marker"
     if AB_PAIR_MARK in body:
         return "skipped_ab_pair"
     if f"target:{alias}" not in issue_labels(issue):
         return "skipped_no_target_label"
     return "attach"
+
+
+def _conflict_detail(issue: dict[str, Any], core_repo: str, parent_number: int) -> str:
+    """Человекочитаемая причина конфликта маркера (для отчёта)."""
+    markers, malformed = parse_parent_markers(str(issue.get("body") or ""))
+    expected = f"{core_repo}#{parent_number}"
+    if malformed:
+        return f"malformed marker: {malformed[0][:80]!r} (ожидался {expected})"
+    if len(markers) > 1:
+        refs = ", ".join(marker.ref for marker in markers)
+        return f"multiple markers: {refs} (ожидался {expected})"
+    if markers:
+        marker = markers[0]
+        if marker.repo != core_repo:
+            return f"foreign repo marker: {marker.ref} (ожидался {expected})"
+        if marker.number != parent_number:
+            return f"foreign issue marker: {marker.ref} (ожидался {expected})"
+    return f"unknown marker conflict (ожидался {expected})"
 
 
 def _full_issue(api: GitHub, core_repo: str, issue: dict[str, Any]) -> dict[str, Any]:
@@ -179,7 +266,7 @@ def migrate(
             number = int(issue["number"])
             try:
                 issue = _full_issue(api, core_repo, issue)
-                verdict = should_attach(issue, alias, parent_number)
+                verdict = should_attach(issue, alias, parent_number, core_repo)
                 if verdict == "attach":
                     action = attach_one(
                         api, sub, core_repo, issue, alias, parent_number, apply,
@@ -195,6 +282,17 @@ def migrate(
                     action = _relink(sub, core_repo, issue, parent_number, apply)
                     if action == "relinked" and linked is not None:
                         linked.add(number)
+                elif verdict == "conflict_marker":
+                    # Явный конфликт маркера (чужой repo/issue, malformed,
+                    # несколько): в dry-run — план без мутаций, в apply —
+                    # fail-soft skip; никаких POST/PATCH/label, чужой
+                    # маркер не переписывается и не удаляется.
+                    detail = _conflict_detail(issue, core_repo, parent_number)
+                    action = (
+                        f"error: conflict: {detail}"
+                        if apply
+                        else f"conflict_marker: {detail}"
+                    )
                 else:
                     action = verdict
             except Exception as exc:  # noqa: BLE001 — fail-soft по дизайну
