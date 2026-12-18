@@ -168,7 +168,9 @@ class GitHub:
         README (нужно leaf-репо: Pages «Deploy from a branch» требует
         существующей ветки). `homepage` (P4.4) уходит в тело только
         непустым: пустое поле не выдумываем, а без него и без auto_init
-        тело запроса остаётся байт-в-байт прежним.
+        тело запроса остаётся байт-в-байт прежним. Если ответ GitHub не
+        подтверждает homepage, вызываем `ensure_homepage` как fallback:
+        молчаливый пробел контракта не считается успехом.
         """
         path = (
             f"/orgs/{urllib.parse.quote(org, safe='')}/repos"
@@ -185,8 +187,13 @@ class GitHub:
         if homepage:
             # P4.4: сайт репозитория — ссылка на его GitHub Pages
             payload["homepage"] = homepage
-        payload = self.request("POST", path, payload)
-        return payload or {}
+        result = self.request("POST", path, payload) or {}
+        if homepage:
+            actual = str(result.get("homepage") or "").strip()
+            if actual.rstrip("/") != homepage.rstrip("/"):
+                full_name = str(result.get("full_name") or (f"{org}/{name}" if org else name))
+                self.ensure_homepage(full_name, homepage)
+        return result
 
     def get_repo(self, full_name: str) -> dict[str, Any]:
         """Получить репозиторий по full_name (owner/name)."""

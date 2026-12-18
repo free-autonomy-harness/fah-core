@@ -1084,6 +1084,28 @@ class GitHubHttpTest(unittest.TestCase):
         payload = json.loads(urlopen.call_args.args[0].data)
         self.assertEqual(payload["homepage"], "https://acme.github.io/app/")
 
+    def test_create_repo_repairs_homepage_missing_in_response(self) -> None:
+        # P4.4: POST принял homepage, но ответ его не подтвердил →
+        # обязателен fallback ensure_homepage, а не молчаливый «успех».
+        gh = GitHub(token="t0k")
+        gh.ensure_homepage = mock.Mock(return_value="updated")
+        resp = _mock_response(b'{"full_name": "acme/app"}')
+        with mock.patch("urllib.request.urlopen", return_value=resp):
+            gh.create_repo("app", org="acme", homepage="https://acme.github.io/app/")
+        gh.ensure_homepage.assert_called_once_with(
+            "acme/app", "https://acme.github.io/app/"
+        )
+
+    def test_create_repo_skips_repair_when_response_homepage_matches(self) -> None:
+        gh = GitHub(token="t0k")
+        gh.ensure_homepage = mock.Mock(return_value="exists")
+        resp = _mock_response(
+            b'{"full_name": "acme/app", "homepage": "https://acme.github.io/app/"}'
+        )
+        with mock.patch("urllib.request.urlopen", return_value=resp):
+            gh.create_repo("app", org="acme", homepage="https://acme.github.io/app/")
+        gh.ensure_homepage.assert_not_called()
+
     def test_create_repo_auto_init_adds_flag(self) -> None:
         # Leaf-репо: auto_init создаёт default-ветку с README — Pages
         # «Deploy from a branch» без ветки не включается.
