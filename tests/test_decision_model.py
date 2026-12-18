@@ -249,6 +249,36 @@ class ConfigTest(DecisionTestCase):
         self.assertEqual(request.full_url, "https://env.test/v1/systemone")
         self.assertEqual(json.loads(request.data)["model"], "env-snap-model")
 
+    def test_timeout_from_env_numeric_string(self) -> None:
+        os.environ["SUBQ_SNAP_TIMEOUT"] = "60"
+        self.assertEqual(decision_model.resolve_config()["timeout"], 60.0)
+        os.environ["SUBQ_SNAP_TIMEOUT"] = " 2.5 "
+        self.assertEqual(decision_model.resolve_config()["timeout"], 2.5)
+
+    def test_timeout_from_env_rejects_invalid_values(self) -> None:
+        for raw in ("abc", "-5", "0", " ", "nan", "inf"):
+            with self.subTest(raw=raw):
+                os.environ["SUBQ_SNAP_TIMEOUT"] = raw
+                with self.assertRaisesRegex(DecisionModelError, "timeout"):
+                    decision_model.resolve_config()
+
+    def test_config_values_win_over_env(self) -> None:
+        path = self._write_config(
+            "models:\n"
+            "  snap:\n"
+            "    base_url: https://config.test/v1\n"
+            "    model: config-model\n"
+            "    timeout: 5\n"
+        )
+        os.environ["SUBQ_BASE_URL"] = "https://env.test/v1"
+        os.environ["SUBQ_SNAP_MODEL"] = "env-model"
+        os.environ["SUBQ_SNAP_TIMEOUT"] = "60"
+        with mock.patch.object(decision_model, "CONFIG_PATH", path):
+            config = decision_model.resolve_config()
+        self.assertEqual(config["base_url"], "https://config.test/v1")
+        self.assertEqual(config["model"], "config-model")
+        self.assertEqual(config["timeout"], 5.0)
+
     def test_invalid_yaml_fails_closed(self) -> None:
         path = self._write_config("models: [unclosed\n")
         with mock.patch.object(decision_model, "CONFIG_PATH", path):
@@ -305,6 +335,17 @@ class FailClosedTest(DecisionTestCase):
         with self.assertRaisesRegex(DecisionModelError, "400"):
             decide("s", [_noul_question()])
         self.assertEqual(fake.call_count, 1)
+
+    def test_402_403_413_are_not_retried(self) -> None:
+        for code in (402, 403, 413):
+            with self.subTest(code=code):
+                fake = self.urlopen(
+                    _http_error(code, {"detail": {"error_type": "client_error"}})
+                )
+                with self.assertRaisesRegex(DecisionModelError, str(code)):
+                    decide("s", [_noul_question()])
+                self.assertEqual(fake.call_count, 1)
+                self.sleep.assert_not_called()
 
     def test_broken_json_response(self) -> None:
         self.urlopen(_raw_response(b"{not json"))
@@ -419,6 +460,22 @@ class FailClosedTest(DecisionTestCase):
         with self.assertRaisesRegex(DecisionModelError, "score must be within"):
             decide("s", [question])
 
+    def test_score_probabilities_must_match_levels(self) -> None:
+        question = {"name": "u", "type": "score", "criteria": ["low", "mid", "high"]}
+        payload = {
+            "answers": {
+                "u": {
+                    "type": "score",
+                    "score": 1,
+                    "probabilities": {"0": 0.5, "1": 0.5},
+                    "confidence": 0.5,
+                }
+            }
+        }
+        self.urlopen(_response(payload))
+        with self.assertRaisesRegex(DecisionModelError, "one entry per level"):
+            decide("s", [question])
+
 
 class QuestionValidationTest(DecisionTestCase):
     def test_name_longer_than_100_is_rejected(self) -> None:
@@ -482,6 +539,24 @@ class RetryTest(DecisionTestCase):
         self.assertEqual(result["gate"]["noul"], 0.8)
         self.assertEqual(fake.call_count, 2)
         self.sleep.assert_called_once_with(1.0)
+
+    def test_429_with_retry_after_http_date(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from email.utils import format_datetime
+
+        moment = datetime.now(timezone.utc) + timedelta(seconds=30)
+        fake = self.urlopen(
+            _http_error(
+                429,
+                {"detail": "slow down"},
+                {"Retry-After": format_datetime(moment, usegmt=True)},
+            ),
+            _response(_noul_payload()),
+        )
+        decide("s", [_noul_question()])
+        self.assertEqual(fake.call_count, 2)
+        wait = self.sleep.call_args[0][0]
+        self.assertTrue(25.0 <= wait <= 30.0, wait)
 
     def test_5xx_retries_are_bounded(self) -> None:
         errors = [_http_error(500, {"detail": "boom"}) for _ in range(10)]

@@ -33,6 +33,7 @@ backoff в пределах общего ``timeout``.
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 import urllib.error
@@ -97,10 +98,25 @@ def _redact(text: str, secret: str) -> str:
 
 
 def _number(value: Any) -> float | None:
-    """Число из JSON (bool не число); None для всего остального."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    """Число из JSON или числовой env-строки; None для мусора, bool и NaN/inf.
+
+    Env-переменные всегда приходят строками (``SUBQ_SNAP_TIMEOUT=60``),
+    поэтому числовая строка после strip парсится как int/float. Знак и ноль
+    здесь не отвергаются: диапазон проверяет вызывающий (вероятности 0..1,
+    score 0..levels-1, timeout > 0).
+    """
+    if isinstance(value, bool):
         return None
-    return float(value)
+    if isinstance(value, (int, float)):
+        number = float(value)
+    elif isinstance(value, str):
+        try:
+            number = float(value.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _require_probability(value: Any, label: str) -> float:
@@ -484,6 +500,10 @@ def _sanitize_answer(name: str, question: dict[str, Any], answer: Any) -> dict[s
             "confidence": confidence,
         }
     levels = _score_levels(question["criteria"])
+    if len(probabilities) != levels:
+        raise DecisionModelError(
+            f"answer {name!r} probabilities must have one entry per level ({levels})"
+        )
     score = _number(answer.get("score"))
     if score is None or not 0.0 <= score <= levels - 1:
         raise DecisionModelError(
