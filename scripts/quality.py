@@ -730,7 +730,7 @@ def parse_patch_stats(diff: str | None) -> dict[str, Any]:
 
     def start_entry(*, git: bool = False) -> dict[str, Any]:
         nonlocal current
-        current = {"old": None, "new": None, "git": git}
+        current = {"old": None, "new": None, "git": git, "header": False}
         entries.append(current)
         return current
 
@@ -767,13 +767,18 @@ def parse_patch_stats(diff: str | None) -> dict[str, Any]:
         elif line.startswith("--- "):
             # Новый файл начинает только plain unified diff; внутри git-записи
             # ---/+++ лишь уточняют пути уже начатой записи (в т.ч. после rename).
-            if current is None or (not current["git"] and current["new"] is not None):
+            # Признак «заголовки уже были» обязателен: у удалённого файла
+            # (+++ /dev/null) новый путь None, и проверка по new перезаписала бы
+            # старый путь следующего --- (files/regression_files занижались).
+            if current is None or (not current["git"] and current["header"]):
                 start_entry()
             current["old"] = _clean_diff_path(line[4:])
+            current["header"] = True
         elif line.startswith("+++ "):
             if current is None:
                 start_entry()
             current["new"] = _clean_diff_path(line[4:])
+            current["header"] = True
         elif line.startswith("rename from "):
             if current is None:
                 start_entry()
@@ -797,6 +802,7 @@ def parse_patch_stats(diff: str | None) -> dict[str, Any]:
                 start_entry()
             current["old"] = _clean_diff_path(old_raw)
             current["new"] = _clean_diff_path(new_raw)
+            current["header"] = True
 
     paths: set[str] = set()
     regression: set[str] = set()

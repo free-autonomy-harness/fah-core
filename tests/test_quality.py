@@ -773,6 +773,29 @@ class PatchStatsTest(unittest.TestCase):
         self.assertEqual(stats["files"], 2)
         self.assertEqual(stats["regression_files"], ["x.py", "y.py"])
 
+    def test_plain_diff_deleted_file_does_not_swallow_next_entry(self) -> None:
+        # У удалённого файла +++ = /dev/null (новый путь None). Следующий ---
+        # обязан открыть новую запись, а не перезаписать старый путь: иначе
+        # files/paths/regression_files занижаются (meta-review reject).
+        diff = (
+            "--- a/gone.txt\n"
+            "+++ /dev/null\n"
+            "@@ -1,2 +0,0 @@\n"
+            "-old1\n"
+            "-old2\n"
+            "--- a/kept.txt\n"
+            "+++ b/kept.txt\n"
+            "@@ -1 +1 @@\n"
+            "-before\n"
+            "+after\n"
+        )
+        stats = quality.parse_patch_stats(diff)
+        self.assertEqual(stats["additions"], 1)
+        self.assertEqual(stats["deletions"], 3)
+        self.assertEqual(stats["files"], 2)
+        self.assertEqual(stats["paths"], ["gone.txt", "kept.txt"])
+        self.assertEqual(stats["regression_files"], ["gone.txt", "kept.txt"])
+
 
 class PatchParserIdentityTest(unittest.TestCase):
     """Дедуп с каноническим парсером ab_quality (#302, T30): одна грамматика.
