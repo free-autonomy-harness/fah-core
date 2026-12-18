@@ -81,6 +81,25 @@ class ListBusyStreamsTest(unittest.TestCase):
             self.assertIn("filter=all", path)
             self.assertIn("per_page=100", path)
 
+    def test_lease_listing_walks_pages_until_short_page(self) -> None:
+        # Полная страница (100) не предел: листинг идёт дальше и собирает
+        # lease'ы со следующей страницы.
+        class PagedGH(FakeVerifyGH):
+            def get(self, path: str) -> dict:  # type: ignore[override]
+                self.gets.append(path)
+                if "status=in_progress" not in path:
+                    return {"check_runs": [], "total_count": 0}
+                if "&page=1" in path:
+                    return {
+                        "check_runs": [_lease_row(i, 1) for i in range(100)],
+                        "total_count": 101,
+                    }
+                return {"check_runs": [_lease_row(200, 2)], "total_count": 101}
+
+        gh = PagedGH()
+        self.assertEqual(list_busy_review_streams(gh, "o/fah-verify"), [1, 2])
+        self.assertEqual(sum("page=2" in path for path in gh.gets), 1)
+
     def test_completed_and_stale_leases_do_not_hold_capacity(self) -> None:
         stale = _lease_row(102, 2, age_seconds=10_000)
         stale["status"] = "completed"
@@ -103,18 +122,27 @@ class ListBusyStreamsTest(unittest.TestCase):
 class SelectReviewStreamTest(unittest.TestCase):
     def test_no_active_leases_picks_stream1(self) -> None:
         gh = FakeVerifyGH([])
-        self.assertEqual(select_review_stream(gh, "o/fah-verify"), (1, [], "2,3"))
+        self.assertEqual(select_review_stream(gh, "o/fah-verify"), (1, [], "2,3,4"))
 
     def test_lowest_free_by_actual_busy_ids(self) -> None:
         # Заняты 1 и 3 → свободный lowest = 2 (не по счётчику прогонов).
         gh = FakeVerifyGH([_lease_row(100, 1), _lease_row(101, 3)])
-        self.assertEqual(select_review_stream(gh, "o/fah-verify"), (2, [1, 3], "1,3"))
+        self.assertEqual(select_review_stream(gh, "o/fah-verify"), (2, [1, 3], "1,3,4"))
 
     def test_exhaustion_is_not_masked(self) -> None:
         # Канон UVA-12: все потоки заняты — dispatcher не маскирует:
         # dispatch без stream-полей, ревьюер даст явную capacity-ошибку.
-        gh = FakeVerifyGH([_lease_row(100, 1), _lease_row(101, 2), _lease_row(102, 3)])
-        self.assertEqual(select_review_stream(gh, "o/fah-verify"), (None, [1, 2, 3], None))
+        gh = FakeVerifyGH(
+            [
+                _lease_row(100, 1),
+                _lease_row(101, 2),
+                _lease_row(102, 3),
+                _lease_row(103, 4),
+            ]
+        )
+        self.assertEqual(
+            select_review_stream(gh, "o/fah-verify"), (None, [1, 2, 3, 4], None)
+        )
 
     def test_api_error_fails_soft_without_stream(self) -> None:
         gh = FakeVerifyGH(RuntimeError("boom"))
@@ -123,18 +151,19 @@ class SelectReviewStreamTest(unittest.TestCase):
         )
 
     def test_stream_count_matches_owner_scheme(self) -> None:
-        # Схема владельца: три потока (1: minimax→glm, 2: inkling→mistral,
-        # 3: kimi). Источник правды — fah-verify review_streams.
-        self.assertEqual(REVIEW_STREAM_COUNT, 3)
+        # Схема владельца: четыре потока (1: minimax→glm, 2: inkling→mistral,
+        # 3: kimi, 4: subq/subq-savant-1.4). Источник правды — fah-verify
+        # review_streams.
+        self.assertEqual(REVIEW_STREAM_COUNT, 4)
 
 
 class StreamPayloadFieldsTest(unittest.TestCase):
     def test_fields_when_selected(self) -> None:
         self.assertEqual(
-            stream_payload_fields(2, [1], "1,3"),
+            stream_payload_fields(2, [1], "1,3,4"),
             {
                 "stream": 2,
-                "fallback_streams": "1,3",
+                "fallback_streams": "1,3,4",
                 "assumed_busy": "1",
             },
         )
@@ -207,7 +236,7 @@ class DispatchKernelMergeStreamTest(unittest.TestCase):
         payload = verify.payloads[0]["client_payload"]
         self.assertEqual(payload["stream"], 2)
         self.assertEqual(payload["assumed_busy"], "1")
-        self.assertEqual(payload["fallback_streams"], "1,3")
+        self.assertEqual(payload["fallback_streams"], "1,3,4")
         self.assertEqual(payload["head_sha"], "a" * 40)
 
     def test_payload_has_no_stream_fields_when_selection_fails(self) -> None:
@@ -287,7 +316,7 @@ class HarnessEditStreamTest(unittest.TestCase):
         payload = verify.payloads[0]["client_payload"]
         # Нет активных lease → поток 1 (minimax → glm).
         self.assertEqual(payload["stream"], 1)
-        self.assertEqual(payload["fallback_streams"], "2,3")
+        self.assertEqual(payload["fallback_streams"], "2,3,4")
 
 
 class PremergeGateStreamTest(unittest.TestCase):
@@ -353,7 +382,7 @@ class PremergeGateStreamTest(unittest.TestCase):
         payload = verify.payloads[0]["client_payload"]
         self.assertEqual(payload["stream"], 2)
         self.assertEqual(payload["assumed_busy"], "1")
-        self.assertEqual(payload["fallback_streams"], "1,3")
+        self.assertEqual(payload["fallback_streams"], "1,3,4")
         self.assertEqual(payload["head_sha"], self.HEAD)
 
     def test_payload_has_no_stream_fields_on_api_error(self) -> None:

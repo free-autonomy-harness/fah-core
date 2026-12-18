@@ -2,8 +2,8 @@
 
 Все meta-review выполняются в fah-verify через ОДИН NVIDIA API key;
 параллельные ревью распределяются по декларативным потокам (1: minimax →
-glm, 2: inkling → mistral, 3: kimi). Источник правды списка потоков и
-моделей — ``fah-verify: scripts/review_streams.py``.
+glm, 2: inkling → mistral, 3: kimi, 4: subq → subq-savant-1.4). Источник
+правды списка потоков и моделей — ``fah-verify: scripts/review_streams.py``.
 
 Выбор потока dispatcher'ом — по ФАКТИЧЕСКИ занятым id из lease-check-runs
 (``meta-review-stream-lease``) на закреплённом anchor-коммите fah-verify
@@ -32,14 +32,18 @@ from typing import Any
 
 # Lease-константы схемы (источник правды — fah-verify
 # scripts/review_streams.py; расхождение = несовместимый выбор потока).
-META_REVIEW_WORKFLOW_FILE = "meta-review.yml"
 LEASE_CHECK_NAME = "meta-review-stream-lease"
 LEASE_ANCHOR_SHA = "886c68151da5851f26d4b49812c4dcaddc570253"
 LEASE_TTL_SECONDS = 2700
 
-# Число декларативных потоков ревью. Источник правды — fah-verify;
-# при расширении списка потоков там значение здесь обновляется тем же PR.
-REVIEW_STREAM_COUNT = 3
+# Число декларативных потоков ревью (4-й поток — subq/subq-savant-1.4).
+# Источник правды — fah-verify; при расширении списка потоков там значение
+# здесь обновляется тем же PR.
+REVIEW_STREAM_COUNT = 4
+
+# Размер страницы lease-listing; листинг читается постранично до короткой
+# страницы, так что это не предел числа видимых lease'ов.
+_LEASE_PER_PAGE = 100
 
 _TITLE_STREAM_RE = re.compile(r"\bstream=(\d+)\b")
 
@@ -71,30 +75,36 @@ def list_busy_review_streams(
         now_ts = datetime.now(timezone.utc).timestamp()
     busy: set[int] = set()
     for status in ("in_progress", "queued"):
-        try:
-            data = gh.get(
-                f"/repos/{verify_repo}/commits/{LEASE_ANCHOR_SHA}/check-runs"
-                f"?check_name={LEASE_CHECK_NAME}&status={status}"
-                f"&filter=all&per_page=100"
-            )
-        except Exception:  # noqa: BLE001 — выбор потока не должен ронять dispatch
-            return None
-        if not isinstance(data, dict):
-            return None
-        for run in data.get("check_runs") or []:
-            if not isinstance(run, dict):
-                continue
-            if str(run.get("name") or "") != LEASE_CHECK_NAME:
-                continue
-            created = _parse_created_at(run.get("created_at"))
-            if created is None or (now_ts - created) > LEASE_TTL_SECONDS:
-                continue
-            output = run.get("output")
-            title = output.get("title") if isinstance(output, dict) else None
-            match = _TITLE_STREAM_RE.search(str(title or ""))
-            if match is None:
-                continue
-            busy.add(int(match.group(1)))
+        page = 1
+        while True:
+            try:
+                data = gh.get(
+                    f"/repos/{verify_repo}/commits/{LEASE_ANCHOR_SHA}/check-runs"
+                    f"?check_name={LEASE_CHECK_NAME}&status={status}"
+                    f"&filter=all&per_page={_LEASE_PER_PAGE}&page={page}"
+                )
+            except Exception:  # noqa: BLE001 — выбор потока не должен ронять dispatch
+                return None
+            if not isinstance(data, dict):
+                return None
+            runs = data.get("check_runs") or []
+            for run in runs:
+                if not isinstance(run, dict):
+                    continue
+                if str(run.get("name") or "") != LEASE_CHECK_NAME:
+                    continue
+                created = _parse_created_at(run.get("created_at"))
+                if created is None or (now_ts - created) > LEASE_TTL_SECONDS:
+                    continue
+                output = run.get("output")
+                title = output.get("title") if isinstance(output, dict) else None
+                match = _TITLE_STREAM_RE.search(str(title or ""))
+                if match is None:
+                    continue
+                busy.add(int(match.group(1)))
+            if len(runs) < _LEASE_PER_PAGE:
+                break
+            page += 1
     return sorted(busy)
 
 
