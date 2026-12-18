@@ -558,17 +558,6 @@ class TriageRegistersTargetTest(unittest.TestCase):
         self.env.start()
         self.addCleanup(self.env.stop)
 
-    def _confirmed_marker(self) -> tuple[dict, dict]:
-        marker = {
-            "state": "pending", "repo": "o/harness-notes", "attempts": 1,
-            "at": dispatch.utcnow(), "run_id": 881,
-        }
-        confirmed = {
-            "kind": "success", "run_id": 881, "run_url": "",
-            "detail": "bootstrap-result подтверждён",
-        }
-        return marker, confirmed
-
     def _create(self):
         return dispatch._triage_create_repo(
             self.api, "o/core", 7, self.decision, "LLM",
