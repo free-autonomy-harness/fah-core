@@ -74,20 +74,36 @@ class SubqCapacityUnitTest(unittest.TestCase):
 
     def test_subq_key_makes_capacity_follow_pending_volume(self) -> None:
         env = {"SUBQ_API_KEY": "test-key"}
-        self.assertEqual(dispatch.dispatch_slot_capacity(3, env), 3)
-        self.assertEqual(dispatch.dispatch_slot_capacity(10, env), 10)
+        self.assertEqual(dispatch.dispatch_slot_capacity(3, env=env), 3)
+        self.assertEqual(dispatch.dispatch_slot_capacity(10, env=env), 10)
         # Пустая очередь не раздувает ёмкость ниже базового коридора.
-        self.assertEqual(dispatch.dispatch_slot_capacity(0, env), 1)
+        self.assertEqual(dispatch.dispatch_slot_capacity(0, env=env), 1)
 
     def test_subq_capacity_keeps_base_floor(self) -> None:
         env = {"SUBQ_API_KEY": "test-key", "HARNESS_KEY_SLOTS": "4"}
-        self.assertEqual(dispatch.dispatch_slot_capacity(2, env), 4)
-        self.assertEqual(dispatch.dispatch_slot_capacity(9, env), 9)
+        self.assertEqual(dispatch.dispatch_slot_capacity(2, env=env), 4)
+        self.assertEqual(dispatch.dispatch_slot_capacity(9, env=env), 9)
+
+    def test_subq_capacity_includes_active_runs(self) -> None:
+        # 3 active + 1 pending: ёмкость вмещает и active, и очередь, поэтому
+        # pending не голодает (reject 4aaf5ec: max(base, pending) - active = 0).
+        env = {"SUBQ_API_KEY": "test-key"}
+        self.assertEqual(dispatch.dispatch_slot_capacity(1, active=3, env=env), 4)
+        self.assertEqual(dispatch.dispatch_slot_capacity(5, active=3, env=env), 8)
+        # Отрицательные счётчики (защита от мусора) не уменьшают ёмкость.
+        self.assertEqual(dispatch.dispatch_slot_capacity(-2, active=-1, env=env), 1)
 
     def test_without_subq_key_capacity_is_fixed_corridor(self) -> None:
-        self.assertEqual(dispatch.dispatch_slot_capacity(10, {}), 1)
+        self.assertEqual(dispatch.dispatch_slot_capacity(10, env={}), 1)
         self.assertEqual(
-            dispatch.dispatch_slot_capacity(10, {"HARNESS_KEY_SLOTS": "3"}), 3
+            dispatch.dispatch_slot_capacity(10, env={"HARNESS_KEY_SLOTS": "3"}), 3
+        )
+        # Без ключа active/pending не расширяют фиксированный коридор.
+        self.assertEqual(
+            dispatch.dispatch_slot_capacity(
+                10, active=7, env={"HARNESS_KEY_SLOTS": "3"}
+            ),
+            3,
         )
 
     def test_empty_subq_key_disables_dynamic_mode(self) -> None:
@@ -95,14 +111,14 @@ class SubqCapacityUnitTest(unittest.TestCase):
         self.assertFalse(dispatch.subq_route_active({"SUBQ_API_KEY": "   "}))
         self.assertTrue(dispatch.subq_route_active({"SUBQ_API_KEY": "test-key"}))
         self.assertEqual(
-            dispatch.dispatch_slot_capacity(10, {"SUBQ_API_KEY": "  "}), 1
+            dispatch.dispatch_slot_capacity(10, env={"SUBQ_API_KEY": "  "}), 1
         )
 
     def test_garbage_slots_env_keeps_fail_soft_fallback(self) -> None:
         with_subq = {"SUBQ_API_KEY": "test-key", "HARNESS_KEY_SLOTS": "мусор"}
-        self.assertEqual(dispatch.dispatch_slot_capacity(5, with_subq), 5)
+        self.assertEqual(dispatch.dispatch_slot_capacity(5, env=with_subq), 5)
         without_subq = {"HARNESS_KEY_SLOTS": "мусор"}
-        self.assertEqual(dispatch.dispatch_slot_capacity(5, without_subq), 1)
+        self.assertEqual(dispatch.dispatch_slot_capacity(5, env=without_subq), 1)
 
 
 class DispatchSlotsTest(unittest.TestCase):
@@ -416,8 +432,9 @@ class DispatchSlotsTest(unittest.TestCase):
         api.dispatch_workflow.assert_called_once()
         self.assertEqual(api.dispatch_workflow.call_args.args[3]["key_slot"], "1")
 
-    def test_subq_active_runs_consume_dynamic_capacity(self) -> None:
-        # 1 active + 3 pending: ёмкость 3, один токен занят → 2 запуска.
+    def test_subq_active_runs_do_not_starve_pending(self) -> None:
+        # 1 active + 3 pending: SubQ-ключ безлимитный, ёмкость включает active,
+        # поэтому стартуют все 3 pending (прежде тест закреплял недозапуск 2).
         api = self._api(
             {
                 "harness:active": [
@@ -431,7 +448,26 @@ class DispatchSlotsTest(unittest.TestCase):
         )
         code, _ = self._run_dispatch(api, None, subq=True)
         self.assertEqual(code, 0)
-        self.assertEqual(api.dispatch_workflow.call_count, 2)
+        dispatched = [
+            call.args[3]["issue"] for call in api.dispatch_workflow.call_args_list
+        ]
+        self.assertEqual(dispatched, [2, 3, 4])
+
+        # Следующий прогон: 3 active + 1 pending → pending тоже стартует,
+        # голодания за active нет (reject 4aaf5ec: max(base, pending) - active = 0).
+        api = self._api(
+            {
+                "harness:active": [
+                    make_issue(n, ["harness:active", "target:sandbox"])
+                    for n in (5, 6, 7)
+                ],
+                "harness:task": [make_issue(8, ["harness:task", "target:sandbox"])],
+            }
+        )
+        code, _ = self._run_dispatch(api, None, subq=True)
+        self.assertEqual(code, 0)
+        api.dispatch_workflow.assert_called_once()
+        self.assertEqual(api.dispatch_workflow.call_args.args[3]["issue"], 8)
 
     def test_subq_mode_live_foreign_lease_still_defers(self) -> None:
         api = self._api(

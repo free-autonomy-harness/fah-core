@@ -189,17 +189,24 @@ def subq_route_active(env: Mapping[str, str] | None = None) -> bool:
     return bool((source.get(SUBQ_API_KEY_ENV) or "").strip())
 
 
-def dispatch_slot_capacity(pending: int, env: Mapping[str, str] | None = None) -> int:
+def dispatch_slot_capacity(
+    pending: int,
+    active: int = 0,
+    env: Mapping[str, str] | None = None,
+) -> int:
     """Ёмкость dispatch-очереди на этот прогон.
 
     Без живого SubQ-ключа поведение прежнее: HARNESS_KEY_SLOTS (default 1),
-    один ключ = один слот.
+    один ключ = один слот; ``pending``/``active`` на коридор не влияют.
 
     С живым SubQ-ключом один безлимитный ключ обслуживает весь объём:
-    ``capacity = max(HARNESS_KEY_SLOTS, pending)``, без магических констант.
-    ``pending`` — очередь harness:task/continue, которую dispatch обходит в
-    этом прогоне (верхняя оценка: лейбл-скипы внутри цикла только уменьшают
-    число запусков, ёмкость они не занижают).
+    ``capacity = max(HARNESS_KEY_SLOTS, active + pending)``, без магических
+    констант. ``active`` занимает токены, но НЕ уменьшает место для
+    ``pending``: ёмкость вмещает и уже идущие прогоны, и всю очередь, поэтому
+    при любом числе active все pending стартуют. ``pending``/``active`` —
+    снимки harness:task/continue и harness:active этого прогона (верхняя
+    оценка: лейбл-скипы внутри цикла только уменьшают число запусков,
+    ёмкость они не занижают).
 
     Ёмкость здесь — только счётчик параллелизма. В SubQ-режиме dispatch НЕ
     передаёт work'у key_slot: единственный SubQ-ключ обслуживает все задачи,
@@ -209,7 +216,7 @@ def dispatch_slot_capacity(pending: int, env: Mapping[str, str] | None = None) -
     source = os.environ if env is None else env
     base = _slots_from_raw((source.get("HARNESS_KEY_SLOTS") or "1").strip())
     if subq_route_active(source):
-        return max(base, max(0, int(pending)))
+        return max(base, max(0, int(active)) + max(0, int(pending)))
     return base
 
 
@@ -3340,7 +3347,6 @@ def main() -> int:
     # Решение владельца 2026-12-18: с живым SubQ-ключом ёмкость растёт от
     # объёма очереди, без SubQ-ключа остаётся коридор HARNESS_KEY_SLOTS.
     subq = subq_route_active()
-    slots = dispatch_slot_capacity(len(issues))
     # Closed issue с оставшимся harness:active всё ещё занимает слот.
     # Считаем его busy до явного снятия лейбла, иначе cleanup закрытой issue
     # может ошибочно освободить слот ещё живого A/B-прогона.
@@ -3350,12 +3356,16 @@ def main() -> int:
         # Часть active могла быть снята watchdog'ом — перечитываем,
         # чтобы освободившиеся слоты сразу занялись.
         active = api.list_issues(core_repo, labels="harness:active", state="all")
+    # Ёмкость считается от живой очереди и active: в SubQ-режиме active
+    # занимает токены, но не отнимает место у pending (см.
+    # dispatch_slot_capacity). Без SubQ-ключа аргументы на коридор не влияют.
+    slots = dispatch_slot_capacity(len(issues), len(active))
     free_slots: set[int] | int
     if subq:
         # SubQ: единственный безлимитный ключ обслуживает все задачи, поэтому
         # key_slot не считается и в work не передаётся (NVIDIA-слоты не
         # делятся). Ёмкость здесь — счётчик параллелизма: active-прогон
-        # занимает один токен.
+        # занимает один токен, но ёмкость включает их все.
         free_slots = max(0, slots - len(active))
         if free_slots == 0:
             log(f"already {len(active)} active issue(s), SubQ capacity {slots} busy — skip")
