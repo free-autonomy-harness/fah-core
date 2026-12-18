@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -98,6 +99,146 @@ class TargetRegisterWorkflowTest(unittest.TestCase):
         self.assertTrue(uses)
         for value in uses:
             self.assertRegex(value, r"^[^@]+@[0-9a-f]{40}$", value)
+
+    def _run_open_refresh(self, state: str) -> list[list[str]]:
+        """Выполняет workflow-шаг с fake gh и возвращает вызовы gh."""
+        steps = self.data["jobs"]["register"]["steps"]
+        script = next(
+            step["run"]
+            for step in steps
+            if step.get("name") == "Open or refresh pull request"
+        )
+        fake_gh = """#!/usr/bin/env python3
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+with open(os.environ["GH_CALLS"], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+if args[:2] == ["pr", "list"]:
+    state = os.environ.get("FAKE_PR_STATE", "")
+    if state:
+        print(state, os.environ.get("FAKE_PR_NUMBER", "42"))
+elif args[:2] == ["pr", "view"]:
+    # Как настоящий gh: закрытый PR по ветке не находится, пока его не reopen.
+    reopened = any(
+        json.loads(line)[:2] == ["pr", "reopen"]
+        for line in open(os.environ["GH_CALLS"], encoding="utf-8")
+    )
+    if os.environ.get("FAKE_PR_STATE") == "CLOSED" and not reopened:
+        sys.exit(1)
+    fields = args[args.index("--json") + 1] if "--json" in args else ""
+    if "number" in fields:
+        print(os.environ.get("FAKE_PR_NUMBER", "42"))
+    else:
+        print("https://github.com/o/core/pull/" + os.environ.get("FAKE_PR_NUMBER", "42"))
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bindir = root / "bin"
+            bindir.mkdir()
+            gh = bindir / "gh"
+            gh.write_text(fake_gh, encoding="utf-8")
+            gh.chmod(0o755)
+            calls = root / "gh-calls.jsonl"
+            output = root / "github-output"
+            env = os.environ.copy()
+            env.update(
+                {
+                    "PATH": f"{bindir}{os.pathsep}{env.get('PATH', '')}",
+                    "GH_TOKEN": "test-token",
+                    "GH_CALLS": str(calls),
+                    "GITHUB_OUTPUT": str(output),
+                    "FAKE_PR_STATE": state,
+                    "FAKE_PR_NUMBER": "42",
+                    "GITHUB_REPOSITORY": "o/core",
+                    "ALIAS": "notes",
+                    "TARGET_REPO": "o/harness-notes",
+                    "ISSUE": "",
+                    "RUNNER_TMP": str(root),
+                }
+            )
+            result = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", script],
+                cwd=ROOT,
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(
+                result.returncode,
+                0,
+                f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+            )
+            self.github_output = (
+                output.read_text(encoding="utf-8") if output.exists() else ""
+            )
+            return [
+                json.loads(line)
+                for line in calls.read_text(encoding="utf-8").splitlines()
+            ]
+
+    def test_closed_registration_pr_is_reopened_and_body_is_refreshed(self) -> None:
+        calls = self._run_open_refresh("CLOSED")
+
+        lookups = [call for call in calls if call[:2] == ["pr", "list"]]
+        self.assertEqual(len(lookups), 1, "lookup must be a single pr list call")
+        for lookup in lookups:
+            self.assertIn("--state", lookup)
+            self.assertEqual(lookup[lookup.index("--state") + 1], "all")
+            self.assertIn("--head", lookup)
+            self.assertEqual(
+                lookup[lookup.index("--head") + 1],
+                "harness/target-register/notes",
+            )
+
+        reopen = next(call for call in calls if call[:2] == ["pr", "reopen"])
+        edit = next(call for call in calls if call[:2] == ["pr", "edit"])
+        self.assertEqual(reopen[2], "42")
+        self.assertEqual(edit[2], "42")
+        self.assertIn("--body-file", edit)
+        self.assertLess(
+            calls.index(reopen),
+            calls.index(edit),
+            "body should be refreshed after the closed PR is reopened",
+        )
+        self.assertFalse(any(call[:2] == ["pr", "create"] for call in calls))
+        self.assertIn("number=42", self.github_output)
+
+    def test_closed_pr_invisible_to_pr_view_is_still_reopened(self) -> None:
+        # Исходный баг: `gh pr view <branch>` не находит закрытый PR, и workflow
+        # пытался создать второй. Fake gh, как и настоящий, прячет закрытый PR
+        # от pr view до reopen; поиск идёт через pr list --state all.
+        calls = self._run_open_refresh("CLOSED")
+
+        self.assertTrue(any(call[:2] == ["pr", "reopen"] for call in calls))
+        self.assertFalse(any(call[:2] == ["pr", "create"] for call in calls))
+
+    def test_open_registration_pr_is_only_edited(self) -> None:
+        calls = self._run_open_refresh("OPEN")
+
+        self.assertTrue(any(call[:2] == ["pr", "edit"] for call in calls))
+        self.assertFalse(any(call[:2] == ["pr", "reopen"] for call in calls))
+        self.assertFalse(any(call[:2] == ["pr", "create"] for call in calls))
+        self.assertIn("number=42", self.github_output)
+
+    def test_merged_registration_pr_is_a_noop(self) -> None:
+        calls = self._run_open_refresh("MERGED")
+
+        self.assertFalse(any(call[:2] == ["pr", "edit"] for call in calls))
+        self.assertFalse(any(call[:2] == ["pr", "reopen"] for call in calls))
+        self.assertFalse(any(call[:2] == ["pr", "create"] for call in calls))
+        self.assertFalse(any(call[:2] == ["pr", "view"] for call in calls))
+        self.assertEqual(self.github_output, "")
+
+    def test_missing_registration_pr_is_created(self) -> None:
+        calls = self._run_open_refresh("")
+
+        self.assertTrue(any(call[:2] == ["pr", "create"] for call in calls))
+        self.assertFalse(any(call[:2] == ["pr", "reopen"] for call in calls))
+        self.assertFalse(any(call[:2] == ["pr", "edit"] for call in calls))
 
     def test_new_target_manifest_requires_external_verify(self) -> None:
         # Манифест строит общий модуль scripts/target_register.py (workflow
