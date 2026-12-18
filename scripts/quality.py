@@ -32,8 +32,21 @@ merged        1       merged -> 1, не merged -> 0
 from __future__ import annotations
 
 import re
+import sys
 from collections.abc import Iterable, Mapping
+from pathlib import Path
 from typing import Any
+
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+# Единый источник парсинга unified diff — канонический парсер ab_quality
+# (#302, T30): грамматика хунков ``_HUNK_RE`` импортируется, а не дублируется.
+# ``parse_patch_stats`` ниже достраивает поверх той же грамматики то, чего у
+# общего парсера нет: раздельные additions/deletions, старые пути регрессий,
+# renames, binary-записи и git-кавычки. Сам ab_quality не правится.
+from scripts.ab_quality import _HUNK_RE  # noqa: E402
 
 # Веса компонентов. Сумма = 11, поэтому взвешенное среднее всегда в 0..1.
 WEIGHTS: dict[str, int] = {
@@ -632,7 +645,6 @@ def is_retryable(reason: Any) -> bool:
 
 
 # ------------------------------------------------------------- patch stats
-_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
 def _unquote_git_path(text: str) -> str:
@@ -695,8 +707,8 @@ def _hunk_counts(line: str) -> tuple[int, int] | None:
     match = _HUNK_RE.match(line)
     if not match:
         return None
-    old = int(match.group(2)) if match.group(2) is not None else 1
-    new = int(match.group(4)) if match.group(4) is not None else 1
+    old = int(match.group(1)) if match.group(1) is not None else 1
+    new = int(match.group(2)) if match.group(2) is not None else 1
     return old, new
 
 

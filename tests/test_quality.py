@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts import quality  # noqa: E402
+from scripts import ab_quality, quality  # noqa: E402
 
 
 def q(score: float | None) -> dict:
@@ -772,6 +772,135 @@ class PatchStatsTest(unittest.TestCase):
         self.assertEqual(stats["deletions"], 2)
         self.assertEqual(stats["files"], 2)
         self.assertEqual(stats["regression_files"], ["x.py", "y.py"])
+
+
+class PatchParserIdentityTest(unittest.TestCase):
+    """Дедуп с каноническим парсером ab_quality (#302, T30): одна грамматика.
+
+    На общем подмножестве оба парсера обязаны разбирать одинаковые входы
+    одинаково: ``size`` общего парсера == ``additions + deletions``, а новые
+    пути совпадают подмножеством ``paths``. Расширения ``parse_patch_stats``,
+    которых у общего парсера нет (git-кавычки, payload ``GIT binary patch``),
+    из общего инварианта исключены сознательно.
+    """
+
+    CASES: dict[str, str] = {
+        "real_diff": REAL_DIFF,
+        "new_file": (
+            "diff --git a/src/fresh.py b/src/fresh.py\n"
+            "new file mode 100644\n"
+            "--- /dev/null\n"
+            "+++ b/src/fresh.py\n"
+            "@@ -0,0 +1 @@\n"
+            "+hello\n"
+        ),
+        "deleted_file": (
+            "diff --git a/old.py b/old.py\n"
+            "deleted file mode 100644\n"
+            "--- a/old.py\n"
+            "+++ /dev/null\n"
+            "@@ -1 +0,0 @@\n"
+            "-gone\n"
+        ),
+        "pure_rename": (
+            "diff --git a/old.py b/new.py\n"
+            "similarity index 100%\n"
+            "rename from old.py\n"
+            "rename to new.py\n"
+        ),
+        "plain_unified": (
+            "--- a/x.py\t2020-01-01 00:00:00\n"
+            "+++ b/x.py\t2020-01-01 00:00:01\n"
+            "@@ -1 +1 @@\n"
+            "-old\n"
+            "+new\n"
+        ),
+        "headers_inside_hunk": (
+            "diff --git a/x.py b/x.py\n"
+            "--- a/x.py\n"
+            "+++ b/x.py\n"
+            "@@ -1,2 +1,2 @@\n"
+            "--- old line\n"
+            "+++ new line\n"
+            " context\n"
+        ),
+        "no_newline_marker": (
+            "diff --git a/x.py b/x.py\n"
+            "--- a/x.py\n"
+            "+++ b/x.py\n"
+            "@@ -1 +1 @@\n"
+            "-a\n"
+            "\\ No newline at end of file\n"
+            "+b\n"
+            "\\ No newline at end of file\n"
+        ),
+        "overstated_counters": (
+            "diff --git a/x.py b/x.py\n"
+            "--- a/x.py\n"
+            "+++ b/x.py\n"
+            "@@ -1,5 +1,5 @@\n"
+            "-old\n"
+            "+new\n"
+            "diff --git a/y.py b/y.py\n"
+            "--- a/y.py\n"
+            "+++ b/y.py\n"
+            "@@ -1 +1 @@\n"
+            "-a\n"
+            "+b\n"
+        ),
+        "two_entries_same_file": (
+            "diff --git a/x.py b/x.py\n"
+            "--- a/x.py\n"
+            "+++ b/x.py\n"
+            "@@ -1 +1 @@\n"
+            "-a\n"
+            "+b\n"
+            "diff --git a/x.py b/x.py\n"
+            "--- a/x.py\n"
+            "+++ b/x.py\n"
+            "@@ -2 +2 @@\n"
+            "-c\n"
+            "+d\n"
+        ),
+        "crlf": (
+            "diff --git a/x.py b/x.py\r\n"
+            "--- a/x.py\r\n"
+            "+++ b/x.py\r\n"
+            "@@ -1,2 +1,2 @@\r\n"
+            "-old\r\n"
+            "+new\r\n"
+            " context\r\n"
+        ),
+    }
+
+    def test_hunk_grammar_is_shared_with_ab_quality(self) -> None:
+        """Грамматика хунков одна на репо: импорт, а не вторая копия (T30)."""
+        self.assertIs(quality._HUNK_RE, ab_quality._HUNK_RE)
+
+    def test_size_identity_with_common_parser(self) -> None:
+        """``size`` общего парсера == additions + deletions на общих входах."""
+        for name, diff in self.CASES.items():
+            with self.subTest(case=name):
+                size, _files = ab_quality.parse_patch_text(diff)
+                stats = quality.parse_patch_stats(diff)
+                self.assertEqual(size, stats["additions"] + stats["deletions"])
+
+    def test_new_side_paths_subset_of_stats_paths(self) -> None:
+        """Новые пути общего парсера не противоречат ``paths`` stats."""
+        for name, diff in self.CASES.items():
+            with self.subTest(case=name):
+                _size, files = ab_quality.parse_patch_text(diff)
+                stats = quality.parse_patch_stats(diff)
+                self.assertTrue(set(files).issubset(set(stats["paths"])))
+
+    def test_parse_is_deterministic(self) -> None:
+        """Тот же вход -> тот же результат (детерминизм без сети и состояния)."""
+        for name, diff in self.CASES.items():
+            with self.subTest(case=name):
+                self.assertEqual(
+                    quality.parse_patch_stats(diff),
+                    quality.parse_patch_stats(diff),
+                )
 
 
 if __name__ == "__main__":
