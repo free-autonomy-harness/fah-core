@@ -12,7 +12,9 @@ workflow ``core / give-up`` (``workflow_dispatch``, только main) вызы�
 
 Повторный запуск идемпотентен: ``give_up_issue`` при уже стоящем лейбле только
 дочищает lifecycle-лейблы/slot, а этот CLI завершается 0, когда live-labels
-подтверждают terminal (успех и повтор не различимы намеренно).
+подтверждают terminal (успех и повтор не различимы намеренно). Terminal state
+не является обычным failure: publish/dispatch/retry после него запрещены,
+поэтому safe exit не превращается в очередь повторных попыток.
 """
 from __future__ import annotations
 
