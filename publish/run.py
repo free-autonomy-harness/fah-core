@@ -3253,8 +3253,9 @@ def publish(args: argparse.Namespace) -> int:
                 classification="ff_advance",
                 head=head,
             )
-        # wait_for_checks может длиться минуты.  Финальный live-guard стоит
-        # непосредственно перед записью в main.
+        # wait_for_checks может длиться минуты. Этот guard останавливает
+        # merge до дорогого recheck; финальные проверки стоят непосредственно
+        # перед merge_pr_with_gate и в конце recheck_after_head_change ниже.
         if give_up_is_active(core, issue_repo, args.issue):
             log(f"issue #{args.issue}: merge skipped because give-up is terminal")
             return 0
@@ -3349,6 +3350,11 @@ def publish(args: argparse.Namespace) -> int:
                 )
             gate_inputs.clear()
             gate_inputs.update(updated_inputs)
+            # Recheck длился минуты (external/review/checks): give-up,
+            # активированный в этом окне, останавливает merge последним
+            # контролем перед возвратом True в merge_pr_with_gate.
+            if give_up_is_active(core, issue_repo, args.issue):
+                return False, "give-up terminal during merge recheck"
             return True, reason
 
         # Для merge-гейта состав PR берётся только из полного paginated API.
@@ -3380,6 +3386,13 @@ def publish(args: argparse.Namespace) -> int:
             changed_files_complete=gate_files_complete,
             immune_paths=list(manifest.get("immune_paths") or ()),
         )
+        # Финальный live-guard непосредственно перед merge-вызовом: между
+        # guard'ом после wait_for_checks и записью в main лежат сбор
+        # gate_files/gate_inputs и возможный долгий recheck внутри
+        # merge_pr_with_gate (его конец также прикрыт guard'ом в callback).
+        if give_up_is_active(core, issue_repo, args.issue):
+            log(f"issue #{args.issue}: merge skipped because give-up is terminal")
+            return 0
         merge_result = merge_pr_with_gate(
             target_api,
             target_repo,
