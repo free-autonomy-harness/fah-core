@@ -24,6 +24,21 @@ from scripts.repo_new import ALIAS_RE, TARGET_LABEL_COLOR  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS_DIR = ROOT / "targets"
+# Дрейф legacy alias'ов после переименования репозиториев: одна канонизация
+# на все пути (`target_alias`, `load_target`). Идемпотентна; ALIAS_DRIFT
+# хроники — то же соответствие (дублирование безвредно, хроника читает
+# историю как есть).
+TARGET_ALIAS_DRIFT = {
+    "connection": "integrations",
+    "oauth-worker": "oauth-worker-tool",
+}
+
+
+def canonical_target_alias(alias: str) -> str:
+    """Канонический target alias: legacy-имена → актуальные (идемпотентно)."""
+    return TARGET_ALIAS_DRIFT.get(str(alias), str(alias))
+
+
 DEFAULT_API = "https://api.github.com"
 USER_AGENT = "free-autonomy-harness"
 
@@ -1566,7 +1581,7 @@ def live_issue_labels(api: Any, repo: str, issue: int) -> set[str]:
 def target_alias(labels: Iterable[str]) -> str | None:
     for label in labels:
         if label.startswith("target:"):
-            return label.split(":", 1)[1]
+            return canonical_target_alias(label.split(":", 1)[1])
     return None
 
 
@@ -1587,7 +1602,10 @@ def load_target(
     переменной: мост — временный, пока PR `target-register` не смержен.
     Невалидный JSON или пустая переменная — HarnessError.
     """
-    if not ALIAS_RE.fullmatch(str(alias)):
+    # Защитно: прямой вызов с legacy alias тоже резолвится в актуальный
+    # манифест (валидация — по уже канонизированному значению).
+    alias = canonical_target_alias(str(alias))
+    if not ALIAS_RE.fullmatch(alias):
         raise HarnessError(f"invalid target alias {alias!r}")
     path = TARGETS_DIR / f"{alias}.yml"
     if path.exists():
