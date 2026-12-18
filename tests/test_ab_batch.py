@@ -885,6 +885,69 @@ class NewPairsTest(unittest.TestCase):
         self.assertEqual(self.agent_issues(), [502])
         self.assertEqual(report["pairs"][0]["status"], "done")
 
+    def test_arm_features_template_reach_dispatch_and_resume_without_flag(self):
+        """arm_features шаблона доходят до dispatch, а повтор без флага не падает.
+
+        ensure_pair() обязан вернуть pair с arm_features: иначе первый прогон
+        молча идёт на дефолтных фичах, а повтор без --create-issues ловит
+        feature_mismatch между сохранённым и шаблонным набором.
+        """
+        self.good_artifacts()
+        spec = dict(NEW_PAIR, arm_features={
+            "baseline": [], "retrieved": ["memory_full", "en_prompt"],
+        })
+        report = run_batch(self.fake, self.config(new_pairs=[spec]))
+
+        agent_calls = [c for c in self.fake.dispatch_log if c["workflow"] == "agent.yml"]
+        self.assertEqual([c["inputs"]["memory_mode"] for c in agent_calls],
+                         ["baseline", "full"])
+        self.assertNotIn("en_prompt_ru_response", agent_calls[0]["inputs"])
+        self.assertEqual(agent_calls[1]["inputs"]["en_prompt_ru_response"], "on")
+        expected = {"baseline": [], "retrieved": ["memory_full", "en_prompt"]}
+        self.assertEqual(report["new_pairs"]["pair14"]["features"], expected)
+        self.assertEqual(report["pairs"][0]["features"], expected)
+
+        second = run_batch(self.fake, self.config(create_issues=False, new_pairs=[spec]))
+        self.assertEqual(second["status"], "completed")
+        self.assertEqual(second["pairs"][0]["status"], "done")
+        self.assertEqual(
+            len([c for c in self.fake.dispatch_log if c["workflow"] == "agent.yml"]), 2
+        )
+
+    def test_create_issues_resume_keeps_stored_features_and_seed(self):
+        """Резюме с --create-issues не перетирает сохранённый набор дефолтом."""
+        stored = {"baseline": [], "retrieved": ["memory_full"]}
+        first = self.fake.add_issue(
+            "fain: поиск", NEW_PAIR_BODY + "\n<!-- ab-pair:pair14 -->\n",
+            labels=["harness:backlog", "harness:dry-run", "target:fain"],
+        )
+        second = self.fake.add_issue(
+            "fain: поиск", NEW_PAIR_BODY + "\n<!-- ab-pair:pair14 -->\n",
+            labels=["harness:backlog", "harness:dry-run", "target:fain"],
+        )
+        (Path(self.tmp.name) / "ab_batch_report.json").write_text(json.dumps({
+            "version": 1,
+            "new_pairs": {"pair14": {
+                "pair": "pair14", "target": "fain", "baseline": first,
+                "retrieved": second, "seed": 7, "features": stored,
+            }},
+            "pairs": [{
+                "pair": "pair14", "status": "pending", "seed": 7,
+                "features": stored,
+                "features_fingerprint": ab_batch.features_fingerprint(stored),
+                "baseline": None, "retrieved": None,
+            }],
+        }), encoding="utf-8")
+        self.good_artifacts()
+        report = run_batch(self.fake, self.config(new_pairs=[dict(NEW_PAIR)]))
+
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(report["pairs"][0]["seed"], 7)
+        self.assertEqual(report["pairs"][0]["features"], stored)
+        calls = [c for c in self.fake.dispatch_log if c["workflow"] == "agent.yml"]
+        self.assertEqual([c["inputs"]["memory_mode"] for c in calls],
+                         ["baseline", "full"])
+
     def test_without_flag_creates_nothing(self):
         self.good_artifacts()
         report = run_batch(self.fake, self.config(create_issues=False))

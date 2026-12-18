@@ -1497,10 +1497,19 @@ class Batch:
         if created and reused:
             action = "reused+created"
         log(f"new-pair {name}: baseline #{baseline}, retrieved #{retrieved} ({action})")
+        stored = (self.report.get("new_pairs") or {}).get(name) or {}
         seed = pair_seed(spec, self.cfg.get("seed"))
+        if seed is None and stored.get("seed") is not None:
+            seed = normalize_seed(stored["seed"])
         pair = {"pair": name, "baseline": baseline, "retrieved": retrieved, "target": target}
         if spec.get("arm_features") is not None:
             pair["arm_features"] = spec["arm_features"]
+        elif isinstance(stored.get("features"), dict) and stored["features"]:
+            # Резюме: сохранённый набор фич не перетираем дефолтом шаблона.
+            pair["arm_features"] = {
+                mode: list(stored["features"].get(mode) or [])
+                for mode in MODES if mode in stored["features"]
+            }
         features = {mode: pair_features(pair, mode, self.profiles) for mode in MODES}
         self.report.setdefault("new_pairs", {})[name] = {
             "pair": name,
@@ -1515,7 +1524,6 @@ class Batch:
             "seed": seed,
             "features": features,
         }
-        pair = {"pair": name, "baseline": baseline, "retrieved": retrieved, "target": target}
         if seed is not None:
             pair["seed"] = seed
         return pair
