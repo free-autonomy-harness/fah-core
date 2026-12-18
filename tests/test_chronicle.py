@@ -382,6 +382,105 @@ class GroupingByRepoTest(unittest.TestCase):
         self.assertNotIn("core", [group["alias"] for group in facts["repos"]])
 
 
+class MergeLifecycleTest(unittest.TestCase):
+    """P4.6: в жизненном цикле задачи есть merge, а не только PR."""
+
+    def _facts(self, events: list[dict[str, Any]], day: str = DAY) -> dict[str, Any]:
+        gh = FakeGitHub(
+            issues=[make_issue(30, "Лента", ["target:fain", "harness:task"],
+                               created_at="2026-12-07T08:00:00Z")],
+            events={30: events},
+        )
+        return facts_for_day(gh, day)
+
+    def _kinds(self, facts: dict[str, Any]) -> list[str]:
+        return [event["kind"] for event in repo_of(facts, "fain")["tasks"][0]["events"]]
+
+    def test_merged_event_is_kept(self) -> None:
+        facts = self._facts([make_event("merged", "2026-12-07T12:00:00Z")])
+        self.assertIn("merge", self._kinds(facts))
+        self.assertEqual(repo_of(facts, "fain")["tasks"][0]["status"], "смержена")
+
+    def test_cross_referenced_merged_pr_adds_merge(self) -> None:
+        pull = {
+            "html_url": "https://github.com/o/fain/pull/4",
+            "title": "Лента новостей",
+            "pull_request": {
+                "url": "https://api.github.com/pulls/4",
+                "merged_at": "2026-12-07T12:30:00Z",
+            },
+        }
+        facts = self._facts([
+            make_event("cross-referenced", "2026-12-07T08:30:00Z", pull=pull),
+        ])
+        kinds = self._kinds(facts)
+        self.assertIn("PR", kinds)
+        self.assertIn("merge", kinds)
+
+    def test_merge_of_another_day_is_not_added(self) -> None:
+        pull = {
+            "html_url": "https://github.com/o/fain/pull/4",
+            "title": "Лента новостей",
+            "pull_request": {
+                "url": "https://api.github.com/pulls/4",
+                "merged_at": "2026-12-08T12:30:00Z",
+            },
+        }
+        facts = self._facts([
+            make_event("cross-referenced", "2026-12-07T08:30:00Z", pull=pull),
+        ])
+        kinds = self._kinds(facts)
+        self.assertIn("PR", kinds)
+        self.assertNotIn("merge", kinds)
+
+    def test_cross_referenced_yesterday_merges_today(self) -> None:
+        """PR сослан вчера, смержен сегодня: merge не теряется (день merge)."""
+        pull = {
+            "html_url": "https://github.com/o/fain/pull/4",
+            "title": "Лента новостей",
+            "pull_request": {
+                "url": "https://api.github.com/pulls/4",
+                "merged_at": "2026-12-07T12:30:00Z",
+            },
+        }
+        events = [make_event("cross-referenced", "2026-12-05T08:30:00Z", pull=pull)]
+        # День PR-ссылки: PR виден, merge-факта ещё нет.
+        yesterday = self._facts(events, day="2026-12-05")
+        y_kinds = self._kinds(yesterday)
+        self.assertIn("PR", y_kinds)
+        self.assertNotIn("merge", y_kinds)
+        # День merge: событие cross-reference старое, но merge попадает сюда.
+        today = self._facts(events, day=DAY)
+        t_kinds = self._kinds(today)
+        self.assertIn("merge", t_kinds)
+        self.assertNotIn("PR", t_kinds)
+        self.assertEqual(repo_of(today, "fain")["tasks"][0]["status"], "смержена")
+
+    def test_merge_is_not_duplicated(self) -> None:
+        """Cross-reference merged_at и merged-событие дают одну merge-строку."""
+        merged_at = "2026-12-07T12:30:00Z"
+        pull = {
+            "html_url": "https://github.com/o/fain/pull/4",
+            "title": "Лента новостей",
+            "pull_request": {
+                "url": "https://api.github.com/pulls/4",
+                "merged_at": merged_at,
+            },
+        }
+        facts = self._facts([
+            make_event("cross-referenced", "2026-12-05T08:30:00Z", pull=pull),
+            make_event("cross-referenced", "2026-12-07T09:00:00Z", pull=pull),
+            make_event("merged", merged_at),
+        ])
+        kinds = self._kinds(facts)
+        self.assertEqual(kinds.count("merge"), 1)
+        self.assertEqual(kinds.count("PR"), 1)
+
+    def test_merge_is_in_markdown_trail(self) -> None:
+        facts = self._facts([make_event("merged", "2026-12-07T12:00:00Z")])
+        self.assertIn("merge", chronicle.render_day_markdown(facts))
+
+
 class SafeEventsPaginationTest(unittest.TestCase):
     """G6: события issue читаются постранично, а не только первой страницей."""
 
@@ -667,6 +766,148 @@ class DayFileTest(unittest.TestCase):
         self.assertIsNotNone(facts)
         self.assertEqual(facts["tasks"][0]["number"], 5)
 
+    def test_legacy_v1_day_file_allows_content_after_json_fence(self) -> None:
+        """Опубликованный v1 не обязан заканчиваться machine-блоком."""
+        legacy = {
+            "date": "2026-12-01",
+            "tasks": [{"number": 5, "title": "Старая задача", "url": "u"}],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "2026-12-01.md"
+            path.write_text(
+                "# Хроника 2026-12-01\n\n"
+                + chronicle.LEGACY_DAY_MARKER
+                + "\n\n```json\n"
+                + json.dumps(legacy, ensure_ascii=False)
+                + "\n```\n\nСохранённый ручной postscript.\n",
+                encoding="utf-8",
+            )
+            day, facts, _raw = chronicle.parse_day_file(path)
+        self.assertEqual(day, "2026-12-01")
+        self.assertIsNotNone(facts)
+        self.assertEqual(facts["tasks"][0]["number"], 5)
+
+    def test_legacy_v1_day_file_with_crlf_is_still_readable(self) -> None:
+        """CRLF/отступ маркера не ломают чтение старого дня."""
+        legacy = {
+            "date": "2026-12-01",
+            "tasks": [{"number": 7, "title": "CRLF задача", "url": "u"}],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "2026-12-01.md"
+            text = (
+                "# Хроника 2026-12-01\r\n\r\n"
+                + "  " + chronicle.LEGACY_DAY_MARKER + "  \r\n\r\n```json\r\n"
+                + json.dumps(legacy, ensure_ascii=False)
+                + "\r\n```\r\n"
+            )
+            path.write_bytes(text.encode("utf-8"))
+            day, facts, _raw = chronicle.parse_day_file(path)
+        self.assertEqual(day, "2026-12-01")
+        self.assertIsNotNone(facts)
+        self.assertEqual(facts["tasks"][0]["number"], 7)
+
+    def test_v2_marker_text_inside_v1_payload_does_not_break_parse(self) -> None:
+        """Маркер v2 внутри JSON-строки не разрезает машинный блок v1-дня."""
+        legacy = {
+            "date": "2026-12-01",
+            "tasks": [{
+                "number": 5,
+                "title": "текст <!-- chronicle-day v2 --> внутри",
+            }],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "2026-12-01.md"
+            path.write_text(
+                "# Хроника 2026-12-01\n\n"
+                + chronicle.LEGACY_DAY_MARKER
+                + "\n\n```json\n"
+                + json.dumps(legacy, ensure_ascii=False)
+                + "\n```\n",
+                encoding="utf-8",
+            )
+            day, facts, _raw = chronicle.parse_day_file(path)
+        self.assertEqual(day, "2026-12-01")
+        self.assertIsNotNone(facts)
+        self.assertEqual(facts["tasks"][0]["number"], 5)
+
+    def test_code_fence_inside_json_payload_roundtrips(self) -> None:
+        """``` внутри строки «Сделано» не обрезает машинный JSON-блок."""
+        facts = {
+            "version": 2,
+            "date": "2026-12-07",
+            "issue_repo": "o/core",
+            "diary_issue": 15,
+            "repos": [{
+                "alias": "sandbox",
+                "repo": "o/sandbox",
+                "live_url": "",
+                "founding_issue": 0,
+                "tasks": [{
+                    "number": 24,
+                    "title": "Задача",
+                    "url": "u",
+                    "status": "закрыта",
+                    "summary": "PR",
+                    "done": ["лог:", "```", "line", "```"],
+                }],
+                "failures": [],
+                "verdicts": [],
+            }],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "2026-12-07.md"
+            path.write_text(
+                "# Хроника\n\n"
+                + chronicle.DAY_MARKER
+                + "\n\n```json\n"
+                + json.dumps(facts, ensure_ascii=False, indent=2)
+                + "\n```\n",
+                encoding="utf-8",
+            )
+            day, parsed, _raw = chronicle.parse_day_file(path)
+        self.assertEqual(day, "2026-12-07")
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["repos"][0]["tasks"][0]["number"], 24)
+
+    def test_old_v2_day_without_new_fields_still_renders(self) -> None:
+        """Старый v2-JSON (без merge-полей и details) читается новым сайтом."""
+        old = {
+            "version": 2,
+            "date": "2026-12-05",
+            "issue_repo": "o/core",
+            "diary_issue": 15,
+            "repos": [{
+                "alias": "sandbox",
+                "repo": "o/sandbox",
+                "live_url": "",
+                "founding_issue": 13,
+                "tasks": [{
+                    "number": 1,
+                    "title": "Старый формат",
+                    "url": "https://github.com/o/core/issues/1",
+                    "status": "закрыта",
+                    "summary": "PR 1",
+                }],
+            }],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "2026-12" / "2026-12-05.md"
+            path.parent.mkdir(parents=True)
+            path.write_text(
+                "# Хроника 2026-12-05\n\n"
+                + chronicle.DAY_MARKER
+                + "\n\n```json\n"
+                + json.dumps(old, ensure_ascii=False)
+                + "\n```\n",
+                encoding="utf-8",
+            )
+            text = chronicle.build_site(root).read_text(encoding="utf-8")
+        self.assertIn("Старый формат", text)
+        self.assertIn("выполнено: 1", text)
+        self.assertIn("в работе: 0", text)
+
 
 class RedactTest(unittest.TestCase):
     def test_env_secret_is_redacted_in_day_file(self) -> None:
@@ -696,6 +937,29 @@ class RedactTest(unittest.TestCase):
         text = chronicle.render_day_markdown(facts)
         self.assertNotIn(token, text)
         self.assertIn("***", text)
+
+    def test_verdict_fields_are_redacted(self) -> None:
+        """Секрет в полях вердикта не попадает ни в файл дня, ни на сайт."""
+        token = "ghp_" + "d" * 30
+        body = VERDICT_BODY.replace(
+            "- Живой URL: https://example.test/",
+            f"- Живой URL: https://example.test/?token={token}",
+        )
+        gh = FakeGitHub(comments={15: [{
+            "body": body, "created_at": "2026-12-07T09:00:00Z",
+            "html_url": "https://github.com/o/core/issues/15#c1",
+        }]})
+        facts = facts_for_day(gh)
+        blob = json.dumps(facts, ensure_ascii=False)
+        self.assertNotIn(token, blob)
+        self.assertIn("***", blob)
+        text = chronicle.render_day_markdown(facts)
+        self.assertNotIn(token, text)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chronicle.write_day(root, facts)
+            site = chronicle.build_site(root).read_text(encoding="utf-8")
+        self.assertNotIn(token, site)
 
     def test_site_does_not_leak_secret(self) -> None:
         secret = "nvapi-" + "b" * 40
@@ -786,6 +1050,41 @@ class SiteTest(unittest.TestCase):
             index = chronicle.build_site(root)
             self.assertEqual(index, root / "index.html")
             self.assertTrue(index.is_file())
+
+
+class SiteTaskDetailTest(unittest.TestCase):
+    """P4.6: на сайте у задачи виден финальный блок и merge SHA."""
+
+    def _site(self, gh: FakeGitHub) -> str:
+        facts = facts_for_day(gh)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chronicle.write_day(root, facts)
+            return chronicle.build_site(root).read_text(encoding="utf-8")
+
+    def test_closed_task_shows_final_block(self) -> None:
+        gh = FakeGitHub(
+            issues=[make_issue(24, "Починить favicon", ["target:sandbox", "harness:done"],
+                               closed_at="2026-12-07T10:00:00Z", state="closed")],
+            comments={24: [{"body": MERGE_BODY, "created_at": "2026-12-07T10:01:00Z"}]},
+        )
+        text = self._site(gh)
+        self.assertIn("<details>", text)
+        self.assertIn("Сделано/Проверено/Осталось", text)
+        self.assertIn("Verify: build=ok", text)
+        self.assertIn("cd0725a0556", text)
+        self.assertIn("https://github.com/o/sandbox/pull/23", text)
+
+    def test_day_counts_done_and_active(self) -> None:
+        gh = FakeGitHub(issues=[
+            make_issue(24, "Починить favicon", ["target:sandbox", "harness:done"],
+                       closed_at="2026-12-07T10:00:00Z", state="closed"),
+            make_issue(30, "Лента", ["target:sandbox", "harness:task"],
+                       created_at="2026-12-07T08:00:00Z"),
+        ])
+        text = self._site(gh)
+        self.assertIn("выполнено: 1", text)
+        self.assertIn("в работе: 1", text)
 
 
 class SyncTest(unittest.TestCase):

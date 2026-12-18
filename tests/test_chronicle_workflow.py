@@ -97,6 +97,17 @@ class ChronicleWorkflowTest(unittest.TestCase):
         self.assertIn("--merge", step["run"])
         self.assertIn("GH_TOKEN", step["env"])
 
+    def test_sync_step_is_additive(self) -> None:
+        """--prune не передаётся: sync не стирает опубликованную историю."""
+        step = self._step("Publish to chronicle repo (branch + PR)")
+        self.assertNotIn("--prune", step["run"])
+
+    def test_no_actions_runs_are_collected(self) -> None:
+        """P4.6: фоновые прогоны Actions в хронику не попадают."""
+        for step in self.steps:
+            self.assertNotIn("/actions/runs", str(step.get("run") or ""))
+            self.assertNotIn("permission-actions", step.get("with") or {})
+
     def test_app_tokens_have_least_privilege(self) -> None:
         core = self._step("Core read token")
         self.assertEqual(core["with"]["permission-issues"], "read")
