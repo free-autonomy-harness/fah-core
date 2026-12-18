@@ -12,7 +12,12 @@ markdown-дайджест для оператора (никаких решени
   (до 5 строк + «…и ещё M»);
 - Итоги дня: закрытые issue, закрытые с вчерашнего дня (счётчик + таблица);
 - Последние прогоны: workflow runs target-репозитория (в рендере до 5);
-- Тестирующий юзер: сводки вердиктов из дневника (счётчик + таблица).
+- Тестирующий юзер: сводки вердиктов из дневника (счётчик + таблица);
+- Стоимость (A3+): usage-артефакты свежих прогонов cost_repo (в проде
+  work-репо) агрегируются scripts/usage.aggregate — цена/токены/вызовы;
+  нет артефактов или доступа — честное «н/д», не ноль;
+- Канареечный вопрос недели (A3+): новые задачи за 7 дней против закрытий
+  за те же 7 дней — растёт ли очередь быстрее, чем закрывается харнес.
 
 Компактный рендер (гигиена дневника, 2026-12-07): новые лимиты («максимум 5
 + «…и ещё M»») применяются только при отрисовке. Существующие пределы
@@ -29,7 +34,7 @@ markdown-дайджест для оператора (никаких решени
 CLI::
 
     python scripts/daily.py --issue-repo o/core --target-repo o/sandbox \
-        --comment-issue N [--out file.md]
+        --comment-issue N [--cost-repo o/fah-work] [--out file.md]
 
 Дайджест печатается в stdout, при ``--out`` дополнительно записывается в
 файл, при ``--comment-issue`` публикуется комментарием в указанный issue
@@ -41,12 +46,24 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+# Стоимость считается тем же кодом, что и везде в харнесе (usage.aggregate:
+# estimated_cost/estimated_cost_usd, unknown ≠ 0). Прямой запуск
+# ``python scripts/daily.py`` кладёт scripts/ в sys.path, а не корень репо —
+# поэтому fallback добавляет корень.
+try:
+    from scripts.usage import aggregate as usage_aggregate
+except ImportError:  # pragma: no cover - зависит от точки входа
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from scripts.usage import aggregate as usage_aggregate
 
 API_URL = "https://api.github.com"
 USER_AGENT = "free-autonomy-harness"
@@ -95,6 +112,33 @@ AB_BACKLOG_LABEL = "harness:backlog"
 AB_QUEUE_LABELS = ("harness:task", "harness:continue")
 AB_ACTIVE_LABEL = "harness:active"
 
+# A3+: стоимость дня. LLM-прогоны харнеса живут в work-репо (run_agent пишет
+# usage*.json, workflow кладёт их в артефакт); дайджест скачивает артефакты
+# свежих прогонов и агрегирует цену scripts/usage.aggregate. Окно — то же,
+# что у «Итогов дня» (сутки + запас на пропуск cron). Всё fail-soft: нет
+# артефактов/доступа — в дайджесте честное «н/д», а не ноль.
+COST_WINDOW_HOURS = OUTCOMES_LOOKBACK_HOURS
+COST_RUNS_LIMIT = 5
+USAGE_ARTIFACT_EXACT = ("harness-output",)
+USAGE_ARTIFACT_CONTAINS = "usage"
+ARTIFACT_DOWNLOAD_TIMEOUT = 120
+
+# A3+: канареечный вопрос недели — не растёт ли число backlog-задач быстрее,
+# чем закрываются. «Новые» — issue, созданные в окне и несущие любую служебную
+# метку харнеса (созданный задачей intake ставит harness:backlog; уехавшая за
+# неделю в done/failed остаётся с этими метками). «Закрытия» — закрытые за
+# окно с harness:done/harness:failed (тот же сборщик, что у «Итогов дня»).
+CANARY_WINDOW_DAYS = 7
+CANARY_ADDITION_LABELS = (
+    BACKLOG_LABEL,
+    "harness:task",
+    "harness:continue",
+    AB_ACTIVE_LABEL,
+    "harness:done",
+    FAILED_LABEL,
+)
+CANARY_ITEMS_LIMIT = 5
+
 
 class GitHubError(RuntimeError):
     """Ошибка GitHub API (статус и URL), безопасная для показа в логах."""
@@ -124,8 +168,14 @@ class GitHub:
         *,
         params: dict[str, str] | None = None,
         data: Any = None,
+        timeout: int = REQUEST_TIMEOUT,
+        raw: bool = False,
     ) -> Any:
-        """Один HTTP-запрос; вернуть разобранный JSON (None для пустого тела)."""
+        """Один HTTP-запрос; вернуть разобранный JSON (None для пустого тела).
+
+        ``raw=True`` — бинарный ответ (zip артефакта) как bytes, без
+        json.loads и без «None для пустого тела».
+        """
         url = path if path.startswith("http") else self.api + path
         if params:
             url += "?" + urllib.parse.urlencode(params)
@@ -142,13 +192,15 @@ class GitHub:
             headers["Content-Type"] = "application/json"
         request = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 payload = response.read()
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")
             raise GitHubError(f"GitHub API {exc.code} for {url}: {detail[:500]}") from exc
         except urllib.error.URLError as exc:
             raise GitHubError(f"network error for {url}: {exc.reason}") from exc
+        if raw:
+            return payload
         if not payload:
             return None
         return json.loads(payload)
@@ -226,6 +278,32 @@ class GitHub:
         GitHubError (вызывающий код гасит их fail-soft).
         """
         return self._request("POST", f"/repos/{repo}/dispatches", data=payload)
+
+    # ------------------------------------------------------------- артефакты
+    def list_run_artifacts(self, repo: str, run_id: int | str) -> list[dict[str, Any]]:
+        """Артефакты прогона: GET /repos/{repo}/actions/runs/{id}/artifacts."""
+        payload = self._request(
+            "GET",
+            f"/repos/{repo}/actions/runs/{int(run_id)}/artifacts",
+            params={"per_page": "100"},
+        ) or {}
+        return [
+            item
+            for item in (payload.get("artifacts") or [])
+            if isinstance(item, dict)
+        ]
+
+    def download_artifact(self, repo: str, artifact_id: int, dest: Path) -> Path:
+        """Скачать zip артефакта в ``dest`` (бинарный ответ, не JSON)."""
+        payload = self._request(
+            "GET",
+            f"/repos/{repo}/actions/artifacts/{int(artifact_id)}/zip",
+            timeout=ARTIFACT_DOWNLOAD_TIMEOUT,
+            raw=True,
+        )
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(payload)
+        return dest
 
 
 # Ключи полей в сводке тест-юзера (русские подписи -> технические ключи).
@@ -425,6 +503,265 @@ def collect_outcomes(
     return ordered
 
 
+def pick_usage_artifact(artifacts: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Артефакт с usage-файлами прогона или None.
+
+    Work-прогоны кладут usage*.json в артефакт ``harness-output`` (то же имя
+    читает A/B-батч); запасной вариант — любой непросроченный артефакт,
+    в чьём имени есть ``usage``. Иначе None: прогон без артефакта — не
+    ошибка, а «стоимости за этот прогон нет».
+    """
+    alive = [
+        artifact
+        for artifact in artifacts or []
+        if not artifact.get("expired")
+    ]
+    for artifact in alive:
+        if str(artifact.get("name") or "") in USAGE_ARTIFACT_EXACT:
+            return artifact
+    for artifact in alive:
+        if USAGE_ARTIFACT_CONTAINS in str(artifact.get("name") or "").lower():
+            return artifact
+    return None
+
+
+def collect_cost(
+    gh: Any,
+    repo: str,
+    *,
+    now: datetime | None = None,
+    runs: list[dict[str, Any]] | None = None,
+    window_hours: int = COST_WINDOW_HOURS,
+    max_runs: int = COST_RUNS_LIMIT,
+) -> dict[str, Any]:
+    """Стоимость LLM-прогонов из usage-артефактов (A3+, fail-soft).
+
+    Источник — ``usage*.json`` внутри артефактов прогонов ``repo`` (в
+    проде это work-репо: там живёт run_agent с ценами estimated_cost_usd).
+    Прогоны старше окна (``window_hours``, как у «Итогов дня») не
+    сканируются; идущие прогоны (нет conclusion) пропускаются — артефакта
+    у них ещё нет. На каждый сканируемый прогон — не больше двух вызовов
+    API (список артефактов + скачивание), сверху кап ``max_runs``.
+
+    Ошибки API/скачивания не роняют дайджест: они попадают в ``errors``,
+    а статус остаётся честным (``error``/``no-data``), без нуля вместо
+    неизвестной цены (согласовано с cost-отчётами: unknown ≠ 0).
+    """
+    now = now or datetime.now(timezone.utc)
+    window_start = now - timedelta(hours=int(window_hours))
+    since_iso = window_start.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _result(**extra: Any) -> dict[str, Any]:
+        base = {
+            "status": "no-data",
+            "repo": repo,
+            "window_hours": int(window_hours),
+            "since": since_iso,
+            "runs_in_window": 0,
+            "runs_scanned": 0,
+            "api_calls": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "estimated_cost_usd": None,
+            "cost_unknown_count": 0,
+            "rows": [],
+            "errors": [],
+            "detail": "",
+        }
+        base.update(extra)
+        return base
+
+    if not str(repo or "").strip():
+        return _result(status="off", detail="источник стоимости не задан")
+
+    if runs is None:
+        try:
+            payload = gh.list_workflow_runs(repo, per_page=30) or {}
+        except GitHubError as exc:
+            return _result(status="error", detail=f"прогоны не прочитаны: {exc}")
+        runs = (payload.get("workflow_runs") if isinstance(payload, dict) else None) or []
+
+    candidates: list[dict[str, Any]] = []
+    for run in runs or []:
+        if not isinstance(run, dict) or not run.get("id"):
+            continue
+        created_at = str(run.get("created_at") or "")
+        if created_at and created_at < since_iso:
+            continue
+        if not (run.get("conclusion") or run.get("status")):
+            continue
+        candidates.append(run)
+    candidates.sort(key=lambda run: str(run.get("created_at") or ""), reverse=True)
+    window_total = len(candidates)
+    candidates = candidates[: max(0, int(max_runs))]
+
+    rows: list[dict[str, Any]] = []
+    errors: list[str] = []
+    api_calls = input_tokens = output_tokens = 0
+    cost_sum = 0.0
+    cost_known = cost_unknown = 0
+    for run in candidates:
+        run_id = int(run.get("id") or 0)
+        try:
+            artifacts = gh.list_run_artifacts(repo, run_id)
+        except GitHubError as exc:
+            errors.append(f"run {run_id}: {exc}")
+            continue
+        artifact = pick_usage_artifact(artifacts or [])
+        if artifact is None:
+            continue
+        try:
+            with tempfile.TemporaryDirectory(prefix=f"cost-{run_id}-") as tmp:
+                zip_path = Path(tmp) / f"artifact-{run_id}.zip"
+                gh.download_artifact(repo, int(artifact.get("id") or 0), zip_path)
+                out_dir = Path(tmp) / "usage"
+                with zipfile.ZipFile(zip_path) as archive:
+                    archive.extractall(out_dir)
+                report = usage_aggregate(out_dir)
+        except (GitHubError, zipfile.BadZipFile, OSError) as exc:
+            errors.append(f"run {run_id}: {exc}")
+            continue
+        totals = report.get("totals") or {}
+        run_calls = int(totals.get("api_calls") or 0)
+        run_in = int(totals.get("input_tokens") or 0)
+        run_out = int(totals.get("output_tokens") or 0)
+        # aggregate подставляет 0.0, когда цены в usage-файлах нет (тот же
+        # приём, что в ab_batch.usage_cost_usd): прогон «с известной ценой»
+        # только если в его отчёте есть хоть один usage-файл с ценой.
+        run_known = any(
+            isinstance(item, dict) and item.get("estimated_cost_usd") is not None
+            for item in (report.get("rows") or [])
+        )
+        run_cost = totals.get("estimated_cost_usd") if run_known else None
+        unknown = int(totals.get("cost_unknown_count") or 0)
+        rows.append({
+            "run_id": run_id,
+            "name": str(run.get("name") or ""),
+            "created_at": str(run.get("created_at") or ""),
+            "api_calls": run_calls,
+            "input_tokens": run_in,
+            "output_tokens": run_out,
+            "estimated_cost_usd": run_cost,
+            "cost_unknown_count": unknown,
+        })
+        api_calls += run_calls
+        input_tokens += run_in
+        output_tokens += run_out
+        if run_known:
+            if unknown:
+                # Часть usage-файлов прогона без цены: сумма — нижняя граница.
+                cost_unknown += unknown
+            cost_sum += float(run_cost or 0.0)
+            cost_known += 1
+        else:
+            cost_unknown += 1
+
+    status = "ok" if rows else "no-data"
+    if errors and not rows:
+        status = "error"
+    total: float | None = round(cost_sum, 6) if cost_known else None
+    detail = ""
+    if status == "no-data" and not errors:
+        detail = "в окне нет usage-артефактов"
+    return _result(
+        status=status,
+        runs_in_window=window_total,
+        runs_scanned=len(candidates),
+        api_calls=api_calls,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        estimated_cost_usd=total,
+        cost_unknown_count=cost_unknown,
+        rows=rows,
+        errors=errors,
+        detail=detail,
+    )
+
+
+def collect_backlog_canary(
+    gh: Any,
+    issue_repo: str,
+    *,
+    now: datetime | None = None,
+    days: int = CANARY_WINDOW_DAYS,
+    backlog_count: int = 0,
+) -> dict[str, Any]:
+    """Канареечный вопрос недели (A3+): новые задачи vs закрытия.
+
+    Вопрос владельца: «не растёт ли число backlog-задач быстрее, чем
+    закрываются». Считается за окно ``days`` дней:
+
+    - ``additions`` — issue, созданные в окне и несущие служебную метку
+      харнеса (intake ставит harness:backlog при создании; успевшая за
+      неделю доехать до done/failed остаётся с этими метками). Список
+      ``CANARY_ADDITION_LABELS`` запрашивается по одной метке с
+      ``since`` (updated_at), лишние кандидаты отбрасываются по
+      ``created_at`` — так не нужны per-issue запросы событий;
+    - ``closed`` — закрытые в окне с harness:done/harness:failed
+      (``collect_outcomes`` с недельным окном и без обогащения сутью).
+
+    ``growing`` — прямое сравнение потоков: additions > closed значит,
+    новые backlog-задачи появляются быстрее, чем закрываются. Ошибки API
+    не роняют дайджест — статус ``error`` с причиной, без «всё ок».
+    """
+    now = now or datetime.now(timezone.utc)
+    window_start = now - timedelta(days=int(days))
+    since_iso = window_start.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _result(**extra: Any) -> dict[str, Any]:
+        base = {
+            "status": "ok",
+            "window_days": int(days),
+            "since": since_iso[:10],
+            "additions": 0,
+            "additions_items": [],
+            "closed": 0,
+            "closed_done": 0,
+            "closed_failed": 0,
+            "backlog_now": int(backlog_count or 0),
+            "growing": False,
+            "error": "",
+        }
+        base.update(extra)
+        return base
+
+    additions: dict[int, dict[str, Any]] = {}
+    for label in CANARY_ADDITION_LABELS:
+        try:
+            issues = gh.list_issues(issue_repo, labels=[label], state="all", since=since_iso)
+        except GitHubError as exc:
+            return _result(status="error", error=f"{label}: {exc}")
+        for issue in issues or []:
+            number = int(issue.get("number") or 0)
+            created_at = str(issue.get("created_at") or "")
+            if not number or not created_at or created_at < since_iso:
+                continue
+            additions[number] = {
+                "number": number,
+                "title": _title(issue),
+                "created_at": created_at,
+            }
+
+    try:
+        outcomes = collect_outcomes(gh, issue_repo, since=window_start, summary_limit=0)
+    except GitHubError as exc:
+        return _result(status="error", error=f"outcomes: {exc}")
+
+    ordered = sorted(
+        additions.values(), key=lambda item: str(item.get("created_at") or ""), reverse=True
+    )
+    closed_done = sum(1 for item in outcomes if item.get("status") == "done")
+    closed_failed = sum(1 for item in outcomes if item.get("status") == "failed")
+    return _result(
+        additions=len(additions),
+        additions_items=ordered[:CANARY_ITEMS_LIMIT],
+        closed=len(outcomes),
+        closed_done=closed_done,
+        closed_failed=closed_failed,
+        growing=len(additions) > len(outcomes),
+    )
+
+
 def _project_entry(
     alias: str, project: dict[str, Any], run: dict[str, Any] | None
 ) -> dict[str, Any]:
@@ -556,6 +893,9 @@ def collect_digest(
     diary_issue: int | None = None,
     run_sources: list[dict[str, Any]] | None = None,
     projects: list[dict[str, Any]] | None = None,
+    *,
+    cost_repo: str = "",
+    cost_client: GitHub | None = None,
 ) -> dict[str, Any]:
     """Собрать факты для дневного дайджеста (без интерпретации).
 
@@ -579,6 +919,10 @@ def collect_digest(
             "projects": [{"alias": ..., "live_url": ..., "last_run": ...,
                           "status": ...}, ...],
             "test_user": [{"project": ..., "verdict": ..., ...}, ...],
+            "cost": {"status": "ok|no-data|error|off", "rows": [...],
+                     "estimated_cost_usd": float | None, ...},   # A3+
+            "canary": {"additions": int, "closed": int, "growing": bool,
+                       ...},                                     # A3+
         }
 
     Активные запрашиваются двумя вызовами (по одной метке) и схлопываются
@@ -649,6 +993,14 @@ def collect_digest(
         if item.get("status") == "failed"
     ]
     project_status = collect_project_status(projects, sources, merged_runs)
+    # A3+: стоимость дня — из usage-артефактов прогонов cost_repo (в проде
+    # work-репо; токен может быть отдельным — cost_client). Пустой cost_repo
+    # означает «источник не задан»: секция честно покажет «н/д».
+    cost = collect_cost(cost_client or gh, cost_repo)
+    # A3+: канареечный вопрос недели — новые задачи vs закрытия.
+    canary = collect_backlog_canary(
+        gh, issue_repo, backlog_count=len(backlog_issues)
+    )
     return {
         "issue_repo": issue_repo,
         "target_repo": target_repo,
@@ -672,6 +1024,8 @@ def collect_digest(
         "outcomes": outcomes,
         "projects": project_status,
         "test_user": test_user,
+        "cost": cost,
+        "canary": canary,
     }
 
 
@@ -726,6 +1080,104 @@ def _recent_outcomes(outcomes: list[dict[str, Any]], *, date_iso: str) -> list[d
         if not str(item.get("closed_at") or "")[:10]
         or str(item.get("closed_at"))[:10] >= min_closed
     ]
+
+
+def _cost_section(cost: dict[str, Any]) -> list[str]:
+    """Markdown секции «Стоимость» (A3+): честно к unknown и пустым данным.
+
+    ``н/д`` — когда цены нет (unknown) или источник недоступен; явный 0
+    остаётся $0.0000. Частично известная сумма помечается как нижняя
+    граница (прогоны без цены в неё не входят).
+    """
+    lines = ["## Стоимость"]
+    cost = cost or {}
+    status = str(cost.get("status") or "off")
+    rows = list(cost.get("rows") or [])
+    if status != "ok" or not rows:
+        reason = str(cost.get("detail") or "")
+        if status == "off":
+            reason = "источник стоимости не задан"
+        elif status == "no-data" and not reason:
+            reason = "в окне нет usage-артефактов"
+        elif status == "error":
+            errors = list(cost.get("errors") or [])
+            reason = errors[0] if errors else reason
+        lines.append("н/д" + (f" ({reason})" if reason else ""))
+        return lines
+
+    lines.append(
+        f"Окно {int(cost.get('window_hours') or 0)} ч "
+        f"(с {str(cost.get('since') or '')[:16]}), прогоны "
+        f"{cost.get('repo')}: {cost.get('runs_scanned')} из "
+        f"{cost.get('runs_in_window')} сканировано."
+    )
+    lines += [
+        "| прогон | workflow | создан | вызовы | токены in | токены out | usd |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for row in rows:
+        run_cost = row.get("estimated_cost_usd")
+        lines.append(
+            f"| {_cell(row.get('run_id'))} | {_cell(row.get('name'))} "
+            f"| {_cell(str(row.get('created_at') or '')[:16])} "
+            f"| {_cell(row.get('api_calls'))} | {_cell(row.get('input_tokens'))} "
+            f"| {_cell(row.get('output_tokens'))} "
+            f"| {_cell(f'{run_cost:.4f}' if run_cost is not None else 'н/д')} |"
+        )
+    unknown = int(cost.get("cost_unknown_count") or 0)
+    total = cost.get("estimated_cost_usd")
+    if total is None:
+        lines.append("Всего: н/д (цена в usage-артефактах отсутствует)")
+    else:
+        lines.append(f"Всего: ${total:.4f}")
+    if unknown:
+        lines.append(
+            f"({unknown} прогон(ов) без цены в сумму не включены — "
+            "это нижняя граница)"
+        )
+    errors = list(cost.get("errors") or [])
+    if errors:
+        lines.append(f"Ошибки чтения артефактов: {len(errors)} (см. лог прогона)")
+    return lines
+
+
+def _canary_section(canary: dict[str, Any]) -> list[str]:
+    """Markdown секции «Канареечный вопрос недели» (A3+).
+
+    Вопрос: не растёт ли число backlog-задач быстрее, чем закрываются.
+    Пустые данные — не «всё ок», а явная строка «новых 0, закрыто 0».
+    """
+    lines = ["## Канареечный вопрос недели"]
+    canary = canary or {}
+    if str(canary.get("status") or "") == "error":
+        lines.append(f"нет данных ({canary.get('error') or 'ошибка API'})")
+        return lines
+    additions = int(canary.get("additions") or 0)
+    closed = int(canary.get("closed") or 0)
+    lines.append(
+        f"Окно {int(canary.get('window_days') or 0)} дн "
+        f"(с {canary.get('since') or '—'}): новых задач {additions}, "
+        f"закрыто {closed} "
+        f"(done {int(canary.get('closed_done') or 0)} / "
+        f"failed {int(canary.get('closed_failed') or 0)}), "
+        f"в backlog сейчас {int(canary.get('backlog_now') or 0)}."
+    )
+    if bool(canary.get("growing")):
+        lines.append(
+            "⚠️ Новые backlog-задачи появляются быстрее, чем закрываются "
+            f"({additions} > {closed}) — очередь растёт."
+        )
+    elif additions == 0 and closed == 0:
+        lines.append("— за неделю не было ни новых задач, ни закрытий.")
+    else:
+        lines.append(
+            f"✅ Закрытия не отстают от новых задач ({closed} ≥ {additions})."
+        )
+    for item in list(canary.get("additions_items") or []):
+        number = int(item.get("number") or 0)
+        title = str(item.get("title") or "").strip()
+        lines.append(f"- новая #{number} {title}".rstrip())
+    return lines
 
 
 def render_digest(digest: dict[str, Any], *, date_iso: str) -> str:
@@ -807,6 +1259,7 @@ def render_digest(digest: dict[str, Any], *, date_iso: str) -> str:
     else:
         lines.append("—")
 
+    lines += [""] + _cost_section(digest.get("cost") or {})
     projects = digest.get("projects") or []
     lines += ["", "## Живые проекты"]
     if projects:
@@ -843,6 +1296,9 @@ def render_digest(digest: dict[str, Any], *, date_iso: str) -> str:
             lines.append(f"- …и ещё {more}")
     else:
         lines.append("—")
+
+    # A3+: канареечный вопрос недели — последний раздел дайджеста.
+    lines += [""] + _canary_section(digest.get("canary") or {})
 
     return "\n".join(lines) + "\n"
 
@@ -957,6 +1413,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="номер issue, в который опубликовать дайджест комментарием")
     parser.add_argument("--diary-issue", type=int, default=None,
                         help="issue-дневник: откуда берутся сводки тестирующего юзера")
+    parser.add_argument("--cost-repo", default="",
+                        help="репозиторий с usage-артефактами прогонов "
+                             "(в проде work-репо; пусто = секция «н/д»)")
     parser.add_argument("--out", type=Path, default=None,
                         help="файл для записи markdown дайджеста")
     parser.add_argument("--list-projects", action="store_true",
@@ -972,7 +1431,8 @@ def main(argv: list[str] | None = None) -> int:
 
     gh = GitHub()
     digest = collect_digest(
-        gh, args.issue_repo, args.target_repo, diary_issue=args.diary_issue
+        gh, args.issue_repo, args.target_repo,
+        diary_issue=args.diary_issue, cost_repo=args.cost_repo,
     )
     date_iso = datetime.now(timezone.utc).date().isoformat()
     markdown = render_digest(digest, date_iso=date_iso)
@@ -987,7 +1447,7 @@ def main(argv: list[str] | None = None) -> int:
     kick_integrations(
         "daily_digest",
         f"Дайджест {date_iso}",
-        detail=f"проектов: {len(digest.get('projects') or [])}, вердиктов: {len(digest.get('verdicts') or [])}",
+        detail=f"проектов: {len(digest.get('projects') or [])}, вердиктов: {len(digest.get('test_user') or [])}",
         url="",
     )
     return 0
