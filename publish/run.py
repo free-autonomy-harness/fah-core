@@ -160,6 +160,9 @@ def merge_pr_with_gate(
     number: int,
     sha: str,
     *,
+    core: GitHub,
+    issue_repo: str,
+    issue_number: int,
     gate_inputs: dict[str, Any],
     title: str | None = None,
     message: str | None = None,
@@ -184,6 +187,14 @@ def merge_pr_with_gate(
     ok, reasons = premerge_gate(gate_inputs)
     if not ok:
         raise gate_block_error("merge", gate_inputs, (ok, list(reasons)))
+
+    # Terminal guard принадлежит самому merge-helper, а не только верхнему
+    # publish-flow: прямой вызов и FORCE_MERGE тоже обязаны быть fail-closed.
+    if give_up_is_active(core, issue_repo, issue_number):
+        raise HarnessError(
+            f"issue #{issue_number}: merge blocked by {GIVE_UP_LABEL} "
+            "or unavailable live labels"
+        )
 
     if forced:
         marker = "Premerge gate: forced merge (FORCE_MERGE)."
@@ -3275,6 +3286,9 @@ def publish(args: argparse.Namespace) -> int:
             target_repo,
             int(pr["number"]),
             head,
+            core=core,
+            issue_repo=issue_repo,
+            issue_number=args.issue,
             gate_inputs=gate_inputs,
             title=message,
             message=f"Harness issue #{args.issue}, route {route or 'unknown'}",
