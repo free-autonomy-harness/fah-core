@@ -33,7 +33,19 @@ python-зависимостей) → POST /app/installations/{id}/access_tokens 
 Идемпотентность: отчёт (``--report``) перечитывается перед стартом; пары со
 статусом ``done`` пропускаются целиком, режимы (baseline/retrieved) со статусом
 ``success`` внутри недоделанной пары не перезапускаются. Перезапуск не
-дублирует прогоны.
+дублирует прогоны. У пары хранится ``features_fingerprint`` набора arm-фич:
+если конфигурация фич изменилась, пара с прежними прогонами не выдаётся за
+новый эксперимент (статус ``feature_mismatch``).
+
+Arm-фичи: ``arm_profiles`` манифеста + опциональное ``arm_features`` у пары
+(mapping baseline/retrieved; значение — список фич или имя профиля). Реестр
+закрытый (``ARM_FEATURES``): memory_shadow, meta_evo_playbook, memory_lessons,
+memory_full, en_prompt, complexity_grading; memory-фичи взаимоисключающие.
+Без ``arm_features`` дефолт прежний: baseline=[], retrieved=[memory_lessons]
+(dispatch inputs байт-в-байт как раньше). Набор фич превращается в inputs
+agent.yml (memory_mode + en_prompt_ru_response/complexity_grading) и пишется
+в отчёт (``features``/``arm_inputs``). memory_shadow не меняет prompt — только
+предупреждение.
 
 Остановка батча (fail-fast): любой failed agent-run останавливает батч;
 429/перегруз/квота провайдера распознаются по meta.json артефакта и дают
@@ -51,6 +63,7 @@ from __future__ import annotations
 import argparse
 import base64
 import functools
+import hashlib
 import json
 import os
 import re
@@ -95,6 +108,32 @@ from scripts.usage import aggregate  # noqa: E402
 DRY_RUN_VAR = "HARNESS_DRY_RUN"
 PIN_VAR = "HERMES_DISABLED_ROUTES"
 MODES = ("baseline", "retrieved")
+
+# Реестр arm-фич: закрытый словарь «имя фичи -> что она включает в agent.yml».
+# memory_mode остаётся единственным memory-input: memory-фичи взаимоисключающие,
+# не-memory фичи добавляют свои inputs рядом. Фича без реального input'а в
+# agent.yml сюда не попадает (fail-closed: неизвестное имя = HarnessError).
+ARM_FEATURES: dict[str, dict[str, Any]] = {
+    "memory_shadow": {"memory_mode": "shadow", "agent_inputs": {}},
+    "meta_evo_playbook": {"memory_mode": "playbook", "agent_inputs": {}},
+    "memory_lessons": {"memory_mode": "retrieved", "agent_inputs": {}},
+    "memory_full": {"memory_mode": "full", "agent_inputs": {}},
+    "en_prompt": {"memory_mode": None, "agent_inputs": {"en_prompt_ru_response": "on"}},
+    "complexity_grading": {"memory_mode": None, "agent_inputs": {"complexity_grading": "on"}},
+}
+MEMORY_FEATURES = frozenset(
+    name for name, spec in ARM_FEATURES.items() if spec.get("memory_mode")
+)
+# Дефолт без arm_features сохраняет текущее поведение батча: baseline без
+# memory-секций, retrieved = memory_lessons (memory_mode=retrieved).
+DEFAULT_ARM_FEATURES: dict[str, tuple[str, ...]] = {
+    "baseline": (),
+    "retrieved": ("memory_lessons",),
+}
+#: Input'ы agent.yml, которыми управляют arm-фичи (для записи arm_inputs).
+ARM_INPUT_KEYS = ("memory_mode", "en_prompt_ru_response", "complexity_grading")
+#: Пустой набор фич = голый harness (prompt без memory-секций).
+BARE_MEMORY_MODE = "baseline"
 
 # Метки A/B-issue: backlog — парковка, dry-run — обычный dispatch НЕ должен
 # подхватить задачу. harness:task здесь запрещён: A/B гоняется только батчем.
@@ -189,6 +228,171 @@ def ensure_llm_marker(body: str, llm: str) -> str:
     if LLM_MARKER_RE.search(body or ""):
         return body
     return body.rstrip() + "\n\n" + LLM_MARKER + "\n"
+
+
+def default_arm_features(mode: str) -> list[str]:
+    """Дефолтный набор фич arm'а: baseline=[] / retrieved=[memory_lessons]."""
+    return list(DEFAULT_ARM_FEATURES.get(mode, ()))
+
+
+def normalize_arm_features(
+    value: object,
+    profiles: dict[str, Any] | None = None,
+    *,
+    where: str = "arm_features",
+) -> list[str]:
+    """Нормализовать arm-фичи: список имён или имя профиля → список фич.
+
+    - ``None`` → ``[]`` (вызывающий сам решает про дефолт arm'а);
+    - имя профиля (строка или элемент списка) раскрывается из ``profiles``;
+      имена фич зарезервированы и важнее одноимённого профиля;
+    - закрытый словарь ``ARM_FEATURES``: неизвестное имя → HarnessError
+      со списком допустимых имён;
+    - memory-фичи взаимоисключающие (не более одной), дубликаты схлопываются.
+    """
+    if value is None:
+        return []
+    items = [value] if isinstance(value, str) else value
+    if not isinstance(items, (list, tuple)):
+        raise HarnessError(
+            f"{where}: ожидается список фич или имя профиля, получено {value!r}"
+        )
+    features: list[str] = []
+    for item in items:
+        if not isinstance(item, str):
+            raise HarnessError(f"{where}: имя фичи должно быть строкой, получено {item!r}")
+        name = item.strip()
+        if not name:
+            continue
+        if name in ARM_FEATURES:
+            names = [name]
+        elif profiles and name in profiles:
+            # Профиль раскрывается без вложенных профилей: значение профиля —
+            # список фич, а не другое имя профиля (циклов быть не может).
+            names = list(profiles[name])
+        else:
+            allowed = ", ".join(sorted(set(ARM_FEATURES) | set(profiles or {})))
+            raise HarnessError(
+                f"{where}: неизвестная arm-фича/профиль {name!r}; допустимые: {allowed}"
+            )
+        for feature in names:
+            if feature not in ARM_FEATURES:
+                raise HarnessError(
+                    f"{where}: неизвестная arm-фича {feature!r}; допустимые: "
+                    + ", ".join(sorted(ARM_FEATURES))
+                )
+            if feature not in features:
+                features.append(feature)
+    memory = [name for name in features if name in MEMORY_FEATURES]
+    if len(memory) > 1:
+        raise HarnessError(
+            f"{where}: memory-фичи взаимоисключающие (не более одной): {', '.join(memory)}"
+        )
+    return features
+
+
+def normalize_pair_features(
+    value: object,
+    profiles: dict[str, Any] | None = None,
+    *,
+    where: str = "arm_features",
+) -> dict[str, list[str]]:
+    """``arm_features`` пары: mapping baseline/retrieved → нормализованные списки.
+
+    Возвращает только явно заданные arm'ы: отсутствующий arm получает дефолт
+    (baseline=[] / retrieved=[memory_lessons]) в ``pair_features``.
+    """
+    if not isinstance(value, dict):
+        raise HarnessError(
+            f"{where}: ожидается mapping baseline/retrieved, получено {value!r}"
+        )
+    unknown = [str(key) for key in value if str(key) not in MODES]
+    if unknown:
+        raise HarnessError(
+            f"{where}: неизвестные arm'ы {', '.join(sorted(unknown))}; допустимые: {', '.join(MODES)}"
+        )
+    out: dict[str, list[str]] = {}
+    for mode in MODES:
+        if mode in value:
+            out[mode] = normalize_arm_features(value[mode], profiles, where=f"{where}.{mode}")
+    return out
+
+
+def pair_features(
+    pair: dict[str, Any],
+    mode: str,
+    profiles: dict[str, Any] | None = None,
+) -> list[str]:
+    """Фичи arm'а пары: явный ``arm_features`` важнее дефолта режима."""
+    if mode not in MODES:
+        raise HarnessError(f"неизвестный arm {mode!r}; допустимые: {', '.join(MODES)}")
+    raw = pair.get("arm_features")
+    if raw is None:
+        return default_arm_features(mode)
+    normalized = normalize_pair_features(
+        raw, profiles, where=f"пара {pair.get('pair') or '?'}: arm_features"
+    )
+    if mode in normalized:
+        return normalized[mode]
+    return default_arm_features(mode)
+
+
+def arm_agent_inputs(features: list[str] | tuple[str, ...]) -> dict[str, str]:
+    """Inputs agent.yml для набора фич: memory_mode + прочие флаги.
+
+    Пустой набор = голый harness: ``memory_mode=baseline``. Ровно один
+    memory_mode (memory-фичи уже проверены на взаимоисключение).
+    """
+    inputs: dict[str, str] = {}
+    memory_mode: str | None = None
+    for feature in features:
+        spec = ARM_FEATURES.get(feature)
+        if spec is None:
+            raise HarnessError(f"неизвестная arm-фича {feature!r}")
+        wanted = spec.get("memory_mode")
+        if wanted:
+            if memory_mode is not None and memory_mode != wanted:
+                raise HarnessError(
+                    f"memory-фичи взаимоисключающие: {memory_mode} и {wanted}"
+                )
+            memory_mode = str(wanted)
+        inputs.update(spec.get("agent_inputs") or {})
+    inputs["memory_mode"] = memory_mode or BARE_MEMORY_MODE
+    return inputs
+
+
+def features_fingerprint(features: dict[str, list[str]] | None) -> str:
+    """sha256 канонического вида features обоих arm'ов (идемпотентность).
+
+    Сменившийся набор фич при уже ``done`` паре не должен молча переиспользовать
+    старые прогоны: fingerprint хранится в записи пары и сверяется. Набор
+    канонизируется (сортировка) — перестановка тех же фич не mismatch.
+    """
+    canonical = {
+        mode: sorted(str(f) for f in ((features or {}).get(mode) or []))
+        for mode in MODES
+    }
+    blob = json.dumps(canonical, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+#: Fingerprint дефолтного набора (baseline=[] / retrieved=[memory_lessons]):
+#: legacy-запись без features/fingerprint считалась идущей именно на нём.
+DEFAULT_FEATURES_FINGERPRINT = features_fingerprint(
+    {mode: default_arm_features(mode) for mode in MODES}
+)
+
+
+def arm_features_warnings(features: dict[str, list[str]]) -> list[str]:
+    """Предупреждения по набору фич пары (memory_shadow — только диагностика)."""
+    warnings: list[str] = []
+    for mode in MODES:
+        if "memory_shadow" in (features.get(mode) or []):
+            warnings.append(
+                f"{mode}: memory_shadow не меняет prompt (только memory.json) — "
+                "arm диагностический, контраста с baseline нет"
+            )
+    return warnings
 
 # Копия work/scripts/model_chain.json на 2026-12-11. Используется только если
 # живой список не прочитался из work-репо; pin не должен молча сузиться.
@@ -529,10 +733,15 @@ def ensure_pair_marker(body: str, name: str) -> str:
     return body.rstrip() + "\n\n" + pair_marker(name) + "\n"
 
 
-def parse_new_pairs(data: dict[str, Any], path: Path | str = "<manifest>") -> list[dict[str, Any]]:
+def parse_new_pairs(
+    data: dict[str, Any],
+    path: Path | str = "<manifest>",
+    profiles: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     """Разобрать `new_pairs` из манифеста.
 
-    Элемент: pair, title, body (маркер добавляется автоматически), target.
+    Элемент: pair, title, body (маркер добавляется автоматически), target,
+    опционально llm и arm_features (как у обычной пары: профиль/список фич).
     Опционально baseline/retrieved — тогда пара считается уже созданной и
     идёт в общий список без обращения к GitHub.
     """
@@ -571,6 +780,11 @@ def parse_new_pairs(data: dict[str, Any], path: Path | str = "<manifest>") -> li
             entry["llm"] = llm
         if item.get("seed") is not None:
             entry["seed"] = normalize_seed(item["seed"])
+        if item.get("arm_features") is not None:
+            # Валидируем сразу: битый профиль не должен всплыть посреди батча.
+            entry["arm_features"] = normalize_pair_features(
+                item["arm_features"], profiles, where=f"манифест {path}: new_pairs {pair}"
+            )
         if item.get("baseline") is not None or item.get("retrieved") is not None:
             try:
                 entry["baseline"] = int(item["baseline"])
@@ -597,7 +811,30 @@ def load_pairs_file(path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         data = yaml.safe_load(text)
     if not isinstance(data, dict):
         raise HarnessError(f"манифест {path}: ожидается mapping верхнего уровня")
-    new_pairs = parse_new_pairs(data, path)
+    raw_profiles = data.get("arm_profiles") or {}
+    if not isinstance(raw_profiles, dict):
+        raise HarnessError(f"манифест {path}: arm_profiles должен быть mapping имя->список фич")
+    profiles: dict[str, list[str]] = {}
+    for name, value in raw_profiles.items():
+        profile_name = str(name).strip()
+        if not profile_name or not re.fullmatch(r"[A-Za-z0-9_.-]+", profile_name):
+            raise HarnessError(f"манифест {path}: некорректное имя arm-профиля {name!r}")
+        if not isinstance(value, list):
+            raise HarnessError(
+                f"манифест {path}: профиль {profile_name!r} должен быть списком фич, есть {value!r}"
+            )
+        if profile_name in ARM_FEATURES:
+            # Имена фич зарезервированы: одноимённый профиль сделал бы ссылку
+            # неоднозначной (normalize выбирает фичу, профиль стал бы мёртвым).
+            raise HarnessError(
+                f"манифест {path}: имя профиля {profile_name!r} совпадает с arm-фичей; "
+                "переименуйте профиль"
+            )
+        # Профили не вкладываются друг в друга: значение профиля = список фич.
+        profiles[profile_name] = normalize_arm_features(
+            value, None, where=f"манифест {path}: arm_profiles.{profile_name}"
+        )
+    new_pairs = parse_new_pairs(data, path, profiles)
     raw_pairs = data.get("pairs")
     if raw_pairs is None:
         pairs: list[dict[str, Any]] = []
@@ -619,6 +856,11 @@ def load_pairs_file(path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
                     pair["llm"] = llm
                 if item.get("seed") is not None:
                     pair["seed"] = normalize_seed(item["seed"])
+                if item.get("arm_features") is not None:
+                    pair["arm_features"] = normalize_pair_features(
+                        item["arm_features"], profiles,
+                        where=f"манифест {path}: пара {pair['pair']}",
+                    )
                 pairs.append(pair)
             except (KeyError, TypeError, ValueError) as exc:
                 raise HarnessError(f"манифест {path}: пара должна иметь pair/baseline/retrieved: {item!r}") from exc
@@ -631,6 +873,7 @@ def load_pairs_file(path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     if duplicate:
         raise HarnessError(f"манифест {path}: пара {duplicate} есть и в pairs, и в new_pairs")
     defaults = {k: v for k, v in data.items() if k != "pairs"}
+    defaults["arm_profiles"] = profiles
     defaults["new_pairs"] = new_pairs
     return pairs, defaults
 
@@ -688,6 +931,7 @@ class Batch:
             stale_after=DEFAULT_TOKEN_STALE_AFTER if stale_after is None else stale_after,
         )
         self.cfg = config
+        self.profiles: dict[str, Any] = dict(config.get("arm_profiles") or {})
         self.report_path = Path(config["report"])
         self.report = load_report(self.report_path)
         self.report.update({
@@ -994,20 +1238,27 @@ class Batch:
             seed = pair_seed(pair, self.cfg.get("seed"))
             if seed is not None:
                 entry["seed"] = seed
+        features = pair_features(pair, mode, self.profiles)
+        arm_inputs = arm_agent_inputs(features)
         result = entry.get(mode) or {}
         if result.get("status") == "success" and result.get("run_id"):
             log(f"{pair['pair']}/{mode}: уже успешно (issue #{issue}, run {result['run_id']}) — пропуск")
             return result
-        log(f"{pair['pair']}/{mode}: issue #{issue}, base {base_sha[:12]}" + (f", llm={llm}" if llm else "") + (f", seed={seed}" if seed is not None else ""))
+        log(
+            f"{pair['pair']}/{mode}: issue #{issue}, base {base_sha[:12]}"
+            + (f", llm={llm}" if llm else "")
+            + (f", seed={seed}" if seed is not None else "")
+            + f", features={features or ['bare']}"
+        )
         agent_inputs = {
             "target": target,
             "issue": issue,
             "base_sha": base_sha,
             "issue_repo": self.cfg["issue_repo"],
             "target_repo": target_repo,
-            "memory_mode": mode,
-            "key_slot": "",
         }
+        agent_inputs.update(arm_inputs)
+        agent_inputs["key_slot"] = ""
         if llm:
             agent_inputs["llm"] = llm
         # Слот: retrieved-агент должен быть виден обычной очереди dispatch
@@ -1077,6 +1328,9 @@ class Batch:
         result = {
             "issue": issue,
             "run_id": run_id,
+            "memory_mode": arm_inputs.get("memory_mode"),
+            "features": features,
+            "arm_inputs": {k: arm_inputs[k] for k in ARM_INPUT_KEYS if k in arm_inputs},
             "conclusion": conclusion,
             "attempts": metrics.get("attempts"),
             "wall_s": metrics.get("wall_s"),
@@ -1243,7 +1497,20 @@ class Batch:
         if created and reused:
             action = "reused+created"
         log(f"new-pair {name}: baseline #{baseline}, retrieved #{retrieved} ({action})")
+        stored = (self.report.get("new_pairs") or {}).get(name) or {}
         seed = pair_seed(spec, self.cfg.get("seed"))
+        if seed is None and stored.get("seed") is not None:
+            seed = normalize_seed(stored["seed"])
+        pair = {"pair": name, "baseline": baseline, "retrieved": retrieved, "target": target}
+        if spec.get("arm_features") is not None:
+            pair["arm_features"] = spec["arm_features"]
+        elif isinstance(stored.get("features"), dict) and stored["features"]:
+            # Резюме: сохранённый набор фич не перетираем дефолтом шаблона.
+            pair["arm_features"] = {
+                mode: list(stored["features"].get(mode) or [])
+                for mode in MODES if mode in stored["features"]
+            }
+        features = {mode: pair_features(pair, mode, self.profiles) for mode in MODES}
         self.report.setdefault("new_pairs", {})[name] = {
             "pair": name,
             "target": target,
@@ -1255,8 +1522,8 @@ class Batch:
             "prepared": sorted(set(prepared)),
             "llm": pair_llm(spec, self.cfg.get("llm") or "") or None,
             "seed": seed,
+            "features": features,
         }
-        pair = {"pair": name, "baseline": baseline, "retrieved": retrieved, "target": target}
         if seed is not None:
             pair["seed"] = seed
         return pair
@@ -1277,6 +1544,17 @@ class Batch:
             seed = normalize_seed(info["seed"])
         if seed is not None:
             pair["seed"] = seed
+        # Шаблон манифеста важнее сохранённого отчёта: если arm_features в
+        # манифесте поменяли, fingerprint в run() поймает расхождение с
+        # прошлыми прогонами. Иначе старый набор молча переиспользовался бы.
+        if spec.get("arm_features") is not None:
+            pair["arm_features"] = spec["arm_features"]
+        else:
+            stored = info.get("features")
+            if isinstance(stored, dict) and stored:
+                pair["arm_features"] = {
+                    mode: list(stored.get(mode) or []) for mode in MODES if mode in stored
+                }
         return pair
 
     def resolve_new_pairs(self) -> None:
@@ -1337,6 +1615,41 @@ class Batch:
             self._flush()
 
     # ---- главный цикл ---------------------------------------------------
+    def _entry_has_runs(self, entry: dict[str, Any]) -> bool:
+        """Были ли у пары реальные прогоны (для legacy-записей без features)."""
+        if entry.get("status") == "done":
+            return True
+        for mode in MODES:
+            record = entry.get(mode)
+            if isinstance(record, dict) and (record.get("run_id") or record.get("status")):
+                return True
+        return False
+
+    def _features_mismatch(
+        self,
+        entry: dict[str, Any],
+        pair_feats: dict[str, list[str]],
+        fingerprint: str,
+    ) -> str | None:
+        """Расхождение сохранённого набора фич с текущим (None = совпадает/legacy)."""
+        stored_fp = entry.get("features_fingerprint")
+        if stored_fp:
+            if stored_fp == fingerprint:
+                return None
+            return f"fingerprint {str(stored_fp)[:12]}… != {fingerprint[:12]}…"
+        stored = entry.get("features")
+        if isinstance(stored, dict) and stored:
+            normalized = {mode: list(stored.get(mode) or []) for mode in MODES}
+            if normalized != pair_feats:
+                return f"features {normalized} != {pair_feats}"
+            return None
+        # Legacy-запись без features/fingerprint: прошлые прогоны шли на
+        # дефолтном наборе. Другой набор нельзя выдать за них; свежая запись
+        # без прогонов просто получит features дальше.
+        if fingerprint != DEFAULT_FEATURES_FINGERPRINT and self._entry_has_runs(entry):
+            return "legacy-запись без features: прошлые прогоны на дефолтном наборе"
+        return None
+
     def run(self) -> dict[str, Any]:
         self.report["started_at"] = utcnow()
         self.report.setdefault("pairs", [])
@@ -1386,6 +1699,24 @@ class Batch:
                             "seed": resolved_seed,
                         }
                         self.report["pairs"].append(entry)
+                    pair_feats = {
+                        mode: pair_features(pair, mode, self.profiles) for mode in MODES
+                    }
+                    fingerprint = features_fingerprint(pair_feats)
+                    mismatch = self._features_mismatch(entry, pair_feats, fingerprint)
+                    if mismatch:
+                        # done/начатая пара с другим набором фич: старые прогоны
+                        # нельзя выдавать за новый эксперимент.
+                        entry["status"] = "feature_mismatch"
+                        entry["error"] = (
+                            f"arm_features изменились с прошлого прогона ({mismatch}); "
+                            "нужен новый отчёт или пара с другим именем"
+                        )
+                        self.status = "feature_mismatch"
+                        failed_pair = True
+                        self._flush()
+                        log(f"{pair['pair']}: feature_mismatch — {entry['error']}")
+                        break
                     if entry.get("status") == "done":
                         log(f"{pair['pair']}: уже done в отчёте — пропуск")
                         continue
@@ -1408,6 +1739,16 @@ class Batch:
                             resolved_seed = entry.get("seed")
                         entry["seed"] = resolved_seed
                     processed += 1
+                    entry["features"] = pair_feats
+                    entry["features_fingerprint"] = fingerprint
+                    entry["arm_inputs"] = {
+                        mode: arm_agent_inputs(pair_feats[mode]) for mode in MODES
+                    }
+                    for warning in arm_features_warnings(pair_feats):
+                        log(f"WARN: {pair['pair']}: {warning}")
+                        self.report.setdefault("warnings", []).append(
+                            f"{pair['pair']}: {warning}"
+                        )
                     # base_sha — текущий main target'а на старте пары (общий для обоих режимов)
                     target_repo = self.pair_target(pair)[1]
                     base_sha = entry.get("base_sha") or self.api.branch_sha(
@@ -1511,6 +1852,8 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
                 promoted["llm"] = spec["llm"]
             if spec.get("seed") is not None:
                 promoted["seed"] = normalize_seed(spec["seed"])
+            if spec.get("arm_features") is not None:
+                promoted["arm_features"] = spec["arm_features"]
             pairs.append(promoted)
         else:
             pending_new.append(spec)
@@ -1549,6 +1892,7 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
     return {
         "pairs": pairs,
         "new_pairs": pending_new,
+        "arm_profiles": manifest.get("arm_profiles") or {},
         "create_issues": bool(args.create_issues),
         "target": target,
         "target_repo": target_repo,
