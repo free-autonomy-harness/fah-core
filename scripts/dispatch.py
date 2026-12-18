@@ -3738,34 +3738,6 @@ def main() -> int:
                 pass
             continue
 
-        # Финальный fresh-read стоит непосредственно перед dispatch_workflow.
-        # Это последняя точка, где give-up может выиграть гонку без запуска
-        # агента; после неё terminal всё равно защищает publish-side merge.
-        live = _live_labels(api, core_repo, number, "dispatch before workflow")
-        if live is None or GIVE_UP_LABEL in live:
-            if live is None:
-                log(
-                    f"issue #{number}: dispatch rolled back before workflow "
-                    "because live labels unavailable"
-                )
-            else:
-                log(f"issue #{number}: harness:give-up — terminal state wins before workflow")
-            try:
-                api.remove_label(core_repo, number, "harness:active")
-            except Exception as exc:  # noqa: BLE001 — cleanup fail-soft
-                log(f"issue #{number}: cannot remove active before workflow ({exc})")
-            _release_slot_lease(
-                api, core_repo, number, "dispatch", holder=dispatch_holder
-            )
-            upsert_progress(
-                api,
-                core_repo,
-                number,
-                queued={"state": "done", "detail": GIVE_UP_DETAIL},
-                done={"state": "give-up", "detail": GIVE_UP_DETAIL},
-            )
-            continue
-
         try:
             upsert_progress(
                 api, core_repo, number,

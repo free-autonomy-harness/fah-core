@@ -156,6 +156,40 @@ class GiveUpDispatchTest(unittest.TestCase):
         api.dispatch_workflow.assert_called_once()
         self.assertEqual(api.dispatch_workflow.call_args.args[3]["issue"], 10)
 
+    def test_live_read_failure_after_dispatch_does_not_give_up(self) -> None:
+        # Регрессия #269: после успешного dispatch_workflow live-read больше не
+        # нужен. Ошибка чтения на этом этапе НЕ означает give-up (#200): нельзя
+        # писать done=give-up и повторно снимать active/lease у уже запущенного
+        # run, иначе dispatch не засчитывается (dispatched += 1 пропущен) и слот
+        # освобождается под живым агентом.
+        issue = make_issue(10, ["harness:task", "harness:failed", "target:sandbox"])
+        api = self._api(issue)
+        started = {"value": False}
+
+        def get_issue(repo: str, number: int) -> dict:
+            if started["value"]:
+                raise RuntimeError("live labels read failed (simulated)")
+            return issue
+
+        api.get_issue.side_effect = get_issue
+        api.dispatch_workflow.side_effect = lambda *a, **k: started.update(value=True)
+
+        with mock.patch.object(dispatch, "_release_slot_lease") as release:
+            code, progress = self._run_dispatch(api)
+
+        self.assertEqual(code, 0)
+        api.dispatch_workflow.assert_called_once()
+        release.assert_not_called()
+        api.remove_label.assert_any_call("o/r", 10, "harness:task")
+        for call in api.remove_label.call_args_list:
+            self.assertNotEqual(call.args[2], "harness:active")
+        give_up_writes = [
+            call
+            for call in progress.call_args_list
+            if (call.kwargs.get("done") or {}).get("state") == "give-up"
+        ]
+        self.assertEqual(give_up_writes, [])
+
     def test_resume_does_not_requeue_give_up(self) -> None:
         issue = make_issue(
             11,
