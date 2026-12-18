@@ -173,6 +173,9 @@ class DispatchKernelMergeStreamTest(unittest.TestCase):
 
         verify = VerifyClient()
         manage = mock.Mock()
+        # main: give-up guard читает live-labels issue до dispatch.
+        core = mock.Mock()
+        core.get_issue.return_value = {"number": 7, "labels": []}
 
         pr = {"number": 59, "html_url": "https://github.com/o/fah-core/pull/59"}
         with mock.patch.dict(
@@ -190,7 +193,7 @@ class DispatchKernelMergeStreamTest(unittest.TestCase):
             publish_run, "upsert_progress"
         ):
             ok = publish_run.dispatch_kernel_merge(
-                mock.Mock(),
+                core,
                 self._target_api("a" * 40),
                 "o/fah-core",
                 7,
@@ -217,6 +220,9 @@ class DispatchKernelMergeStreamTest(unittest.TestCase):
 
         verify = VerifyClient()
         manage = mock.Mock()
+        # main: give-up guard читает live-labels issue до dispatch.
+        core = mock.Mock()
+        core.get_issue.return_value = {"number": 7, "labels": []}
         pr = {"number": 59, "html_url": "https://github.com/o/fah-core/pull/59"}
         with mock.patch.dict(
             os.environ,
@@ -233,7 +239,7 @@ class DispatchKernelMergeStreamTest(unittest.TestCase):
             publish_run, "upsert_progress"
         ):
             ok = publish_run.dispatch_kernel_merge(
-                mock.Mock(),
+                core,
                 self._target_api("a" * 40),
                 "o/fah-core",
                 7,
