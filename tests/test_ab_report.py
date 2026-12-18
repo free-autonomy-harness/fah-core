@@ -12,9 +12,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.ab_report import (  # noqa: E402
+    UNKNOWN,
     baseline_prompt_check,
     build_report,
     derive_mode,
+    extract_quality,
     group_pairs,
     render_markdown,
 )
@@ -29,6 +31,7 @@ def make_run(
     cost: float = 0.5,
     issue_body: str | None = None,
     prompt: str | None = None,
+    extra_meta: dict | None = None,
 ) -> Path:
     run = root / name
     run.mkdir(parents=True)
@@ -44,6 +47,8 @@ def make_run(
     }
     if issue_body is not None:
         meta["issue_body"] = issue_body
+    if extra_meta:
+        meta.update(extra_meta)
     (run / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
     if memory is not None:
         (run / "memory.json").write_text(json.dumps(memory), encoding="utf-8")
@@ -160,6 +165,268 @@ class AbReportTest(unittest.TestCase):
         self.assertIn("| baseline |", text)
         self.assertIn("| shadow | 1 |", text)
         self.assertIn("Вердикт", text)
+
+
+class AbQualityTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name) / "artifacts"
+        self.dir.mkdir()
+        self.good_outcome = {
+            "pr": 17,
+            "review": "PASS",
+            "diffstat": {"additions": 10, "deletions": 2},
+        }
+
+    def test_valid_pr_requires_every_positive_prerequisite(self) -> None:
+        quality = extract_quality({"status": "success"}, self.good_outcome)
+        self.assertIs(quality["valid_pr"], True)
+        self.assertEqual(quality["patch_size"], 12)
+
+    def test_valid_pr_explicit_failure_dominates_other_evidence(self) -> None:
+        cases = {
+            "pr": ({"status": "success"}, {**self.good_outcome, "pr": None}),
+            "patch": (
+                {"status": "success"},
+                {**self.good_outcome, "diffstat": {"additions": 0, "deletions": 0}},
+            ),
+            "status": ({"status": "failed"}, self.good_outcome),
+            "review": ({"status": "success"}, {**self.good_outcome, "review": "FAIL"}),
+        }
+        for name, (meta, outcome) in cases.items():
+            with self.subTest(prerequisite=name):
+                self.assertIs(extract_quality(meta, outcome)["valid_pr"], False)
+
+    def test_valid_pr_missing_each_prerequisite_is_unknown(self) -> None:
+        cases = {
+            "pr": (
+                {"status": "success"},
+                {"review": "PASS", "diffstat": {"additions": 1, "deletions": 0}},
+            ),
+            "patch": ({"status": "success"}, {"pr": 1, "review": "PASS"}),
+            "status": ({}, self.good_outcome),
+            "review": (
+                {"status": "success"},
+                {"pr": 1, "diffstat": {"additions": 1, "deletions": 0}},
+            ),
+        }
+        for name, (meta, outcome) in cases.items():
+            with self.subTest(prerequisite=name):
+                self.assertIs(extract_quality(meta, outcome)["valid_pr"], UNKNOWN)
+
+    def test_bare_url_field_is_not_pr_evidence(self) -> None:
+        """Голый `url` (issue/прогон) не доказывает существование PR."""
+        meta = {"status": "success", "url": "https://example.com/issues/1"}
+        no_pr_outcome = {
+            "review": "PASS",
+            "diffstat": {"additions": 10, "deletions": 2},
+        }
+        self.assertIs(extract_quality(meta, no_pr_outcome)["valid_pr"], UNKNOWN)
+        # Однозначные PR-поля по-прежнему считаются доказательством.
+        for key in ("pr", "pr_number", "number", "pr_url", "html_url"):
+            outcome = {**self.good_outcome, key: 17 if key != "pr_url" and key != "html_url" else "https://example.com/pull/17"}
+            self.assertIs(extract_quality(meta, outcome)["valid_pr"], True, key)
+
+    def test_inconclusive_review_verdict_is_unknown_not_failure(self) -> None:
+        """`pending`/`unknown` у review — нет вердикта, а не провал PR."""
+        for verdict in ("pending", "unknown", "n/a", ""):
+            outcome = {**self.good_outcome, "review": verdict}
+            with self.subTest(verdict=verdict):
+                self.assertIs(extract_quality({"status": "success"}, outcome)["valid_pr"], UNKNOWN)
+        # Явный другой вердикт — по-прежнему провал.
+        failed = {**self.good_outcome, "review": "CHANGES_REQUESTED"}
+        self.assertIs(extract_quality({"status": "success"}, failed)["valid_pr"], False)
+
+    def test_verify_requires_nonempty_all_ok_checks_without_errors(self) -> None:
+        meta = {
+            "status": "success",
+            "attempts": [
+                {"kind": "route", "verify": [{"name": "unit", "ok": True}]},
+                {"kind": "route", "verify": [{"name": "config", "ok": True}]},
+            ],
+        }
+        self.assertIs(extract_quality(meta)["verify_passed"], True)
+        failed = {"verify": {"checks": [{"name": "unit", "ok": False}]}}
+        self.assertIs(extract_quality(failed)["verify_passed"], False)
+        errored = {"verify": {"checks": [{"name": "unit", "ok": True, "error": "boom"}]}}
+        self.assertIs(extract_quality(errored)["verify_passed"], False)
+
+    def test_verify_missing_empty_or_malformed_is_not_vacuous_success(self) -> None:
+        for meta in (
+            {},
+            {"verify": []},
+            {"verify": {"checks": []}},
+            {"verify": [{"name": "unit"}]},
+            {"verify": {"ok": True}},
+        ):
+            with self.subTest(meta=meta):
+                self.assertIs(extract_quality(meta)["verify_passed"], UNKNOWN)
+
+    def test_known_retry_patch_regression_and_real_merge(self) -> None:
+        make_run(
+            self.dir,
+            "run-retrieved",
+            status="success",
+            memory={"enabled": True},
+            cost=0,
+            extra_meta={
+                "retries": 2,
+                "retry_reason": "verify failed",
+                "files": ["src/z.py", "README.md", "src/a.py", "README.md"],
+                "scope_files": ["src/**"],
+                "verify_checks": [{"name": "unit", "ok": True}],
+            },
+        )
+        outcomes = {
+            "run-retrieved": {
+                **self.good_outcome,
+                "merged": True,
+                "merge_sha": "abc123",
+            }
+        }
+        outcomes_path = self.dir.parent / "outcomes.json"
+        outcomes_path.write_text(json.dumps(outcomes), encoding="utf-8")
+        first = build_report(self.dir, outcomes_path)
+        second = build_report(self.dir, outcomes_path)
+        self.assertEqual(first, second)
+        row = first["rows"][0]
+        self.assertIs(row["valid_pr"], True)
+        self.assertIs(row["verify_passed"], True)
+        self.assertEqual(row["retries"], 2)
+        self.assertEqual(row["retry_reason"], "verify failed")
+        self.assertEqual(row["regression_files"], ["README.md"])
+        self.assertEqual(row["patch_size"], 12)
+        self.assertEqual(row["merge_sha"], "abc123")
+        self.assertEqual(row["cost_usd"], 0.0)  # записанный ноль — известная стоимость
+        aggregate = first["by_mode"]["retrieved"]
+        self.assertEqual(aggregate["valid_pr_rate"], 1.0)
+        self.assertEqual(aggregate["verify_passed_rate"], 1.0)
+        self.assertEqual(aggregate["merge_rate"], 1.0)
+        self.assertEqual(aggregate["total_cost_usd"], 0.0)
+        self.assertEqual(aggregate["regression_files"], ["README.md"])
+
+    def test_old_minimal_artifacts_keep_legacy_metrics_and_unknown_quality(self) -> None:
+        run = make_run(self.dir, "run-baseline", status="success", memory={})
+        (run / "usage.json").unlink()
+        report = build_report(self.dir, None)
+        row = report["rows"][0]
+        self.assertEqual(row["attempts"], 2)
+        self.assertEqual(row["wall_time_s"], 91.0)
+        self.assertEqual(row["api_calls"], 0)
+        for field in (
+            "valid_pr",
+            "verify_passed",
+            "merge_sha",
+            "retries",
+            "retry_reason",
+            "regression_files",
+            "patch_size",
+            "cost_usd",
+        ):
+            self.assertEqual(row[field], UNKNOWN, field)
+        # Два route attempts — не доказательство двух retry.
+        self.assertEqual(row["retries"], UNKNOWN)
+        aggregate = report["by_mode"]["baseline"]
+        self.assertEqual(aggregate["valid_pr_rate"], UNKNOWN)
+        self.assertEqual(aggregate["valid_pr_known"], 0)
+        self.assertEqual(aggregate["valid_pr_unknown"], 1)
+        self.assertEqual(aggregate["total_cost_usd"], UNKNOWN)
+
+    def test_partial_known_cost_does_not_become_complete_zero_total(self) -> None:
+        make_run(self.dir, "run-1", status="success", memory={"enabled": True}, cost=0)
+        missing = make_run(
+            self.dir, "run-2", status="success", memory={"enabled": True}, cost=0.5
+        )
+        (missing / "usage.json").unlink()
+        aggregate = build_report(self.dir, None)["by_mode"]["retrieved"]
+        self.assertEqual(aggregate["total_cost_usd"], UNKNOWN)
+        self.assertEqual(aggregate["known_cost_usd_total"], 0.0)
+        self.assertEqual(aggregate["cost_usd_known"], 1)
+        self.assertEqual(aggregate["cost_usd_unknown"], 1)
+
+    def test_dry_run_pr_does_not_fabricate_merge(self) -> None:
+        make_run(self.dir, "run-retrieved", status="success", memory={"enabled": True})
+        dry_run = [
+            {
+                "run": "run-retrieved",
+                "number": 23,
+                "review": {"verdict": "PASS"},
+                "diffstat": {"additions": 3, "deletions": 1},
+                "verify": {"checks": [{"name": "unit", "ok": True}]},
+            }
+        ]
+        (self.dir.parent / "dry_run_prs.json").write_text(
+            json.dumps(dry_run), encoding="utf-8"
+        )
+        report = build_report(self.dir, None)
+        row = report["rows"][0]
+        self.assertIs(row["valid_pr"], True)
+        self.assertIs(row["verify_passed"], True)
+        self.assertEqual(row["merge_sha"], UNKNOWN)
+        self.assertIsNone(row["merged"])
+        self.assertEqual(report["by_mode"]["retrieved"]["merge_rate"], UNKNOWN)
+
+    def test_saved_run_report_is_evidence_and_known_zero_cost(self) -> None:
+        run = make_run(self.dir, "run-baseline", status="success", memory={})
+        (run / "usage.json").unlink()
+        (run / "ab_report.json").write_text(
+            json.dumps({**self.good_outcome, "cost_usd": 0}), encoding="utf-8"
+        )
+        row = build_report(self.dir, None)["rows"][0]
+        self.assertIs(row["valid_pr"], True)
+        self.assertEqual(row["cost_usd"], 0)
+
+    def test_changed_files_without_scope_are_unknown_not_no_regressions(self) -> None:
+        for meta in (
+            {"files": ["README.md"]},
+            {"files": ["README.md"], "scope_files": []},
+            {"scope_files": ["src/**"]},
+        ):
+            with self.subTest(meta=meta):
+                self.assertEqual(extract_quality(meta)["regression_files"], UNKNOWN)
+
+    def test_baseline_retrieved_quality_uses_known_denominators(self) -> None:
+        make_run(self.dir, "pair1-a-baseline", status="success", memory={})
+        make_run(self.dir, "pair1-b-baseline", status="success", memory={})
+        make_run(
+            self.dir, "pair1-a-retrieved", status="success", memory={"enabled": True}
+        )
+        make_run(
+            self.dir, "pair1-b-retrieved", status="success", memory={"enabled": True}
+        )
+        outcomes = {
+            "pair1-a-baseline": {
+                **self.good_outcome,
+                "verify": {"checks": [{"name": "unit", "ok": True}]},
+                "merged": True,
+                "merge_sha": "abc123",
+            },
+            "pair1-a-retrieved": {
+                **self.good_outcome,
+                "review": "FAIL",
+                "verify": {"checks": [{"name": "unit", "ok": False}]},
+                "merged": False,
+            },
+        }
+        outcomes_path = self.dir.parent / "outcomes.json"
+        outcomes_path.write_text(json.dumps(outcomes), encoding="utf-8")
+        report = build_report(self.dir, outcomes_path)
+        baseline = report["by_mode"]["baseline"]
+        retrieved = report["by_mode"]["retrieved"]
+        self.assertEqual((baseline["valid_pr_rate"], baseline["valid_pr_known"]), (1.0, 1))
+        self.assertEqual((retrieved["valid_pr_rate"], retrieved["valid_pr_known"]), (0.0, 1))
+        self.assertEqual(baseline["valid_pr_unknown"], 1)
+        self.assertEqual(retrieved["valid_pr_unknown"], 1)
+        self.assertEqual(baseline["verify_passed_rate"], 1.0)
+        self.assertEqual(retrieved["verify_passed_rate"], 0.0)
+        self.assertEqual(baseline["merge_rate"], 1.0)
+        self.assertEqual(retrieved["merge_rate"], 0.0)
+        markdown = render_markdown(report)
+        self.assertIn("## Quality по прогонам", markdown)
+        self.assertIn("valid_pr", markdown)
+        self.assertIn("100% (1 unknown)", markdown)
+        self.assertIn("abc123", markdown)
 
 
 class AbPairGroupingTest(unittest.TestCase):

@@ -4,7 +4,17 @@
 Вход — каталог с выгрузками артефактов прогонов: один подкаталог на прогон,
 внутри `meta.json` и опционально `memory.json`/`usage.json`/`prompt.txt`.
 Факт публикации (merge/revert/итерации) — опциональный `outcomes.json` рядом
-с отчётом, заполняется оператором по факту PR.
+с отчётом, заполняется оператором по факту PR. Дополнительные сведения о PR
+читаются из `dry_run_prs.json` и сохранённого в каталоге run `ab_report.json`.
+
+Quality-поля (`valid_pr`, `verify_passed`, `merge_sha`, `retries`,
+`retry_reason`, `regression_files`, `patch_size`, `cost_usd`) вычисляются только
+из записанных доказательств. Отсутствующее доказательство — строка `unknown`,
+а не success/failure или ноль. Для scope используются явные `scope_files` /
+`allowed_files`; из произвольного текста issue имена файлов не угадываются.
+Diffstat принимает число `patch_size`, `diffstat={additions,deletions}` либо
+unified diff. Rates в by_mode считаются по известному знаменателю, а счётчики
+`*_unknown` показывают исключённые из него прогоны.
 
 P-H2.1 (парная группировка): опциональный `--pairs FILE` (JSON `run -> pair_id`)
 или конвенция имён подкаталогов `pair<N>-<что-то>` → pair=`pair<N>`. Внутри пары
@@ -33,6 +43,7 @@ P-H2.1 (парная группировка): опциональный `--pairs 
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import json
 import re
@@ -256,7 +267,443 @@ def baseline_prompt_check(
     return violations
 
 
-def summarize_run(run_dir: Path, outcomes: dict[str, Any]) -> dict[str, Any] | None:
+UNKNOWN = "unknown"
+
+
+def _first_present(
+    sources: list[dict[str, Any]], names: tuple[str, ...]
+) -> tuple[bool, Any]:
+    """Первое явно записанное поле; ``None`` не теряется, как при ``or``."""
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        for name in names:
+            if name in source:
+                return True, source[name]
+    return False, None
+
+
+def _number(value: Any) -> int | float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    if result < 0 or result != result or result in (float("inf"), float("-inf")):
+        return None
+    return int(result) if result.is_integer() else result
+
+
+def _file_list(value: Any) -> list[str] | None:
+    if not isinstance(value, list):
+        return None
+    files: list[str] = []
+    for item in value:
+        if isinstance(item, dict):
+            item = item.get("filename") or item.get("path")
+        if not isinstance(item, str) or not item.strip():
+            return None
+        files.append(item.strip())
+    return sorted(set(files))
+
+
+def _nested_sources(sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Поля PR могут лежать как рядом с ``pr``, так и внутри его объекта."""
+    result: list[dict[str, Any]] = []
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        result.append(source)
+        for key in ("pr", "pull_request"):
+            nested = source.get(key)
+            if isinstance(nested, dict):
+                result.append(nested)
+    return result
+
+
+def _pr_state(sources: list[dict[str, Any]]) -> bool | str:
+    absent = False
+    for source in sources:
+        # Только однозначно PR-поля: голый ``url`` в meta.json может указывать
+        # на issue/прогон, а не на PR, и не может доказывать существование PR.
+        for key in ("pr", "pr_number", "number", "pr_url", "html_url"):
+            if key not in source:
+                continue
+            value = source[key]
+            if isinstance(value, dict):
+                if value:
+                    return True
+            elif isinstance(value, bool):
+                if value:
+                    return True
+                absent = True
+            elif value is None:
+                absent = True
+            elif isinstance(value, (int, float)):
+                if value > 0:
+                    return True
+                absent = True
+            elif isinstance(value, str):
+                text = value.strip()
+                if text and text.casefold() not in ("none", "null", UNKNOWN):
+                    return True
+                if text.casefold() in ("none", "null"):
+                    absent = True
+    return False if absent else UNKNOWN
+
+
+def _diff_text_size(text: str) -> int | None:
+    if not text:
+        return 0
+    lines = text.splitlines()
+    marker = any(
+        line.startswith(("diff --git ", "@@", "--- ", "+++ "))
+        for line in lines
+    )
+    if not marker:
+        return None
+    additions = sum(
+        1 for line in lines if line.startswith("+") and not line.startswith("+++")
+    )
+    deletions = sum(
+        1 for line in lines if line.startswith("-") and not line.startswith("---")
+    )
+    return additions + deletions
+
+
+def _patch_size_value(value: Any) -> int | float | None:
+    numeric = _number(value)
+    if numeric is not None:
+        return numeric
+    if isinstance(value, str):
+        return _diff_text_size(value)
+    if isinstance(value, list):
+        total: int | float = 0
+        for item in value:
+            size = _patch_size_value(item)
+            if size is None:
+                return None
+            total += size
+        return total
+    if not isinstance(value, dict):
+        return None
+    for key in ("total_lines", "total", "lines", "patch_size"):
+        if key in value:
+            return _patch_size_value(value[key])
+    additions_found, additions_raw = _first_present(
+        [value], ("additions", "insertions")
+    )
+    deletions_found, deletions_raw = _first_present([value], ("deletions",))
+    if additions_found and deletions_found:
+        additions = _number(additions_raw)
+        deletions = _number(deletions_raw)
+        if additions is not None and deletions is not None:
+            return additions + deletions
+    return None
+
+
+def _patch_size(sources: list[dict[str, Any]]) -> int | float | str:
+    found, value = _first_present(sources, ("patch_size", "diffstat"))
+    if found:
+        size = _patch_size_value(value)
+        if size is not None:
+            return size
+    found, value = _first_present(sources, ("patch", "diff"))
+    if found and isinstance(value, str):
+        size = _diff_text_size(value)
+        if size is not None:
+            return size
+    return UNKNOWN
+
+
+def _patch_state(sources: list[dict[str, Any]], patch_size: int | float | str) -> bool | str:
+    found, value = _first_present(sources, ("patch_nonempty",))
+    if found and isinstance(value, bool):
+        return value
+    if patch_size != UNKNOWN:
+        return patch_size > 0
+    found, value = _first_present(sources, ("changed_files", "files"))
+    if found:
+        files = _file_list(value)
+        if files is not None:
+            return bool(files)
+    found, value = _first_present(sources, ("patch", "diff"))
+    if found and isinstance(value, str):
+        if not value.strip():
+            return False
+        return True
+    return UNKNOWN
+
+
+def _review_state(sources: list[dict[str, Any]]) -> bool | str:
+    evidence = False
+    for source in sources:
+        found, value = _first_present(
+            [source], ("review", "review_verdict", "review_status")
+        )
+        if not found:
+            continue
+        evidence = True
+        if isinstance(value, dict):
+            nested_found, value = _first_present(
+                [value], ("verdict", "status", "result", "conclusion", "state")
+            )
+            if not nested_found:
+                return UNKNOWN
+        if value is False:
+            return False
+        if isinstance(value, list):
+            if not value:
+                return UNKNOWN
+            verdicts = value
+        else:
+            verdicts = [value]
+        for verdict in verdicts:
+            if not isinstance(verdict, str) or not verdict.strip():
+                return UNKNOWN
+            text = verdict.strip().upper()
+            if text in ("UNKNOWN", "PENDING", "NONE", "NULL", "N/A"):
+                # Нет состоявшегося вердикта — это не провал, а отсутствие
+                # доказательства: valid_pr не должен становиться false.
+                return UNKNOWN
+            if text != "PASS":
+                return False
+    return True if evidence else UNKNOWN
+
+
+def _verify_part(value: Any) -> tuple[list[Any], bool, bool]:
+    """(checks, malformed_or_missing_ok, explicit_error) для verify-фрагмента."""
+    if isinstance(value, list):
+        return value, False, False
+    if not isinstance(value, dict):
+        return [], True, value is False
+    checks = value.get("checks")
+    malformed = not isinstance(checks, list)
+    errors = bool(value.get("error") or value.get("errors")) or value.get("ok") is False
+    return checks if isinstance(checks, list) else [], malformed, errors
+
+
+def _verify_state(sources: list[dict[str, Any]]) -> bool | str:
+    checks: list[Any] = []
+    incomplete = False
+    failed = False
+    for source in sources:
+        fragments: list[Any] = []
+        for key in ("verify_checks", "verify"):
+            if key in source:
+                fragments.append(source[key])
+        if "checks" in source:
+            # outcomes/dry-run PR могут хранить verify под коротким ``checks``.
+            fragments.append({"checks": source["checks"]})
+        for attempt in source.get("attempts") or []:
+            if isinstance(attempt, dict) and "verify" in attempt:
+                fragments.append(attempt["verify"])
+        for fragment in fragments:
+            part, malformed, errors = _verify_part(fragment)
+            checks.extend(part)
+            incomplete = incomplete or malformed
+            failed = failed or errors
+    for check in checks:
+        if not isinstance(check, dict):
+            incomplete = True
+            continue
+        if check.get("error") or check.get("errors") or check.get("ok") is False:
+            failed = True
+        elif check.get("ok") is not True:
+            incomplete = True
+    if failed:
+        return False
+    if not checks or incomplete:
+        return UNKNOWN
+    return True
+
+
+def _retries(sources: list[dict[str, Any]]) -> int | float | str:
+    found, value = _first_present(sources, ("retries",))
+    if found:
+        retries = _number(value)
+        if retries is not None:
+            return retries
+    return UNKNOWN
+
+
+def _retry_reason(sources: list[dict[str, Any]]) -> str:
+    found, value = _first_present(sources, ("retry_reason",))
+    if found and isinstance(value, str) and value.strip():
+        return value.strip()
+    # Причина берётся только из явного retry_reason, не выдумывается из error.
+    for source in sources:
+        for attempt in source.get("attempts") or []:
+            if not isinstance(attempt, dict):
+                continue
+            reason = attempt.get("retry_reason")
+            if isinstance(reason, str) and reason.strip():
+                return reason.strip()
+    return UNKNOWN
+
+
+def _scope_files(source: dict[str, Any]) -> list[str] | None:
+    found, value = _first_present([source], ("scope_files", "allowed_files"))
+    if not found and isinstance(source.get("task_scope"), dict):
+        found, value = _first_present([source["task_scope"]], ("files", "allowed_files"))
+    if not found and isinstance(source.get("issue"), dict):
+        found, value = _first_present([source["issue"]], ("scope_files", "allowed_files"))
+    files = _file_list(value) if found else None
+    # Пустой scope чаще означает отсутствие извлечённых правил, а не запрет всех файлов.
+    return files if files else None
+
+
+def _regression_files(sources: list[dict[str, Any]]) -> list[str] | str:
+    found, value = _first_present(sources, ("regression_files",))
+    if found:
+        direct = _file_list(value)
+        if direct is not None:
+            return direct
+    changed: list[str] | None = None
+    scope: list[str] | None = None
+    for source in sources:
+        if changed is None:
+            found, value = _first_present([source], ("changed_files", "files"))
+            if found:
+                changed = _file_list(value)
+        if scope is None:
+            scope = _scope_files(source)
+    if changed is None or scope is None:
+        return UNKNOWN
+
+    def allowed(path: str) -> bool:
+        for pattern in scope:
+            if pattern.endswith("/") and path.startswith(pattern):
+                return True
+            if fnmatch.fnmatchcase(path, pattern):
+                return True
+        return False
+
+    return sorted(path for path in changed if not allowed(path))
+
+
+def extract_quality(
+    meta: dict[str, Any],
+    outcome: dict[str, Any] | None = None,
+    dry_run_pr: dict[str, Any] | None = None,
+    report: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Детерминированные quality-поля из записанных артефактов одного run.
+
+    Приоритет публикационных фактов: outcomes → dry-run PR → сохранённый
+    ab_report → meta. ``unknown`` означает отсутствие доказательства; explicit
+    failure в любом обязательном условии valid_pr даёт ``false``.
+    """
+    sources = _nested_sources(
+        [source for source in (outcome, dry_run_pr, report, meta) if isinstance(source, dict)]
+    )
+    patch_size = _patch_size(sources)
+    status_value = meta.get("status")
+    if status_value == "success":
+        status_ok: bool | str = True
+    elif status_value is None:
+        status_ok = UNKNOWN
+    else:
+        status_ok = False
+    prerequisites = (
+        _pr_state(sources),
+        _patch_state(sources, patch_size),
+        status_ok,
+        _review_state(sources),
+    )
+    if any(value is False for value in prerequisites):
+        valid_pr: bool | str = False
+    elif all(value is True for value in prerequisites):
+        valid_pr = True
+    else:
+        valid_pr = UNKNOWN
+    merge_found, merge_value = _first_present(sources, ("merge_sha",))
+    merge_sha = (
+        merge_value.strip()
+        if merge_found and isinstance(merge_value, str) and merge_value.strip()
+        else UNKNOWN
+    )
+    return {
+        "valid_pr": valid_pr,
+        "verify_passed": _verify_state(sources),
+        "merge_sha": merge_sha,
+        "retries": _retries(sources),
+        "retry_reason": _retry_reason(sources),
+        "regression_files": _regression_files(sources),
+        "patch_size": patch_size,
+    }
+
+
+def dry_run_entry(data: Any, run: str, *, direct: bool = False) -> dict[str, Any]:
+    """Найти run в mapping/list dry_run_prs.json без догадок по соседним PR."""
+    if direct and isinstance(data, dict):
+        if any(key in data for key in ("pr", "number", "pr_number", "pr_url", "html_url")):
+            return data
+    if isinstance(data, dict):
+        if run in data:
+            value = data[run]
+            if isinstance(value, dict):
+                return value
+            return {"pr": value}
+        for container in ("runs", "prs", "pull_requests"):
+            if container in data:
+                found = dry_run_entry(data[container], run)
+                if found:
+                    return found
+        return {}
+    if isinstance(data, list):
+        matches = [
+            item for item in data
+            if isinstance(item, dict)
+            and str(item.get("run") or item.get("run_name") or "") == run
+        ]
+        return matches[0] if len(matches) == 1 else {}
+    return {}
+
+
+def _embedded_report(run_dir: Path) -> dict[str, Any]:
+    data = load_json(run_dir / "ab_report.json")
+    rows = data.get("rows")
+    if isinstance(rows, list):
+        matches = [
+            row for row in rows
+            if isinstance(row, dict) and row.get("run") == run_dir.name
+        ]
+        return matches[0] if len(matches) == 1 else {}
+    if isinstance(data.get("row"), dict):
+        return data["row"]
+    return data
+
+
+def _cost_usd(
+    run_dir: Path, usage: dict[str, Any], sources: list[dict[str, Any]]
+) -> int | float | str:
+    paths = sorted(run_dir.rglob("usage*.json"))
+    if paths:
+        complete = True
+        for path in paths:
+            data = load_json(path)
+            found, value = _first_present(
+                [data], ("estimated_cost", "estimated_cost_usd")
+            )
+            if not found or _number(value) is None:
+                complete = False
+        if complete:
+            return usage["totals"]["estimated_cost_usd"]
+    found, value = _first_present(sources, ("cost_usd",))
+    if found:
+        cost = _number(value)
+        if cost is not None:
+            return cost
+    return UNKNOWN
+
+
+def summarize_run(
+    run_dir: Path,
+    outcomes: dict[str, Any],
+    dry_run_prs: Any = None,
+) -> dict[str, Any] | None:
     meta = load_json(run_dir / "meta.json")
     if not meta:
         return None
@@ -270,6 +717,13 @@ def summarize_run(run_dir: Path, outcomes: dict[str, Any]) -> dict[str, Any] | N
     oc = outcomes.get(run_dir.name)
     if not isinstance(oc, dict):
         oc = {}
+    local_dry_path = run_dir / "dry_run_prs.json"
+    local_dry = load_json(local_dry_path) if local_dry_path.is_file() else {}
+    dry = dry_run_entry(dry_run_prs, run_dir.name)
+    if not dry and local_dry:
+        dry = dry_run_entry(local_dry, run_dir.name, direct=True)
+    embedded = _embedded_report(run_dir)
+    quality = extract_quality(meta, oc, dry, embedded)
     row = {
         "run": run_dir.name,
         "pair": None,
@@ -283,7 +737,7 @@ def summarize_run(run_dir: Path, outcomes: dict[str, Any]) -> dict[str, Any] | N
         ),
         "api_calls": usage["totals"]["api_calls"],
         "tokens": usage["totals"]["input_tokens"] + usage["totals"]["output_tokens"],
-        "cost_usd": usage["totals"]["estimated_cost_usd"],
+        "cost_usd": _cost_usd(run_dir, usage, [oc, dry, embedded, meta]),
         "lessons_selected": len(memory.get("lesson_ids") or []),
         "lessons_skipped": sum(int(v) for v in skipped.values()),
         "playbook": bool(memory.get("playbook")),
@@ -294,7 +748,25 @@ def summarize_run(run_dir: Path, outcomes: dict[str, Any]) -> dict[str, Any] | N
         "pr_iterations": oc.get("iterations"),
         "memory_error": memory.get("error"),
     }
+    row.update(quality)
     return row
+
+
+def _load_dry_run_prs(path: Path | None, strict: bool) -> Any:
+    if path is None:
+        return {}
+    if not path.exists():
+        if strict:
+            raise ValueError(f"--dry-run-prs: файл не найден: {path}")
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        if strict:
+            raise ValueError(
+                f"--dry-run-prs: не читается JSON ({path}): {exc}"
+            ) from exc
+        return {}
 
 
 def build_report(
@@ -302,6 +774,7 @@ def build_report(
     outcomes_path: Path | None,
     pairs_path: Path | None = None,
     strict: bool = False,
+    dry_run_prs_path: Path | None = None,
 ) -> dict[str, Any]:
     outcomes: dict[str, Any] = {}
     if outcomes_path:
@@ -324,17 +797,26 @@ def build_report(
                     f"--outcomes: ожидается JSON-объект run->{{merged,reverted,"
                     f"iterations}}, получено {type(raw).__name__}: {outcomes_path}"
                 )
+    if dry_run_prs_path is None:
+        for candidate in (
+            artifact_dir / "dry_run_prs.json",
+            artifact_dir.parent / "dry_run_prs.json",
+        ):
+            if candidate.is_file():
+                dry_run_prs_path = candidate
+                break
+    dry_run_prs = _load_dry_run_prs(dry_run_prs_path, strict)
     pairs = load_pairs(pairs_path, strict=strict)
     rows: list[dict[str, Any]] = []
     for run_dir in sorted(p for p in artifact_dir.iterdir() if p.is_dir()):
-        row = summarize_run(run_dir, outcomes)
+        row = summarize_run(run_dir, outcomes, dry_run_prs)
         if row:
             rows.append(row)
     by_mode: dict[str, list[dict[str, Any]]] = {mode: [] for mode in MODES}
     for row in rows:
         by_mode.setdefault(row["mode"], []).append(row)
 
-    def merge_rate(items: list[dict[str, Any]]) -> float | None:
+    def legacy_merge_rate(items: list[dict[str, Any]]) -> float | None:
         known = [i for i in items if isinstance(i.get("merged"), bool)]
         if not known:
             return None
@@ -352,18 +834,82 @@ def build_report(
         values = [number(i.get(field)) for i in items if i.get(field) is not None]
         return round(sum(values) / len(values), 2) if values else None
 
+    def numeric_values(items: list[dict[str, Any]], field: str) -> list[int | float]:
+        return [
+            value for item in items
+            if isinstance((value := item.get(field)), (int, float))
+            and not isinstance(value, bool)
+        ]
+
+    def quality_avg(items: list[dict[str, Any]], field: str) -> float | str:
+        values = numeric_values(items, field)
+        return round(sum(values) / len(values), 2) if values else UNKNOWN
+
+    def bool_stats(items: list[dict[str, Any]], field: str) -> dict[str, Any]:
+        known = [item[field] for item in items if isinstance(item.get(field), bool)]
+        return {
+            f"{field}_count": sum(value is True for value in known),
+            f"{field}_rate": round(sum(known) / len(known), 4) if known else UNKNOWN,
+            f"{field}_known": len(known),
+            f"{field}_unknown": len(items) - len(known),
+        }
+
     summary: dict[str, Any] = {}
     for mode in MODES:
         items = by_mode.get(mode) or []
-        summary[mode] = {
+        merge_values = []
+        for item in items:
+            if isinstance(item.get("merged"), bool):
+                merge_values.append(item["merged"])
+            elif item.get("merge_sha") != UNKNOWN:
+                merge_values.append(True)
+        regressions = [item.get("regression_files") for item in items]
+        known_regressions = [value for value in regressions if isinstance(value, list)]
+        regression_union = sorted({path for value in known_regressions for path in value})
+        retry_reasons = sorted({
+            item["retry_reason"] for item in items
+            if isinstance(item.get("retry_reason"), str)
+            and item["retry_reason"] != UNKNOWN
+        })
+        costs = numeric_values(items, "cost_usd")
+        cost_unknown = len(items) - len(costs)
+        known_cost_total = round(sum(costs), 4)
+        aggregate: dict[str, Any] = {
             "runs": len(items),
-            "merged_rate": merge_rate(items),
+            # Старое поле не меняет смысл; merge_rate дополнительно принимает
+            # записанный merge_sha как доказательство реального merge.
+            "merged_rate": legacy_merge_rate(items),
+            "merge_rate": round(sum(merge_values) / len(merge_values), 4)
+            if merge_values else UNKNOWN,
+            "merge_known": len(merge_values),
+            "merge_unknown": len(items) - len(merge_values),
             "revert_rate": revert_rate(items),
             "avg_attempts": avg(items, "attempts"),
             "avg_wall_time_s": avg(items, "wall_time_s"),
-            "total_cost_usd": round(sum(number(i.get("cost_usd")) for i in items), 4),
+            "total_cost_usd": (
+                known_cost_total if costs and not cost_unknown else UNKNOWN
+            ),
+            "known_cost_usd_total": known_cost_total,
+            "cost_usd_known": len(costs),
+            "cost_usd_unknown": cost_unknown,
             "avg_lessons_selected": avg(items, "lessons_selected"),
+            "avg_retries": quality_avg(items, "retries"),
+            "retries_known": len(numeric_values(items, "retries")),
+            "retries_unknown": len(items) - len(numeric_values(items, "retries")),
+            "retry_reasons": retry_reasons,
+            "retry_reason_unknown": sum(
+                item.get("retry_reason") == UNKNOWN for item in items
+            ),
+            "regression_files": regression_union,
+            "regression_files_known": len(known_regressions),
+            "regression_files_unknown": len(regressions) - len(known_regressions),
+            "avg_patch_size": quality_avg(items, "patch_size"),
+            "patch_size_known": len(numeric_values(items, "patch_size")),
+            "patch_size_unknown": len(items) - len(numeric_values(items, "patch_size")),
         }
+        aggregate.update(bool_stats(items, "valid_pr"))
+        aggregate.update(bool_stats(items, "verify_passed"))
+        summary[mode] = aggregate
     by_pair = group_pairs(rows, pairs)
     return {
         "rows": rows,
@@ -379,28 +925,86 @@ def _fmt_merged(value: Any) -> str:
     return "да" if value else "нет"
 
 
+def _fmt_quality_bool(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return UNKNOWN
+
+
+def _fmt_quality_rate(aggregate: dict[str, Any], field: str) -> str:
+    rate = aggregate.get(f"{field}_rate", UNKNOWN)
+    if not isinstance(rate, (int, float)) or isinstance(rate, bool):
+        return UNKNOWN
+    unknown = aggregate.get(f"{field}_unknown", 0)
+    suffix = f" ({unknown} unknown)" if unknown else ""
+    return f"{rate:.0%}{suffix}"
+
+
+def _md_cell(value: Any) -> str:
+    if isinstance(value, bool):
+        text = _fmt_quality_bool(value)
+    elif isinstance(value, list):
+        text = ", ".join(str(item) for item in value) if value else "[]"
+    else:
+        text = str(value if value is not None else UNKNOWN)
+    return text.replace("|", "\\|").replace("\n", " ")
+
+
 def render_markdown(report: dict[str, Any]) -> str:
     lines = ["# A/B: память агента (baseline vs shadow vs playbook vs retrieved)", ""]
-    lines.append("| режим | прогонов | merge rate | revert rate | avg attempts | avg wall, с | cost, $ | уроков в промпте |")
-    lines.append("|---|---|---|---|---|---|---|---|")
+    lines.append(
+        "| режим | прогонов | merge rate | revert rate | avg attempts | avg wall, с "
+        "| cost, $ | уроков в промпте | valid PR | verify | retries avg "
+        "| patch size avg | regression files |"
+    )
+    lines.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for mode, agg in report["by_mode"].items():
-        merged = agg["merged_rate"]
         reverted = agg["revert_rate"]
         lessons = agg["avg_lessons_selected"]
+        regressions = agg.get("regression_files", [])
+        regression_text = ", ".join(regressions) if regressions else "[]"
+        regression_unknown = agg.get("regression_files_unknown", 0)
+        if regression_unknown:
+            regression_text += f" ({regression_unknown} runs unknown)"
         lines.append(
             f"| {mode} | {agg['runs']} "
-            f"| {'—' if merged is None else f'{merged:.0%}'} "
+            f"| {_fmt_quality_rate(agg, 'merge')} "
             f"| {'—' if reverted is None else f'{reverted:.0%}'} "
             f"| {agg['avg_attempts'] if agg['avg_attempts'] is not None else '—'} "
             f"| {agg['avg_wall_time_s'] if agg['avg_wall_time_s'] is not None else '—'} "
             f"| {agg['total_cost_usd']} "
-            f"| {'—' if lessons is None else lessons} |"
+            f"| {'—' if lessons is None else lessons} "
+            f"| {_fmt_quality_rate(agg, 'valid_pr')} "
+            f"| {_fmt_quality_rate(agg, 'verify_passed')} "
+            f"| {agg.get('avg_retries', UNKNOWN)} "
+            f"| {agg.get('avg_patch_size', UNKNOWN)} "
+            f"| {_md_cell(regression_text)} |"
         )
     lines += [
         "",
-        "Вердикт по совокупности метрик принимает оператор (не по одному прогону)",
-        "и фиксирует его в HARNESS_RECOVERY_AND_MEMORY_PLAN.md (раздел P1.3).",
+        "Quality rates используют только известные результаты; unknown не считается ",
+        "ни успехом, ни ошибкой. Вердикт по совокупности метрик принимает оператор ",
+        "(не по одному прогону) и фиксирует его в HARNESS_RECOVERY_AND_MEMORY_PLAN.md ",
+        "(раздел P1.3).",
+        "",
+        "## Quality по прогонам",
+        "",
+        "| run | mode | valid_pr | verify_passed | merge_sha | retries | retry_reason "
+        "| regression_files | patch_size | cost_usd |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
+    for row in report.get("rows") or []:
+        lines.append(
+            f"| {_md_cell(row.get('run'))} | {_md_cell(row.get('mode'))} "
+            f"| {_fmt_quality_bool(row.get('valid_pr'))} "
+            f"| {_fmt_quality_bool(row.get('verify_passed'))} "
+            f"| {_md_cell(row.get('merge_sha', UNKNOWN))} "
+            f"| {_md_cell(row.get('retries', UNKNOWN))} "
+            f"| {_md_cell(row.get('retry_reason', UNKNOWN))} "
+            f"| {_md_cell(row.get('regression_files', UNKNOWN))} "
+            f"| {_md_cell(row.get('patch_size', UNKNOWN))} "
+            f"| {_md_cell(row.get('cost_usd', UNKNOWN))} |"
+        )
 
     by_pair = report.get("by_pair") or {}
     if by_pair:
@@ -469,6 +1073,9 @@ def main(argv: list[str] | None = None) -> int:
                          help="каталог: подкаталог на прогон с meta.json/memory.json")
     parser.add_argument("--outcomes", type=Path, default=None,
                          help="JSON: run -> {merged, reverted, iterations}")
+    parser.add_argument("--dry-run-prs", type=Path, default=None,
+                         help="JSON с фактами dry-run PR; по умолчанию ищется "
+                              "рядом с каталогом артефактов")
     parser.add_argument("--pairs", type=Path, default=None,
                          help="JSON: run -> pair_id (пары A/B); fallback — имя "
                               "подкаталога pair<N>-...")
@@ -482,7 +1089,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {args.artifacts} is not a directory", file=sys.stderr)
         return 1
     try:
-        report = build_report(args.artifacts, args.outcomes, args.pairs, strict=True)
+        report = build_report(
+            args.artifacts,
+            args.outcomes,
+            args.pairs,
+            strict=True,
+            dry_run_prs_path=args.dry_run_prs,
+        )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
