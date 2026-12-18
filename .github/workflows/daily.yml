@@ -1,6 +1,8 @@
 name: core / daily
-# A3: дневной цикл автономии. Раз в сутки:
-#   1) дайджест (очередь/активные/провалы/прогоны) -> дневник (#15 или inputs.diary_issue);
+# A3/A3+: дневной цикл автономии. Раз в сутки:
+#   1) дайджест (очередь/активные/провалы/прогоны + стоимость из
+#      usage-артефактов work-репо + канарейка недели «backlog растёт
+#      быстрее закрытий?») -> дневник (#15 или inputs.diary_issue);
 #   2) гигиена дневника (только вручную, инпут archive_days) — старые
 #      однотипные комментарии сворачиваются (minimizeComment, scripts/diary_archive.py);
 #   3) проектный отчёт P2.9 -> дневник (только если текст изменился, scripts/project_report.py);
@@ -141,6 +143,13 @@ jobs:
           INTEGRATIONS_GH_TOKEN: ${{ steps.integrations-token.outputs.token }}
           INTEGRATIONS_REPO: ${{ vars.INTEGRATIONS_REPO || 'free-autonomy-harness/fah-connection' }}
           DIARY_ISSUE: ${{ github.event.inputs.diary_issue || '15' }}
+          # A3+: стоимость дня читает usage-артефакты прогонов work-репо.
+          # Токен core имеет scope только на core, поэтому артефакты work
+          # скачиваются отдельным work-токеном (шаг work-token выше).
+          # Нет токена (dispatch_test_user=false) — секция честно покажет
+          # «н/д», дайджест не ломается.
+          WORK_REPO: ${{ steps.work.outputs.repo }}
+          WORK_GH_TOKEN: ${{ steps.work-token.outputs.token }}
         run: |
           python - <<'PY'
           import json, os, sys
@@ -163,24 +172,42 @@ jobs:
               {"alias": p["alias"], "repo": p["repo"]} for p in projects if p.get("repo")
           ] or [{"alias": "core", "repo": core_repo}]
           fallback_repo = run_sources[0]["repo"]
+          # A3+: стоимость — usage-артефакты прогонов work-репо; токен
+          # отдельный (work-token), core-токен на work не имеет scope.
+          work_repo = os.environ.get("WORK_REPO", "").strip()
+          work_token = os.environ.get("WORK_GH_TOKEN", "").strip()
+          cost_gh = GitHub(work_token) if work_token else gh
           digest = collect_digest(
               gh, core_repo, fallback_repo,
               diary_issue=diary_issue,
               run_sources=run_sources,
               projects=projects,
+              cost_repo=work_repo,
+              cost_client=cost_gh,
           )
           date_iso = datetime.now(timezone.utc).date().isoformat()
           markdown = render_digest(digest, date_iso=date_iso)
           Path("digest.md").write_text(markdown, encoding="utf-8")
           gh.comment(core_repo, diary_issue, markdown)
-          print(f"digest posted to diary #{os.environ['DIARY_ISSUE']}, projects={len(projects)}, run_sources={len(run_sources)}")
+          cost = digest.get("cost") or {}
+          canary = digest.get("canary") or {}
+          print(
+              f"digest posted to diary #{os.environ['DIARY_ISSUE']}, "
+              f"projects={len(projects)}, run_sources={len(run_sources)}, "
+              f"cost={cost.get('status')} "
+              f"(${cost.get('estimated_cost_usd') or 0:.4f}"
+              f" if known, unknown={cost.get('cost_unknown_count')}), "
+              f"canary: additions={canary.get('additions')} "
+              f"closed={canary.get('closed')} "
+              f"growing={canary.get('growing')}"
+          )
           # P4.2: событие в fah-connection. kick_integrations берёт
           # отдельный INTEGRATIONS_GH_TOKEN и сам гасит 403/404 (fail-soft):
           # без токена/доступа дайджест не ломается.
           kick_integrations(
               "daily_digest",
               f"Дайджест {date_iso}",
-              detail=f"проектов: {len(projects)}, вердиктов: {len(digest.get('verdicts') or [])}",
+              detail=f"проектов: {len(projects)}, вердиктов: {len(digest.get('test_user') or [])}",
               url="",
           )
           PY

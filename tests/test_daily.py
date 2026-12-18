@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -87,7 +88,7 @@ class MockGitHub:
         return [
             issue
             for issue in self.issues
-            if issue.get("state") == state
+            if (state == "all" or issue.get("state") == state)
             and wanted <= {label["name"] for label in issue.get("labels", [])}
         ]
 
@@ -281,9 +282,22 @@ class RenderDigestTest(unittest.TestCase):
             date_iso="2026-12-03",
         )
         self.assertTrue(text.startswith("# Дневной дайджест 2026-12-03"))
-        # 7 секций: очередь, активные, провалы, итоги дня, прогоны,
-        # живые проекты, тестирующий юзер — у каждой пустой «—».
-        self.assertEqual(text.count("—"), 7)
+        sections = {
+            part.split("\n", 1)[0]: part.split("\n", 1)[1]
+            for part in text.split("\n## ")[1:]
+        }
+        # 7 классических секций — у каждой пустой «—».
+        for name in (
+            "Очередь", "Активные", "Провалы", "Итоги дня",
+            "Последние прогоны", "Живые проекты", "Тестирующий юзер",
+        ):
+            self.assertIn("—", sections[name], name)
+        # Стоимость без источника — честное «н/д», не ноль и не «—».
+        self.assertIn("н/д", sections["Стоимость"])
+        # Канарейка без данных — явные нули, а не «всё ок».
+        self.assertIn(
+            "новых задач 0, закрыто 0", sections["Канареечный вопрос недели"]
+        )
 
     def test_backlog_count_rendered(self) -> None:
         digest = collect_digest(
@@ -779,6 +793,384 @@ class AbExperimentHygieneTest(unittest.TestCase):
         self.assertEqual(daily.ab_label_plan(issue), {"add": [], "remove": []})
 
 
+def make_usage_zip(files: dict[str, dict]) -> bytes:
+    """Zip с usage*.json — то, что отдаёт скачивание артефакта прогона."""
+    import io
+    import zipfile as zf
+
+    buffer = io.BytesIO()
+    with zf.ZipFile(buffer, "w") as archive:
+        for name, payload in files.items():
+            archive.writestr(name, json.dumps(payload))
+    return buffer.getvalue()
+
+
+class CostGitHub:
+    """Фейк для collect_cost: прогоны, артефакты, zip-скачивание."""
+
+    def __init__(
+        self,
+        runs: list[dict] | None = None,
+        artifacts_by_run: dict[int, list[dict]] | None = None,
+        zips_by_artifact: dict[int, bytes] | None = None,
+        artifacts_error: bool = False,
+    ) -> None:
+        self.runs = runs or []
+        self.artifacts_by_run = artifacts_by_run or {}
+        self.zips_by_artifact = zips_by_artifact or {}
+        self.artifacts_error = artifacts_error
+        self.downloaded: list[int] = []
+
+    def list_workflow_runs(self, repo, per_page=30):
+        return {"total_count": len(self.runs), "workflow_runs": self.runs[:per_page]}
+
+    def list_run_artifacts(self, repo, run_id):
+        if self.artifacts_error:
+            raise daily.GitHubError("GitHub API 403 for artifacts")
+        return list(self.artifacts_by_run.get(int(run_id), []))
+
+    def download_artifact(self, repo, artifact_id, dest):
+        payload = self.zips_by_artifact.get(int(artifact_id))
+        if payload is None:
+            raise daily.GitHubError("GitHub API 404 for artifact zip")
+        self.downloaded.append(int(artifact_id))
+        from pathlib import Path as _Path
+
+        dest = _Path(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(payload)
+        return dest
+
+
+FROZEN_NOW = datetime(2026, 12, 8, 6, 0, tzinfo=timezone.utc)
+RUN_TODAY = {
+    "id": 501, "name": "test-user", "status": "completed",
+    "conclusion": "success", "created_at": "2026-12-08T05:00:00Z",
+}
+RUN_YESTERDAY = {
+    "id": 502, "name": "agent", "status": "completed",
+    "conclusion": "success", "created_at": "2026-12-07T23:00:00Z",
+}
+RUN_LAST_WEEK = {
+    "id": 503, "name": "agent", "status": "completed",
+    "conclusion": "success", "created_at": "2026-12-01T10:00:00Z",
+}
+USAGE_RICH = {"api_calls": 3, "input_tokens": 1000, "output_tokens": 200,
+              "estimated_cost": 0.25}
+USAGE_POOR = {"api_calls": 1, "input_tokens": 10, "output_tokens": 5}
+
+
+class _FrozenDatetime(datetime):
+    """Замороженное «сейчас» для collect_digest (окно канарейки)."""
+
+    @classmethod
+    def now(cls, tz=None):
+        return FROZEN_NOW if tz else FROZEN_NOW.replace(tzinfo=None)
+
+
+class CollectCostTest(unittest.TestCase):
+    """A3+: стоимость дня из usage-артефактов прогонов work-репо."""
+
+    def cost_gh(self, runs, artifacts=None, zips=None, **kwargs) -> CostGitHub:
+        return CostGitHub(
+            runs, artifacts or {}, zips or {}, **kwargs
+        )
+
+    def test_aggregates_usage_artifacts_in_window(self) -> None:
+        gh = self.cost_gh(
+            [RUN_TODAY, RUN_YESTERDAY, RUN_LAST_WEEK],
+            artifacts={
+                501: [{"id": 11, "name": "harness-output", "expired": False}],
+                502: [{"id": 12, "name": "harness-output", "expired": False}],
+            },
+            zips={
+                11: make_usage_zip({"usage-1.json": USAGE_RICH}),
+                12: make_usage_zip({"usage-1.json": USAGE_RICH}),
+            },
+        )
+        cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
+        self.assertEqual(cost["status"], "ok")
+        # Прогон прошлой недели за окном — не сканируется.
+        self.assertEqual(cost["runs_in_window"], 2)
+        self.assertEqual(cost["runs_scanned"], 2)
+        self.assertEqual([row["run_id"] for row in cost["rows"]], [501, 502])
+        self.assertEqual(cost["api_calls"], 6)
+        self.assertEqual(cost["input_tokens"], 2000)
+        self.assertEqual(cost["output_tokens"], 400)
+        self.assertEqual(cost["estimated_cost_usd"], 0.5)
+        self.assertEqual(cost["cost_unknown_count"], 0)
+
+    def test_unknown_cost_is_not_zero(self) -> None:
+        """usage без цены: сумма — None (н/д), а не ложный 0."""
+        gh = self.cost_gh(
+            [RUN_TODAY],
+            artifacts={501: [{"id": 11, "name": "harness-output"}]},
+            zips={11: make_usage_zip({"usage-1.json": USAGE_POOR})},
+        )
+        cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
+        self.assertEqual(cost["status"], "ok")
+        self.assertIsNone(cost["estimated_cost_usd"])
+        self.assertEqual(cost["cost_unknown_count"], 1)
+        self.assertEqual(cost["api_calls"], 1)
+
+    def test_mixed_cost_totals_lower_bound(self) -> None:
+        gh = self.cost_gh(
+            [RUN_TODAY, RUN_YESTERDAY],
+            artifacts={
+                501: [{"id": 11, "name": "harness-output"}],
+                502: [{"id": 12, "name": "harness-output"}],
+            },
+            zips={
+                11: make_usage_zip({"usage-1.json": USAGE_RICH}),
+                12: make_usage_zip({"usage-1.json": USAGE_POOR}),
+            },
+        )
+        cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
+        self.assertEqual(cost["estimated_cost_usd"], 0.25)
+        self.assertEqual(cost["cost_unknown_count"], 1)
+
+    def test_run_without_usage_artifact_is_skipped(self) -> None:
+        gh = self.cost_gh(
+            [RUN_TODAY],
+            artifacts={501: [{"id": 13, "name": "site-package", "expired": False}]},
+        )
+        cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
+        self.assertEqual(cost["status"], "no-data")
+        self.assertEqual(cost["rows"], [])
+        self.assertEqual(gh.downloaded, [])
+
+    def test_expired_artifact_ignored_but_usage_named_taken(self) -> None:
+        gh = self.cost_gh(
+            [RUN_TODAY],
+            artifacts={501: [
+                {"id": 14, "name": "harness-output", "expired": True},
+                {"id": 15, "name": "usage-report", "expired": False},
+            ]},
+            zips={15: make_usage_zip({"usage-1.json": USAGE_RICH})},
+        )
+        cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
+        self.assertEqual(cost["status"], "ok")
+        self.assertEqual(gh.downloaded, [15])
+
+    def test_artifact_api_error_is_fail_soft(self) -> None:
+        gh = self.cost_gh([RUN_TODAY], artifacts_error=True)
+        cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
+        self.assertEqual(cost["status"], "error")
+        self.assertEqual(cost["rows"], [])
+        self.assertTrue(cost["errors"])
+
+    def test_no_runs_in_window_is_no_data(self) -> None:
+        gh = self.cost_gh([RUN_LAST_WEEK])
+        cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
+        self.assertEqual(cost["status"], "no-data")
+        self.assertEqual(cost["runs_in_window"], 0)
+
+    def test_empty_repo_is_off(self) -> None:
+        cost = daily.collect_cost(CostGitHub(), "", now=FROZEN_NOW)
+        self.assertEqual(cost["status"], "off")
+
+
+class RenderCostTest(unittest.TestCase):
+    """Секция «Стоимость» честна к unknown/пустым данным."""
+
+    def test_renders_table_and_total(self) -> None:
+        text = render_digest({
+            "cost": {
+                "status": "ok", "repo": "o/work", "window_hours": 36,
+                "since": "2026-12-07T06:00:00Z", "runs_in_window": 2,
+                "runs_scanned": 2, "api_calls": 4, "input_tokens": 1010,
+                "output_tokens": 205, "estimated_cost_usd": 0.25,
+                "cost_unknown_count": 1,
+                "rows": [{
+                    "run_id": 501, "name": "test-user",
+                    "created_at": "2026-12-08T05:00:00Z", "api_calls": 3,
+                    "input_tokens": 1000, "output_tokens": 200,
+                    "estimated_cost_usd": 0.25, "cost_unknown_count": 0,
+                }],
+            },
+        }, date_iso="2026-12-08")
+        self.assertIn("## Стоимость", text)
+        self.assertIn("| 501 | test-user | 2026-12-08T05:00 | 3 | 1000 | 200 | 0.2500 |", text)
+        self.assertIn("Всего: $0.2500", text)
+        self.assertIn("нижняя граница", text)
+
+    def test_all_unknown_renders_nd(self) -> None:
+        text = render_digest({
+            "cost": {"status": "ok", "rows": [{
+                "run_id": 502, "name": "agent", "created_at": "2026-12-08T05:00:00Z",
+                "api_calls": 1, "input_tokens": 10, "output_tokens": 5,
+                "estimated_cost_usd": None, "cost_unknown_count": 1,
+            }], "estimated_cost_usd": None, "cost_unknown_count": 1},
+        }, date_iso="2026-12-08")
+        self.assertIn("н/д", text)
+        self.assertIn("Всего: н/д", text)
+
+    def test_off_and_error_render_nd(self) -> None:
+        off = render_digest({"cost": {"status": "off"}}, date_iso="2026-12-08")
+        self.assertIn("н/д (источник стоимости не задан)", off)
+        err = render_digest({
+            "cost": {"status": "error", "errors": ["GitHub API 403 for artifacts"]},
+        }, date_iso="2026-12-08")
+        self.assertIn("н/д (GitHub API 403", err)
+
+
+class CollectCanaryTest(unittest.TestCase):
+    """A3+: канарейка недели — новые задачи против закрытий."""
+
+    @staticmethod
+    def harness_issue(number, labels, *, created, title=None) -> dict:
+        return make_issue(number, title or f"Задача {number}", labels, state="open") | {
+            "created_at": created,
+        }
+
+    def test_additions_dedup_labels_and_filter_by_created(self) -> None:
+        gh = MockGitHub([
+            self.harness_issue(10, ["harness:backlog"], created="2026-12-07T10:00:00Z"),
+            # Обе метки — в дополнениях ровно один раз.
+            self.harness_issue(11, ["harness:task", "harness:continue"],
+                               created="2026-12-06T10:00:00Z"),
+            # Создана давно: обновлялась в окне, но не «новая».
+            self.harness_issue(12, ["harness:backlog"], created="2026-11-01T10:00:00Z"),
+            # Без harness-метки: не задача харнеса.
+            self.harness_issue(13, ["question"], created="2026-12-07T10:00:00Z"),
+            self.harness_issue(14, ["harness:done"], created="2026-12-05T10:00:00Z",
+                               title="Приехавшая и закрытая"),
+        ])
+        canary = daily.collect_backlog_canary(gh, "o/core", now=FROZEN_NOW)
+        self.assertEqual(canary["status"], "ok")
+        self.assertEqual(canary["additions"], 3)
+        numbers = {item["number"] for item in canary["additions_items"]}
+        self.assertEqual(numbers, {10, 11, 14})
+        self.assertEqual(canary["closed"], 0)
+        self.assertTrue(canary["growing"])
+
+    def test_closures_from_done_and_failed(self) -> None:
+        done = self.harness_issue(
+            21, ["harness:done"], created="2026-12-07T08:00:00Z",
+        )
+        done["state"] = "closed"
+        done["closed_at"] = "2026-12-07T12:00:00Z"
+        failed = self.harness_issue(
+            22, ["harness:failed"], created="2026-12-06T08:00:00Z",
+        )
+        failed["state"] = "closed"
+        failed["closed_at"] = "2026-12-07T12:00:00Z"
+        gh = MockGitHub([done, failed], comments_by_issue={21: [], 22: []})
+        canary = daily.collect_backlog_canary(gh, "o/core", now=FROZEN_NOW)
+        self.assertEqual(canary["closed"], 2)
+        self.assertEqual(canary["closed_done"], 1)
+        self.assertEqual(canary["closed_failed"], 1)
+        self.assertFalse(canary["growing"])
+
+    def test_empty_week_is_explicit_zero(self) -> None:
+        canary = daily.collect_backlog_canary(MockGitHub([]), "o/core", now=FROZEN_NOW)
+        self.assertEqual(canary["additions"], 0)
+        self.assertEqual(canary["closed"], 0)
+        self.assertFalse(canary["growing"])
+
+    def test_api_error_is_not_ok(self) -> None:
+        gh = MockGitHub([])
+        gh.list_issues = mock.MagicMock(
+            side_effect=daily.GitHubError("GitHub API 500")
+        )
+        canary = daily.collect_backlog_canary(gh, "o/core", now=FROZEN_NOW)
+        self.assertEqual(canary["status"], "error")
+        self.assertTrue(canary["error"])
+
+    def test_render_canary_sections(self) -> None:
+        growing = render_digest({
+            "canary": {
+                "status": "ok", "window_days": 7, "since": "2026-12-01",
+                "additions": 9, "closed": 4, "closed_done": 3,
+                "closed_failed": 1, "backlog_now": 7, "growing": True,
+                "additions_items": [{"number": 10, "title": "Новая задача"}],
+            },
+        }, date_iso="2026-12-08")
+        self.assertIn("## Канареечный вопрос недели", growing)
+        self.assertIn("новых задач 9, закрыто 4", growing)
+        self.assertIn("в backlog сейчас 7", growing)
+        self.assertIn("⚠️ Новые backlog-задачи появляются быстрее, чем закрываются (9 > 4)", growing)
+        self.assertIn("- новая #10 Новая задача", growing)
+
+        calm = render_digest({
+            "canary": {
+                "status": "ok", "window_days": 7, "since": "2026-12-01",
+                "additions": 2, "closed": 5, "closed_done": 5,
+                "closed_failed": 0, "backlog_now": 1, "growing": False,
+                "additions_items": [],
+            },
+        }, date_iso="2026-12-08")
+        self.assertIn("✅ Закрытия не отстают от новых задач (5 ≥ 2)", calm)
+
+        empty = render_digest({
+            "canary": {
+                "status": "ok", "window_days": 7, "since": "2026-12-01",
+                "additions": 0, "closed": 0, "closed_done": 0,
+                "closed_failed": 0, "backlog_now": 0, "growing": False,
+                "additions_items": [],
+            },
+        }, date_iso="2026-12-08")
+        self.assertIn("— за неделю не было ни новых задач, ни закрытий.", empty)
+
+        broken = render_digest({
+            "canary": {"status": "error", "error": "harness:backlog: GitHub API 500"},
+        }, date_iso="2026-12-08")
+        self.assertIn("нет данных (harness:backlog: GitHub API 500)", broken)
+
+
+class DigestCostCanaryIntegrationTest(unittest.TestCase):
+    """A3+ в collect_digest: стоимость и канарейка едут в дайджест."""
+
+    def test_without_cost_repo_cost_is_off_and_canary_collected(self) -> None:
+        issues = [
+            make_issue(1, "Новая задача", ["harness:backlog"]),
+        ]
+        issues[0]["created_at"] = "2026-12-07T10:00:00Z"
+        gh = MockGitHub(issues)
+        with mock.patch.object(daily, "datetime", _FrozenDatetime):
+            digest = collect_digest(gh, "o/core", "o/sandbox")
+        self.assertEqual(digest["cost"]["status"], "off")
+        self.assertEqual(digest["canary"]["additions"], 1)
+        self.assertEqual(digest["canary"]["backlog_now"], 1)
+        text = render_digest(digest, date_iso="2026-12-08")
+        self.assertIn("## Стоимость", text)
+        self.assertIn("н/д (источник стоимости не задан)", text)
+        self.assertIn("## Канареечный вопрос недели", text)
+        self.assertIn("⚠️ Новые backlog-задачи появляются быстрее", text)
+
+    def test_cost_repo_flows_into_digest(self) -> None:
+        gh = MockGitHub([])
+        cost_gh = CostGitHub(
+            [RUN_TODAY],
+            artifacts_by_run={501: [{"id": 11, "name": "harness-output"}]},
+            zips_by_artifact={11: make_usage_zip({"usage-1.json": USAGE_RICH})},
+        )
+        with mock.patch.object(daily, "datetime", _FrozenDatetime):
+            digest = collect_digest(
+                gh, "o/core", "o/sandbox", cost_repo="o/work", cost_client=cost_gh
+            )
+        self.assertEqual(digest["cost"]["status"], "ok")
+        self.assertEqual(digest["cost"]["estimated_cost_usd"], 0.25)
+        text = render_digest(digest, date_iso="2026-12-08")
+        self.assertIn("Всего: $0.2500", text)
+
+    def test_dated_entries_contract(self) -> None:
+        """A3: каждая запись дневника — отдельный комментарий с датой.
+
+        Дайджест публикуется одним комментарием с датой в заголовке;
+        вердикты тест-юзера — отдельными комментариями с полем «Дата».
+        Секции A3+ (стоимость, канарейка) живут внутри комментария дайджеста
+        и не ломают ни заголовок, ни маркеры (chronicle/diary_archive).
+        """
+        gh = MockGitHub(list(FIXTURE_ISSUES), list(FIXTURE_RUNS), comments=[DIARY_COMMENT])
+        digest = collect_digest(gh, "o/core", "o/sandbox", diary_issue=15)
+        text = render_digest(digest, date_iso="2026-12-04")
+        self.assertTrue(text.startswith("# Дневной дайджест 2026-12-04\n"))
+        # Маркеры, на которые опираются diary_archive и chronicle, не тронуты.
+        self.assertNotIn("<!-- test-user:verdict -->", text)
+        self.assertEqual(len(gh.posted), 0)
+
+
 class DailyWorkflowWiringTest(unittest.TestCase):
     """daily.yml: A/B-гигиена подключена, promotion берёт чистого кандидата."""
 
@@ -835,6 +1227,25 @@ class DailyWorkflowWiringTest(unittest.TestCase):
         self.assertNotIn("harness-work", step["run"])
         self.assertNotIn("fah-work", step["run"])
         self.assertNotIn("free-autonomy-harness/fah-work", step["run"])
+
+    def test_digest_step_reads_cost_from_work_repo(self) -> None:
+        """A3+: стоимость — usage-артефакты work-репо отдельным токеном."""
+        digest_step = next(
+            s for s in self.steps if s.get("id") == "digest"
+        )
+        self.assertEqual(digest_step["env"]["WORK_REPO"], "${{ steps.work.outputs.repo }}")
+        self.assertEqual(
+            digest_step["env"]["WORK_GH_TOKEN"],
+            "${{ steps.work-token.outputs.token }}",
+        )
+        run = digest_step["run"]
+        self.assertIn("cost_repo=work_repo", run)
+        self.assertIn("cost_client=cost_gh", run)
+        self.assertIn("GitHub(work_token) if work_token else gh", run)
+        # Порядок: work/work-token резолвятся до digest-шага.
+        ids = [s.get("id") for s in self.steps]
+        self.assertLess(ids.index("work"), ids.index("digest"))
+        self.assertLess(ids.index("work-token"), ids.index("digest"))
 
     def test_daily_workflow_has_no_stale_repo_names(self) -> None:
         text = (ROOT / ".github" / "workflows" / "daily.yml").read_text(encoding="utf-8")
