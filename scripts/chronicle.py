@@ -1001,16 +1001,20 @@ def parse_day_file(path: Path) -> tuple[str, dict[str, Any] | None, str]:
     if not marker:
         return day, None, raw
     payload = raw[marker.end():]
-    # Жадно: JSON-блок в файле дня последний, а внутри строк может быть
-    # ``` (например, лог в блоке «Сделано») — нежадный матч обрезал бы JSON.
-    match = re.search(r"```json\s*(.*)\s*```", payload, re.DOTALL)
-    if not match:
+    # JSONDecoder читает ровно один объект и знает границы строк: ``` внутри
+    # JSON не обрезает payload, а текст после closing fence (есть у части v1)
+    # не попадает в json.loads. Closing fence обязателен, но не обязан быть EOF.
+    opening = re.search(r"(?m)^[^\S\r\n]*```json[^\S\r\n]*\r?\n", payload)
+    if not opening:
         return day, None, raw
+    start = opening.end() + len(re.match(r"\s*", payload[opening.end():]).group(0))
     try:
-        facts = json.loads(match.group(1))
+        facts, end = json.JSONDecoder().raw_decode(payload, start)
     except json.JSONDecodeError:
         return day, None, raw
     if not isinstance(facts, dict):
+        return day, None, raw
+    if not re.match(r"\s*```[^\S\r\n]*(?:\r?\n|$)", payload[end:]):
         return day, None, raw
     return day, facts, raw
 

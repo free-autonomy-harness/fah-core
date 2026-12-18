@@ -766,6 +766,27 @@ class DayFileTest(unittest.TestCase):
         self.assertIsNotNone(facts)
         self.assertEqual(facts["tasks"][0]["number"], 5)
 
+    def test_legacy_v1_day_file_allows_content_after_json_fence(self) -> None:
+        """Опубликованный v1 не обязан заканчиваться machine-блоком."""
+        legacy = {
+            "date": "2026-12-01",
+            "tasks": [{"number": 5, "title": "Старая задача", "url": "u"}],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "2026-12-01.md"
+            path.write_text(
+                "# Хроника 2026-12-01\n\n"
+                + chronicle.LEGACY_DAY_MARKER
+                + "\n\n```json\n"
+                + json.dumps(legacy, ensure_ascii=False)
+                + "\n```\n\nСохранённый ручной postscript.\n",
+                encoding="utf-8",
+            )
+            day, facts, _raw = chronicle.parse_day_file(path)
+        self.assertEqual(day, "2026-12-01")
+        self.assertIsNotNone(facts)
+        self.assertEqual(facts["tasks"][0]["number"], 5)
+
     def test_legacy_v1_day_file_with_crlf_is_still_readable(self) -> None:
         """CRLF/отступ маркера не ломают чтение старого дня."""
         legacy = {
