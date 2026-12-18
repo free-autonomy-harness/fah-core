@@ -308,6 +308,17 @@ class AutocreatePendingCapTest(unittest.TestCase):
             "conclusion": "success",
             "updated_at": finished,
         }
+        # С #193 success подтверждается create/exists-артефактом нужного репо.
+        self.api.find_artifact.return_value = {"id": 1}
+
+        def download(repo, run_id, name, dest):
+            Path(dest).mkdir(parents=True, exist_ok=True)
+            (Path(dest) / "bootstrap-result.json").write_text(
+                json.dumps({"repo": "o/notes", "repo_status": "created"}),
+                encoding="utf-8",
+            )
+
+        self.api.download_artifact_named.side_effect = download
         self.api.get_repo.return_value = {"default_branch": "main"}
         self.api.get_issue.return_value = {
             "labels": [{"name": dispatch.AUTO_CREATED_RESERVED_LABEL}]
@@ -621,7 +632,14 @@ class ResumePublishBridgeTest(unittest.TestCase):
 
 
 class FindRepoNewRunArtifactTest(unittest.TestCase):
-    """(15) без артефакта принимается только незавершённый прогон."""
+    """(15) поиск прогона — по времени marker'а, без присвоения по артефакту.
+
+    С #193 артефакт в поиске не участвует: у running/cancelled/failed его
+    может ещё или уже не быть, а завершённый чужой прогон не присваивается
+    по одному времени. Соответствие target и create/exists отдельно
+    проверяет ``_repo_new_attempt_state``; нечитаемый ``since`` не выбирает
+    древний чужой прогон вовсе.
+    """
 
     def _api(self) -> mock.MagicMock:
         api = mock.MagicMock()
@@ -633,19 +651,23 @@ class FindRepoNewRunArtifactTest(unittest.TestCase):
         }
         return api
 
-    def test_completed_run_without_artifact_is_not_claimed(self) -> None:
+    def test_without_timestamp_no_foreign_run_is_claimed(self) -> None:
         api = self._api()
-        with mock.patch.object(dispatch, "_repo_new_run_artifact_repo", return_value=None):
-            run = dispatch._find_repo_new_run(api, "o/manage", "o/target", None)
-        self.assertEqual(run["id"], 11)
+        with mock.patch.object(dispatch, "_repo_new_run_artifact") as artifact:
+            self.assertIsNone(
+                dispatch._find_repo_new_run(api, "o/manage", "o/target", None)
+            )
+        artifact.assert_not_called()
 
-    def test_matching_artifact_wins(self) -> None:
+    def test_earliest_run_after_since_wins_without_artifact(self) -> None:
         api = self._api()
-        with mock.patch.object(
-            dispatch, "_repo_new_run_artifact_repo", side_effect=["o/other", "o/target"]
-        ):
-            run = dispatch._find_repo_new_run(api, "o/manage", "o/target", None)
+        with mock.patch.object(dispatch, "_repo_new_run_artifact") as artifact:
+            run = dispatch._find_repo_new_run(
+                api, "o/manage", "o/target",
+                datetime(2026, 12, 14, 10, 4, 0, tzinfo=timezone.utc),
+            )
         self.assertEqual(run["id"], 11)
+        artifact.assert_not_called()
 
     def test_artifact_payload_not_dict_returns_none(self) -> None:
         api = mock.MagicMock()

@@ -761,15 +761,19 @@ class TriageRegistersTargetTest(unittest.TestCase):
         workflows = [call.args[1] for call in self.api.dispatch_workflow.call_args_list]
         self.assertEqual(workflows, [dispatch.REPO_NEW_WORKFLOW])
 
-    def test_register_failure_does_not_clarify(self) -> None:
-        # Workflow мог не запуститься — variable-мост всё равно едет.
+    def test_register_failure_is_not_masked_by_variable_bridge(self) -> None:
+        # Ошибка target-register не подавляется: bridge не ставится, target-лейбл
+        # не выдаётся, issue остаётся в очереди для идемпотентного повтора.
         self.api.get_repo.return_value = {"default_branch": "main"}
         self.api.dispatch_workflow.side_effect = HarnessError("no permission")
-        alias = self._create()
-        self.assertEqual(alias, "harness-notes")
-        self.api.set_variable.assert_called_once()
+        result = self._create()
+        self.assertIs(result, dispatch.TRIAGE_DEFERRED)
+        self.api.set_variable.assert_not_called()
+        added = [label for call in self.api.add_labels.call_args_list for label in call.args[2]]
+        self.assertNotIn("target:harness-notes", added)
         bodies = [call.args[2] for call in self.api.comment.call_args_list]
         self.assertFalse(any("triage — нужен оператор" in body for body in bodies))
+        self.assertTrue(any("target-register" in body for body in bodies), bodies)
 
     def test_bridge_is_not_proof_of_registration(self) -> None:
         # BR-2: мост есть, но ни манифеста, ни PR — регистрацию повторяем.

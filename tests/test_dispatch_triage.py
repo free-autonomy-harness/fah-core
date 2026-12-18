@@ -417,6 +417,8 @@ class TriageCreateRepoGatesTest(unittest.TestCase):
         self.api.list_issues.return_value = [
             {"number": 9, "created_at": dispatch.utcnow()[:10] + "T00:00:00Z"},
         ]
+        self.api.get_repo.side_effect = GitHubError(404, "Not Found", "u")
+        self.api.issue_comments.return_value = []
         self.assertIsNone(self._create())
         self.api.dispatch_workflow.assert_not_called()
         self.assertIn("кап", self.api.comment.call_args[0][2])
@@ -450,9 +452,11 @@ class TriageCreateRepoGatesTest(unittest.TestCase):
             dispatch.AUTO_CREATE_DAILY: "2",
         }.get(name)
         self.api.default_branch.return_value = "main"
-        # Репо уже существует (подтверждено): repo-new не нужен, а target
-        # регистрируется (PR/ветки регистрации ещё нет).
-        self.api.get_repo.return_value = {"default_branch": "main"}
+        # repo-new асинхронен: первый dispatch только запускает bootstrap.
+        self.api.get_repo.side_effect = [
+            GitHubError(404, "Not Found", "u"),
+            {"default_branch": "main"},
+        ]
         self.api.issue_comments.return_value = []
 
         def get(path, *args, **kwargs):
@@ -465,6 +469,26 @@ class TriageCreateRepoGatesTest(unittest.TestCase):
 
         self.api.get.side_effect = get
         with mock.patch.dict(os.environ, {"HARNESS_MANAGE_REPO": "o/fah-manage-settings"}):
+            first = self._create()
+        self.assertIs(first, dispatch.TRIAGE_DEFERRED)
+        self.assertEqual(
+            [call.args[1] for call in self.api.dispatch_workflow.call_args_list],
+            ["repo-new.yml"],
+        )
+
+        # Следующий dispatch видит успешный run и подтверждённый artifact.
+        self.api.get_repo.side_effect = None
+        self.api.get_repo.return_value = {"default_branch": "main"}
+        marker = {
+            "state": "pending", "repo": "o/harness-notes", "attempts": 1,
+            "at": dispatch.utcnow(), "run_id": 991,
+        }
+        confirmed = {
+            "kind": "success", "run_id": 991, "run_url": "https://example/run/991",
+            "detail": "bootstrap-result подтверждён",
+        }
+        with mock.patch.object(dispatch, "_repo_create_marker", return_value=marker), \
+             mock.patch.object(dispatch, "_repo_new_attempt_state", return_value=confirmed):
             alias = self._create()
         self.assertEqual(alias, "harness-notes")
         # repo-new — на manage-репо, target-register — на core.
@@ -610,7 +634,7 @@ class RepoTemplateGateTest(unittest.TestCase):
         self.assertEqual(
             payload,
             {"mode": "create", "name": "harness-notes",
-             "alias": "harness-notes", "template": "vite"},
+             "alias": "harness-notes", "template": "vite", "private": "false"},
         )
 
 
@@ -680,7 +704,20 @@ class TriageCreateRepoPendingTest(unittest.TestCase):
         ]
         first = self._create()
         self.assertIs(first, dispatch.TRIAGE_DEFERRED)
-        # Прогон repo-new завершился успешно, репо появилось: подтверждаем.
+        # Прогон repo-new завершился успешно, репо появилось: подтверждаем
+        # по create/exists-артефакту нужного репозитория.
+        self.api.find_artifact.return_value = {"id": 1}
+
+        def download(repo, run_id, name, dest):
+            Path(dest).mkdir(parents=True, exist_ok=True)
+            (Path(dest) / "bootstrap-result.json").write_text(
+                json.dumps(
+                    {"repo": "o/harness-notes", "repo_status": "created", "issue": 7}
+                ),
+                encoding="utf-8",
+            )
+
+        self.api.download_artifact_named.side_effect = download
         finished = (
             datetime.now(timezone.utc) - timedelta(minutes=10)
         ).isoformat(timespec="seconds")
@@ -913,6 +950,40 @@ class TriageCreateRepoRunStateTest(unittest.TestCase):
         self.assertEqual(self._workflows(), [])
         self.assertFalse(any("репозиторий создан" in b for b in self._comment_bodies()))
 
+    def test_existing_repo_does_not_finish_while_run_in_progress(self) -> None:
+        # GET /repos=200 во время bootstrap не равен «репозиторий создан»:
+        # target-register и AUTOCREATED не должны появляться до успеха run.
+        self._marker(run_id=336, attempts=1)
+        self.api.get_workflow_run.return_value = {
+            "id": 336,
+            "status": "in_progress",
+            "run_started_at": dispatch.utcnow(),
+        }
+        self.api.get_repo.side_effect = None
+        self.api.get_repo.return_value = {"default_branch": "main"}
+        result = self._create()
+        self.assertIs(result, dispatch.TRIAGE_DEFERRED)
+        self.assertEqual(self._workflows(), [])
+        self.assertNotIn(dispatch.AUTO_CREATED_LABEL, self._added_labels())
+        self.assertNotIn("target:harness-notes", self._added_labels())
+        self.assertFalse(any("репозиторий создан" in b for b in self._comment_bodies()))
+
+    def test_existing_repo_does_not_finish_after_cancelled_run(self) -> None:
+        self._marker(run_id=337, attempts=1)
+        self.api.get_workflow_run.return_value = {
+            "id": 337,
+            "status": "completed",
+            "conclusion": "cancelled",
+        }
+        self.api.get_repo.side_effect = None
+        self.api.get_repo.return_value = {"default_branch": "main"}
+        result = self._create()
+        self.assertIs(result, dispatch.TRIAGE_DEFERRED)
+        self.assertEqual(self._workflows(), ["repo-new.yml"])
+        self.assertNotIn(dispatch.AUTO_CREATED_LABEL, self._added_labels())
+        self.assertNotIn("target:harness-notes", self._added_labels())
+        self.assertFalse(any("репозиторий создан" in b for b in self._comment_bodies()))
+
     def test_successful_run_without_repo_retries_after_wait(self) -> None:
         self._marker(run_id=444, attempts=1)
         finished = (
@@ -945,6 +1016,282 @@ class TriageCreateRepoRunStateTest(unittest.TestCase):
         self.assertIs(result, dispatch.TRIAGE_DEFERRED)
         self.assertEqual(self._workflows(), [])
         self.assertFalse(any("репозиторий создан" in b for b in self._comment_bodies()))
+
+
+
+
+class RepoCreateDispatchHardeningTest(unittest.TestCase):
+    """Fail-closed инварианты repo-new: marker, active-run, artifact и cap."""
+
+    def setUp(self) -> None:
+        self.api = mock.MagicMock()
+        # Slice 2: live re-check перед repo-new читает лейблы через get_issue.
+        self.api.get_issue.return_value = {"number": 7, "labels": []}
+        self.api.list_issues.return_value = []
+        self.api.issue_comments.return_value = []
+        self.api.default_branch.return_value = "main"
+        self.api.get_repo.side_effect = GitHubError(404, "Not Found", "u")
+        self.api.get.return_value = {}
+        self.api.get_variable.side_effect = lambda repo, name: {
+            dispatch.AUTO_CREATE_SWITCH: "1",
+            dispatch.AUTO_CREATE_DAILY: "2",
+        }.get(name)
+        self.decision = {
+            "action": "create_repo", "target": "",
+            "repo_name": "harness-notes", "labels": ["allow-deps"],
+        }
+        self.env = mock.patch.dict(
+            os.environ, {"HARNESS_MANAGE_REPO": "o/fah-manage-settings"}
+        )
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def _create(self):
+        return dispatch._triage_create_repo(
+            self.api, "o/core", 7, self.decision, "LLM",
+            issue_body="template: vite\nЗадача.",
+        )
+
+    def test_active_run_api_error_fails_closed_without_dispatch(self) -> None:
+        self.api.get.side_effect = HarnessError("actions unavailable")
+        result = self._create()
+        self.assertIs(result, dispatch.TRIAGE_DEFERRED)
+        self.api.dispatch_workflow.assert_not_called()
+
+    def test_attempt_marker_is_written_before_workflow_dispatch(self) -> None:
+        events: list[str] = []
+
+        def marker(*args, **kwargs) -> bool:
+            events.append("marker")
+            return True
+
+        def workflow(*args, **kwargs) -> None:
+            events.append("dispatch")
+
+        self.api.dispatch_workflow.side_effect = workflow
+        with mock.patch.object(dispatch, "upsert_progress", side_effect=marker):
+            result = self._create()
+        self.assertIs(result, dispatch.TRIAGE_DEFERRED)
+        self.assertEqual(events, ["marker", "dispatch"])
+
+    def test_marker_upsert_failure_prevents_workflow_dispatch(self) -> None:
+        # Первый read marker'а проходит, запись progress падает. Раньше upsert
+        # проглатывал ошибку, поэтому workflow запускался без durable-marker'а.
+        self.api.issue_comments.side_effect = [
+            [],
+            HarnessError("progress unavailable"),
+        ]
+        result = self._create()
+        self.assertIsNone(result)
+        self.api.dispatch_workflow.assert_not_called()
+        bodies = [call.args[2] for call in self.api.comment.call_args_list]
+        self.assertTrue(any("marker repo-new" in body for body in bodies), bodies)
+
+    def test_find_run_does_not_require_artifact_before_success(self) -> None:
+        # Production-marker пишется ДО dispatch и сначала не имеет run_id.
+        # Running/failed run обязан находиться по времени без artifact.
+        run = {"id": 901, "created_at": dispatch.utcnow(), "status": "in_progress"}
+        with mock.patch.object(dispatch, "_repo_new_runs", return_value=[run]), \
+             mock.patch.object(dispatch, "_repo_new_run_artifact") as artifact:
+            found = dispatch._find_repo_new_run(
+                self.api, "o/fah-manage-settings", "o/harness-notes",
+                dispatch._parse_ts(run["created_at"]),
+            )
+        self.assertEqual(found, run)
+        artifact.assert_not_called()
+
+    def test_fallback_running_and_failed_without_run_id_or_artifact(self) -> None:
+        marker = {
+            "state": "pending", "repo": "o/harness-notes", "attempts": 1,
+            "at": dispatch.utcnow(),
+        }
+        for status, conclusion, expected in (
+            ("in_progress", None, "running"),
+            ("completed", "failure", "failed"),
+            ("completed", "cancelled", "failed"),
+        ):
+            with self.subTest(expected=expected, conclusion=conclusion):
+                run = {
+                    "id": 901, "created_at": dispatch.utcnow(),
+                    "status": status, "conclusion": conclusion,
+                }
+                with mock.patch.object(dispatch, "_repo_new_runs", return_value=[run]), \
+                     mock.patch.object(dispatch, "_repo_new_run_artifact") as artifact:
+                    info = dispatch._repo_new_attempt_state(
+                        self.api, "o/fah-manage-settings", "o/harness-notes", marker
+                    )
+                self.assertEqual(info["kind"], expected)
+                self.assertEqual(info["run_id"], 901)
+                artifact.assert_not_called()
+
+    def test_actions_and_artifact_api_errors_are_unavailable_not_failed(self) -> None:
+        marker = {
+            "state": "pending", "repo": "o/harness-notes", "attempts": 1,
+            "at": dispatch.utcnow(), "run_id": 902,
+        }
+        self.api.get_workflow_run.side_effect = HarnessError("actions unavailable")
+        info = dispatch._repo_new_attempt_state(
+            self.api, "o/fah-manage-settings", "o/harness-notes", marker
+        )
+        self.assertEqual(info["kind"], "unavailable")
+
+        self.api.get_workflow_run.side_effect = None
+        self.api.get_workflow_run.return_value = {
+            "id": 902, "status": "completed", "conclusion": "success",
+        }
+        with mock.patch.object(
+            dispatch, "_repo_new_run_artifact", side_effect=HarnessError("artifact unavailable")
+        ):
+            info = dispatch._repo_new_attempt_state(
+                self.api, "o/fah-manage-settings", "o/harness-notes", marker
+            )
+        self.assertEqual(info["kind"], "unavailable")
+
+    def test_repo_new_dispatch_creates_public_target_repo(self) -> None:
+        # Репо, созданное харнесом, должно быть публичным: external verify и
+        # Pages не работают в приватном target (#191).
+        self.api.issue_comments.return_value = []
+        result = self._create()
+        self.assertIs(result, dispatch.TRIAGE_DEFERRED)
+        calls = self.api.dispatch_workflow.call_args_list
+        self.assertEqual([call.args[1] for call in calls], ["repo-new.yml"])
+        inputs = calls[0].args[3]
+        self.assertEqual(str(inputs.get("private")).lower(), "false")
+
+    def test_unavailable_attempt_never_redispatches_after_wait_timeout(self) -> None:
+        old = datetime.now(timezone.utc) - timedelta(hours=2)
+        self.api.issue_comments.return_value = [
+            progress_comment(repo_create_payload("o/harness-notes", old))
+        ]
+        with mock.patch.object(
+            dispatch,
+            "_repo_new_attempt_state",
+            return_value={"kind": "unavailable", "detail": "API down", "age": 120.0},
+        ):
+            result = self._create()
+        self.assertIs(result, dispatch.TRIAGE_DEFERRED)
+        self.api.dispatch_workflow.assert_not_called()
+        self.assertFalse(any("репозиторий создан" in b for b in [
+            call.args[2] for call in self.api.comment.call_args_list
+        ]))
+
+    def test_only_create_or_exists_artifact_confirms_repo(self) -> None:
+        run = {"id": 903, "status": "completed", "conclusion": "success"}
+        for status, expected in (
+            ("created", "o/harness-notes"),
+            ("exists", "o/harness-notes"),
+            ("deleted", None),
+            (None, None),
+        ):
+            with self.subTest(repo_status=status):
+                payload = {"repo": "o/harness-notes"}
+                if status is not None:
+                    payload["repo_status"] = status
+                with mock.patch.object(dispatch, "_repo_new_run_artifact", return_value=payload):
+                    self.assertEqual(
+                        dispatch._repo_new_run_artifact_repo(
+                            self.api, "o/fah-manage-settings", run
+                        ),
+                        expected,
+                    )
+
+    def test_successful_run_without_matching_artifact_is_not_success(self) -> None:
+        marker = {
+            "state": "pending", "repo": "o/harness-notes", "attempts": 1,
+            "at": dispatch.utcnow(), "run_id": 902,
+        }
+        self.api.get_workflow_run.return_value = {
+            "id": 902, "status": "completed", "conclusion": "success",
+        }
+        with mock.patch.object(dispatch, "_repo_new_run_artifact_repo", return_value=None):
+            info = dispatch._repo_new_attempt_state(
+                self.api, "o/fah-manage-settings", "o/harness-notes", marker
+            )
+        self.assertEqual(info["kind"], "unknown")
+        with mock.patch.object(
+            dispatch, "_repo_new_run_artifact_repo", return_value="o/harness-notes"
+        ):
+            info = dispatch._repo_new_attempt_state(
+                self.api, "o/fah-manage-settings", "o/harness-notes", marker
+            )
+        self.assertEqual(info["kind"], "success")
+
+    def test_find_run_without_timestamp_is_unknown_not_foreign_run(self) -> None:
+        run = {"id": 901, "created_at": dispatch.utcnow(), "status": "completed"}
+        with mock.patch.object(dispatch, "_repo_new_runs", return_value=[run]):
+            self.assertIsNone(
+                dispatch._find_repo_new_run(
+                    self.api, "o/fah-manage-settings", "o/harness-notes", None
+                )
+            )
+
+    def test_done_marker_failure_does_not_drop_successful_repo(self) -> None:
+        now = datetime.now(timezone.utc)
+        self.api.issue_comments.return_value = [
+            progress_comment(repo_create_payload("o/harness-notes", now))
+        ]
+        self.api.get_repo.side_effect = None
+        self.api.get_repo.return_value = {"default_branch": "main"}
+        with mock.patch.object(
+            dispatch, "_repo_new_attempt_state",
+            return_value={"kind": "success", "run_id": 900, "detail": "ok"},
+        ), mock.patch.object(
+            dispatch, "_finish_created_repo", return_value="harness-notes"
+        ), mock.patch.object(
+            dispatch, "_write_repo_create_marker",
+            side_effect=HarnessError("comments down"),
+        ):
+            result = self._create()
+        self.assertEqual(result, "harness-notes")
+
+    def test_failed_marker_failure_does_not_hide_clarify(self) -> None:
+        with mock.patch.object(
+            dispatch, "_write_repo_create_marker",
+            side_effect=HarnessError("comments down"),
+        ), mock.patch.object(dispatch, "clarify_issue") as clarify:
+            result = dispatch._repo_create_failed_attempt(
+                self.api, "o/core", 7, "harness-notes", "o/harness-notes",
+                "o/fah-manage-settings", 3, "cancelled", "vite",
+            )
+        self.assertIsNone(result)
+        clarify.assert_called_once()
+
+    def test_daily_cap_does_not_block_pending_triage(self) -> None:
+        self.api.get_variable.side_effect = lambda repo, name: {
+            dispatch.AUTO_CREATE_SWITCH: "1",
+            dispatch.AUTO_CREATE_DAILY: "1",
+        }.get(name)
+        self.api.list_issues.return_value = [
+            {"number": 9, "created_at": dispatch.utcnow()[:10] + "T00:00:00Z"},
+        ]
+        fresh = datetime.now(timezone.utc)
+        self.api.issue_comments.return_value = [
+            progress_comment(repo_create_payload("o/harness-notes", fresh))
+        ]
+        result = self._create()
+        self.assertIs(result, dispatch.TRIAGE_DEFERRED)
+        self.api.list_issues.assert_not_called()
+        bodies = [call.args[2] for call in self.api.comment.call_args_list]
+        self.assertFalse(any("кап" in body for body in bodies))
+
+    def test_daily_cap_does_not_block_existing_repo_confirmation(self) -> None:
+        self.api.get_variable.side_effect = lambda repo, name: {
+            dispatch.AUTO_CREATE_SWITCH: "1",
+            dispatch.AUTO_CREATE_DAILY: "1",
+        }.get(name)
+        self.api.list_issues.return_value = [
+            {"number": 9, "created_at": dispatch.utcnow()[:10] + "T00:00:00Z"},
+        ]
+        self.api.get_repo.side_effect = None
+        self.api.get_repo.return_value = {"default_branch": "main"}
+        # Кап (даже исчерпанный) не должен проверяться и блокировать
+        # идемпотентное подтверждение существующего репозитория.
+        with mock.patch.object(dispatch, "count_autocreated_today", return_value=99) as counter:
+            result = self._create()
+        self.assertEqual(result, "harness-notes")
+        counter.assert_not_called()
+        bodies = [call.args[2] for call in self.api.comment.call_args_list]
+        self.assertFalse(any("кап" in body for body in bodies))
 
 
 class RepoNewGiveUpRaceTest(unittest.TestCase):
@@ -1078,6 +1425,8 @@ class RepoNewGiveUpRaceTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertTrue(reason.startswith("unverified"), reason)
         self.api.dispatch_workflow.assert_not_called()
+
+
 
 
 class FakeRepoCreateApi:
