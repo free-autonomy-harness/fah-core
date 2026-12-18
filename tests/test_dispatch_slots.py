@@ -69,6 +69,42 @@ class KeySlotUnitTest(unittest.TestCase):
             self.assertEqual(dispatch.key_slots_limit(), 1)
 
 
+class SubqCapacityUnitTest(unittest.TestCase):
+    """Решение владельца 2026-12-18: ёмкость не хардкодится при живом SubQ."""
+
+    def test_subq_key_makes_capacity_follow_pending_volume(self) -> None:
+        env = {"SUBQ_API_KEY": "test-key"}
+        self.assertEqual(dispatch.dispatch_slot_capacity(3, env), 3)
+        self.assertEqual(dispatch.dispatch_slot_capacity(10, env), 10)
+        # Пустая очередь не раздувает ёмкость ниже базового коридора.
+        self.assertEqual(dispatch.dispatch_slot_capacity(0, env), 1)
+
+    def test_subq_capacity_keeps_base_floor(self) -> None:
+        env = {"SUBQ_API_KEY": "test-key", "HARNESS_KEY_SLOTS": "4"}
+        self.assertEqual(dispatch.dispatch_slot_capacity(2, env), 4)
+        self.assertEqual(dispatch.dispatch_slot_capacity(9, env), 9)
+
+    def test_without_subq_key_capacity_is_fixed_corridor(self) -> None:
+        self.assertEqual(dispatch.dispatch_slot_capacity(10, {}), 1)
+        self.assertEqual(
+            dispatch.dispatch_slot_capacity(10, {"HARNESS_KEY_SLOTS": "3"}), 3
+        )
+
+    def test_empty_subq_key_disables_dynamic_mode(self) -> None:
+        self.assertFalse(dispatch.subq_route_active({}))
+        self.assertFalse(dispatch.subq_route_active({"SUBQ_API_KEY": "   "}))
+        self.assertTrue(dispatch.subq_route_active({"SUBQ_API_KEY": "test-key"}))
+        self.assertEqual(
+            dispatch.dispatch_slot_capacity(10, {"SUBQ_API_KEY": "  "}), 1
+        )
+
+    def test_garbage_slots_env_keeps_fail_soft_fallback(self) -> None:
+        with_subq = {"SUBQ_API_KEY": "test-key", "HARNESS_KEY_SLOTS": "мусор"}
+        self.assertEqual(dispatch.dispatch_slot_capacity(5, with_subq), 5)
+        without_subq = {"HARNESS_KEY_SLOTS": "мусор"}
+        self.assertEqual(dispatch.dispatch_slot_capacity(5, without_subq), 1)
+
+
 class DispatchSlotsTest(unittest.TestCase):
     def _api(self, issues_by_label: dict[str, list[dict]], comments: dict[int, list[dict]] | None = None):
         api = mock.Mock()
@@ -111,10 +147,15 @@ class DispatchSlotsTest(unittest.TestCase):
         api.branch_sha.return_value = "a" * 40
         return api
 
-    def _run_dispatch(self, api: mock.Mock, slots: str | None):
+    def _run_dispatch(
+        self, api: mock.Mock, slots: str | None, *, subq: bool = False
+    ):
         env = {"GITHUB_REPOSITORY": "o/r"}
         if slots is not None:
             env["HARNESS_KEY_SLOTS"] = slots
+        if subq:
+            # Непустой ключ = живой безлимитный SubQ-маршрут; значение в тесте.
+            env["SUBQ_API_KEY"] = "test-subq-key"
         with ExitStack() as stack:
             stack.enter_context(mock.patch.dict(os.environ, env, clear=True))
             stack.enter_context(mock.patch.object(dispatch, "GitHub", return_value=api))
@@ -324,6 +365,122 @@ class DispatchSlotsTest(unittest.TestCase):
         code, _ = self._run_dispatch(api, "3")
         self.assertEqual(code, 0)
         api.dispatch_workflow.assert_not_called()
+
+    def test_subq_key_dispatches_all_pending_issues(self) -> None:
+        # 4, 7, 10 ≡ 1 (mod 3): при фиксированном коридоре они делили бы один
+        # слот. С живым SubQ-ключом ёмкость = объёму очереди, запускаются все.
+        api = self._api(
+            {
+                "harness:task": [
+                    make_issue(n, ["harness:task", "target:sandbox"])
+                    for n in (4, 7, 10)
+                ]
+            }
+        )
+        code, out = self._run_dispatch(api, None, subq=True)
+        self.assertEqual(code, 0)
+        dispatched = [
+            call.args[3]["issue"] for call in api.dispatch_workflow.call_args_list
+        ]
+        self.assertEqual(dispatched, [4, 7, 10])
+        # SubQ-режим не выдаёт NVIDIA key_slot вовсе.
+        for call in api.dispatch_workflow.call_args_list:
+            self.assertNotIn("key_slot", call.args[3])
+        self.assertIn("slots=3", out)
+
+    def test_subq_capacity_scales_to_ten_pending(self) -> None:
+        api = self._api(
+            {
+                "harness:task": [
+                    make_issue(n, ["harness:task", "target:sandbox"])
+                    for n in range(1, 11)
+                ]
+            }
+        )
+        code, out = self._run_dispatch(api, None, subq=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(api.dispatch_workflow.call_count, 10)
+        self.assertIn("slots=10", out)
+
+    def test_without_subq_key_fixed_corridor_still_limits(self) -> None:
+        api = self._api(
+            {
+                "harness:task": [
+                    make_issue(n, ["harness:task", "target:sandbox"])
+                    for n in (2, 3, 4)
+                ]
+            }
+        )
+        code, _ = self._run_dispatch(api, None)  # без SubQ: HARNESS_KEY_SLOTS=1
+        self.assertEqual(code, 0)
+        api.dispatch_workflow.assert_called_once()
+        self.assertEqual(api.dispatch_workflow.call_args.args[3]["key_slot"], "1")
+
+    def test_subq_active_runs_consume_dynamic_capacity(self) -> None:
+        # 1 active + 3 pending: ёмкость 3, один токен занят → 2 запуска.
+        api = self._api(
+            {
+                "harness:active": [
+                    make_issue(1, ["harness:active", "target:sandbox"])
+                ],
+                "harness:task": [
+                    make_issue(n, ["harness:task", "target:sandbox"])
+                    for n in (2, 3, 4)
+                ],
+            }
+        )
+        code, _ = self._run_dispatch(api, None, subq=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(api.dispatch_workflow.call_count, 2)
+
+    def test_subq_mode_live_foreign_lease_still_defers(self) -> None:
+        api = self._api(
+            {"harness:task": [make_issue(91, ["harness:task", "target:sandbox"])]}
+        )
+        api.variable_store[("o/r", slot_lease.ACTIVE_IDLE_MINUTES_VAR)] = "2"
+        api.variable_store[("o/r", slot_lease.SLOT_LEASE_VAR)] = json.dumps(
+            {
+                "holder": "ab-batch:other",
+                "issue": 72,
+                "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "ttl_seconds": 120,
+            }
+        )
+
+        code, out = self._run_dispatch(api, None, subq=True)
+
+        self.assertEqual(code, 0)
+        api.dispatch_workflow.assert_not_called()
+        self.assertIn("slot busy", out)
+        self.assertEqual(
+            json.loads(api.variable_store[("o/r", slot_lease.SLOT_LEASE_VAR)])[
+                "holder"
+            ],
+            "ab-batch:other",
+        )
+
+    def test_subq_mode_expired_lease_restores_slot(self) -> None:
+        api = self._api(
+            {"harness:task": [make_issue(91, ["harness:task", "target:sandbox"])]}
+        )
+        api.variable_store[("o/r", slot_lease.ACTIVE_IDLE_MINUTES_VAR)] = "2"
+        api.variable_store[("o/r", slot_lease.SLOT_LEASE_VAR)] = json.dumps(
+            {
+                "holder": "dead-owner",
+                "issue": 72,
+                "at": (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat(
+                    timespec="seconds"
+                ),
+                "ttl_seconds": 60,
+            }
+        )
+
+        code, _ = self._run_dispatch(api, None, subq=True)
+
+        self.assertEqual(code, 0)
+        api.dispatch_workflow.assert_called_once()
+        own = json.loads(api.variable_store[("o/r", slot_lease.SLOT_LEASE_VAR)])
+        self.assertEqual(own["issue"], 91)
 
     def test_stale_active_freed_by_watchdog_lets_dispatch_proceed(self) -> None:
         stale = (datetime.now(timezone.utc) - timedelta(minutes=9999)).isoformat(timespec="seconds")

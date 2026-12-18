@@ -17,7 +17,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -146,8 +146,8 @@ DRY_RUN_PENDING_DETAIL = "dry-run: PR ждёт решения оператора
 # P5.1: сколько прогонов разрешено одновременно (= числу ключей).
 # Worker'ы получают ключ по issue % N (см. work/scripts/key_slots.py);
 # здесь только лимит и тот же слот для передачи в work/agent.
-def key_slots_limit() -> int:
-    raw = (os.environ.get("HARNESS_KEY_SLOTS") or "1").strip()
+def _slots_from_raw(raw: str) -> int:
+    """HARNESS_KEY_SLOTS с прежней fail-soft валидацией (мусор/0 → 1)."""
     try:
         slots = int(raw)
     except ValueError:
@@ -159,11 +159,58 @@ def key_slots_limit() -> int:
     return slots
 
 
+def key_slots_limit() -> int:
+    return _slots_from_raw((os.environ.get("HARNESS_KEY_SLOTS") or "1").strip())
+
+
 def key_slot(issue: int, slots: int) -> int:
-    """Слот ключа для issue: issue % N, где 0 → N (как в work/scripts/key_slots.py)."""
+    """Слот ключа для issue: issue % N, где 0 → N (как в work/scripts/key_slots.py).
+
+    Формула остаётся NVIDIA-mapping'ом: в SubQ-режиме она не используется для
+    выдачи ключа (см. dispatch_slot_capacity), поэтому её контракт не меняется.
+    """
     if slots < 1:
         return 1
     return issue % slots or slots
+
+
+# Решение владельца 2026-12-18: пока живой безлимитный SubQ-ключ, SubQ-очередь
+# не режется фиксированным коридором слотов. Наличие непустого SUBQ_API_KEY и
+# есть признак живого ключа; значение никогда не логируется.
+SUBQ_API_KEY_ENV = "SUBQ_API_KEY"
+
+
+def subq_route_active(env: Mapping[str, str] | None = None) -> bool:
+    """SubQ-маршрут активен: SUBQ_API_KEY задан непустым.
+
+    Пустая строка/пробелы = ключа нет, режим выключен (прежний коридор).
+    """
+    source = os.environ if env is None else env
+    return bool((source.get(SUBQ_API_KEY_ENV) or "").strip())
+
+
+def dispatch_slot_capacity(pending: int, env: Mapping[str, str] | None = None) -> int:
+    """Ёмкость dispatch-очереди на этот прогон.
+
+    Без живого SubQ-ключа поведение прежнее: HARNESS_KEY_SLOTS (default 1),
+    один ключ = один слот.
+
+    С живым SubQ-ключом один безлимитный ключ обслуживает весь объём:
+    ``capacity = max(HARNESS_KEY_SLOTS, pending)``, без магических констант.
+    ``pending`` — очередь harness:task/continue, которую dispatch обходит в
+    этом прогоне (верхняя оценка: лейбл-скипы внутри цикла только уменьшают
+    число запусков, ёмкость они не занижают).
+
+    Ёмкость здесь — только счётчик параллелизма. В SubQ-режиме dispatch НЕ
+    передаёт work'у key_slot: единственный SubQ-ключ обслуживает все задачи,
+    NVIDIA-слоты не делятся, а work уходит в per-issue concurrency group.
+    Поэтому capacity может быть больше числа NVIDIA-ключей, не ломая mapping.
+    """
+    source = os.environ if env is None else env
+    base = _slots_from_raw((source.get("HARNESS_KEY_SLOTS") or "1").strip())
+    if subq_route_active(source):
+        return max(base, max(0, int(pending)))
+    return base
 
 
 def log(message: str) -> None:
@@ -3290,7 +3337,10 @@ def main() -> int:
     if resumed:
         log(f"resumed {resumed} publish(es)")
 
-    slots = key_slots_limit()
+    # Решение владельца 2026-12-18: с живым SubQ-ключом ёмкость растёт от
+    # объёма очереди, без SubQ-ключа остаётся коридор HARNESS_KEY_SLOTS.
+    subq = subq_route_active()
+    slots = dispatch_slot_capacity(len(issues))
     # Closed issue с оставшимся harness:active всё ещё занимает слот.
     # Считаем его busy до явного снятия лейбла, иначе cleanup закрытой issue
     # может ошибочно освободить слот ещё живого A/B-прогона.
@@ -3300,15 +3350,26 @@ def main() -> int:
         # Часть active могла быть снята watchdog'ом — перечитываем,
         # чтобы освободившиеся слоты сразу занялись.
         active = api.list_issues(core_repo, labels="harness:active", state="all")
-    # P5.1: свободный слот = слот, который не занят active-прогоном.
-    # Два issue с одним слотом в одном прогоне не диспетчеризуем: вторая
-    # попала бы в ту же concurrency-группу GitHub, и pending-прогон был бы
-    # молча отменён в пользу более нового.
-    used_by_active = {key_slot(int(i["number"]), slots) for i in active}
-    free_slots = set(range(1, slots + 1)) - used_by_active
-    if not free_slots:
-        log(f"already {len(active)} active issue(s), slots busy: {sorted(used_by_active)} of {slots} — skip")
-        return 0
+    free_slots: set[int] | int
+    if subq:
+        # SubQ: единственный безлимитный ключ обслуживает все задачи, поэтому
+        # key_slot не считается и в work не передаётся (NVIDIA-слоты не
+        # делятся). Ёмкость здесь — счётчик параллелизма: active-прогон
+        # занимает один токен.
+        free_slots = max(0, slots - len(active))
+        if free_slots == 0:
+            log(f"already {len(active)} active issue(s), SubQ capacity {slots} busy — skip")
+            return 0
+    else:
+        # P5.1: свободный слот = слот, который не занят active-прогоном.
+        # Два issue с одним слотом в одном прогоне не диспетчеризуем: вторая
+        # попала бы в ту же concurrency-группу GitHub, и pending-прогон был бы
+        # молча отменён в пользу более нового.
+        used_by_active = {key_slot(int(i["number"]), slots) for i in active}
+        free_slots = set(range(1, slots + 1)) - used_by_active
+        if not free_slots:
+            log(f"already {len(active)} active issue(s), slots busy: {sorted(used_by_active)} of {slots} — skip")
+            return 0
 
     if not issues:
         log("no harness:task/continue issues")
@@ -3469,10 +3530,18 @@ def main() -> int:
         # Слот нужен только здесь — все проверки пройдены, issue точно
         # будет dispatch'нут. Слот занят active-прогоном или уже выдан
         # другому issue в этом прогоне — откладываем, следующий dispatch подхватит.
-        slot = key_slot(number, slots)
-        if slot not in free_slots:
-            log(f"issue #{number}: slot {slot} busy, deferred to a later dispatch")
-            continue
+        if subq:
+            # SubQ: слот — токен параллелизма, не индекс NVIDIA-ключа;
+            # key_slot в work не передаём (см. dispatch_slot_capacity).
+            slot = ""
+            if free_slots <= 0:
+                log(f"issue #{number}: SubQ capacity {slots} exhausted, deferred to a later dispatch")
+                continue
+        else:
+            slot = key_slot(number, slots)
+            if slot not in free_slots:
+                log(f"issue #{number}: slot {slot} busy, deferred to a later dispatch")
+                continue
         target_repo = manifest["repo"]
         # Многошаговая задача продолжается с ветки предыдущего прогона,
         # чтобы патч накапливался. Первый прогон стартует с task-ветки.
@@ -3750,7 +3819,9 @@ def main() -> int:
                         # и пробует следующий маршрут до вызова publish.
                         "verify_json": verify_payload(manifest),
                         # P5.1: слот ключа — work/agent берёт ключ NVIDIA_API_KEY_<slot>.
-                        "key_slot": str(slot),
+                        # SubQ-режим: key_slot не передаём вовсе — единственный
+                        # SubQ-ключ обслуживает все задачи, NVIDIA-слоты не делятся.
+                        **({"key_slot": str(slot)} if not subq else {}),
                         # FreeLLMAPI opt-in: маркер `llm: freellmapi` в теле issue.
                         # Без маркера ключ не передаём — agent.yml оставляет прежний путь.
                         **({"llm": llm} if (llm := issue_llm(issue)) else {}),
@@ -3790,8 +3861,11 @@ def main() -> int:
             # dispatch и не фейлит issue (heartbeat допишет health/agent).
             log(f"issue #{number}: progress после dispatch не обновлён ({str(exc)[:160]})")
         dispatched += 1
-        free_slots.discard(slot)
-        log(f"dispatched #{number} target={target} base={base_sha[:12]} slot={slot} -> {work_repo}")
+        if subq:
+            free_slots -= 1
+        else:
+            free_slots.discard(slot)
+        log(f"dispatched #{number} target={target} base={base_sha[:12]} slot={slot or 'subq'} -> {work_repo}")
 
     if dispatched == 0:
         log("no runnable issues")

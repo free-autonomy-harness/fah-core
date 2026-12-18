@@ -102,7 +102,13 @@ jobs:
           WORK_REPO: ${{ vars.HARNESS_WORK_REPO || format('{0}/fah-work', github.repository_owner) }}
           # P5.1: число слотов = числу ключей NVIDIA_API_KEY_1..N (та же
           # variable, что и в fah-work). Пусто/нечисло → 1 (старое поведение).
+          # Решение владельца 2026-12-18: пока SUBQ_API_KEY жив, dispatch
+          # считает ёмкость от объёма очереди (scripts/dispatch.py), а этот
+          # коридор остаётся fallback'ом без SubQ-ключа.
           HARNESS_KEY_SLOTS: ${{ vars.HARNESS_KEY_SLOTS || '1' }}
+          # Живой безлимитный SubQ-ключ: только имя секрета, значение в логи
+          # не попадает. Пусто → прежний фиксированный коридор слотов.
+          SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
           # LLM-triage target/лейблов: ключ нужен и здесь, не только в work.
           # Org secret NVIDIA_API_KEY должен быть доступен fah-core
           # (selected repositories), иначе triage fail-soft -> clarify.
