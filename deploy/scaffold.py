@@ -77,8 +77,6 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-  pages: write
-  id-token: write
 concurrency:
   group: pages-deploy-@@BRANCH@@
   cancel-in-progress: false
@@ -86,6 +84,11 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
+    # workflow_dispatch можно запустить с любой ветки: собираем и деплоим
+    # только @@BRANCH@@. Push-триггер и так ограничен branches: [@@BRANCH@@].
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/@@BRANCH@@'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -99,10 +102,24 @@ jobs:
             echo "::error::production bundle still references /src/main.tsx - deploy dist, not source"
             exit 1
           fi
-@@BASECHECK@@      - uses: actions/configure-pages@v5
+@@BASECHECK@@      - uses: actions/upload-pages-artifact@v3
         with:
-          # Создаёт сайт, если его нет (GITHUB_TOKEN с pages: write здесь
-          # справляется — сайт появился после первого прогона, run 47555813657).
+          path: @@ARTIFACT@@
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/@@BRANCH@@'
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/configure-pages@v5
+        with:
+          # Создаёт сайт, если его нет. Шаг живёт в deploy-job, потому что
+          # Pages API требует pages: write, а build-job остаётся read-only.
           # Source на Actions (build_type=workflow) этим шагом НЕ переключить:
           # у configure-pages@v5 нет такого параметра, а PUT /pages от
           # GITHUB_TOKEN даёт 403 (run 47558712228). App installation-токен
@@ -111,16 +128,6 @@ jobs:
           # Поэтому build_type=workflow для нового target — разовый шаг
           # оператора (PAT), дальше manage / settings держит его сам.
           enablement: true
-      - uses: actions/upload-pages-artifact@v3
-        with:
-          path: @@ARTIFACT@@
-  deploy:
-    needs: build
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
       - id: deployment
         uses: actions/deploy-pages@v4
 """
