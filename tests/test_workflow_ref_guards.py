@@ -1,0 +1,136 @@
+"""workflow_dispatch секретных job'ов пиннится к default branch (аудит 2026-12-19).
+
+``workflow_dispatch`` можно запустить с любой ветки, поэтому job'ы, которые
+исполняют secrets/App-token, дополнительно гейтятся ref-guard'ом
+``github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'``.
+
+Левая часть условия намеренно не ограничивает остальные события: schedule,
+workflow_run, issues, issue_comment, pull_request и push GitHub запускает с
+default branch (или с ref события), поэтому их поведение не меняется.
+"""
+from __future__ import annotations
+
+import unittest
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOWS = ROOT / ".github" / "workflows"
+
+GUARD = "github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'"
+
+# workflow -> job, на котором исполняются secrets/App-token.
+GUARDED = {
+    "ab-batch.yml": "ab-batch",
+    "ab-compare.yml": "compare",
+    "app-check.yml": "check",
+    "chronicle.yml": "chronicle",
+    "daily.yml": "daily",
+    "dispatch.yml": "dispatch",
+    "harness-edit.yml": "harness-edit",
+    "harness2-lab.yml": "lab",
+    "health.yml": "health",
+    "issues-cleanup.yml": "cleanup",
+    "publish.yml": "publish",
+    "resume.yml": "resume",
+    "scaffold.yml": "scaffold",
+    "state.yml": "state",
+    "target-register.yml": "register",
+}
+
+# Триггеры каждого workflow не должны меняться от добавления guard'а.
+TRIGGERS = {
+    "ab-batch.yml": {"workflow_dispatch"},
+    "ab-compare.yml": {"workflow_dispatch"},
+    "app-check.yml": {"workflow_dispatch"},
+    "chronicle.yml": {"schedule", "workflow_dispatch", "workflow_run"},
+    "daily.yml": {"schedule", "workflow_dispatch"},
+    "dispatch.yml": {"schedule", "workflow_dispatch", "issues", "issue_comment"},
+    "harness-edit.yml": {"workflow_dispatch", "repository_dispatch"},
+    "harness2-lab.yml": {"workflow_dispatch"},
+    "health.yml": {"workflow_dispatch", "schedule", "workflow_run"},
+    "issues-cleanup.yml": {"workflow_dispatch", "schedule"},
+    "publish.yml": {"workflow_dispatch"},
+    "resume.yml": {"workflow_dispatch"},
+    "scaffold.yml": {"workflow_dispatch"},
+    "state.yml": {"workflow_dispatch"},
+    "target-register.yml": {"workflow_dispatch", "pull_request", "push"},
+}
+
+# dispatch.yml сохраняет свою event-матрицу под guard'ом.
+DISPATCH_OLD_CONDITION = (
+    "((github.event_name != 'issues' && github.event_name != 'issue_comment')"
+    " || (github.event_name == 'issues' && github.event.action == 'closed')"
+    " || (github.event_name == 'issues' && github.event.action == 'opened')"
+    " || (github.event_name == 'issues' && (github.event.label.name == 'harness:task'"
+    " || github.event.label.name == 'harness:publish'"
+    " || github.event.label.name == 'harness:continue'"
+    " || startsWith(github.event.label.name, 'target:')))"
+    " || (github.event_name == 'issue_comment'"
+    " && github.event.comment.user.type != 'Bot'"
+    " && github.event.sender.type != 'Bot'"
+    " && github.event.comment.user.login != 'free-autonomy-harness-bot[bot]'"
+    " && startsWith(github.event.comment.body, '/harness ')))"
+)
+
+
+def load(name: str) -> dict:
+    return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
+
+
+def triggers(doc: dict) -> dict:
+    # PyYAML 1.1 парсит ключ `on` как True.
+    return doc.get("on", doc.get(True)) or {}
+
+
+def job_if(doc: dict, job: str) -> str:
+    return str(doc["jobs"][job].get("if") or "")
+
+
+def normalized(expr: str) -> str:
+    return " ".join(expr.split())
+
+
+class WorkflowRefGuardTest(unittest.TestCase):
+    def test_dispatch_only_workflows_have_exact_guard(self) -> None:
+        for workflow, job in GUARDED.items():
+            if workflow in ("dispatch.yml", "target-register.yml"):
+                # dispatch сохраняет старую матрицу, target-register остаётся
+                # dispatch-only: оба проверяются отдельными тестами ниже.
+                continue
+            with self.subTest(workflow=workflow, job=job):
+                self.assertEqual(job_if(load(workflow), job), GUARD)
+
+    def test_guard_sits_on_job_that_uses_secrets_or_app_token(self) -> None:
+        for workflow, job in GUARDED.items():
+            with self.subTest(workflow=workflow, job=job):
+                job_doc = load(workflow)["jobs"][job]
+                text = yaml.safe_dump(job_doc, sort_keys=False)
+                self.assertTrue(
+                    "create-github-app-token" in text or "secrets." in text,
+                    f"{workflow}:{job} не исполняет secrets/App-token",
+                )
+
+    def test_triggers_are_not_narrowed(self) -> None:
+        for workflow, expected in TRIGGERS.items():
+            with self.subTest(workflow=workflow):
+                self.assertEqual(set(triggers(load(workflow))), expected)
+
+    def test_dispatch_keeps_event_matrix_under_guard(self) -> None:
+        actual = normalized(job_if(load("dispatch.yml"), "dispatch"))
+        self.assertEqual(actual, normalized(f"({GUARD}) && {DISPATCH_OLD_CONDITION}"))
+
+    def test_target_register_only_dispatch_job_is_guarded(self) -> None:
+        doc = load("target-register.yml")
+        self.assertEqual(
+            job_if(doc, "register"),
+            "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'",
+        )
+        # pull_request/push-пути не ограничиваются main-гардом.
+        self.assertNotIn(GUARD, job_if(doc, "cleanup"))
+        self.assertEqual(job_if(doc, "reconcile"), "github.event_name == 'push'")
+
+
+if __name__ == "__main__":
+    unittest.main()

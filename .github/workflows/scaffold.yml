@@ -31,6 +31,7 @@ concurrency:
 
 jobs:
   scaffold:
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 75
     env:
