@@ -1,0 +1,14 @@
+# Декларативный конфиг репозитория (секретных значений здесь нет).
+# models.<alias> описывает decision-модель SubQ Snap: key_env — ИМЯ
+# env-переменной с ключом (сам ключ в репозиторий не попадает), queue —
+# ключевая очередь (issue = Q1, service = Q2). base_url и model можно
+# переопределить env: SUBQ_BASE_URL, SUBQ_SNAP_MODEL.
+models:
+  snap:
+    provider: subq
+    api: systemone
+    base_url: https://api.subq.ai/v1
+    key_env: SUBQ_API_KEY
+    model: subq-snap-latest
+    timeout: 60
+    queue: service
