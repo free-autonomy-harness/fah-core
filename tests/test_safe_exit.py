@@ -1201,6 +1201,215 @@ class DispatchGiveUpRaceTest(unittest.TestCase):
         self.assertNotIn("give-up", done_states)
 
 
+class PublishTerminalGuardTest(unittest.TestCase):
+    ENV = {
+        "ISSUE_REPO": "o/core",
+        "TARGET_REPO": "o/target",
+        "TARGET_TOKEN": "target-token",
+        "CORE_TOKEN": "core-token",
+    }
+
+    def _args(self) -> SimpleNamespace:
+        return SimpleNamespace(
+            artifact_dir="artifact", target="sandbox", issue=9, run_id="123"
+        )
+
+    def _issue(self, labels: list[str]) -> dict:
+        return {
+            "number": 9,
+            "title": "[sandbox] test",
+            "body": "",
+            "labels": [{"name": label} for label in labels],
+        }
+
+    def test_publish_stops_before_artifact_and_verify_when_give_up_exists(self) -> None:
+        core = mock.Mock()
+        core.get_issue.return_value = self._issue([GIVE_UP_LABEL])
+        target = mock.Mock()
+
+        with (
+            mock.patch.dict(os.environ, self.ENV, clear=True),
+            mock.patch.object(publish_run, "GitHub", side_effect=[core, target]),
+            mock.patch.object(
+                publish_run,
+                "load_target",
+                return_value={"repo": "o/target", "branch": "main"},
+            ),
+            mock.patch.object(publish_run, "load_meta") as load_meta,
+            mock.patch.object(publish_run, "verify_in_copy") as verify,
+            mock.patch.object(publish_run, "merge_pr") as merge,
+            mock.patch.object(publish_run, "record_failure") as failure,
+        ):
+            code = publish_run.publish(self._args())
+
+        self.assertEqual(code, 0)
+        load_meta.assert_not_called()
+        verify.assert_not_called()
+        merge.assert_not_called()
+        failure.assert_not_called()
+
+    def test_publish_rechecks_give_up_before_verify(self) -> None:
+        core = mock.Mock()
+        core.get_issue.side_effect = [
+            self._issue(["harness:active"]),
+            self._issue(["harness:active", GIVE_UP_LABEL]),
+        ]
+        core.issue_comments.return_value = []
+        target = mock.Mock()
+
+        with (
+            mock.patch.dict(os.environ, self.ENV, clear=True),
+            mock.patch.object(publish_run, "GitHub", side_effect=[core, target]),
+            mock.patch.object(
+                publish_run,
+                "load_target",
+                return_value={"repo": "o/target", "branch": "main"},
+            ),
+            mock.patch.object(
+                publish_run,
+                "load_meta",
+                return_value={"base_sha": "a" * 40, "route": "test", "status": "success"},
+            ),
+            mock.patch.object(publish_run, "validate_meta"),
+            mock.patch.object(publish_run, "load_patch", return_value=Path("patch.diff")),
+            mock.patch.object(publish_run, "clone_target"),
+            mock.patch.object(publish_run, "apply_patch"),
+            mock.patch.object(publish_run, "take_state", return_value=None),
+            mock.patch.object(publish_run, "upsert_progress"),
+            mock.patch.object(publish_run, "verify_in_copy") as verify,
+            mock.patch.object(publish_run, "merge_pr") as merge,
+            mock.patch.object(publish_run, "record_failure") as failure,
+        ):
+            code = publish_run.publish(self._args())
+
+        self.assertEqual(code, 0)
+        verify.assert_not_called()
+        merge.assert_not_called()
+        failure.assert_not_called()
+
+    def test_publish_rechecks_give_up_immediately_before_merge(self) -> None:
+        core = mock.Mock()
+        core.issue_comments.return_value = []
+        core.get_variable.return_value = ""
+        terminal = {"give_up": False}
+
+        def get_issue(repo: str, number: int) -> dict:
+            labels = [GIVE_UP_LABEL] if terminal["give_up"] else ["harness:active"]
+            return {
+                "number": number,
+                "title": "[sandbox] test",
+                "body": "",
+                "labels": [{"name": label} for label in labels],
+            }
+
+        core.get_issue.side_effect = get_issue
+        target = mock.Mock()
+        pr = {"number": 7, "html_url": "https://example.invalid/pr/7"}
+        head = "b" * 40
+
+        def checks_ready(*args: object, **kwargs: object) -> tuple[bool, str]:
+            terminal["give_up"] = True
+            return True, "ok"
+
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(os.environ, self.ENV, clear=True))
+            stack.enter_context(
+                mock.patch.object(publish_run, "GitHub", side_effect=[core, target])
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    publish_run,
+                    "load_target",
+                    return_value={"repo": "o/target", "branch": "main"},
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    publish_run,
+                    "load_meta",
+                    return_value={
+                        "base_sha": "a" * 40,
+                        "route": "test",
+                        "status": "success",
+                    },
+                )
+            )
+            stack.enter_context(mock.patch.object(publish_run, "validate_meta"))
+            stack.enter_context(
+                mock.patch.object(publish_run, "load_patch", return_value=Path(__file__))
+            )
+            stack.enter_context(mock.patch.object(publish_run, "clone_target"))
+            stack.enter_context(mock.patch.object(publish_run, "apply_patch"))
+            stack.enter_context(
+                mock.patch.object(publish_run, "take_state", return_value=None)
+            )
+            stack.enter_context(
+                mock.patch.object(publish_run, "has_staged_changes", return_value=True)
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    publish_run,
+                    "guard_check",
+                    return_value={
+                        "ok": True,
+                        "violations": [],
+                        "requires_approval": False,
+                        "approval_paths": [],
+                        "files": [],
+                    },
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    publish_run,
+                    "verify_in_copy",
+                    return_value={"ok": True, "checks": []},
+                )
+            )
+            stack.enter_context(mock.patch.object(publish_run, "commit_all"))
+            stack.enter_context(
+                mock.patch.object(publish_run, "head_sha", return_value=head)
+            )
+            stack.enter_context(
+                mock.patch.object(publish_run, "find_open_pr", return_value=None)
+            )
+            stack.enter_context(
+                mock.patch.object(publish_run, "push_branch", return_value=head)
+            )
+            stack.enter_context(
+                mock.patch.object(publish_run, "create_pr", return_value=pr)
+            )
+            stack.enter_context(
+                mock.patch.object(publish_run, "pr_body", return_value="body")
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    publish_run,
+                    "ensure_base_updated",
+                    return_value=(head, pr),
+                )
+            )
+            stack.enter_context(mock.patch.object(publish_run, "set_status"))
+            stack.enter_context(
+                mock.patch.object(publish_run, "pr_changed_files", return_value=[])
+            )
+            stack.enter_context(mock.patch.object(publish_run, "upsert_progress"))
+            stack.enter_context(
+                mock.patch.object(
+                    publish_run, "wait_for_checks", side_effect=checks_ready
+                )
+            )
+            merge = stack.enter_context(mock.patch.object(publish_run, "merge_pr"))
+            failure = stack.enter_context(
+                mock.patch.object(publish_run, "record_failure")
+            )
+            code = publish_run.publish(self._args())
+
+        self.assertEqual(code, 0)
+        merge.assert_not_called()
+        failure.assert_not_called()
+
+
 class NotifyTerminalGuardTest(unittest.TestCase):
     ARGS = [
         "--repo", "o/core",
