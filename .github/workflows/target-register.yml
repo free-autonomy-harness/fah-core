@@ -5,6 +5,12 @@ name: core / target-register
 # `HARNESS_TARGET_<ALIAS>` (JSON того же манифеста) работает мостом, пока PR
 # не смержен. Load_target читает файл первым, переменную — только если файла
 # ещё нет.
+#
+# Гигиена моста (scripts/target_register.py):
+# - при закрытии PR регистрации с merged=true переменная alias'а удаляется;
+# - при push в main (изменились targets/*.yml) reconcile удаляет мосты всех
+#   уже мигрированных alias'ов. Переменные alias'ов без файла не трогаются.
+# Ошибки API только логируются и не ломают регистрацию (fail-closed).
 on:
   workflow_dispatch:
     inputs:
@@ -26,18 +32,29 @@ on:
         required: false
         type: string
         default: ""
+  # PR регистрации смержен (или закрыт): после merge снимаем variable-мост.
+  pull_request:
+    types: [closed]
+  # Манифест появился/обновился в main: вычищаем устаревшие мосты.
+  push:
+    branches: [main]
+    paths:
+      - "targets/**"
+      - "scripts/target_register.py"
 
 permissions:
   contents: write
   pull-requests: write
   issues: write
+  actions: write
 
 concurrency:
-  group: core-target-register-${{ inputs.alias }}
+  group: core-target-register-${{ inputs.alias || github.ref }}
   cancel-in-progress: false
 
 jobs:
   register:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -70,7 +87,7 @@ jobs:
       # (как в dispatch.yml) — иначе variable-мост не выставить.
       - name: GitHub App token
         id: app
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
@@ -78,7 +95,7 @@ jobs:
           # PR в core + repository_dispatch независимому reviewer и trusted merger.
           repositories: ${{ github.event.repository.name }},fah-verify,fah-manage-settings
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           token: ${{ steps.app.outputs.token }}
 
@@ -89,40 +106,24 @@ jobs:
           TARGET_REPO: ${{ inputs.repo }}
           BRANCH: ${{ inputs.branch }}
           RUNNER_TMP: ${{ runner.temp }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
         run: |
-          python3 - "$RUNNER_TMP/target.json" <<'PY'
-          import json
-          import os
-          import sys
-
-          alias = os.environ["ALIAS"]
-          manifest = {
-              "alias": alias,
-              "repo": os.environ["TARGET_REPO"],
-              "branch": os.environ.get("BRANCH") or "main",
-              "mode": "app",
-              "verify": [],
-              "auto_labels": ["allow-tests"],
-              "require_external_verify": True,
-              # До первого bootstrap PR native CI ещё не существует; иначе
-              # publish падает `native CI checks are missing` до scaffold.
-              "require_native_ci": False,
-          }
-          with open(sys.argv[1], "w", encoding="utf-8") as fh:
-              json.dump(manifest, fh, ensure_ascii=False)
-
-          # JSON — валидный YAML-flow; alias выводится из имени файла.
-          header = (
-              f"# Target `{alias}`: репозиторий создан харнесом (triage create_repo).\n"
-              "# Манифест минимальный: verify/профили дополняются по мере bootstrap.\n"
-          )
-          with open(f"targets/{alias}.yml", "w", encoding="utf-8") as fh:
-              fh.write(header)
-              for key, value in manifest.items():
-                  if key == "alias":
-                      continue
-                  fh.write(f"{key}: {json.dumps(value, ensure_ascii=False)}\n")
-          PY
+          # Существующий манифест НЕ перезаписываем: alias уже занят (target
+          # живёт в main) — регистрация должна упасть, а не затереть чужой
+          # target. Повторный dispatch для незамерженной ветки безопасен:
+          # файла в checkout основной ветки ещё нет.
+          if [ -f "targets/$ALIAS.yml" ]; then
+            echo "targets/$ALIAS.yml уже существует в $(git rev-parse --abbrev-ref HEAD) — не перезаписываю" >&2
+            exit 1
+          fi
+          # Манифест и JSON для variable-моста строит общий модуль
+          # (scripts/target_register.py): режим/профиль детектятся по
+          # содержимому репо, существующий targets/<alias>.yml не перезаписывается.
+          python3 scripts/target_register.py ensure-target \
+            --alias "$ALIAS" \
+            --repo "$TARGET_REPO" \
+            --branch "$BRANCH" \
+            --json-out "$RUNNER_TMP/target.json"
           git config user.name "free-autonomy-harness-bot"
           git config user.email "free-autonomy-harness-bot[bot]@users.noreply.github.com"
           git checkout -B "harness/target-register/$ALIAS"
@@ -143,6 +144,10 @@ jobs:
           RUNNER_TMP: ${{ runner.temp }}
         run: |
           name="HARNESS_TARGET_$(printf '%s' "$ALIAS" | tr 'a-z-' 'A-Z_')"
+          if git cat-file -e "origin/main:targets/$ALIAS.yml" 2>/dev/null; then
+            echo "targets/$ALIAS.yml already in main — bridge $name not needed"
+            exit 0
+          fi
           value="$(cat "$RUNNER_TMP/target.json")"
           if ! gh api --method POST "repos/$GITHUB_REPOSITORY/actions/variables" \
                -f name="$name" -f value="$value" >/dev/null 2>&1; then
@@ -152,6 +157,10 @@ jobs:
           echo "variable $name set (bridge until manifest PR merges)"
 
       - name: Open or refresh pull request
+        id: pr
+        # Только при реальном изменении манифеста: без diff нечего ревьюить,
+        # а refresh body на каждом прогоне создавал шум.
+        if: steps.manifest.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           ALIAS: ${{ inputs.alias }}
@@ -186,22 +195,38 @@ jobs:
               --body-file "$body"
           fi
           url="$(gh pr view "$branch" --repo "$GITHUB_REPOSITORY" --json url --jq .url)"
+          number="$(gh pr view "$branch" --repo "$GITHUB_REPOSITORY" --json number --jq .number)"
+          echo "number=$number" >> "$GITHUB_OUTPUT"
           echo "manifest PR: $url"
           if [ -n "$ISSUE" ]; then
             gh issue comment "$ISSUE" --repo "$GITHUB_REPOSITORY" \
               --body "Target $ALIAS зарегистрирован автоматически: PR $url (файл targets/$ALIAS.yml). Variable-мост $variable выставлена до merge. Независимый review и trusted merge запрошены автоматически."
           fi
 
+      - name: Ensure umbrella issue
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          ALIAS: ${{ inputs.alias }}
+          TARGET_REPO: ${{ inputs.repo }}
+        run: |
+          # Идемпотентно: создаёт umbrella один раз, дальше обновляет тело.
+          # Ошибка API не валит регистрацию target'а (fail-soft внутри скрипта).
+          python3 scripts/target_register.py ensure-umbrella \
+            --core-repo "$GITHUB_REPOSITORY" \
+            --alias "$ALIAS" \
+            --repo "$TARGET_REPO"
+
       # У target-register нет agent artifact/publish: merger применяет специальный
       # строгий сценарий native test + независимый meta-review + ровно один
       # targets/<alias>.yml. Обычные kernel PR по-прежнему требуют оба verify-status.
       - name: Request independent review and trusted merge
-        if: inputs.issue != ''
+        # Есть свежий PR (шаг выше) и issue, где регистрация запрошена.
+        if: inputs.issue != '' && steps.pr.outputs.number != ''
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           ALIAS: ${{ inputs.alias }}
           ISSUE: ${{ inputs.issue }}
-          TARGET_REPO: free-autonomy-harness/harness-core
+          TARGET_REPO: free-autonomy-harness/fah-core
           VERIFY_REPO: free-autonomy-harness/fah-verify
           MANAGE_REPO: free-autonomy-harness/fah-manage-settings
         run: |
@@ -243,3 +268,70 @@ jobs:
               with urllib.request.urlopen(req, timeout=30) as response:
                   print(f"{event_type} dispatched to {repo}: HTTP {response.status}")
           PY
+
+  cleanup:
+    # PR регистрации закрыт; если он смержен, targets/<alias>.yml уже в main
+    # и мост больше не читается (load_target: файл первичен).
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.event.pull_request.head.ref, 'harness/target-register/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: GitHub App token
+        id: app
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          token: ${{ steps.app.outputs.token }}
+
+      - name: Delete bridge variable
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          target_alias="${HEAD_REF#harness/target-register/}"
+          case "$target_alias" in
+            ''|*[!a-z0-9-]*)
+              echo "unexpected alias '$target_alias' in branch $HEAD_REF" >&2
+              exit 0
+              ;;
+          esac
+          python3 scripts/target_register.py cleanup \
+            --repo "$GITHUB_REPOSITORY" --alias "$target_alias"
+
+  reconcile:
+    # Манифест изменился в main: удаляем мосты всех уже мигрированных target'ов.
+    # Переменные alias'ов без targets/*.yml остаются (target ещё не мигрирован).
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: GitHub App token
+        id: app
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          token: ${{ steps.app.outputs.token }}
+
+      - name: Reconcile bridge variables
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          python3 scripts/target_register.py reconcile \
+            --repo "$GITHUB_REPOSITORY" --targets-dir targets

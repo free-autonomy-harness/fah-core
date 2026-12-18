@@ -9,7 +9,7 @@
 # retrieved agent → publish dry-run. GitHub merge невозможен: HARNESS_DRY_RUN=true
 # на время батча (переопределяется --no-dry-run), значение восстанавливается в finally.
 #
-# Пины: HERMES_DISABLED_ROUTES в harness-work выставляется в «все маршруты,
+# Пины: HERMES_DISABLED_ROUTES в fah-work выставляется в «все маршруты,
 # кроме model_route» на время батча (тоже восстанавливается).
 #
 # new_pairs — шаблоны будущих пар (pair14+). С `--create-issues` скрипт сначала
@@ -20,8 +20,8 @@
 
 target: fain
 model_route: glm-5.3-flash-nvidia
-issue_repo: free-autonomy-harness/harness-core
-work_repo: free-autonomy-harness/harness-work
+issue_repo: free-autonomy-harness/fah-core
+work_repo: free-autonomy-harness/fah-work
 
 pairs:
   - { pair: pair11, baseline: 46, retrieved: 47 }

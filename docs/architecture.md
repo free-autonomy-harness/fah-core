@@ -19,7 +19,7 @@
 - target (прод — `fain`; `sandbox`/`lab` удалены 2026-12-09, их манифесты
   архивные `enabled: false`) — код, PR и `SPEC.md`; локальных harness-issues
   там быть не должно.
-- служебные листья (`harness-chronicle`, `harness-integrations`) — не target'ы:
+- служебные листья (`fah-chronicle`, `harness-integrations`) — не target'ы:
   создаются `manage / repo-new` с `template=leaf` (public + `auto_init` +
   Pages «Deploy from a branch», без первого issue/манифеста — CV123),
   `homepage` = Pages URL (CV124); пишут в них только доверенные PR из core.
@@ -32,8 +32,9 @@
    - не запускает второй прогон, если есть `harness:active`;
    - берёт старейшую (по `created_at`) `harness:task` или `harness:continue`, ставит `harness:active`; саб-ишью тест-юзера продвигаются в `harness:task` немедленно (P4.8, CV135), дневной кап — только для новых идей daily;
    - явный retry лейблом `harness:task` снимает `harness:failed`, но не обходит
-     `harness:blocked`; обычная ошибка оставляет только `harness:failed`, без
-     неоднозначной пары queue-label + failed;
+     `harness:blocked` и `harness:give-up` (safe exit: нетранзиентная причина в
+     issue, слот освобождён, PR не мержится); обычная ошибка оставляет только
+     `harness:failed`, без неоднозначной пары queue-label + failed;
    - для continue берёт base SHA ветки `harness/issue-N-continue`, иначе
      `harness/issue-N` / `main`;
    - читает `targets/<alias>.yml`, dispatch `work/agent`.
@@ -97,6 +98,9 @@
      ставит `external/verify` на `merge_sha`; gate ждёт success статуса.
      Только после этого выставляется `harness:done` и закрывается issue;
    - ошибка (в т.ч. на post-deploy gate): revert PR + issue + `harness:failed`;
+     исключение — таймаут ожидания деплоя и bookkeeping-сбой gate: merge
+     остаётся, задача эскалируется `harness:needs-approval` (таймаут не
+     доказывает сбой; revert только на подтверждённом failure деплоя);
      счётчик per-issue: 2 ошибки в одной issue → `harness:blocked` только у неё,
      3-я ошибка той же issue → глобальная `HARNESS_PAUSED=true`;
      ветка `-continue` при ошибке не удаляется.
@@ -124,10 +128,13 @@
   ошибка загрузки манифеста (fail-closed), а не «всё зелёное».
 - `deployment: {kind: github-pages, url: ..., workflow_names: [...]}` —
   включает post-deploy gate после squash merge: ожидание Actions deployment
-  именно на `merge_sha` (имена workflow из манифеста), затем dispatch
-  `verify-live` с `live_url` во внешний verifier; gate ждёт `external/verify`
-  success на `merge_sha`, и только потом выставляется `harness:done` /
-  закрывается issue. При любой ошибке gate — `harness:failed` + revert/incident.
+  именно на `merge_sha` (имена workflow из манифеста + `workflow_name`,
+  постранично и с фильтром ветки/события/environment), затем dispatch
+  `verify-live` с `live_url` во внешний verifier; gate ждёт СВЕЖИЙ
+  `external/verify` success на `merge_sha`, и только потом выставляется
+  `harness:done` / закрывается issue. Подтверждённый failure деплоя/live —
+  `harness:failed` + revert; таймаут или bookkeeping-сбой gate merge не
+  откатывают, а эскалируются в `harness:needs-approval`.
 
 ## Модели и watchdog
 
@@ -185,10 +192,10 @@ State-комментарий `<!-- harness-state v1 -->` по-прежнему �
 
 - Артефакты пакета выгружаются в один каталог: подкаталог на прогон с
   `meta.json`, `memory.json` и `usage*.json` — тот же формат, что у
-  `scripts/ab_report.py`.
-- `python3 scripts/probe_budget.py --artifacts DIR [--budget N]` считает пробы
-  (режим из `derive_mode` ∈ {playbook, retrieved}), суммирует стоимость из
-  `usage*.json` (`scripts/usage.aggregate`) и печатает строку
+  `fah-shell/scripts/ab_report.py` (скрипт живёт в `fah-shell`, не в core).
+- `python3 fah-shell/scripts/probe_budget.py --artifacts DIR [--budget N]`
+  считает пробы (режим из `derive_mode` ∈ {playbook, retrieved}), суммирует
+  стоимость из `usage*.json` (`scripts/usage.aggregate`) и печатает строку
   «проб: N, стоимость: $X, бюджет: Y, остаток: Z».
 - Бюджет — максимум проб на пакет (не на issue): `--budget N` или repo
   variable `HARNESS_PROBE_BUDGET` в harness-core (читается через GH_TOKEN;
@@ -199,10 +206,10 @@ State-комментарий `<!-- harness-state v1 -->` по-прежнему �
   остатком печатается в обоих случаях); 2 — ошибка конфигурации/входа.
 
 При исчерпании бюджета оператор не запускает новые пробы: вывод добирается из
-уже собранных артефактов (`ab_report` по тем же каталогам), фактическая
-стоимость пакета и новое значение бюджета фиксируются в
-HARNESS2_RECURSION_PLAN.md. Скрипт — гейт отчётности рядом с `ab_report`: он
-не трогает и не блокирует ядро dispatch.
+уже собранных артефактов (`fah-shell/scripts/ab_report.py` по тем же
+каталогам), фактическая стоимость пакета и новое значение бюджета
+фиксируются в HARNESS2_RECURSION_PLAN.md. Скрипт — гейт отчётности рядом с
+`ab_report` в `fah-shell`: он не трогает и не блокирует ядро dispatch.
 
 ## Мета-редактор харнеса
 
@@ -239,8 +246,12 @@ repo variable `HARNESS_WORK_REPO`; вход — `lesson_id`, `component` и ли
 
 ## Хроника, интеграции и гигиена (P4 / A6)
 
-- **Хроника** — лист `harness-chronicle` (Pages): `core / chronicle` собирает
-  факты дня (`YYYY-MM/YYYY-MM-DD.md`) и сайт `index.html`. Формат v2 (P4.6,
+- **Хроника** — лист `fah-chronicle` (Pages,
+  https://free-autonomy-harness.github.io/fah-chronicle/ — канонический URL,
+  не `harness-chronicle`): `core / chronicle` собирает
+  факты дня (`YYYY-MM/YYYY-MM-DD.md`) и сайт `index.html`. Анкоры сайта —
+  стабильный контракт для карточки P4.7 и консоли: `#r-<alias>` (секция
+  репозитория), `#d-<alias>-<YYYY-MM-DD>` (карточка дня). Формат v2 (P4.6,
   CV131): факты группируются по репозиториям → внутри по дням; задачи — по
   событиям issue (создана / взята в работу / PR / закрыта) с блоком
   «Сделано/Проверено/Осталось», плюс провалы и вердикты тест-юзера; фонового

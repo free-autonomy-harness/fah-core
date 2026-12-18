@@ -13,6 +13,7 @@ from scripts.common import (
     CrossHostRedirectHandler,
     GitHub,
     GitHubError,
+    HarnessError,
     extract_marked_json,
     state_comment,
     state_extra,
@@ -112,6 +113,10 @@ class CommonTest(unittest.TestCase):
         bot = "free-autonomy-harness-bot[bot]"
         started = datetime.now(timezone.utc) - timedelta(minutes=200)
         api = mock.Mock()
+        api.get_issue.return_value = {
+            "number": 10,
+            "labels": [{"name": "harness:active"}],
+        }
         api.issue_comments.return_value = [
             {
                 "id": 5,
@@ -176,7 +181,7 @@ class CommonTest(unittest.TestCase):
         with mock.patch.object(gh, "get", return_value=payload) as get:
             result = gh.list_statuses("o/r", "a" * 40)
         get.assert_called_once_with(
-            "/repos/o/r/commits/" + "a" * 40 + "/statuses?per_page=100"
+            "/repos/o/r/commits/" + "a" * 40 + "/statuses?per_page=100&page=1"
         )
         self.assertEqual(result, [payload[0]])
 
@@ -187,6 +192,28 @@ class CommonTest(unittest.TestCase):
             side_effect=GitHubError(404, "not found", "https://api.github.com/x"),
         ):
             self.assertEqual(gh.list_statuses("o/r", "a" * 40), [])
+
+    def test_list_variables_paginates_and_skips_junk(self) -> None:
+        # Reconcile моста читает ВСЕ переменные репо: одна страница = 100 штук.
+        gh = GitHub(token="t0k")
+        first = {"variables": [{"name": f"V{i}"} for i in range(100)]}
+        second = {"variables": [{"name": "LAST"}, {"value": "no-name"}, "junk"]}
+        with mock.patch.object(gh, "get", side_effect=[first, second]) as get:
+            names = gh.list_variables("o/r")
+        self.assertEqual(names, [f"V{i}" for i in range(100)] + ["LAST"])
+        self.assertEqual(
+            [call.args[0] for call in get.call_args_list],
+            [
+                "/repos/o/r/actions/variables?per_page=100&page=1",
+                "/repos/o/r/actions/variables?per_page=100&page=2",
+            ],
+        )
+
+    def test_list_variables_rejects_unexpected_payload(self) -> None:
+        gh = GitHub(token="t0k")
+        with mock.patch.object(gh, "get", return_value=["junk"]):
+            with self.assertRaises(HarnessError):
+                gh.list_variables("o/r")
 
     def test_cross_host_redirect_drops_authorization(self) -> None:
         """Артефакт-zip отдаётся редиректом на S3: Bearer-токен там ломает подпись.
@@ -333,6 +360,41 @@ class CommonTest(unittest.TestCase):
             api.list_issues("o/r", labels=["harness:backlog"])
         self.assertIn("labels=harness%3Abacklog", captured["path"])
         self.assertNotIn("%5B", captured["path"])  # repr(list) попал бы как %5B...%5D
+
+    def test_commit_statuses_uses_sha_bound_list_endpoint(self) -> None:
+        api = GitHub(token="test")
+        payload = [
+            {
+                "context": "harness/verify",
+                "state": "success",
+                "creator": {"login": "free-autonomy-harness-bot[bot]"},
+            }
+        ]
+        captured: dict[str, str] = {}
+
+        def fake_get(path, **kwargs):  # noqa: ANN001, ANN202
+            captured["path"] = path
+            return payload
+
+        with mock.patch.object(api, "get", side_effect=fake_get):
+            result = api.commit_statuses("o/target", "b" * 40)
+        self.assertEqual(result, payload)
+        self.assertIn(f"/repos/o/target/commits/{'b' * 40}/statuses", captured["path"])
+        self.assertNotIn("/status?", captured["path"])
+
+    def test_combined_status_keeps_signature_and_shape(self) -> None:
+        api = GitHub(token="test")
+        payload = {"sha": "b" * 40, "state": "success", "statuses": []}
+        captured: dict[str, str] = {}
+
+        def fake_get(path, **kwargs):  # noqa: ANN001, ANN202
+            captured["path"] = path
+            return payload
+
+        with mock.patch.object(api, "get", side_effect=fake_get):
+            result = api.combined_status("o/target", "b" * 40)
+        self.assertEqual(result, payload)
+        self.assertEqual(captured["path"], f"/repos/o/target/commits/{'b' * 40}/status")
 
     def test_state_loader_validates_plan_and_iteration(self) -> None:
         state = load_state('{"iteration":"2","plan":[" a ","","b"]}')

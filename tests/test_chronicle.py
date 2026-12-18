@@ -4,7 +4,7 @@
 фикстуры и запоминает вызовы GitHub API.
 
 Покрыто:
-- группировка фактов по репозиториям (target-репо + harness-core);
+- группировка фактов по репозиториям (target-репо + fah-core);
 - отсутствие фонового шума (прогоны Actions, «дневной дайджест», health);
 - идемпотентность дня (повторный запуск обновляет файл, а не дублирует);
 - структура дерева по месяцам (``YYYY-MM/YYYY-MM-DD.md``);
@@ -17,6 +17,8 @@
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import sys
@@ -151,10 +153,12 @@ class FakeGitHub:
         events: dict[int, list[dict[str, Any]]] | None = None,
         pulls: list[dict[str, Any]] | None = None,
         tree: list[dict[str, Any]] | None = None,
+        event_pages: dict[int, list[list[dict[str, Any]]]] | None = None,
     ) -> None:
         self.issues = issues or []
         self.comments = comments or {}
         self.events = events or {}
+        self.event_pages = event_pages or {}
         self.pulls = pulls or []
         self.tree = tree or []
         self.posts: list[tuple[str, Any]] = []
@@ -177,6 +181,17 @@ class FakeGitHub:
             ]
         if "/issues/" in path and "/events" in path:
             number = int(path.split("/issues/", 1)[1].split("/", 1)[0])
+            if number in self.event_pages:
+                page = 1
+                query = path.split("?", 1)[1] if "?" in path else ""
+                for part in query.split("&"):
+                    if part.startswith("page="):
+                        try:
+                            page = int(part.split("=", 1)[1])
+                        except ValueError:
+                            page = 1
+                pages = self.event_pages[number]
+                return list(pages[page - 1]) if 0 < page <= len(pages) else []
             return list(self.events.get(number, []))
         if "/git/trees/" in path:
             return {"tree": self.tree, "truncated": False}
@@ -365,6 +380,151 @@ class GroupingByRepoTest(unittest.TestCase):
         self.assertEqual([task["number"] for task in repo_of(facts, "sandbox")["tasks"]], [41])
         # пустая секция `core` в файл дня не попадает
         self.assertNotIn("core", [group["alias"] for group in facts["repos"]])
+
+
+class SafeEventsPaginationTest(unittest.TestCase):
+    """G6: события issue читаются постранично, а не только первой страницей."""
+
+    def _page(self, count: int) -> list[dict[str, Any]]:
+        return [
+            make_event("labeled", "2026-12-07T00:00:00Z", label=f"noise-{index}")
+            for index in range(count)
+        ]
+
+    def test_second_page_is_read(self) -> None:
+        pull = {
+            "html_url": "https://github.com/o/sandbox/pull/9",
+            "title": "PR",
+            "pull_request": {"url": "https://api.github.com/pulls/9"},
+        }
+        gh = FakeGitHub(event_pages={24: [
+            self._page(100),
+            [make_event("cross-referenced", "2026-12-07T10:00:00Z", pull=pull)],
+        ]})
+        events = chronicle._safe_events(gh, "o/core", 24)
+        self.assertEqual(len(events), 101)
+        self.assertEqual(events[-1]["event"], "cross-referenced")
+        paths = [path for path in gh.requested_paths if "/events" in path]
+        self.assertTrue(any("page=1" in path for path in paths))
+        self.assertTrue(any("page=2" in path for path in paths))
+
+    def test_short_page_stops_pagination(self) -> None:
+        gh = FakeGitHub(event_pages={24: [self._page(3), self._page(100)]})
+        events = chronicle._safe_events(gh, "o/core", 24)
+        self.assertEqual(len(events), 3)
+        self.assertEqual(len([p for p in gh.requested_paths if "/events" in p]), 1)
+
+    def test_max_pages_caps_requests(self) -> None:
+        page = self._page(100)
+        gh = FakeGitHub(event_pages={24: [page, page, page, page]})
+        events = chronicle._safe_events(gh, "o/core", 24, max_pages=3)
+        self.assertEqual(len(events), 300)
+        self.assertEqual(len([p for p in gh.requested_paths if "/events" in p]), 3)
+
+    def test_api_error_keeps_collected_pages(self) -> None:
+        class FailSecondPage(FakeGitHub):
+            def get(self, path: str, **kwargs: Any) -> Any:
+                if "/events" in path and "page=2" in path:
+                    raise HarnessError("events boom")
+                return super().get(path, **kwargs)
+
+        gh = FailSecondPage(event_pages={24: [self._page(100), self._page(1)]})
+        events = chronicle._safe_events(gh, "o/core", 24)
+        self.assertEqual(len(events), 100)
+
+
+class ListIssuesByLabelErrorTest(unittest.TestCase):
+    """G7: ошибка API списка issue логируется в stderr, а не глотается."""
+
+    def test_api_error_is_logged(self) -> None:
+        class Failing(FakeGitHub):
+            def get(self, path: str, **kwargs: Any) -> Any:
+                if "/issues?" in path and "labels=target%3Asandbox" in path:
+                    raise HarnessError("boom 500")
+                return super().get(path, **kwargs)
+
+        gh = Failing(issues=[make_issue(24, "Задача", ["target:sandbox"])])
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            issues = chronicle.list_issues_by_label(gh, "o/core", "target:sandbox", DAY)
+        self.assertEqual(issues, [])
+        text = stderr.getvalue()
+        self.assertIn("chronicle:", text)
+        self.assertIn("target:sandbox", text)
+        self.assertIn("boom 500", text)
+
+
+DRIFT_TARGETS = TARGETS + [{
+    "alias": "oauth-worker-tool",
+    "repo": "o/oauth-worker-tool",
+    "live_url": "",
+    "founding_issue": 0,
+}]
+
+
+class AliasDriftTest(unittest.TestCase):
+    """G8: `oauth-worker` и `oauth-worker-tool` — один проект, не две секции."""
+
+    def _facts(
+        self,
+        issues: list[dict[str, Any]],
+        comments: dict[int, list[dict[str, Any]]] | None = None,
+    ) -> dict[str, Any]:
+        gh = FakeGitHub(issues=issues, comments=comments or {})
+        return chronicle.collect_day_facts(
+            gh, issue_repo="o/core", diary_issue=15, day=DAY, targets=DRIFT_TARGETS,
+        )
+
+    def test_canonical_alias_map(self) -> None:
+        known = {"oauth-worker-tool", "sandbox"}
+        self.assertEqual(
+            chronicle.canonical_alias("oauth-worker", known), "oauth-worker-tool"
+        )
+        self.assertEqual(
+            chronicle.canonical_alias("oauth-worker-tool", known), "oauth-worker-tool"
+        )
+        # Канона нет в манифестах — старый alias не теряется.
+        self.assertEqual(
+            chronicle.canonical_alias("oauth-worker", {"sandbox"}), "oauth-worker"
+        )
+        self.assertEqual(chronicle.canonical_alias("", known), "")
+
+    def test_legacy_label_and_new_label_land_in_one_section(self) -> None:
+        facts = self._facts([
+            # Только старый лейбл (до переименования репо) и никаких
+            # служебных меток: issue всё равно должен найтись.
+            make_issue(50, "Старое имя", ["target:oauth-worker"],
+                       closed_at="2026-12-07T10:00:00Z", state="closed"),
+            make_issue(51, "Новое имя", ["target:oauth-worker-tool", "harness:task"],
+                       created_at="2026-12-07T08:00:00Z"),
+        ])
+        aliases = [group["alias"] for group in facts["repos"]]
+        self.assertNotIn("oauth-worker", aliases)
+        group = repo_of(facts, "oauth-worker-tool")
+        self.assertEqual(sorted(task["number"] for task in group["tasks"]), [50, 51])
+        self.assertEqual(group["repo"], "o/oauth-worker-tool")
+
+    def test_legacy_title_prefix_is_canonicalized(self) -> None:
+        facts = self._facts([
+            make_issue(52, "[oauth-worker] Задача", ["harness:done"],
+                       closed_at="2026-12-07T10:00:00Z", state="closed"),
+        ])
+        self.assertEqual(
+            [task["number"] for task in repo_of(facts, "oauth-worker-tool")["tasks"]],
+            [52],
+        )
+
+    def test_verdict_project_is_canonicalized(self) -> None:
+        body = VERDICT_BODY.replace("- Проект: sandbox", "- Проект: oauth-worker")
+        facts = self._facts([], comments={15: [{
+            "body": body,
+            "created_at": "2026-12-07T09:00:00Z",
+            "html_url": "https://github.com/o/core/issues/15#c1",
+        }]})
+        self.assertNotIn("oauth-worker", [group["alias"] for group in facts["repos"]])
+        verdicts = repo_of(facts, "oauth-worker-tool")["verdicts"]
+        self.assertEqual(len(verdicts), 1)
+        self.assertEqual(verdicts[0]["project"], "oauth-worker")
 
 
 class NoiseTest(unittest.TestCase):
@@ -687,39 +847,151 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(ref_patches[0][1]["sha"], "new-commit-sha")
         self.assertIs(ref_patches[0][1]["force"], True)
 
-    def test_sync_merge_squashes_own_pr(self) -> None:
-        """Автономный режим (2026-12-08): sync --merge мержит свой PR."""
+    def test_sync_merge_squashes_own_pr_after_gate(self) -> None:
+        """sync --merge: meta-review + gate pass → pinned squash mergePull.
+
+        Merge возможен только по exact head SHA sync-коммита после свежего
+        meta-review и собранного evidence (mock'и на уровне модуля
+        chronicle — как publish-тесты)."""
         class MergeGitHub(FakeGitHub):
             def __init__(self, **kwargs: Any) -> None:
                 super().__init__(**kwargs)
-                self.puts: list[tuple[str, Any]] = []
+                self.merges: list[tuple[int, str]] = []
 
-            def put(self, path: str, data: Any = None, **kwargs: Any) -> Any:
-                self.puts.append((path, data))
-                return {"merged": True}
+            def merge_pull(self, repo: str, number: int, sha: str, **kwargs: Any) -> Any:
+                self.merges.append((number, sha))
+                return {"merged": True, "sha": sha}
+
+        gh = MergeGitHub()
+        env = {
+            "VERIFY_REPO": "o/fah-verify",
+            "VERIFY_TOKEN": "verify-token",
+            "META_REVIEW_APP_ID": "12345",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._tree(root)
+            with mock.patch.object(chronicle, "GitHub", return_value=gh), \
+                mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(
+                    chronicle, "dispatch_and_wait_meta_review",
+                    return_value={"id": 99},
+                ) as review, \
+                mock.patch.object(
+                    chronicle, "collect_premerge_inputs",
+                    return_value={"head_sha": "new-commit-sha", "force_merge": False},
+                ) as collect, \
+                mock.patch.object(
+                    chronicle, "premerge_gate", return_value=(True, [])
+                ):
+                rc = chronicle.main([
+                    "sync", "--out", str(root), "--repo", "o/chronicle", "--merge",
+                ])
+        self.assertEqual(rc, 0)
+        # pinned по exact head SHA коммита этого sync'а
+        self.assertEqual(gh.merges, [(7, "new-commit-sha")])
+        self.assertEqual(review.call_args.args[5], "new-commit-sha")
+        self.assertEqual(collect.call_args.args[2], "new-commit-sha")
+
+    def test_sync_merge_without_gate_config_fails_closed(self) -> None:
+        """Без VERIFY_REPO/VERIFY_TOKEN meta-review не диспатчится и merge
+        не выполняется: PR остаётся открытым, прогон не падает."""
+        class MergeGitHub(FakeGitHub):
+            def __init__(self, **kwargs: Any) -> None:
+                super().__init__(**kwargs)
+                self.merges: list[tuple[int, str]] = []
+
+            def merge_pull(self, repo: str, number: int, sha: str, **kwargs: Any) -> Any:
+                self.merges.append((number, sha))
+                return {"merged": True, "sha": sha}
 
         gh = MergeGitHub()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self._tree(root)
-            with mock.patch.object(chronicle, "GitHub", return_value=gh):
+            with mock.patch.object(chronicle, "GitHub", return_value=gh), \
+                mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(
+                    chronicle, "dispatch_and_wait_meta_review"
+                ) as review:
                 rc = chronicle.main([
                     "sync", "--out", str(root), "--repo", "o/chronicle", "--merge",
                 ])
         self.assertEqual(rc, 0)
-        self.assertEqual(gh.puts, [("/repos/o/chronicle/pulls/7/merge", {"merge_method": "squash"})])
+        review.assert_not_called()
+        self.assertEqual(gh.merges, [])
+        self.assertEqual(len(gh.created_pulls), 1)
+
+    def test_sync_merge_gate_block_leaves_pr_open(self) -> None:
+        """Gate заблокировал merge (например, нет harness/verify) — merge_pull
+        не вызывается, PR остаётся открытым, прогон завершается с rc=0."""
+        class MergeGitHub(FakeGitHub):
+            def __init__(self, **kwargs: Any) -> None:
+                super().__init__(**kwargs)
+                self.merges: list[tuple[int, str]] = []
+
+            def merge_pull(self, repo: str, number: int, sha: str, **kwargs: Any) -> Any:
+                self.merges.append((number, sha))
+                return {"merged": True, "sha": sha}
+
+        gh = MergeGitHub()
+        env = {
+            "VERIFY_REPO": "o/fah-verify",
+            "VERIFY_TOKEN": "verify-token",
+            "META_REVIEW_APP_ID": "12345",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._tree(root)
+            with mock.patch.object(chronicle, "GitHub", return_value=gh), \
+                mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(
+                    chronicle, "dispatch_and_wait_meta_review",
+                    return_value={"id": 99},
+                ), \
+                mock.patch.object(
+                    chronicle, "collect_premerge_inputs",
+                    return_value={"head_sha": "new-commit-sha", "force_merge": False},
+                ), \
+                mock.patch.object(
+                    chronicle, "premerge_gate",
+                    return_value=(False, ["required channel harness/verify is missing"]),
+                ):
+                rc = chronicle.main([
+                    "sync", "--out", str(root), "--repo", "o/chronicle", "--merge",
+                ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(gh.merges, [])
+        self.assertEqual(len(gh.created_pulls), 1)
 
     def test_sync_merge_failure_leaves_pr_open(self) -> None:
         """Merge не прошёл (dirty) — прогон не падает, PR остаётся открытым."""
         class DirtyGitHub(FakeGitHub):
-            def put(self, path: str, data: Any = None, **kwargs: Any) -> Any:
+            def merge_pull(self, repo: str, number: int, sha: str, **kwargs: Any) -> Any:
                 raise GitHubError(405, "Pull Request is not mergeable")
 
         gh = DirtyGitHub()
+        env = {
+            "VERIFY_REPO": "o/fah-verify",
+            "VERIFY_TOKEN": "verify-token",
+            "META_REVIEW_APP_ID": "12345",
+        }
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self._tree(root)
-            with mock.patch.object(chronicle, "GitHub", return_value=gh):
+            with mock.patch.object(chronicle, "GitHub", return_value=gh), \
+                mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(
+                    chronicle, "dispatch_and_wait_meta_review",
+                    return_value={"id": 99},
+                ), \
+                mock.patch.object(
+                    chronicle, "collect_premerge_inputs",
+                    return_value={"head_sha": "new-commit-sha", "force_merge": False},
+                ), \
+                mock.patch.object(
+                    chronicle, "premerge_gate", return_value=(True, [])
+                ):
                 rc = chronicle.main([
                     "sync", "--out", str(root), "--repo", "o/chronicle", "--merge",
                 ])
@@ -1069,6 +1341,158 @@ class TargetManifestTest(unittest.TestCase):
         self.assertEqual(sandbox["repo"], "free-autonomy-harness/harness-sandbox")
         self.assertEqual(sandbox["founding_issue"], 13)
         self.assertIn("harness-sandbox", sandbox["live_url"])
+
+    def test_missing_pyyaml_raises_loud(self) -> None:
+        """S1: нет PyYAML → HarnessError, а не молчаливый пустой список."""
+        with mock.patch.object(
+            chronicle,
+            "load_target",
+            side_effect=HarnessError("PyYAML is required (pip install -r requirements.txt)"),
+        ):
+            with self.assertRaises(HarnessError):
+                chronicle.load_target_manifests()
+
+    def test_broken_manifest_skipped(self) -> None:
+        """S1: битый отдельный манифест пропускается, остальные читаются."""
+        def fake_load(alias: str) -> dict[str, Any]:
+            if alias == "sandbox":
+                raise HarnessError(f"target {alias}: missing repo")
+            return {"alias": alias, "repo": f"o/{alias}"}
+
+        with mock.patch.object(chronicle, "load_target", side_effect=fake_load):
+            manifests = chronicle.load_target_manifests()
+        aliases = {item["alias"] for item in manifests}
+        self.assertNotIn("sandbox", aliases)
+        self.assertIn("core", aliases)
+
+    def test_day_facts_carry_manifest_metadata(self) -> None:
+        """S1(b): факты дня содержат repo/live_url/founding_issue из манифеста."""
+        gh = FakeGitHub(
+            issues=[make_issue(24, "Починить favicon", ["target:sandbox", "harness:done"],
+                               closed_at="2026-12-07T10:00:00Z", state="closed")],
+            comments={24: [{"body": MERGE_BODY, "created_at": "2026-12-07T10:01:00Z"}]},
+        )
+        facts = facts_for_day(gh)
+        sandbox = repo_of(facts, "sandbox")
+        manifest = next(item for item in TARGETS if item["alias"] == "sandbox")
+        self.assertEqual(sandbox["repo"], manifest["repo"])
+        self.assertEqual(sandbox["live_url"], manifest["live_url"])
+        self.assertEqual(sandbox["founding_issue"], manifest["founding_issue"])
+
+
+class AuditFactsTest(unittest.TestCase):
+    """S2: аудит получает реальный diary issue; ошибка аудита ≠ PASS."""
+
+    def setUp(self) -> None:
+        self.gh = FakeGitHub(
+            issues=[make_issue(24, "Починить favicon", ["target:sandbox", "harness:done"],
+                               closed_at="2026-12-07T10:00:00Z", state="closed")],
+        )
+
+    def test_audit_receives_real_diary_issue(self) -> None:
+        captured: dict[str, Any] = {}
+
+        def fake_audit(gh: Any, **kwargs: Any) -> dict[str, Any]:
+            captured.update(kwargs)
+            return {"cap_violations": [], "kernel_pushes": [], "passed": True}
+
+        with mock.patch("scripts.audit_autonomy.audit", side_effect=fake_audit):
+            facts = facts_for_day(self.gh)
+        self.assertEqual(captured.get("diary_issue"), 15)
+        self.assertEqual(facts["audit"]["status"], "ok")
+        self.assertTrue(facts["audit"]["passed"])
+
+    def test_audit_error_is_not_pass(self) -> None:
+        with mock.patch(
+            "scripts.audit_autonomy.audit", side_effect=RuntimeError("boom")
+        ):
+            facts = facts_for_day(self.gh)
+        audit = facts["audit"]
+        self.assertFalse(audit["passed"])
+        self.assertEqual(audit["status"], "error")
+        self.assertIn("boom", audit["error"])
+        text = chronicle.render_day_markdown(facts)
+        self.assertIn("ОШИБКА", text)
+        self.assertNotIn("**PASS**", text)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chronicle.write_day(root, facts)
+            card = chronicle.build_site(root).read_text(encoding="utf-8")
+        self.assertIn("ОШИБКА", card)
+
+
+class DayReposV1Test(unittest.TestCase):
+    """S3: v1-дни — задачи/провалы в core, вердикты по verdict['project']."""
+
+    V1_FACTS = {
+        "version": 1,
+        "date": "2026-12-01",
+        "issue_repo": "o/core",
+        "diary_issue": 15,
+        "tasks": [{"number": 5, "title": "Старая задача", "url": "u", "summary": "PR"}],
+        "failures": [{"number": 6, "title": "Старый провал", "url": "u", "error": "boom"}],
+        "verdicts": [
+            {"verdict": "done ✅", "project": "sandbox", "at": "2026-12-01T09:00:00Z"},
+            {"verdict": "fail ❌", "project": "lab", "at": "2026-12-01T10:00:00Z"},
+            {"verdict": "done ✅", "project": "", "at": "2026-12-01T11:00:00Z"},
+        ],
+    }
+
+    def test_v1_verdicts_split_by_project(self) -> None:
+        entry = {"date": "2026-12-01", "facts": self.V1_FACTS, "raw": ""}
+        repos = chronicle.day_repos(entry)
+        aliases = [group["alias"] for group in repos]
+        self.assertEqual(aliases, sorted(aliases))
+        by_alias = {group["alias"]: group for group in repos}
+        # задачи и провалы остались в core; туда же — вердикт без проекта
+        self.assertEqual([t["number"] for t in by_alias["core"]["tasks"]], [5])
+        self.assertEqual([f["number"] for f in by_alias["core"]["failures"]], [6])
+        self.assertEqual([v["project"] for v in by_alias["core"]["verdicts"]], [""])
+        # вердикты разложены по проектам; пустые группы отсутствуют
+        self.assertEqual([v["project"] for v in by_alias["sandbox"]["verdicts"]], ["sandbox"])
+        self.assertEqual(by_alias["sandbox"]["tasks"], [])
+        self.assertEqual([v["project"] for v in by_alias["lab"]["verdicts"]], ["lab"])
+        for group in repos:
+            self.assertTrue(group["tasks"] or group["failures"] or group["verdicts"])
+
+    def test_v1_empty_groups_are_dropped(self) -> None:
+        facts = dict(self.V1_FACTS)
+        facts["tasks"] = []
+        facts["failures"] = []
+        facts["verdicts"] = [
+            {"verdict": "done ✅", "project": "sandbox", "at": "2026-12-01T09:00:00Z"},
+        ]
+        repos = chronicle.day_repos({"date": "2026-12-01", "facts": facts, "raw": ""})
+        self.assertEqual([group["alias"] for group in repos], ["sandbox"])
+
+    def test_v1_no_content_returns_empty(self) -> None:
+        facts = {"version": 1, "date": "2026-12-01", "issue_repo": "o/core"}
+        self.assertEqual(chronicle.day_repos({"date": "2026-12-01", "facts": facts}), [])
+
+
+class SiteAuditOnceTest(unittest.TestCase):
+    """S3: аудит на сайте показывается один раз в день, не на каждый репозиторий."""
+
+    def test_site_renders_audit_once_per_day(self) -> None:
+        gh = FakeGitHub(
+            issues=[
+                make_issue(24, "Починить favicon", ["target:sandbox", "harness:done"],
+                           closed_at="2026-12-07T10:00:00Z", state="closed"),
+                make_issue(31, "Задача lab", ["target:lab", "harness:done"],
+                           closed_at="2026-12-07T09:00:00Z", state="closed"),
+            ],
+            comments={24: [{"body": MERGE_BODY, "created_at": "2026-12-07T10:01:00Z"}]},
+        )
+        with mock.patch(
+            "scripts.audit_autonomy.audit",
+            return_value={"cap_violations": [], "kernel_pushes": [], "passed": True},
+        ):
+            facts = facts_for_day(gh)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chronicle.write_day(root, facts)
+            text = chronicle.build_site(root).read_text(encoding="utf-8")
+        self.assertEqual(text.count("аудит:"), 1)
 
 
 if __name__ == "__main__":

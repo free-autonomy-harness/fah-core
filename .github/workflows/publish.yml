@@ -15,7 +15,7 @@ on:
         required: true
         type: string
       work_repo:
-        description: owner/harness-work
+        description: owner/fah-work
         required: true
         type: string
       force_merge:
@@ -36,7 +36,7 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 150
     env:
       HARNESS_BOT_LOGIN: free-autonomy-harness-bot[bot]
     steps:
@@ -73,9 +73,17 @@ jobs:
         run: |
           if [ -n "$VERIFY_REPO" ]; then echo "name=${VERIFY_REPO#*/}" >> "$GITHUB_OUTPUT"; fi
 
-      - name: Verify token (dispatch external check)
+      - name: Require verifier configuration
+        env:
+          VERIFY_REPO: ${{ vars.HARNESS_VERIFY_REPO }}
+        run: |
+          if [ -z "$VERIFY_REPO" ]; then
+            echo "HARNESS_VERIFY_REPO is required for the premerge reviewer" >&2
+            exit 1
+          fi
+
+      - name: Verify token (dispatch external check and meta-review)
         id: verify-token
-        if: ${{ vars.HARNESS_VERIFY_REPO != '' }}
         uses: actions/create-github-app-token@v2
         with:
           app-id: ${{ secrets.APP_ID }}
@@ -187,6 +195,11 @@ jobs:
           VERIFY_WAIT_SECONDS: "2400"
           DEPLOY_WAIT_SECONDS: "2400"
           LIVE_VERIFY_WAIT_SECONDS: "2400"
+          META_REVIEW_WAIT_SECONDS: "1800"
+          # Immutable numeric identity of the App allowed to publish the fresh
+          # meta-review verdict.  Slugs are intentionally not accepted.
+          META_REVIEW_APP_ID: ${{ secrets.REVIEWER_APP_ID || secrets.APP_ID }}
+          HARNESS_APP_ID: ${{ secrets.APP_ID }}
           # P1.3-фикс: у шага один блок env (второй делал workflow невалидным
           # для строгого парсера GitHub — startup_failure на каждом push и
           # мёртвый dispatch publish, живой факт: runs 47669400731…47695347412).

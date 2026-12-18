@@ -1,10 +1,14 @@
 alias: core
-repo: free-autonomy-harness/harness-core
+repo: free-autonomy-harness/fah-core
 branch: main
 require_native_ci: true
 # Внешняя проверка включается только если задан HARNESS_VERIFY_REPO и токен.
 require_external_verify: true
-# Явный режим: harness-core — python-репозиторий. Автодетект здесь
+# Эти control-plane каталоги нельзя менять обычным publish/revert PR.
+immune_paths:
+  - "manage-settings/"
+  - "verify/"
+# Явный режим: fah-core — python-репозиторий. Автодетект здесь
 # недопустим: в README/docs/тестах упоминаются bot-секреты (TELEGRAM_BOT_TOKEN
 # и т.п.), и content-скан не должен решать режим за манифест.
 mode: python
@@ -17,6 +21,7 @@ kernel_paths:
   - ".github/"
   - "targets/"
   - "scripts/common.py"
+  - "scripts/premerge_gate.py"
   - "scripts/dispatch.py"
   - "scripts/notify.py"
   - "scripts/resume.py"

@@ -790,6 +790,9 @@ class DailyWorkflowWiringTest(unittest.TestCase):
     def _step(self, prefix: str) -> dict:
         return next(s for s in self.steps if (s.get("name") or "").startswith(prefix))
 
+    def _step_by_id(self, step_id: str) -> dict:
+        return next(s for s in self.steps if s.get("id") == step_id)
+
     def test_ab_hygiene_step_present_and_uses_core_token(self) -> None:
         step = self._step("A/B label hygiene")
         self.assertEqual(step["env"]["GH_TOKEN"], "${{ steps.core-token.outputs.token }}")
@@ -799,6 +802,44 @@ class DailyWorkflowWiringTest(unittest.TestCase):
         step = self._step("Promote one backlog issue")
         self.assertIn("pick_backlog_candidate", step["run"])
         self.assertNotIn('backlog = [i for i in backlog if "pull_request" not in i]', step["run"])
+
+    def test_work_repo_resolve_step_env_and_outputs(self) -> None:
+        resolve = self._step_by_id("work")
+        self.assertEqual(
+            resolve["env"]["WORK_REPO"],
+            "${{ vars.HARNESS_WORK_REPO || format('{0}/fah-work', github.repository_owner) }}",
+        )
+        self.assertEqual(resolve["env"]["REPO_OWNER"], "${{ github.repository_owner }}")
+        run = resolve["run"]
+        # Fail-closed: ровно owner/name и owner совпадает с owner репозитория.
+        self.assertIn('case "$WORK_REPO" in', run)
+        self.assertIn("*/*/*", run)  # a/b/c отвергается
+        self.assertIn('owner="${WORK_REPO%%/*}"', run)
+        self.assertIn("${WORK_REPO##*/}", run)
+        self.assertIn('[ "$owner" != "$REPO_OWNER" ]', run)
+        self.assertIn("exit 1", run)
+        self.assertIn('echo "repo=$WORK_REPO"', run)
+
+    def test_work_token_uses_resolved_name_after_resolve(self) -> None:
+        ids = [s.get("id") for s in self.steps]
+        self.assertLess(ids.index("work"), ids.index("work-token"))
+        token = self._step_by_id("work-token")
+        self.assertEqual(
+            token["with"]["repositories"], "${{ steps.work.outputs.name }}"
+        )
+
+    def test_dispatch_test_user_uses_resolved_work_repo(self) -> None:
+        step = self._step("Dispatch test-user per live project")
+        self.assertEqual(step["env"]["WORK_REPO"], "${{ steps.work.outputs.repo }}")
+        self.assertIn('os.environ["WORK_REPO"]', step["run"])
+        self.assertNotIn("harness-work", step["run"])
+        self.assertNotIn("fah-work", step["run"])
+        self.assertNotIn("free-autonomy-harness/fah-work", step["run"])
+
+    def test_daily_workflow_has_no_stale_repo_names(self) -> None:
+        text = (ROOT / ".github" / "workflows" / "daily.yml").read_text(encoding="utf-8")
+        for stale in ("harness-work", "harness-core", "harness-console"):
+            self.assertNotIn(stale, text)
 
 
 if __name__ == "__main__":

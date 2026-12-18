@@ -78,6 +78,7 @@ site/app переиспользуют текущие проверки; python и
 | `harness:continue` | следующая итерация многошаговой задачи |
 | `harness:failed` | пайплайн остановлен, ничего не смерджено; `/harness retry` |
 | `harness:blocked` | 2 ошибки подряд в этой issue; разбор + `core / resume` |
+| `harness:give-up` | агент явно «сдался» по нетранзиентной причине (причина в issue); слот свободен, PR не мержится, retry без снятия лейбла запрещён |
 | `harness:backlog` | идея, не в работе (продвигается 1/день/проект) |
 | `harness:done` | закрыта после merge; финал «Сделано / Проверено / Осталось» |
 | `harness:dry-run` | PR без merge (per-issue: лейбл → всегда dry-run; `HARNESS_DRY_RUN_ALL=true` → все; `HARNESS_DRY_RUN=true` → только A/B `<!-- ab-pair:`, иначе live) |
@@ -88,7 +89,8 @@ site/app переиспользуют текущие проверки; python и
 
 FSM: `task` → `active` → (publish/done) или `failed` → `blocked` (2 ошибки) →
 `resume` возвращает в `task`. `continue` — для итераций. Ручной retry снимает
-`failed`. Глобальная пауза `HARNESS_PAUSED=true` останавливает dispatch.
+`failed`, но не `blocked`/`give-up`. Глобальная пауза `HARNESS_PAUSED=true`
+останавливает dispatch.
 
 ## Sub-issues / родитель целевого репо (миграция применена)
 
@@ -210,9 +212,16 @@ dispatch/poll → restore).
 pip install -r requirements.txt
 python -m unittest discover -s tests -v
 python scripts/check_config.py    # манифесты, guard rules, workflowы
-python scripts/check_docs.py      # битые ссылки, нумерация CVxx
+python scripts/check_docs.py      # битые ссылки, нумерация CVxx (авторитетный гейт CI)
 python3 -m unittest tests.test_check_docs tests.test_report_consistency -q
 ```
+
+Docs check в CI: локальный `scripts/check_docs.py` — авторитетный гейт;
+дополнительно shadow-прогон того же скрипта из закреплённого checkout `fah-docs`
+(fah-docs PR #17 merged; пин в `.github/workflows/ci.yml` = squash-main SHA
+`cb19173a852cf5f2d3a354456b7554f5237535ae`).
+Cutover: путь `guides/CAPABILITIES.md` + сортировка CVxx в реестре core, затем
+снять shadow и удалить локальный скрипт.
 
 ## Запреты агента
 

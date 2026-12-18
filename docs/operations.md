@@ -26,6 +26,7 @@ Issue в очереди → Диспетчер → work/agent → Агент и 
 | Незавершённая итерация | Publish ставит `harness:continue`, снимает active/task/failed, сохраняет state/progress и явно запускает следующий dispatch. Ранний `issues:labeled` ещё видит active и выходит, поэтому запуск не зависит только от гонки событий. |
 | `harness:failed` | Terminal до явного retry: добавьте `harness:task` (для продолжения по незавершённому state можно `core / resume`). |
 | `harness:blocked` | Не обходится лейблом task; требуется разбор и `core / resume`. |
+| `harness:give-up` | Safe exit: агент явно «сдался» по нетранзиентной причине (причина обязательна в issue). Active/task/continue сняты, слот свободен, PR не мержится. Не снимается retry/лейблом `task` — только ручное снятие после разбора. Транзиентные сбои — обычный `harness:failed`. |
 | `harness:needs-labels` | Не failure: добавьте указанные allow-labels и повторите publish с тем же run_id. Actions job может быть green — итог смотрите в live progress. |
 | Завершение | `harness:done`; dry-run и kernel approval являются отдельными состояниями ожидания оператора. |
 
@@ -63,10 +64,10 @@ issue. Summary меняет только `body`; `issues:edited` не запус
 
 - **Автоматически (без человека):** `core / daily` по cron 06:00 UTC — компактный
   дайджест в дневник (`harness-core#15`), затем проектный отчёт P2.9 отдельным
-  комментарием только при изменении содержимого, dispatch тестирующего юзера по
-  живым проектам, продвижение одного `harness:backlog` → `harness:task`
-  (кап 1/день/проект). GitHub в этом org будит cron с задержкой 1–2 ч — это
-  норма, не инцидент.
+  комментарием только при изменении содержимого, обновление карточек проектов
+  P4.7 (см. ниже), dispatch тестирующего юзера по живым проектам, продвижение
+  одного `harness:backlog` → `harness:task` (кап 1/день/проект). GitHub в этом
+  org будит cron с задержкой 1–2 ч — это норма, не инцидент.
 - Проверить `harness:blocked` и `HARNESS_PAUSED`.
 - Посмотреть `core / selftest` и `work / check-models`.
 - Проверить usage/стоимость: `python scripts/usage.py --dir <artifact>`.
@@ -79,10 +80,41 @@ issue. Summary меняет только `body`; `issues:edited` не запус
   новое право выдаётся в UI GitHub руками, но **спрашивать владельца не
   нужно**: достаточно, чтобы он сделал это один раз.
 
+## Карточка проекта (P4.7)
+
+Umbrella-ишью проекта (`founding_issue` из `targets/<alias>.yml`) не
+закрывается после `done` — это карточка проекта. `core / daily` держит в нём
+**одно** сообщение с маркером `<!-- harness-project-card v1 -->` (в теле же
+остаётся legacy-маркер `<!-- test-user-card v1 -->`: по нему
+`target_register._test_user_summary` находит карточку в umbrella и читает
+последнюю строку `Последний вердикт:`; писатель теперь один — core) и
+обновляет его на месте
+(`scripts/project_report.py --card`), а не пишет новый комментарий на каждый
+вердикт. В карточке:
+
+- ссылки на репозиторий/живой проект, консоль и **хронику проекта**:
+  канонический URL сайта хроники + анкор `#r-<alias>` (контракт хроники S4;
+  `#d-<alias>-<YYYY-MM-DD>` — карточка дня);
+- статус надзора (от `SPEC.md` проекта на ветке из манифеста, от исходного
+  ишью или «неизвестно (нет доступа к target)», если target-репо не виден
+  токену daily) и последний вердикт тест-юзера с датой и ссылкой на
+  комментарий;
+- открытые задачи проекта с состоянием: саб-ишью umbrella плюс ещё не
+  привязанные к нему открытые issue с `target:<alias>` (помечены «не
+  привязана к карточке»); закрытые саб-ишью показаны счётчиком.
+
+Повторный прогон с теми же фактами ничего не пишет (идемпотентно). Ошибка
+чтения комментариев/обновления не приводит к дублю: карточка не обновляется,
+шаг краснеет (exit 1; в `daily` шаг идёт с `continue-on-error`), остальные
+проекты и шаги daily продолжаются.
+
 ## Хроника и гигиена ishью (автономно, без оператора)
 
-- `core / chronicle` — хроника в листе `harness-chronicle` (Pages
-  https://free-autonomy-harness.github.io/harness-chronicle/). Формат v2 (P4.6,
+- `core / chronicle` — хроника в листе `fah-chronicle` (Pages
+  https://free-autonomy-harness.github.io/fah-chronicle/ — канонический URL).
+  Анкоры сайта стабильны: `#r-<alias>` (секция репозитория) и
+  `#d-<alias>-<YYYY-MM-DD>` (карточка дня) — на них ссылаются карточка P4.7 и
+  консоль. Формат v2 (P4.6,
   CV131): факты дня группируются по репозиториям → внутри по дням; задачи — по
   событиям issue с блоком «Сделано/Проверено/Осталось», плюс провалы и вердикты
   тест-юзера; фонового шума (прогоны Actions, дайджест, health) нет. Запуск:
@@ -105,7 +137,7 @@ issue. Summary меняет только `body`; `issues:edited` не запус
 | `core / publish` | повторить публикацию artifact (target, issue, run_id, work_repo, при необходимости `force_merge=true`) |
 | `core / resume` | снять pause, сбросить failures, вернуть открытые failed/blocked в очередь |
 | `core / daily` | дневной цикл вне cron (дайджест, проектный отчёт, тест-юзер, продвижение backlog, wake dispatch); `diary_issue`, `dispatch_test_user`; ручная гигиена — `archive_days=N` сворачивает старые/повторные отчёты через `minimizeComment` (пусто = не архивировать; вердикты и state/progress не трогаются) |
-| `core / chronicle` | обновить хронику вне расписания (v2: факты по репо → дни, без шума; cron ежечасно + `workflow_run` после `core / daily`/`core / publish`; свой PR в `harness-chronicle` мержится сам через `sync --merge`) |
+| `core / chronicle` | обновить хронику вне расписания (v2: факты по репо → дни, без шума; cron ежечасно + `workflow_run` после `core / daily`/`core / publish`; свой PR в `fah-chronicle` мержится сам через `sync --merge`) |
 | `core / issues-cleanup` | ручная гигиена ishью (A/B-эксперименты по возрасту от `created_at`, `harness:failed`/`harness:dry-run` по давности, сироты удалённых target-репо); `--dry-run` печатает план без изменений |
 | `core / state` | аварийно обновить state/план issue (обычный конвейер пишет state сам) |
 | `core / selftest` | тесты, config check, guard dry-run |

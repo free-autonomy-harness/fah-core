@@ -5,6 +5,12 @@ on:
 permissions:
   contents: read
 
+# Resume меняет общие variables/лейблы: два параллельных прогона гоняли бы
+# одну задачу дважды. Очередь последовательная, без отмены текущего.
+concurrency:
+  group: core-resume
+  cancel-in-progress: false
+
 jobs:
   resume:
     runs-on: ubuntu-latest

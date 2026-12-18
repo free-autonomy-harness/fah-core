@@ -1,8 +1,17 @@
-# Target `fah-shell`: репозиторий создан харнесом (triage create_repo).
-# Манифест минимальный: verify/профили дополняются по мере bootstrap.
+# Target `fah-shell`: Python/bash-оболочка анализа, не node-app и не сайт.
 repo: "free-autonomy-harness/fah-shell"
 branch: "main"
-mode: "app"
-verify: []
-auto_labels: ["allow-tests"]
+require_native_ci: true
 require_external_verify: true
+mode: "python"
+auto_labels: ["allow-tests"]
+verify:
+  - name: unit-tests
+    run: python -m unittest discover -s tests -v
+    timeout_seconds: 180
+  - name: shell-syntax
+    run: bash -n scripts/harness2_lab.sh
+    timeout_seconds: 60
+  - name: harness2-path-smoke
+    run: bash scripts/harness2_lab.sh path
+    timeout_seconds: 60

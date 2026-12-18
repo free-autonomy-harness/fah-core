@@ -13,7 +13,9 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import traceback
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -34,18 +36,32 @@ from publish.apply import (  # noqa: E402
     push_branch,
     take_state,
 )
-from publish.deploy import run_deployment_gate  # noqa: E402
-from publish.merge import merge_pr, post_merge_verify, wait_for_ref  # noqa: E402
+from publish.deploy import (  # noqa: E402
+    DeploymentError,
+    DeploymentTimeout,
+    publish_wait_budgets,
+    run_deployment_gate,
+)
+from publish.merge import (  # noqa: E402
+    MergeConflictError,
+    ensure_base_updated,
+    merge_pr,
+    post_merge_verify,
+    wait_for_ref,
+)
 from publish.pr import (  # noqa: E402
     EXTERNAL_CONTEXT,
+    HeadSyncError,
+    assert_pr_head,
     attempts_count,
     close_pr,
     create_pr,
-    ensure_up_to_date_branch,
     find_open_pr,
     pr_body,
     refresh_pr_body,
+    resolve_authoritative_head,
     set_status,
+    status_marker,
     wait_for_checks,
 )
 from publish.prepare import load_meta, load_patch, validate_meta  # noqa: E402
@@ -56,6 +72,7 @@ from scripts.common import (  # noqa: E402
     HarnessError,
     auto_grant_labels,
     env,
+    git,
     issue_labels,
     load_target,
     normalize_state,
@@ -80,14 +97,110 @@ from scripts.failures import (  # noqa: E402
     increment_failure,
     reset_failures,
 )
+from scripts.premerge_gate import (  # noqa: E402
+    ReviewerUnavailableError,
+    collect_premerge_inputs,
+    dispatch_and_wait_meta_review,
+    fetch_pull_changed_files,
+    gate_block_error,
+    gate_verdict,
+    premerge_gate,
+    select_review_mode,
+)
 from verify.run import verify  # noqa: E402
 
 FAILURE_VAR = "HARNESS_FAILURES"
 PAUSE_VAR = "HARNESS_PAUSED"
+FORCED_MERGE_NOTE = (
+    "Внимание: исходный merge выполнен с FORCE_MERGE — premerge gate был обойдён "
+    "(свидетельства были неполными, см. merge commit)."
+)
+FORCED_REVERT_NOTE = (
+    "Внимание: revert merge выполнен с FORCE_MERGE — premerge gate был обойдён "
+    "(свидетельства были неполными, см. merge commit)."
+)
+
+
+def forced_merge_evidence(
+    *,
+    merge_forced: bool,
+    forced_revert: bool,
+) -> tuple[list[str], list[str]]:
+    """Return issue notes and progress details for every forced merge.
+
+    The original merge and a forced revert are separate bypasses.  Neither may
+    disappear when post-merge verification fails or the revert itself fails.
+    """
+    issue_notes: list[str] = []
+    stage_notes: list[str] = []
+    if merge_forced:
+        issue_notes.append(FORCED_MERGE_NOTE)
+        stage_notes.append("исходный merge выполнен с FORCE_MERGE")
+    if forced_revert:
+        issue_notes.append(FORCED_REVERT_NOTE)
+        stage_notes.append(
+            "revert merge выполнен с FORCE_MERGE — premerge gate обойдён"
+        )
+    return issue_notes, stage_notes
 
 
 def log(message: str) -> None:
     print(f"[publish] {message}", flush=True)
+
+
+def merge_pr_with_gate(
+    api: GitHub,
+    repo: str,
+    number: int,
+    sha: str,
+    *,
+    gate_inputs: dict[str, Any],
+    title: str | None = None,
+    message: str | None = None,
+    branch: str | None = None,
+    base: str | None = None,
+    repo_dir: Path | None = None,
+    token: str = "",
+    wait_checks: Callable[[str], tuple[bool, str]] | None = None,
+) -> dict[str, Any]:
+    """Merge only after the shared deterministic pre-merge gate passes.
+
+    On block the error carries the structured gate verdict (ok/forced/reasons);
+    on a forced merge the verdict is returned in the result so the caller can
+    report the bypass visibly in issue/progress.
+    """
+    forced = truthy(str(gate_inputs.get("force_merge")))
+    if not forced and str(gate_inputs.get("head_sha") or "") != sha:
+        raise HarnessError(
+            "premerge gate blocked merge: head_sha does not match merge SHA"
+        )
+
+    ok, reasons = premerge_gate(gate_inputs)
+    if not ok:
+        raise gate_block_error("merge", gate_inputs, (ok, list(reasons)))
+
+    if forced:
+        marker = "Premerge gate: forced merge (FORCE_MERGE)."
+        message = f"{message}\n\n{marker}" if message else marker
+        log("premerge gate: forced merge (FORCE_MERGE)")
+    else:
+        log("premerge gate: passed")
+    result = merge_pr(
+        api,
+        repo,
+        number,
+        sha,
+        title=title,
+        message=message,
+        branch=branch,
+        base=base,
+        repo_dir=repo_dir,
+        token=token,
+        wait_checks=wait_checks,
+    )
+    if isinstance(result, dict):
+        result = {**result, "premerge_gate": gate_verdict(gate_inputs, (ok, list(reasons)))}
+    return result
 
 
 def external_verify_enabled(manifest: dict[str, Any]) -> bool:
@@ -97,6 +210,73 @@ def external_verify_enabled(manifest: dict[str, Any]) -> bool:
         and env("VERIFY_TOKEN")
         and manifest.get("require_external_verify", False)
     )
+
+
+def dispatch_external_verify(
+    api: GitHub,
+    repo: str,
+    head: str,
+    *,
+    target: str,
+    run_id: str,
+    issue: int,
+    verify_repo: str = "",
+    verify_token: str = "",
+    publish_url: str | None = None,
+    pr_number: int | None = None,
+    branch: str = "",
+) -> str | None:
+    """Поставить external/verify=pending и задиспатчить проверку для head.
+
+    Возвращает ``created_at`` pending-статуса: по нему wait_for_checks
+    отсекает stale-статусы прошлых прогонов на том же SHA. Вызывается и при
+    первом merge, и повторно, если head сдвинулся после update-branch/rebase.
+    """
+    if pr_number is not None:
+        # The pending status and repository_dispatch must name the same fresh
+        # PR head; in particular never dispatch the stale value returned by a
+        # read-after-write PR-cache response.
+        assert_pr_head(api, repo, int(pr_number), head, branch=branch)
+    since = None
+    try:
+        pending = set_status(
+            api, repo, head, "pending", "external verify dispatched",
+            publish_url, context=EXTERNAL_CONTEXT,
+        )
+        since = status_marker(pending)
+    except HarnessError as exc:
+        # Без pending-маркера свежесть external/verify недоказуема: старый
+        # success на том же SHA мог бы закрыть merge без новой проверки.
+        raise HarnessError(
+            f"cannot set {EXTERNAL_CONTEXT}=pending before dispatch: {exc}; "
+            "merge is not allowed without a fresh external check"
+        ) from exc
+    GitHub(verify_token).post(
+        f"/repos/{verify_repo}/dispatches",
+        {
+            "event_type": "verify-patch",
+            "client_payload": {
+                "target": target,
+                "target_repo": repo,
+                "work_repo": env("WORK_REPO") or "",
+                "run_id": run_id,
+                "head_sha": head,
+                "issue": issue,
+            },
+        },
+    )
+    log(f"external verify dispatched: {verify_repo} @ {head[:12]}")
+    return since
+
+
+def state_finished(state: dict[str, Any] | None) -> bool:
+    """Fail-closed: задача завершена, только если агент явно написал finished.
+
+    ``harness-state.json`` отсутствует (агент не прислал state) или
+    ``finished`` не распознан — finished недоказуем, merge блокируется
+    premerge gate-ом.
+    """
+    return bool(state and truthy(str(state.get("finished"))))
 
 
 def record_failure(
@@ -111,19 +291,44 @@ def record_failure(
     head: str | None = None,
     pr: dict[str, Any] | None = None,
     branch: str | None = None,
+    keep_pr: bool = False,
+
+    stage_detail: str | None = None,
 ) -> int:
     if target_api and target_repo and head:
         try:
             set_status(target_api, target_repo, head, "failure", "harness publish failed", run_url)
         except HarnessError as exc:
             log(f"cannot set failure status: {exc}")
-    if target_api and target_repo and pr:
+    if target_api and target_repo and pr and not keep_pr:
         try:
             close_pr(target_api, target_repo, int(pr["number"]))
         except HarnessError as exc:
             log(f"cannot close PR: {exc}")
+    if target_api and target_repo and pr and keep_pr:
+        # Merge-конфликт: PR оставляем открытым для оператора/повторного
+        # прогона, но диагностика должна быть видна в самом PR, а не только
+        # в issue.
+        try:
+            target_api.post(
+                f"/repos/{target_repo}/issues/{int(pr['number'])}/comments",
+                {
+                    "body": redact_secrets(
+                        "## Harness: merge остановлен\n\n"
+                        "PR не закрыт: publish не смог привести ветку к mergeable.\n\n"
+                        f"```\n{truncate(reason, 3000)}\n```"
+                    )
+                },
+            )
+        except HarnessError as exc:
+            log(f"cannot comment on PR: {exc}")
     # Ветку многошаговой задачи сохраняем: в ней лежит накопленный патч.
-    if target_api and target_repo and branch and not branch.endswith("-continue"):
+    # При merge-конфликте ветка тоже нужна: в ней диагностика и ручное
+    # разрешение оператором.
+    if (
+        target_api and target_repo and branch
+        and not keep_pr and not branch.endswith("-continue")
+    ):
         try:
             target_api.delete_branch(target_repo, branch)
         except HarnessError as exc:
@@ -133,6 +338,8 @@ def record_failure(
     lowered = reason.lower()
     if "external/verify" in lowered or "checks failed" in lowered:
         failed_stage = "external"
+    elif "deploy" in lowered or "live verify" in lowered:
+        failed_stage = "deploy"
     elif "merge" in lowered or "post-merge" in lowered:
         failed_stage = "merge"
     elif "verify failed" in lowered:
@@ -141,7 +348,7 @@ def record_failure(
         core,
         issue_repo,
         issue_number,
-        **{failed_stage: {"state": "failed", "detail": truncate(reason, 180)}},
+        **{failed_stage: {"state": "failed", "detail": truncate(stage_detail or reason, 180)}},
         done={"state": "failed", "detail": "pipeline остановлен; нужен разбор или manual retry"},
     )
 
@@ -200,6 +407,129 @@ def record_failure(
     except Exception as exc:  # noqa: BLE001 — счётчик не должен ронять publish
         log(f"cannot update failure counter: {exc}")
     return 1
+
+
+def record_transient(
+    core: GitHub,
+    issue_repo: str,
+    issue_number: int,
+    reason: str,
+    *,
+    run_url: str | None = None,
+    target_api: GitHub | None = None,
+    target_repo: str | None = None,
+    pr: dict[str, Any] | None = None,
+    branch: str | None = None,
+    head: str | None = None,
+    state: dict[str, Any] | None = None,
+    iteration: int = 0,
+    run_id: str = "",
+) -> int:
+    """Keep PR/branch and continue-state on transient sync/reviewer outages.
+
+    Unlike ``record_failure`` this path performs no destructive cleanup, adds
+    no ``harness:failed`` label and never touches either failure counter.
+    """
+    detail = truncate(reason, 500)
+    try:
+        upsert_progress(
+            core,
+            issue_repo,
+            issue_number,
+            merge={
+                "state": "running",
+                "detail": f"transient; повтор publish на exact head: {detail[:150]}",
+            },
+            done={
+                "state": "running",
+                "detail": "PR и ветка сохранены; нужен retry publish/review",
+            },
+        )
+    except Exception as exc:  # noqa: BLE001 — reporting must not become destructive
+        log(f"cannot update transient progress: {exc}")
+
+    body = (
+        "## Harness: временная пауза перед merge\n\n"
+        "Точный head SHA не подтверждён или независимый reviewer временно "
+        "недоступен. Это не reject задачи: PR и ветка оставлены открытыми, "
+        "`harness:failed` и счётчик ошибок не изменяются.\n\n"
+        f"```\n{redact_secrets(truncate(reason, 4000))}\n```\n\n"
+        "Что дальше: повторный publish заново сверит PR API с remote git и "
+        "запустит checks/meta-review только на authoritative head."
+    )
+    if branch:
+        body += f"\n\nВетка `{branch}` сохранена."
+    if head:
+        body += f" Ожидаемый head: `{head}`."
+    if run_url:
+        body += f"\nRun: {run_url}\n"
+    try:
+        core.add_labels(issue_repo, issue_number, ["harness:continue"])
+        for label in (
+            "harness:active",
+            "harness:task",
+            "harness:failed",
+            "harness:blocked",
+            "harness:needs-labels",
+        ):
+            core.remove_label(issue_repo, issue_number, label)
+        core.comment(issue_repo, issue_number, body)
+    except Exception as exc:  # noqa: BLE001
+        log(f"cannot update issue after transient: {exc}")
+
+    if target_api and target_repo and pr:
+        try:
+            target_api.post(
+                f"/repos/{target_repo}/issues/{int(pr['number'])}/comments",
+                {
+                    "body": redact_secrets(
+                        "## Harness: transient exact-SHA/reviewer pause\n\n"
+                        "PR остаётся открытым, ветка не удаляется. Force/rebase "
+                        "по этой ошибке не выполняются. Следующий publish "
+                        "повторит sync и review на authoritative head.\n\n"
+                        f"```\n{truncate(reason, 2500)}\n```"
+                    )
+                },
+            )
+        except Exception as exc:  # noqa: BLE001
+            log(f"cannot comment transient on PR: {exc}")
+
+    # Preserve a real continue-state even for an artifact without a prior
+    # state file.  No next-iteration dispatch is triggered from the error
+    # handler: scheduled/manual retry must first obtain an exact head.
+    transient_state = dict(
+        state
+        or {
+            "iteration": max(1, iteration),
+            "finished": False,
+            "plan": [],
+        }
+    )
+    # The per-issue failure counter lives in the same single state comment that
+    # post_state replaces wholesale.  Dropping it here would silently reset the
+    # counter (two transient outages would never block a broken task).  Keep
+    # the published value; the artifact cannot be more authoritative than it.
+    published = latest_published_state(core, issue_repo, issue_number) or {}
+    if published.get("failures") is not None:
+        transient_state["failures"] = published["failures"]
+    transient_state["next"] = (
+        "Retry publish: resolve authoritative PR head and rerun exact-SHA checks/review."
+    )
+    try:
+        post_state(
+            core,
+            issue_repo,
+            issue_number,
+            transient_state,
+            max(1, iteration),
+            pr_url=(pr or {}).get("html_url"),
+            head=head,
+            run_id=run_id,
+            verify="transient head/reviewer pause; retry required",
+        )
+    except Exception as exc:  # noqa: BLE001
+        log(f"cannot save transient continue-state: {exc}")
+    return 0
 
 
 def label_only_violations(violations: list[str]) -> list[str]:
@@ -355,6 +685,7 @@ def merge_summary_block(
     deploy: Any = None,
     merge_sha: str = "",
     manual_evidence: str = "",
+    forced: bool = False,
 ) -> str:
     """P2.6: человеческий итог закрытия по PR — «Сделано / Проверено / Осталось».
 
@@ -426,6 +757,12 @@ def merge_summary_block(
         f"- Deploy: {deploy_line}",
         done_when_line,
     ]
+    if forced:
+        # Bypass FORCE_MERGE обязан оставаться видимым в итоговом отчёте.
+        lines.append(
+            "- Premerge gate: **обойдён FORCE_MERGE** — merge без полного набора "
+            "гейт-свидетельств (см. merge commit)"
+        )
     for item in confirmed:
         lines.append(
             f"- Ручная проверка агента: {item.get('text') or '—'} "
@@ -512,9 +849,14 @@ def record_success(
     deploy: Any = None,
     merge_sha: str = "",
     manual_evidence: str = "",
+    forced: bool = False,
 ) -> None:
+    merge_detail = f"PR #{pr['number']} замержен"
+    if forced:
+        # Bypass FORCE_MERGE обязан быть виден и в progress-блоке issue.
+        merge_detail += " (FORCE_MERGE: premerge gate обойдён)"
     success_updates: dict[str, Any] = {
-        "merge": {"state": "done", "detail": f"PR #{pr['number']} замержен"},
+        "merge": {"state": "done", "detail": merge_detail},
     }
     if external_enabled:
         success_updates["external"] = {
@@ -546,6 +888,7 @@ def record_success(
             deploy=deploy,
             merge_sha=merge_sha,
             manual_evidence=manual_evidence,
+            forced=forced,
         )
     except Exception as exc:  # noqa: BLE001
         # Итог вспомогательный: его сбой не должен отменять закрытие issue.
@@ -560,6 +903,8 @@ def record_success(
             f"- Файлы: {', '.join(files) or '—'}\n"
             f"- Verify: {checks or '—'}\n"
         )
+        if forced:
+            summary += "- Premerge gate: **обойдён FORCE_MERGE**\n"
     body = "## Harness: готово\n\n" + summary + "\n"
     try:
         core.add_labels(issue_repo, issue_number, ["harness:done"])
@@ -682,6 +1027,10 @@ def dispatch_kernel_merge(
     pr_number = int(pr["number"])
     pr_url = str(pr.get("html_url") or "")
     head_sha = str(head)
+    branch = str((pr.get("head") or {}).get("ref") or "")
+    # Both kernel dispatches are independent writes; each needs its own fresh
+    # exact-head proof rather than reusing a check from the previous dispatch.
+    assert_pr_head(target_api, target_repo, pr_number, head_sha, branch=branch)
     try:
         GitHub(verify_token).post(
             f"/repos/{verify_repo}/dispatches",
@@ -698,6 +1047,7 @@ def dispatch_kernel_merge(
     except Exception as exc:  # noqa: BLE001 — dispatch не должен ронять publish
         log(f"cannot dispatch meta-review for {target_repo}#{pr_number}: {exc}")
         return False
+    assert_pr_head(target_api, target_repo, pr_number, head_sha, branch=branch)
     try:
         GitHub(manage_token).post(
             f"/repos/{manage_repo}/dispatches",
@@ -1012,6 +1362,56 @@ def verify_in_copy(target_dir: Path, manifest: dict[str, Any]) -> dict[str, Any]
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+def recheck_updated_head(
+    target_dir: Path,
+    manifest: dict[str, Any],
+    *,
+    target: str,
+    labels: set[str],
+    rules: dict[str, Any],
+    patch_path: Path,
+    base_ref: str,
+    fallback_ref: str,
+    head: str,
+    token: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Перегнать guard/verify на новом head после update-branch.
+
+    update-branch мержит base в PR-ветку и меняет head: прежний verify-report
+    относится к старому дереву, и harness/verify=success на новом head без
+    повторной проверки был бы ложным доказательством.
+
+    Guard гоняется на diff base..head: checkout head, затем soft-reset HEAD на
+    base (индекс остаётся деревом head), поэтому ``git diff --cached`` guard'а
+    видит именно изменения PR, а не всю базу. После guard HEAD возвращается на
+    head. ``fallback_ref`` (base-ветка) нужен, если exact base SHA недоступен
+    в shallow clone.
+    """
+    checkout_ref(target_dir, head, token)
+    try:
+        git(target_dir, "fetch", "origin", base_ref, token=token, timeout=300)
+    except HarnessError:
+        git(target_dir, "fetch", "origin", fallback_ref, token=token, timeout=300)
+    git(target_dir, "reset", "--soft", "FETCH_HEAD")
+    try:
+        diff_text = git(target_dir, "diff", "--cached", "--binary").stdout
+        guard_report = guard_check(
+            target_dir,
+            target=target,
+            labels=labels,
+            rules=rules,
+            patch_bytes=len(diff_text.encode("utf-8")),
+            kernel_paths=list(manifest.get("kernel_paths", [])),
+            allow_paths=list(manifest.get("allow_guard_paths", [])),
+            use_gitleaks=True,
+            patch_path=patch_path,
+        )
+    finally:
+        git(target_dir, "reset", "--soft", head, check=False)
+    verify_report = verify_in_copy(target_dir, manifest)
+    return guard_report, verify_report
+
+
 AGENT_REPORT_MAX_CHARS = 4000
 
 
@@ -1168,6 +1568,128 @@ def base_merged_into(
         return False
     return bool(base_tree) and base_tree == main_tree
 
+
+def record_deploy_escalation(
+    core: GitHub,
+    issue_repo: str,
+    issue_number: int,
+    *,
+    pr: dict[str, Any] | None,
+    reason: str,
+    run_url: str | None = None,
+    deploy: dict[str, Any] | None = None,
+) -> None:
+    """Таймаут/учётный сбой gate: merge оставляем, зовём человека.
+
+    Это не ошибка агента и не повод для revert: deployment мог быть просто
+    медленным, а progress-сбой вообще не относится к коду. Поэтому счётчик
+    ошибок не увеличиваем, PR и ветку не трогаем, issue не закрываем.
+    """
+    detail = truncate(reason, 300)
+    pr_number = None
+    if pr and pr.get("number") is not None:
+        try:
+            pr_number = int(pr["number"])
+        except (TypeError, ValueError):
+            pr_number = None
+    merge_update = (
+        {"state": "done", "detail": f"PR #{pr_number} замержен"}
+        if pr_number is not None
+        else {"state": "done", "detail": "merge выполнен"}
+    )
+    try:
+        upsert_progress(
+            core,
+            issue_repo,
+            issue_number,
+            deploy=deploy or {"state": "timeout", "detail": detail},
+            merge=merge_update,
+            done={
+                "state": "running",
+                "detail": "деплой не подтверждён; нужен разбор или approve",
+            },
+        )
+    except Exception as exc:  # noqa: BLE001 — эскалация не должна ронять publish
+        log(f"cannot update progress on deploy escalation: {exc}")
+    body = (
+        "## Harness: деплой не подтверждён\n\n"
+        f"PR: {(pr or {}).get('html_url') or '—'}\n\n"
+        "Merge оставлен в силе: таймаут ожидания или сбой учёта внутри gate "
+        "не доказывают, что деплой сломан, поэтому автоматический revert не "
+        "выполнялся.\n\n"
+        f"```\n{redact_secrets(truncate(reason, 4000))}\n```\n"
+    )
+    if run_url:
+        body += f"\nRun: {run_url}\n"
+    body += (
+        "\nЧто дальше: проверьте deployment/live вручную. Если деплой "
+        "действительно упал (или live-проверка красная) — нужен revert или "
+        "повторный publish; если всё зелёное, снимите "
+        "`harness:needs-approval` и закройте issue."
+    )
+    try:
+        core.add_labels(issue_repo, issue_number, ["harness:needs-approval"])
+        for label in (
+            "harness:active",
+            "harness:task",
+            "harness:continue",
+            "harness:dry-run",
+            "harness:needs-labels",
+        ):
+            core.remove_label(issue_repo, issue_number, label)
+        core.comment(issue_repo, issue_number, body)
+    except Exception as exc:  # noqa: BLE001 — эскалация не должна ронять publish
+        log(f"cannot escalate unconfirmed deploy: {exc}")
+
+
+def revert_after_merge_failure(
+    *,
+    core: GitHub,
+    issue_repo: str,
+    issue_number: int,
+    target_api: GitHub,
+    target_repo: str,
+    target_token: str,
+    manifest: dict[str, Any],
+    merge_sha: str,
+    branch_name: str,
+    branch: str,
+    head: str | None,
+    pr: dict[str, Any] | None,
+    reason: str,
+    run_url: str | None,
+) -> int:
+    """Подтверждённый сбой после merge: revert PR и обычный record_failure."""
+    try:
+        revert_merge(
+            target_api,
+            target_repo,
+            merge_sha,
+            branch_name,
+            target_token,
+            manifest,
+            reason,
+            run_url,
+        )
+        reason += "\nRevert PR создан и смержен."
+    except HarnessError as revert_exc:
+        reason += f"\nRevert не удался: {revert_exc}"
+        try:
+            core.set_variable(issue_repo, PAUSE_VAR, "true")
+        except HarnessError:
+            pass
+    return record_failure(
+        core,
+        issue_repo,
+        issue_number,
+        reason,
+        run_url=run_url,
+        target_api=target_api,
+        target_repo=target_repo,
+        head=head,
+        pr=pr,
+        branch=branch,
+    )
 
 
 def publish(args: argparse.Namespace) -> int:
@@ -1599,9 +2121,55 @@ def publish(args: argparse.Namespace) -> int:
                 )
         # PR мог стать dirty, пока шла проверка: base ушла вперёд (например,
         # смержены чужие PR с пересечениями). Перед статусами/checks/merge
-        # подтягиваем base в ветку (merge-upstream), чтобы все последующие
-        # проверки и сам merge относились к финальному HEAD.
-        head, pr = ensure_up_to_date_branch(target_api, target_repo, pr, head=head)
+        # подтягиваем base в ветку (merge-upstream или локальный rebase), чтобы
+        # все последующие проверки и сам merge относились к финальному HEAD.
+        previous_head = head
+        head, pr = ensure_base_updated(
+            target_api,
+            target_repo,
+            pr,
+            head=head,
+            branch=branch,
+            base=branch_name,
+            repo_dir=target_dir,
+            token=target_token,
+        )
+        if head != previous_head:
+            # update-branch/rebase изменил дерево PR: старые guard/verify
+            # относятся к прежнему head. До harness/verify=success обязателен
+            # повторный прогон минимум guard+verify на новом head.
+            log(
+                f"PR head moved {str(previous_head)[:12]} -> {head[:12]}: "
+                "re-running guard/verify before success status"
+            )
+            guard_report, verify_report = recheck_updated_head(
+                target_dir,
+                manifest,
+                target=args.target,
+                labels=labels,
+                rules=rules,
+                patch_path=patch,
+                base_ref=str((pr.get("base") or {}).get("sha") or branch_name),
+                fallback_ref=branch_name,
+                head=head,
+                token=target_token,
+            )
+            write_json(workdir / "guard.json", guard_report)
+            write_json(workdir / "verify.json", verify_report)
+            if not guard_report["ok"]:
+                raise HarnessError(
+                    "guard failed on updated head:\n"
+                    + "\n".join(guard_report["violations"])
+                )
+            if not verify_report["ok"]:
+                failed = [c for c in verify_report.get("checks", []) if not c["ok"]]
+                details = "\n".join(
+                    f"- {c['name']}: exit={c.get('exit_code')} "
+                    f"timeout={c.get('timed_out')}\n"
+                    f"  stderr: {truncate(c.get('stderr') or '', 2000)}"
+                    for c in failed
+                )
+                raise HarnessError("verify failed on updated head:\n" + details)
         if pr.get("html_url"):
             os.environ["PR_URL"] = str(pr["html_url"])
         set_status(target_api, target_repo, head, "success", "guard + verify passed", publish_url)
@@ -1673,39 +2241,67 @@ def publish(args: argparse.Namespace) -> int:
 
         verify_repo = env("VERIFY_REPO") or ""
         external_since = None
+
+        def resolve_after_head_mismatch(expected_head: str) -> tuple[str, dict[str, Any], str]:
+            resolved = resolve_authoritative_head(
+                target_api,
+                target_repo,
+                pr,
+                pushed_sha=expected_head,
+                branch=branch,
+                base=branch_name,
+            )
+            log(
+                f"head sync class={resolved[2]}: {expected_head[:12]} -> "
+                f"{resolved[0][:12]}"
+            )
+            return resolved
+
+        def dispatch_external_synced() -> None:
+            nonlocal head, pr, external_since
+            for attempt in range(2):
+                try:
+                    external_since = dispatch_external_verify(
+                        target_api,
+                        target_repo,
+                        head,
+                        target=args.target,
+                        run_id=str(args.run_id),
+                        issue=args.issue,
+                        verify_repo=verify_repo,
+                        verify_token=env("VERIFY_TOKEN") or "",
+                        publish_url=publish_url,
+                        pr_number=int(pr["number"]),
+                        branch=branch,
+                    )
+                    return
+                except HeadSyncError:
+                    if attempt:
+                        raise
+                    previous_head = head
+                    head, pr, _ = resolve_after_head_mismatch(head)
+                    if head != previous_head:
+                        # Checks/review on the previous tip are never reused.
+                        set_status(
+                            target_api,
+                            target_repo,
+                            head,
+                            "success",
+                            "guard + verify passed (head advanced)",
+                            publish_url,
+                        )
+            raise HeadSyncError(
+                "external verify head did not stabilize",
+                classification="stale_api",
+                head=head,
+            )
+
         if external_enabled:
             # На одном SHA мог остаться external/verify=failure от прошлого
             # прогона (retry publish того же коммита). Сбрасываем в pending до
             # dispatch, иначе wait_for_checks увидит stale failure и упадёт
             # мгновенно, не дождавшись новой проверки.
-            try:
-                pending = set_status(
-                    target_api,
-                    target_repo,
-                    head,
-                    "pending",
-                    "external verify dispatched",
-                    publish_url,
-                    context=EXTERNAL_CONTEXT,
-                )
-                external_since = str((pending or {}).get("created_at") or "") or None
-            except HarnessError as exc:
-                log(f"cannot reset external verify status: {exc}")
-            GitHub(env("VERIFY_TOKEN") or "").post(
-                f"/repos/{verify_repo}/dispatches",
-                {
-                    "event_type": "verify-patch",
-                    "client_payload": {
-                        "target": args.target,
-                        "target_repo": target_repo,
-                        "work_repo": env("WORK_REPO") or "",
-                        "run_id": args.run_id,
-                        "head_sha": head,
-                        "issue": args.issue,
-                    },
-                },
-            )
-            log(f"external verify dispatched: {verify_repo} @ {head[:12]}")
+            dispatch_external_synced()
 
         if partial and not reuse_pr_only:
             # Частичный результат: PR создан, но автоматический merge запрещён
@@ -1782,13 +2378,14 @@ def publish(args: argparse.Namespace) -> int:
             log(f"iteration {iteration} stored, waiting for next run")
             return 0
 
+        force_merge = truthy(env("FORCE_MERGE"))
         dry_run = compute_issue_dry_run(
             labels=labels,
             issue=issue,
             dry_run_var=truthy(env("HARNESS_DRY_RUN"))
             or truthy(core.get_variable(issue_repo, "HARNESS_DRY_RUN")),
             dry_run_all_var=truthy(env("HARNESS_DRY_RUN_ALL")),
-            force_merge=truthy(env("FORCE_MERGE")),
+            force_merge=force_merge,
         )
         if dry_run:
             apply_dry_run_labels(core, issue_repo, args.issue)
@@ -1831,32 +2428,306 @@ def publish(args: argparse.Namespace) -> int:
             )
             return 0
 
-        ok, message_checks = wait_for_checks(
+        # Direct merge needs a fresh independent verdict on the exact SHA that
+        # will be merged.  Any concurrent advance restarts external checks and
+        # review; a verdict for the previous tip is never reused.
+        review_mode = select_review_mode(
+            issue_repo=issue_repo,
+            target_repo=target_repo,
+            branch=branch,
+            issue_number=args.issue,
+        )
+        review_channel = str(
+            manifest.get("alias") or args.target or target_repo.split("/", 1)[-1]
+        ).strip().lower()
+        verify_budget = publish_wait_budgets()["verify"]
+        # The verify budget starts when checks are first awaited (after the
+        # independent review, as before).  It is scoped to one head: when the
+        # tip moves (ff advance, post-review/post-checks sync, merge recheck)
+        # the next round starts a fresh budget.  A shared deadline let the
+        # second round inherit the already-consumed budget, so checks timed
+        # out, `checks failed` became record_failure and the PR was closed --
+        # exactly the outcome this fix must prevent.  Starting the deadline
+        # before meta-review would instead let a long review eat the checks
+        # budget and fail a healthy PR.
+        verify_deadline: float | None = None
+        verify_deadline_head = ""
+
+        def verify_timeout(for_head: str) -> int:
+            """Seconds left for checks on ``for_head`` (fresh on head change)."""
+            nonlocal verify_deadline, verify_deadline_head
+            if verify_deadline is None or verify_deadline_head != for_head:
+                verify_deadline = time.monotonic() + verify_budget
+                verify_deadline_head = for_head
+            return max(1, int(verify_deadline - time.monotonic()))
+        review_run = None
+        review_sync_retries = 0
+        reviewer_unavailable_retries = 0
+        for _gate_round in range(4):
+            try:
+                pr = assert_pr_head(
+                    target_api, target_repo, int(pr["number"]), head, branch=branch
+                )
+            except HeadSyncError:
+                previous_head = head
+                head, pr, _ = resolve_after_head_mismatch(head)
+                if head != previous_head:
+                    set_status(
+                        target_api, target_repo, head, "success",
+                        "guard + verify passed (head advanced)", publish_url,
+                    )
+                    if external_enabled:
+                        dispatch_external_synced()
+
+            round_head = head
+            if not force_merge:
+                try:
+                    review_run = dispatch_and_wait_meta_review(
+                        target_api,
+                        env("VERIFY_REPO"),
+                        env("VERIFY_TOKEN"),
+                        target_repo,
+                        int(pr["number"]),
+                        head,
+                        timeout=int(env("META_REVIEW_WAIT_SECONDS", "1800")),
+                        mode=review_mode,
+                        channel_id=review_channel,
+                        issue_repo=issue_repo,
+                        issue_number=args.issue,
+                        head_ref=branch,
+                    )
+                except HeadSyncError:
+                    # One re-sync + one fresh review is allowed for the
+                    # reviewer's own head-mismatch failure.  A substantive
+                    # HarnessError reject is deliberately not caught here.
+                    review_sync_retries += 1
+                    if review_sync_retries > 1:
+                        raise
+                    previous_head = head
+                    head, pr, _ = resolve_after_head_mismatch(head)
+                    if head != previous_head:
+                        set_status(
+                            target_api, target_repo, head, "success",
+                            "guard + verify passed (review head changed)", publish_url,
+                        )
+                        if external_enabled:
+                            dispatch_external_synced()
+                    review_run = None
+                    continue
+                except ReviewerUnavailableError:
+                    reviewer_unavailable_retries += 1
+                    if reviewer_unavailable_retries > 1:
+                        raise
+                    # A missing/unavailable verdict is not a cached reject:
+                    # one retry is permitted, still guarded by a fresh PR GET.
+                    assert_pr_head(
+                        target_api, target_repo, int(pr["number"]), head, branch=branch
+                    )
+                    continue
+
+            # Do not reuse the just-finished review if the PR moved while the
+            # reviewer was running.  A stale API read is resolved, not trusted.
+            try:
+                pr = assert_pr_head(
+                    target_api, target_repo, int(pr["number"]), head, branch=branch
+                )
+            except HeadSyncError:
+                previous_head = head
+                head, pr, _ = resolve_after_head_mismatch(head)
+            if head != round_head:
+                review_run = None
+                set_status(
+                    target_api, target_repo, head, "success",
+                    "guard + verify passed (post-review head changed)", publish_url,
+                )
+                if external_enabled:
+                    dispatch_external_synced()
+                continue
+
+            ok, message_checks = wait_for_checks(
+                target_api,
+                target_repo,
+                head,
+                require_native_ci=bool(manifest.get("require_native_ci", True)),
+                require_external=external_enabled,
+                external_since=external_since,
+                allow_skipped=truthy(env("HARNESS_ALLOW_SKIPPED", "1")),
+                pr_number=int(pr["number"]),
+                timeout=verify_timeout(head),
+            )
+            if not ok:
+                raise HarnessError(f"checks failed: {message_checks}")
+
+            checked_head = head
+            try:
+                pr = assert_pr_head(
+                    target_api, target_repo, int(pr["number"]), head, branch=branch
+                )
+            except HeadSyncError:
+                head, pr, _ = resolve_after_head_mismatch(head)
+            if head != checked_head:
+                review_run = None
+                set_status(
+                    target_api, target_repo, head, "success",
+                    "guard + verify passed (post-checks head changed)", publish_url,
+                )
+                if external_enabled:
+                    dispatch_external_synced()
+                continue
+            break
+        else:
+            raise HeadSyncError(
+                f"PR #{pr.get('number')} head kept advancing; checks/review were not reused",
+                classification="ff_advance",
+                head=head,
+            )
+
+        def recheck_after_head_change(new_head: str) -> tuple[bool, str]:
+            """Full external + fresh-review + gate recheck on an updated tip."""
+            nonlocal head, pr, review_run, external_since
+            try:
+                pr = assert_pr_head(
+                    target_api, target_repo, int(pr["number"]), new_head, branch=branch
+                )
+            except HeadSyncError:
+                resolved_head, pr, classification = resolve_after_head_mismatch(new_head)
+                if resolved_head != new_head:
+                    raise HeadSyncError(
+                        f"head advanced again during merge recheck: {new_head} -> {resolved_head}",
+                        classification="ff_advance",
+                        head=resolved_head,
+                    )
+                log(f"merge recheck head sync class={classification}")
+            head = new_head
+            set_status(
+                target_api, target_repo, new_head, "success",
+                "guard + verify passed (base updated)", publish_url,
+            )
+            if external_enabled:
+                dispatch_external_synced()
+                if head != new_head:
+                    raise HeadSyncError(
+                        "head advanced during external recheck",
+                        classification="ff_advance",
+                        head=head,
+                    )
+            if not force_merge:
+                review_run = dispatch_and_wait_meta_review(
+                    target_api,
+                    env("VERIFY_REPO"),
+                    env("VERIFY_TOKEN"),
+                    target_repo,
+                    int(pr["number"]),
+                    new_head,
+                    timeout=int(env("META_REVIEW_WAIT_SECONDS", "1800")),
+                    mode=review_mode,
+                    channel_id=review_channel,
+                    issue_repo=issue_repo,
+                    issue_number=args.issue,
+                    head_ref=branch,
+                )
+            ok, reason = wait_for_checks(
+                target_api,
+                target_repo,
+                new_head,
+                require_native_ci=bool(manifest.get("require_native_ci", True)),
+                require_external=external_enabled,
+                external_since=external_since,
+                allow_skipped=truthy(env("HARNESS_ALLOW_SKIPPED", "1")),
+                pr_number=int(pr["number"]),
+                timeout=verify_timeout(new_head),
+            )
+            if not ok:
+                return False, reason
+            pr = assert_pr_head(
+                target_api, target_repo, int(pr["number"]), new_head, branch=branch
+            )
+            # The outer deterministic gate ran before merge_pr attempted its
+            # update.  Rebuild and evaluate it for the new exact SHA now; the
+            # previous head's review_run_id is intentionally replaced.
+            updated_files = fetch_pull_changed_files(
+                target_api,
+                target_repo,
+                int(pr["number"]),
+                expected_count=pr.get("changed_files"),
+            )
+            updated_inputs = collect_premerge_inputs(
+                target_api,
+                target_repo,
+                new_head,
+                finished=state_finished(state),
+                force_merge=force_merge,
+                review_run_id=(review_run or {}).get("id"),
+                review_repo=env("VERIFY_REPO"),
+                require_native_ci=bool(manifest.get("require_native_ci", True)),
+                require_external=external_enabled,
+                changed_files=updated_files,
+                changed_files_complete=True,
+                immune_paths=list(manifest.get("immune_paths") or ()),
+            )
+            gate_ok, reasons = premerge_gate(updated_inputs)
+            if not gate_ok:
+                raise gate_block_error(
+                    "updated-head merge", updated_inputs, (gate_ok, list(reasons))
+                )
+            gate_inputs.clear()
+            gate_inputs.update(updated_inputs)
+            return True, reason
+
+        # Для merge-гейта состав PR берётся только из полного paginated API.
+        # Ошибка/обрыв пагинации/пустой список не могут превратиться в
+        # «immune paths не затронуты» и блокируют merge до сбора evidence.
+        # Фетч обязателен и при FORCE_MERGE: immune-пути gate проверяет ДО
+        # forced-bypass, без полного списка forced merge fail-closed.
+        gate_files = fetch_pull_changed_files(
+            target_api,
+            target_repo,
+            int(pr["number"]),
+            expected_count=pr.get("changed_files"),
+        )
+        gate_files_complete = True
+        gate_inputs = collect_premerge_inputs(
             target_api,
             target_repo,
             head,
+            # Fail-closed: merge только при явном finished=true из state агента.
+            # Нет state (агент не написал harness-state.json) — finished
+            # недоказуем, merge блокируется gate-ом.
+            finished=state_finished(state),
+            force_merge=force_merge,
+            review_run_id=(review_run or {}).get("id"),
+            review_repo=env("VERIFY_REPO"),
             require_native_ci=bool(manifest.get("require_native_ci", True)),
             require_external=external_enabled,
-            external_since=external_since,
-            timeout=int(env("VERIFY_WAIT_SECONDS", "600")),
+            changed_files=gate_files,
+            changed_files_complete=gate_files_complete,
+            immune_paths=list(manifest.get("immune_paths") or ()),
         )
-        if not ok:
-            raise HarnessError(f"checks failed: {message_checks}")
-
-        merge_result = merge_pr(
+        merge_result = merge_pr_with_gate(
             target_api,
             target_repo,
             int(pr["number"]),
             head,
+            gate_inputs=gate_inputs,
             title=message,
             message=f"Harness issue #{args.issue}, route {route or 'unknown'}",
+            branch=branch,
+            base=branch_name,
+            repo_dir=target_dir,
+            token=target_token,
+            wait_checks=recheck_after_head_change,
+        )
+        head = str(merge_result.get("head") or head)
+
+        merge_forced = bool(
+            (merge_result.get("premerge_gate") or {}).get("forced")
         )
         merge_sha = str(merge_result.get("sha") or "")
         # GitHub отдаёт merge API раньше, чем обновляет git-ref. Verify должен
         # читать именно замерженное дерево, а не прежний tip ветки.
         if merge_sha and not wait_for_ref(
             target_api, target_repo, branch_name, merge_sha,
-            timeout=int(env("MERGE_REF_WAIT_SECONDS", "120")),
+            timeout=publish_wait_budgets()["merge_ref"],
         ):
             raise HarnessError(
                 f"branch {branch_name} did not reach merge sha {merge_sha[:12]} in time"
@@ -1868,6 +2739,27 @@ def publish(args: argparse.Namespace) -> int:
             if not post["ok"]:
                 failed = [c["name"] for c in post.get("checks", []) if not c["ok"]]
                 raise HarnessError(f"post-merge verify failed: {', '.join(failed)}")
+        except Exception as exc:  # noqa: BLE001
+            # Merge-код не проходит проверку на замерженном дереве: это
+            # реальный сбой, путь отката штатный.
+            return revert_after_merge_failure(
+                core=core,
+                issue_repo=issue_repo,
+                issue_number=args.issue,
+                target_api=target_api,
+                target_repo=target_repo,
+                target_token=target_token,
+                manifest=manifest,
+                merge_sha=merge_sha,
+                branch_name=branch_name,
+                branch=branch,
+                head=head,
+                pr=pr,
+                reason=str(exc),
+                run_url=run_url,
+            )
+
+        try:
             deploy_info = run_deployment_gate(
                 target_api=target_api,
                 target_repo=target_repo,
@@ -1879,26 +2771,50 @@ def publish(args: argparse.Namespace) -> int:
                 issue_repo=issue_repo,
                 issue=args.issue,
             )
-        except Exception as exc:  # noqa: BLE001
-            reason = str(exc)
+        except DeploymentError as exc:
+            # Единственный случай, когда post-deploy gate откатывает merge:
+            # подтверждённый failure деплоя или live-проверки.
+            failure_reason = str(exc)
+            original_notes, _ = forced_merge_evidence(
+                merge_forced=merge_forced,
+                forced_revert=False,
+            )
+            # FORCE-свидетельство исходного merge нельзя потерять, даже если
+            # post-merge verify упал или последующий revert не завершился.
+            # Notes идут в начале: failure reason может быть длинным и не
+            # должен вытеснить bypass evidence при truncation отчёта.
+            revert_reason = "\n".join([*original_notes, failure_reason])
+            forced_revert = False
+            revert_summary = ""
             try:
-                revert_merge(
+                revert_result = revert_merge(
                     target_api,
                     target_repo,
                     merge_sha,
                     branch_name,
                     target_token,
                     manifest,
-                    reason,
+                    revert_reason,
                     publish_url,
+                    issue_repo=issue_repo,
+                    issue_number=args.issue,
                 )
-                reason += "\nRevert PR создан и смержен."
+                forced_revert = bool(
+                    isinstance(revert_result, dict) and revert_result.get("forced")
+                )
+                revert_summary = "Revert PR создан и смержен."
             except HarnessError as revert_exc:
-                reason += f"\nRevert не удался: {revert_exc}"
+                revert_summary = f"Revert не удался: {revert_exc}"
                 try:
                     core.set_variable(issue_repo, PAUSE_VAR, "true")
                 except HarnessError:
                     pass
+            issue_notes, stage_notes = forced_merge_evidence(
+                merge_forced=merge_forced,
+                forced_revert=forced_revert,
+            )
+            reason = "\n".join([*issue_notes, failure_reason, revert_summary])
+            stage_detail = "; ".join(stage_notes) or None
             return record_failure(
                 core,
                 issue_repo,
@@ -1910,7 +2826,40 @@ def publish(args: argparse.Namespace) -> int:
                 head=head,
                 pr=pr,
                 branch=branch,
+                stage_detail=stage_detail,
             )
+        except DeploymentTimeout as exc:
+            # Таймаут не доказывает сбой: merge и код остаются, задача
+            # эскалируется человеку/test-user'у через needs-approval.
+            log(f"deploy not confirmed, merge kept: {exc}")
+            record_deploy_escalation(
+                core,
+                issue_repo,
+                args.issue,
+                pr=pr,
+                reason=f"deploy timeout: {exc}",
+                run_url=run_url,
+            )
+            return 0
+        except Exception as exc:  # noqa: BLE001
+            # Bookkeeping/неизвестный сбой gate (progress, кривой env, API):
+            # это не доказательство сбоя деплоя, revert запрещён.
+            log(f"deploy gate bookkeeping error: {type(exc).__name__}: {exc}")
+            record_deploy_escalation(
+                core,
+                issue_repo,
+                args.issue,
+                pr=pr,
+                reason=f"deploy gate bookkeeping error: {type(exc).__name__}: {exc}",
+                run_url=run_url,
+                deploy={
+                    "state": "failed",
+                    "detail": truncate(
+                        f"учёт/конфигурация gate: {type(exc).__name__}: {exc}", 300
+                    ),
+                },
+            )
+            return 0
 
         record_success(
             core,
@@ -1926,10 +2875,32 @@ def publish(args: argparse.Namespace) -> int:
             deploy=deploy_info,
             merge_sha=merge_sha,
             manual_evidence=manual_evidence,
+            forced=merge_forced,
         )
         return 0
     except Exception as exc:  # noqa: BLE001
         traceback.print_exc()
+        if isinstance(exc, (HeadSyncError, ReviewerUnavailableError)):
+            if getattr(exc, "head", ""):
+                head = exc.head
+            return record_transient(
+                core,
+                issue_repo,
+                args.issue,
+                f"{type(exc).__name__}: {exc}",
+                run_url=run_url,
+                target_api=target_api,
+                target_repo=target_repo,
+                pr=pr,
+                branch=branch,
+                head=head,
+                state=state,
+                iteration=iteration,
+                run_id=str(args.run_id),
+            )
+        keep_pr = isinstance(exc, MergeConflictError)
+        if keep_pr and getattr(exc, "head", ""):
+            head = exc.head
         return record_failure(
             core,
             issue_repo,
@@ -1941,6 +2912,7 @@ def publish(args: argparse.Namespace) -> int:
             head=head,
             pr=pr,
             branch=branch,
+            keep_pr=keep_pr,
         )
     finally:
         shutil.rmtree(workdir, ignore_errors=True)

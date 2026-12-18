@@ -7,7 +7,7 @@
 в следующей итерации (work/scripts/fetch_issue.py).
 
 Пример:
-  python scripts/state.py --repo OWNER/harness-core --issue 10 \
+  python scripts/state.py --repo OWNER/fah-core --issue 10 \
       --state '{"iteration":1,"finished":false,"plan":["шаг 1"],"summary":"", "next":"шаг 1"}'
 """
 from __future__ import annotations
@@ -27,7 +27,7 @@ from scripts.common import (  # noqa: E402
     GitHub,
     HarnessError,
     env,
-    latest_marked_comment,
+    normalize_state,
     parse_state_comment,
     upsert_state,
 )
@@ -35,7 +35,16 @@ from scripts.common import (  # noqa: E402
 
 def load_state(raw: str) -> dict[str, Any]:
     """--state принимает JSON строку или @путь к файлу."""
-    text = Path(raw[1:]).read_text(encoding="utf-8") if raw.startswith("@") else raw
+    if raw.startswith("@"):
+        path = raw[1:]
+        try:
+            text = Path(path).read_text(encoding="utf-8")
+        except OSError as exc:
+            # FileNotFoundError/PermissionError и т.п. не должны вылетать
+            # трейсбеком мимо harness-ошибки.
+            raise HarnessError(f"cannot read state file {path}: {exc}") from exc
+    else:
+        text = raw
     data = json.loads(text)
     if not isinstance(data, dict):
         raise HarnessError("state must be a JSON object")
@@ -46,7 +55,8 @@ def load_state(raw: str) -> dict[str, Any]:
         data["plan"] = [x.strip() for x in plan if x.strip()]
     if data.get("iteration") is not None:
         try:
-            data["iteration"] = int(data["iteration"])
+            # Та же терпимость, что у normalize_state: "2.0" из модели — это 2.
+            data["iteration"] = int(float(data["iteration"]))
         except (TypeError, ValueError) as exc:
             raise HarnessError("state.iteration must be an integer") from exc
     return data
@@ -54,7 +64,7 @@ def load_state(raw: str) -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo", required=True, help="owner/harness-core")
+    parser.add_argument("--repo", required=True, help="owner/fah-core")
     parser.add_argument("--issue", required=True, type=int)
     parser.add_argument("--state", required=True, help="JSON или @файл с JSON")
     parser.add_argument(
@@ -66,17 +76,38 @@ def main(argv: list[str] | None = None) -> int:
 
     api = GitHub()
     state = load_state(args.state)
+    comments: list[dict[str, Any]] | None = None
+    expected_id: int | None = None
     if args.merge:
         bot = env("HARNESS_BOT_LOGIN") or DEFAULT_BOT_LOGIN
-        for comment in reversed(api.issue_comments(args.repo, args.issue)):
+        # Один снапшот на read-modify-write: merge и PATCH смотрят на одни и
+        # те же комментарии, второй GET не может подменить базу merge'а.
+        comments = api.issue_comments(args.repo, args.issue)
+        for comment in reversed(comments):
             author = str((comment.get("user") or {}).get("login") or "")
             if bot and author != bot:
                 continue
             previous = parse_state_comment(str(comment.get("body") or ""))
             if previous:
                 state = {**previous, **state}
+                # compare-and-set: upsert проверит, что самый свежий
+                # state-комментарий всё ещё тот, который мы читали.
+                if comment.get("id") is not None:
+                    expected_id = int(comment["id"])
                 break
-    action = upsert_state(api, args.repo, args.issue, state)
+    # Каноническая форма (finished "да" -> true, iteration "2.0" -> 2, план
+    # строкой -> список) до записи: иначе в issue уходит то, что не читается.
+    state, warnings = normalize_state(state)
+    for warning in warnings:
+        print(f"[state] warning: {warning}", file=sys.stderr)
+    action = upsert_state(
+        api,
+        args.repo,
+        args.issue,
+        state,
+        comments=comments,
+        expected_comment_id=expected_id,
+    )
     print(f"[state] {action} issue #{args.issue}: iteration={state.get('iteration')}, "
           f"plan_steps={len(state.get('plan') or [])}")
     return 0

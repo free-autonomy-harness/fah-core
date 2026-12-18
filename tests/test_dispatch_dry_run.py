@@ -62,10 +62,19 @@ class DispatchDryRunTest(unittest.TestCase):
 
         api.get_variable.side_effect = get_variable
         api.set_variable.side_effect = set_variable
-        api.list_issues.side_effect = lambda repo, labels, **kwargs: list(
+        api.list_issues.side_effect = lambda repo, labels=None, **kwargs: list(
             issues_by_label.get(labels, [])
         )
         api.issue_comments.return_value = []
+
+        def get_issue(repo: str, number: int) -> dict:
+            for items in issues_by_label.values():
+                for item in items:
+                    if int(item["number"]) == number:
+                        return item
+            return make_issue(number, ["harness:task", "target:sandbox"])
+
+        api.get_issue.side_effect = get_issue
         api.default_branch.return_value = "main"
         api.branch_sha.return_value = "a" * 40
         return api
@@ -273,7 +282,7 @@ class HealthDryRunTest(unittest.TestCase):
             "HARNESS_FAILURES": "0",
             "HARNESS_DRY_RUN": "true",
         }[name]
-        api.list_issues.side_effect = lambda repo, labels: (
+        api.list_issues.side_effect = lambda repo, labels, **kwargs: (
             [{"number": 18}] if labels == "harness:dry-run" else []
         )
         api.issue_comments.return_value = []
@@ -295,10 +304,14 @@ class ResumeDryRunTest(unittest.TestCase):
     def _api(self, issues_by_label: dict[str, list[dict]]) -> mock.Mock:
         api = mock.Mock()
         api.default_branch.return_value = "main"
-        api.list_issues.side_effect = lambda repo, labels: list(
+        api.list_issues.side_effect = lambda repo, labels, **kwargs: list(
             issues_by_label.get(labels, [])
         )
         api.issue_comments.return_value = []
+        api.get_issue.side_effect = lambda repo, number: {
+            "number": number,
+            "labels": [],
+        }
         return api
 
     def _run_resume(self, api: mock.Mock) -> int:

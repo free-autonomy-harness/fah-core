@@ -96,10 +96,11 @@ def dispatch_api(issue: dict):
 
     api.get_variable.side_effect = get_variable
     api.set_variable.side_effect = set_variable
-    api.list_issues.side_effect = lambda repo, labels, **kwargs: (
+    api.list_issues.side_effect = lambda repo, labels=None, **kwargs: (
         [issue] if labels == "harness:task" else []
     )
     api.issue_comments.return_value = []
+    api.get_issue.return_value = issue
     api.default_branch.return_value = "main"
     api.branch_sha.return_value = "a" * 40
     return api
@@ -125,8 +126,8 @@ def make_cfg(tmpdir: str, **overrides):
         "pairs": [{"pair": "pair11", "baseline": 46, "retrieved": 47}],
         "target": "fain",
         "target_repo": "o/fain",
-        "issue_repo": "o/harness-core",
-        "work_repo": "o/harness-work",
+        "issue_repo": "o/fah-core",
+        "work_repo": "o/fah-work",
         "model_route": "glm-5.3-flash-nvidia",
         "chain": list(ab_batch.DEFAULT_CHAIN),
         "dry_run": True,

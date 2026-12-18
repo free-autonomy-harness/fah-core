@@ -2,9 +2,9 @@
 # Репозиторий создан автоматически (target: console, template: vite);
 # манифест добавлен, чтобы задачи target:console доходили до агента.
 alias: console
-repo: free-autonomy-harness/harness-console
+repo: free-autonomy-harness/fah-console
 branch: main
-# Учредительное ишью — bootstrap Vite-приложения консоли (harness-core#48).
+# Учредительное ишью — bootstrap Vite-приложения консоли (fah-core#48).
 founding_issue: 48
 # Bootstrap-проект: зависимости и тесты нужны с первого PR.
 auto_labels:
@@ -16,11 +16,11 @@ require_external_verify: true
 profile: node-app
 deployment:
   kind: github-pages
-  url: https://free-autonomy-harness.github.io/harness-console/
+  url: https://free-autonomy-harness.github.io/fah-console/
   workflow_name: Deploy to GitHub Pages
   artifact_dir: dist
   node_version: "22"
-  base_path: /harness-console/
+  base_path: /fah-console/
   workflow_names:
     - pages build and deployment
     - Deploy to GitHub Pages

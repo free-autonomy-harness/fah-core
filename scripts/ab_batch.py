@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """P1.4: последовательный A/B-батч памяти (baseline vs retrieved) через Actions.
 
-Запускает пары `harness-core` issues против `work / agent` строго
+Запускает пары `fah-core` issues против `work / agent` строго
 последовательно: baseline agent → publish dry-run → retrieved agent →
 publish dry-run. GitHub Actions сам ничего не ждёт и не сравнивает — этот
 скрипт держит весь цикл: dispatch, ожидание run, publish, сбор метрик,
@@ -10,10 +10,14 @@ publish dry-run. GitHub Actions сам ничего не ждёт и не сра
 Переменные окружения (сохраняются и восстанавливаются в finally, даже при
 ошибке — старые значения не затираются безвозвратно):
 
-- ``HARNESS_DRY_RUN`` в issue-репозитории (harness-core): ``true`` по умолчанию
+- ``HARNESS_DRY_RUN`` в issue-репозитории (fah-core): ``true`` по умолчанию
   (publish создаёт PR без merge); ``--no-dry-run`` выставляет ``false``;
-- ``HERMES_DISABLED_ROUTES`` в work-репозитории (harness-work): все маршруты
-  из цепочки, кроме ``--model-route`` (pin одной модели на пару).
+- ``HERMES_DISABLED_ROUTES`` в work-репозитории (fah-work): все маршруты
+  из цепочки, кроме ``--model-route`` (pin одной модели на пару);
+- seed-пин пары: ``--seed`` батча или поле ``seed`` пары в манифесте
+  (default None — без пина, прежнее поведение). Пишется одинаково в запись
+  пары и в run-записи обеих ног отчёта; разные известные seed ног в
+  ``ab_compare`` делают пару несравнимой.
 
 App-токен живёт 1 час и не обязан дожить до конца батча (max_pairs=2,
 run 48832128829: токен умер посреди активной фазы, restore упал с 401).
@@ -74,6 +78,18 @@ from scripts.slot_lease import (  # noqa: E402
     read_slot_lease,
     release_slot_lease,
 )
+from scripts.ab_quality import (  # noqa: E402
+    compute_valid_pr,
+    COST_UNKNOWN,
+    file_list_or_none,
+    int_or_none,
+    patch_stats_from_dir,
+    regression_from,
+    review_passed_from_sources,
+    seed_or_none,
+    str_or_none,
+    verify_passed_from_sources,
+)
 from scripts.usage import aggregate  # noqa: E402
 
 DRY_RUN_VAR = "HARNESS_DRY_RUN"
@@ -104,6 +120,67 @@ def normalize_llm(value: object) -> str:
 def pair_llm(pair: dict[str, Any], default: str = "") -> str:
     """llm пары: поле llm у пары важнее --llm батча."""
     return normalize_llm(pair.get("llm") or default)
+
+
+def normalize_seed(value: object) -> int | None:
+    """Seed пина: int (0 валиден) или None; мусор — ошибка конфигурации."""
+    if value is None or value == "":
+        return None
+    result = seed_or_none(value)
+    if result is None:
+        raise HarnessError(f"seed должен быть целым числом, получено: {value!r}")
+    return result
+
+
+def pair_seed(pair: dict[str, Any], default: object = None) -> int | None:
+    """seed пары: поле seed у пары важнее --seed/seed батча (default None)."""
+    raw = pair.get("seed")
+    if raw is None:
+        raw = default
+    return normalize_seed(raw)
+
+
+def usage_file_has_cost(path: object) -> bool:
+    """В usage-JSON есть явная числовая цена (aggregate молча делает 0.0)."""
+    name = str_or_none(path)
+    if name is None:
+        return False
+    try:
+        data = json.loads(Path(name).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    for key in ("estimated_cost", "estimated_cost_usd"):
+        value = data.get(key)
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            float(value)
+        except (TypeError, ValueError):
+            continue
+        return True
+    return False
+
+
+def usage_cost_usd(report: dict[str, Any]) -> float | str:
+    """Known-стоимость usage-отчёта или COST_UNKNOWN.
+
+    ``usage.aggregate`` подставляет 0.0, когда цены в usage-файле нет, поэтому
+    одних rows/totals недостаточно: total known только если цена есть в каждом
+    usage-файле (иначе это нижняя граница, а не стоимость). Явный 0.0 остаётся
+    known-ценой.
+    """
+    rows = report.get("rows") or []
+    if not rows:
+        return COST_UNKNOWN
+    if not all(
+        isinstance(row, dict) and usage_file_has_cost(row.get("file"))
+        for row in rows
+    ):
+        return COST_UNKNOWN
+    totals = report.get("totals") or {}
+    return round(float(totals.get("estimated_cost_usd") or 0.0), 6)
 
 
 def ensure_llm_marker(body: str, llm: str) -> str:
@@ -492,6 +569,8 @@ def parse_new_pairs(data: dict[str, Any], path: Path | str = "<manifest>") -> li
         llm = normalize_llm(item.get("llm"))
         if llm:
             entry["llm"] = llm
+        if item.get("seed") is not None:
+            entry["seed"] = normalize_seed(item["seed"])
         if item.get("baseline") is not None or item.get("retrieved") is not None:
             try:
                 entry["baseline"] = int(item["baseline"])
@@ -538,6 +617,8 @@ def load_pairs_file(path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
                 llm = normalize_llm(item.get("llm"))
                 if llm:
                     pair["llm"] = llm
+                if item.get("seed") is not None:
+                    pair["seed"] = normalize_seed(item["seed"])
                 pairs.append(pair)
             except (KeyError, TypeError, ValueError) as exc:
                 raise HarnessError(f"манифест {path}: пара должна иметь pair/baseline/retrieved: {item!r}") from exc
@@ -616,6 +697,9 @@ class Batch:
             "dry_run": bool(config["dry_run"]),
             "create_issues": bool(config.get("create_issues")),
             "llm": config.get("llm") or None,
+            # Seed-пин батча (аддитивно): None — без пина (старое поведение;
+            # per-pair seed в манифесте важнее и пишется в записи пары/ног).
+            "seed": normalize_seed(config.get("seed")),
         })
         self._saved_vars: list[tuple[str, str, str | None]] = []
         self._default_branch_cache: dict[str, str] = {}
@@ -773,14 +857,27 @@ class Batch:
 
     # ---- метрики из артефакта ------------------------------------------
     def collect_metrics(self, run_id: int) -> dict[str, Any]:
+        # Quality (#208) считается из того же артефакта, что и в ab_report:
+        # patch.diff → patch_size/patch_files, verify-чеки attempts →
+        # verify_passed, явные retries/retry_reason/merge_sha/review из meta.
+        # Отсутствующие данные — None (unknown), кроме cost_usd: "unknown".
         metrics: dict[str, Any] = {
             "attempts": None,
             "wall_s": None,
-            "cost_usd": None,
+            "cost_usd": COST_UNKNOWN,
             "lessons": None,
             "meta_status": None,
             "provider_error": False,
             "error": None,
+            "patch_size": None,
+            "patch_files": None,
+            "verify_passed": None,
+            "review_passed": None,
+            "merge_sha": None,
+            "retries": None,
+            "retry_reason": None,
+            "regression_files": None,
+            "seed": None,
         }
         with tempfile.TemporaryDirectory(prefix=f"ab-run-{run_id}-") as tmp:
             dest = Path(tmp) / "harness-output"
@@ -817,8 +914,36 @@ class Batch:
                     metrics["lessons"] = len(memory.get("lesson_ids") or [])
                 except json.JSONDecodeError:
                     pass
-            totals = aggregate(dest).get("totals") or {}
-            metrics["cost_usd"] = round(float(totals.get("estimated_cost_usd") or 0.0), 6)
+            usage_report = aggregate(dest)
+            metrics["cost_usd"] = usage_cost_usd(usage_report)
+            patch_size, patch_files = patch_stats_from_dir(dest)
+            if patch_size is None and meta:
+                patch_size = int_or_none(meta.get("patch_size"))
+            if patch_files is None and meta:
+                patch_files = file_list_or_none(meta.get("patch_files"))
+                if patch_files is None:
+                    patch_files = file_list_or_none(meta.get("files"))
+            metrics["patch_size"] = patch_size
+            metrics["patch_files"] = patch_files
+            if meta:
+                metrics["verify_passed"] = verify_passed_from_sources([meta])
+                metrics["review_passed"] = review_passed_from_sources([meta])
+                metrics["merge_sha"] = (
+                    str_or_none(meta.get("merge_sha"))
+                    or str_or_none(meta.get("merge_commit_sha"))
+                )
+                retries = int_or_none(meta.get("retries"))
+                if retries is None:
+                    retries = int_or_none(meta.get("retry_count"))
+                metrics["retries"] = retries
+                metrics["retry_reason"] = (
+                    None if retries == 0 else str_or_none(meta.get("retry_reason"))
+                )
+                scope_files = file_list_or_none(meta.get("scope_files"))
+                if scope_files is None:
+                    scope_files = file_list_or_none(meta.get("allowed_files"))
+                metrics["regression_files"] = regression_from(patch_files, scope_files)
+                metrics["seed"] = seed_or_none(meta.get("seed"))
         return metrics
 
     # ---- один прогон agent + publish -----------------------------------
@@ -861,11 +986,19 @@ class Batch:
     def run_mode(self, pair: dict[str, Any], mode: str, issue: int, base_sha: str, entry: dict[str, Any]) -> dict[str, Any]:
         target, target_repo = self.pair_target(pair)
         llm = pair_llm(pair, self.cfg.get("llm") or "")
+        if "seed" in entry:
+            # Пин уже согласован на уровне пары (run): готовые ноги и их seed
+            # не перетираются новым --seed. None здесь — осознанно без пина.
+            seed = seed_or_none(entry["seed"])
+        else:
+            seed = pair_seed(pair, self.cfg.get("seed"))
+            if seed is not None:
+                entry["seed"] = seed
         result = entry.get(mode) or {}
         if result.get("status") == "success" and result.get("run_id"):
             log(f"{pair['pair']}/{mode}: уже успешно (issue #{issue}, run {result['run_id']}) — пропуск")
             return result
-        log(f"{pair['pair']}/{mode}: issue #{issue}, base {base_sha[:12]}" + (f", llm={llm}" if llm else ""))
+        log(f"{pair['pair']}/{mode}: issue #{issue}, base {base_sha[:12]}" + (f", llm={llm}" if llm else "") + (f", seed={seed}" if seed is not None else ""))
         agent_inputs = {
             "target": target,
             "issue": issue,
@@ -938,14 +1071,38 @@ class Batch:
                 metrics["wall_s"] = round((t1 - t0).total_seconds(), 1)
             except ValueError:
                 pass
+        # PR-ного на этой фазе ещё нет: pr_exists=None (unknown) — valid_pr
+        # может стать False по patch/status/..., но не ложным True. После
+        # find_pr ниже компонент PR становится известным в обе стороны.
         result = {
             "issue": issue,
             "run_id": run_id,
             "conclusion": conclusion,
             "attempts": metrics.get("attempts"),
             "wall_s": metrics.get("wall_s"),
-            "cost_usd": metrics.get("cost_usd"),
+            "cost_usd": (
+                COST_UNKNOWN if metrics.get("cost_usd") is None
+                else metrics.get("cost_usd")
+            ),
             "lessons": metrics.get("lessons"),
+            "patch_size": metrics.get("patch_size"),
+            "patch_files": metrics.get("patch_files"),
+            "verify_passed": metrics.get("verify_passed"),
+            "valid_pr": compute_valid_pr(
+                pr_exists=None,
+                patch_size=metrics.get("patch_size"),
+                patch_files=metrics.get("patch_files"),
+                status=metrics.get("meta_status"),
+                review_passed=metrics.get("review_passed"),
+            ),
+            "merge_sha": metrics.get("merge_sha"),
+            "retries": metrics.get("retries"),
+            "retry_reason": metrics.get("retry_reason"),
+            "regression_files": metrics.get("regression_files"),
+            "review_passed": metrics.get("review_passed"),
+            # Пин пары важнее seed из meta артефакта; без пина — фактический
+            # seed прогона из meta (None у старых артефактов).
+            "seed": seed if seed is not None else metrics.get("seed"),
         }
         if metrics.get("error"):
             result["artifact_error"] = metrics["error"]
@@ -982,6 +1139,15 @@ class Batch:
             issue=issue,
         )
         result["pr"] = pr
+        # find_pr перебрал open+all: None здесь — известное «PR нет» (False),
+        # а не unknown. Статус ноги от valid_pr не зависит (прежняя семантика).
+        result["valid_pr"] = compute_valid_pr(
+            pr_exists=pr is not None,
+            patch_size=metrics.get("patch_size"),
+            patch_files=metrics.get("patch_files"),
+            status=metrics.get("meta_status"),
+            review_passed=metrics.get("review_passed"),
+        )
         result["status"] = "success"
         result["error"] = None
         entry[mode] = result
@@ -1077,6 +1243,7 @@ class Batch:
         if created and reused:
             action = "reused+created"
         log(f"new-pair {name}: baseline #{baseline}, retrieved #{retrieved} ({action})")
+        seed = pair_seed(spec, self.cfg.get("seed"))
         self.report.setdefault("new_pairs", {})[name] = {
             "pair": name,
             "target": target,
@@ -1087,20 +1254,30 @@ class Batch:
             "created": created,
             "prepared": sorted(set(prepared)),
             "llm": pair_llm(spec, self.cfg.get("llm") or "") or None,
+            "seed": seed,
         }
-        return {"pair": name, "baseline": baseline, "retrieved": retrieved, "target": target}
+        pair = {"pair": name, "baseline": baseline, "retrieved": retrieved, "target": target}
+        if seed is not None:
+            pair["seed"] = seed
+        return pair
 
     def _known_new_pair(self, spec: dict[str, Any], mapping: dict[str, Any]) -> dict[str, Any] | None:
         """Пара из локального маппинга отчёта (номера уже известны)."""
         info = mapping.get(str(spec["pair"]))
         if not info or not info.get("baseline") or not info.get("retrieved"):
             return None
-        return {
+        pair = {
             "pair": str(spec["pair"]),
             "baseline": int(info["baseline"]),
             "retrieved": int(info["retrieved"]),
             "target": info.get("target") or spec.get("target"),
         }
+        seed = pair_seed(spec, self.cfg.get("seed"))
+        if seed is None and info.get("seed") is not None:
+            seed = normalize_seed(info["seed"])
+        if seed is not None:
+            pair["seed"] = seed
+        return pair
 
     def resolve_new_pairs(self) -> None:
         """Развернуть new_pairs манифеста в обычные пары (или пропустить).
@@ -1199,12 +1376,37 @@ class Batch:
                         stopped_by_limit = True
                         break
                     entry = pair_entry(self.report, pair["pair"])
+                    resolved_seed = pair_seed(pair, self.cfg.get("seed"))
                     if entry is None:
-                        entry = {"pair": pair["pair"], "baseline": None, "retrieved": None, "status": "pending"}
+                        entry = {
+                            "pair": pair["pair"],
+                            "baseline": None,
+                            "retrieved": None,
+                            "status": "pending",
+                            "seed": resolved_seed,
+                        }
                         self.report["pairs"].append(entry)
                     if entry.get("status") == "done":
                         log(f"{pair['pair']}: уже done в отчёте — пропуск")
                         continue
+                    if entry.get("seed") != resolved_seed:
+                        # Смена пина на resume: успешные ноги уже шли со старым
+                        # seed и не перезапускаются, поэтому пара не должна
+                        # приписать себе новый. Без готовых ног пин обновляется.
+                        finished = [
+                            mode for mode in MODES
+                            if (entry.get(mode) or {}).get("status") == "success"
+                        ]
+                        if finished:
+                            warning = (
+                                f"{pair['pair']}: seed {resolved_seed} не применён — "
+                                f"готовые ноги ({', '.join(finished)}) шли с seed "
+                                f"{entry.get('seed')}"
+                            )
+                            log(f"WARN: {warning}")
+                            self.report.setdefault("warnings", []).append(warning)
+                            resolved_seed = entry.get("seed")
+                        entry["seed"] = resolved_seed
                     processed += 1
                     # base_sha — текущий main target'а на старте пары (общий для обоих режимов)
                     target_repo = self.pair_target(pair)[1]
@@ -1307,6 +1509,8 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
             }
             if spec.get("llm"):
                 promoted["llm"] = spec["llm"]
+            if spec.get("seed") is not None:
+                promoted["seed"] = normalize_seed(spec["seed"])
             pairs.append(promoted)
         else:
             pending_new.append(spec)
@@ -1328,11 +1532,14 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
     if not issue_repo:
         raise HarnessError("issue repo не задан: --issue-repo, model в манифесте или env HARNESS_CORE_REPO/GITHUB_REPOSITORY")
     owner = issue_repo.split("/", 1)[0]
-    work_repo = args.work_repo or manifest.get("work_repo") or os.environ.get("WORK_REPO", "").strip() or f"{owner}/harness-work"
+    work_repo = args.work_repo or manifest.get("work_repo") or os.environ.get("WORK_REPO", "").strip() or f"{owner}/fah-work"
     target_manifest = load_target(target)
     target_repo = target_manifest["repo"]
 
     llm = normalize_llm(getattr(args, "llm", ""))
+    # CLI --seed важнее манифеста; 0 валиден (проверка is not None, не truthy).
+    cli_seed = getattr(args, "seed", None)
+    seed = normalize_seed(cli_seed if cli_seed is not None else manifest.get("seed"))
     chain: list[str] = list(DEFAULT_CHAIN)
     if args.routes:
         chain = [r.strip() for r in args.routes.split(",") if r.strip()]
@@ -1360,6 +1567,7 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
         "preflight_timeout": args.preflight_timeout,
         "skip_preflight": bool(args.skip_preflight),
         "llm": llm,
+        "seed": seed,
     }
 
 
@@ -1421,8 +1629,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="создать недостающие issue для new_pairs (поиск по <!-- ab-pair:pairN -->, без дублей)")
     parser.add_argument("--target", default=None, help="alias target'а (по умолчанию fain)")
     parser.add_argument("--model-route", default=None, help="маршрут модели для pin, напр. glm-5.3-flash-nvidia")
-    parser.add_argument("--issue-repo", default=None, help="owner/harness-core (env HARNESS_CORE_REPO/GITHUB_REPOSITORY)")
-    parser.add_argument("--work-repo", default=None, help="owner/harness-work (по умолчанию <owner>/harness-work)")
+    parser.add_argument("--issue-repo", default=None, help="owner/fah-core (env HARNESS_CORE_REPO/GITHUB_REPOSITORY)")
+    parser.add_argument("--work-repo", default=None, help="owner/fah-work (по умолчанию <owner>/fah-work)")
     parser.add_argument("--routes", default=None, help="цепочка маршрутов через запятую (по умолчанию встроенная копия model_chain.json)")
     parser.add_argument("--dry-run", dest="dry_run", action=argparse.BooleanOptionalAction, default=True,
                         help="HARNESS_DRY_RUN=true на время батча (по умолчанию включён; --no-dry-run выключает)")
@@ -1440,6 +1648,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-preflight", action="store_true", help="не гонять work/check-models перед батчем")
     parser.add_argument("--llm", choices=["", "freellmapi"], default="",
                         help="LLM-роут для всех пар батча (freellmapi = локальный OpenAI-compatible роутер через HERMES_BASE_URL); пару можно переопределить полем llm в манифесте")
+    parser.add_argument("--seed", type=int, default=None,
+                        help="seed-пин для обеих ног каждой пары (по умолчанию None — без пина; для A/B-NEW нужен 42); пару можно переопределить полем seed в манифесте")
     args = parser.parse_args(argv)
 
     if args.wait_only:

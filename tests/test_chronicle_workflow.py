@@ -40,21 +40,29 @@ class ChronicleWorkflowTest(unittest.TestCase):
                     problems.append(f"{step.get('name')}: {match.group(0)}")
         self.assertEqual(problems, [], "inputs только через env: " + "; ".join(problems))
 
+    def test_workflow_installs_requirements_before_collect(self) -> None:
+        """S1: зависимости ставятся до collect-шага (иначе нет PyYAML)."""
+        install = self._step("Install dependencies")
+        self.assertIn("python -m pip install -r requirements.txt", install["run"])
+        install_at = self.names.index("Install dependencies")
+        day_at = self.names.index("Collect day (fah-core → YYYY-MM/YYYY-MM-DD.md)")
+        self.assertLess(install_at, day_at)
+
     def test_day_step_uses_env_inputs(self) -> None:
-        step = self._step("Collect day (harness-core → YYYY-MM/YYYY-MM-DD.md)")
+        step = self._step("Collect day (fah-core → YYYY-MM/YYYY-MM-DD.md)")
         self.assertIn("python scripts/chronicle.py day", step["run"])
         self.assertIn('--issue-repo "$ISSUE_REPO"', step["run"])
         self.assertIn('--diary-issue "$DIARY_ISSUE"', step["run"])
         self.assertIn('--date "$DAY"', step["run"])
         self.assertIn('--out "$OUT"', step["run"])
         env = step["env"]
-        self.assertEqual(env["ISSUE_REPO"], "${{ github.event.inputs.issue_repo || 'free-autonomy-harness/harness-core' }}")
+        self.assertEqual(env["ISSUE_REPO"], "${{ github.event.inputs.issue_repo || 'free-autonomy-harness/fah-core' }}")
         self.assertEqual(env["DIARY_ISSUE"], "${{ github.event.inputs.diary_issue || '15' }}")
         self.assertEqual(env["DAY"], "${{ github.event.inputs.date || '' }}")
         self.assertIn("GH_TOKEN", env)
 
     def test_site_step_after_day(self) -> None:
-        day_at = self.names.index("Collect day (harness-core → YYYY-MM/YYYY-MM-DD.md)")
+        day_at = self.names.index("Collect day (fah-core → YYYY-MM/YYYY-MM-DD.md)")
         site_at = self.names.index("Build site (index.html по дереву месячных md)")
         sync_at = self.names.index("Publish to chronicle repo (branch + PR)")
         self.assertLess(day_at, site_at)
@@ -67,7 +75,7 @@ class ChronicleWorkflowTest(unittest.TestCase):
         """Без восстановления опубликованного дерева сайт знал бы один день."""
         restore_at = self.names.index("Restore published chronicle tree")
         merge_at = self.names.index("Merge restored tree into local chronicle")
-        day_at = self.names.index("Collect day (harness-core → YYYY-MM/YYYY-MM-DD.md)")
+        day_at = self.names.index("Collect day (fah-core → YYYY-MM/YYYY-MM-DD.md)")
         site_at = self.names.index("Build site (index.html по дереву месячных md)")
         self.assertLess(restore_at, merge_at)
         self.assertLess(merge_at, day_at)

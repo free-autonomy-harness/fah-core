@@ -47,6 +47,7 @@ from scripts.common import (  # noqa: E402
     HarnessError,
     extract_marked_json,
     latest_marked_comment,
+    truthy,
 )
 
 # Маркер комментария-отчёта о противоречиях (как harness-progress/harness-state).
@@ -71,6 +72,8 @@ FAILED_LABEL = "harness:failed"
 _MARKDOWN_STATE_RE = r"(?:\]\([^)]*\))?\s*\*\*\s*:\s*([a-z]+)"
 
 # Фразы «всё готово» в summary state-комментария (правило оркестратора).
+# Только полные утверждения: широкий префикс «задача полностью» ловил
+# «задача полностью провалена» как «готово».
 SUMMARY_DONE_PHRASES = (
     "всё готово",
     "все готово",
@@ -79,8 +82,10 @@ SUMMARY_DONE_PHRASES = (
     "всё выполнено",
     "все выполнено",
     "полностью завершена",
-    "задача полностью",
 )
+
+# Отрицание непосредственно перед фразой: «не всё готово», «ещё не все готово».
+_NEGATION_BEFORE_RE = re.compile(r"(?:^|[^\wа-яё])(?:не|not|no)\s*$", re.IGNORECASE)
 
 # «Пустые» значения next, которые не считаются незавершённым шагом.
 NEXT_NOOP = {
@@ -104,9 +109,36 @@ def _norm(text: str) -> str:
     return " ".join(str(text or "").split()).lower()
 
 
+_DETAILS_TAG_RE = re.compile(r"<details\b[^>]*>|</details\s*>", re.IGNORECASE)
+
+
 def _strip_archive(text: str) -> str:
-    """Убрать архив «предыдущего прогона»: прошлый прогон не аргумент."""
-    return re.sub(r"<details>.*?</details>", "", str(text or ""), flags=re.DOTALL | re.IGNORECASE)
+    """Убрать архив «предыдущего прогона»: прошлый прогон не аргумент.
+
+    Теги считаются с балансом вложенности: <details> может быть вложенным
+    (архив внутри архива), и наивный regex до первого </details> оставлял
+    внутренний архив в тексте как «текущее утверждение».
+    """
+    source = str(text or "")
+    out: list[str] = []
+    depth = 0
+    kept_from = 0
+    for match in _DETAILS_TAG_RE.finditer(source):
+        token = match.group(0)
+        if token.startswith("</"):
+            if depth == 0:
+                continue  # лишний закрывающий тег — оставляем как текст
+            depth -= 1
+            if depth == 0:
+                kept_from = match.end()
+        else:
+            if depth == 0:
+                out.append(source[kept_from : match.start()])
+            depth += 1
+    if depth == 0:
+        out.append(source[kept_from:])
+    # Незакрытый <details> тянется до конца: остаток не доверяем.
+    return "".join(out)
 
 
 def _safe_marked_json(text: str, marker: str) -> dict[str, Any] | None:
@@ -157,17 +189,42 @@ def _stage_states(text: str, progress: dict[str, Any] | None) -> dict[str, str]:
     return _stage_states_from_markdown(text)
 
 
+def _state_finished(state: dict[str, Any] | None) -> bool:
+    """finished в state может быть bool, "true"/"да" строкой и т.п."""
+    return truthy(str((state or {}).get("finished")))
+
+
 def _done_sources(raw: str, state: dict[str, Any] | None) -> list[str]:
     """Какие именно done-утверждения найдены (для текста противоречия)."""
     norm = _norm(raw)
     sources: list[str] = []
     if DONE_LABEL in norm:
         sources.append(f"лейбл `{DONE_LABEL}`")
-    if FINISHED_TRUE_RE.search(norm) or (state or {}).get("finished") is True:
+    if FINISHED_TRUE_RE.search(norm) or _state_finished(state):
         sources.append("state: `finished: true`")
     if FINISHED_LINE_RE.search(norm):
         sources.append("строка «Завершено: да»")
     return sources
+
+
+def _claims_all_done(summary: str) -> bool:
+    """Есть ли в summary неотрицаемое утверждение «всё готово».
+
+    «не всё готово» и «ещё не все готово» содержат ту же подстроку, но
+    означают обратное; отрицание проверяется прямо перед фразой.
+    """
+    text = _norm(summary)
+    for phrase in SUMMARY_DONE_PHRASES:
+        start = 0
+        while True:
+            index = text.find(phrase, start)
+            if index < 0:
+                break
+            prefix = text[max(0, index - 16) : index]
+            if not _NEGATION_BEFORE_RE.search(prefix):
+                return True
+            start = index + len(phrase)
+    return False
 
 
 def find_contradictions(text: str) -> list[str]:
@@ -190,28 +247,38 @@ def find_contradictions(text: str) -> list[str]:
     contradictions: list[str] = []
 
     done_sources = _done_sources(stripped, state)
-    pending_stages = [key for key in ("pr", "merge") if stages.get(key) == "pending"]
-    if done_sources and pending_stages:
-        names = " / ".join(f"«{STAGE_LABEL_RU[key]}»" for key in pending_stages)
+    # failed-этап так же несовместим с done-утверждением, как pending:
+    # «задача закрыта» при упавшем PR/merge — противоречие. Если state сам
+    # утверждает finished: true, failed-этап уже ловит правило 3 — не дублируем.
+    failed_counts = not _state_finished(state)
+    unfinished_stages = [
+        key
+        for key in ("pr", "merge")
+        if stages.get(key) == "pending"
+        or (failed_counts and stages.get(key) == "failed")
+    ]
+    if done_sources and unfinished_stages:
+        names = " / ".join(
+            f"«{STAGE_LABEL_RU[key]}» ({stages[key]})" for key in unfinished_stages
+        )
         contradictions.append(
             "задача объявлена закрытой (" + ", ".join(done_sources)
-            + f"), но этап {names} — pending"
+            + f"), но этап {names}"
         )
 
     failed_stages = sorted(key for key, st in stages.items() if st == "failed")
-    done_or_skipped = [key for key, st in stages.items() if st in {"done", "skipped"}]
     failed_claim = FAILED_LABEL in norm
-    if (
-        failed_claim
-        and "done" in stages.values()
-        and len(done_or_skipped) >= 2
-        and not failed_stages
-    ):
+    # Все записанные этапы терминальны (и хотя бы один done) при лейбле
+    # failed: skipped-only отчёт не считается «всё завершено».
+    all_stages_finished = bool(stages) and all(
+        st in {"done", "skipped"} for st in stages.values()
+    )
+    if failed_claim and "done" in stages.values() and all_stages_finished:
         contradictions.append(
             f"все этапы progress-блока завершены (done/skipped), но задача помечена `{FAILED_LABEL}`"
         )
 
-    if (state or {}).get("finished") is True and failed_stages:
+    if _state_finished(state) and failed_stages:
         names = ", ".join(f"«{STAGE_LABEL_RU[key]}»" for key in failed_stages)
         contradictions.append(
             "state утверждает `finished: true`, но этап " + names + " — failed"
@@ -220,10 +287,7 @@ def find_contradictions(text: str) -> list[str]:
     if isinstance(state, dict):
         summary = _norm(state.get("summary"))
         next_value = _norm(state.get("next"))
-        if (
-            any(phrase in summary for phrase in SUMMARY_DONE_PHRASES)
-            and next_value not in NEXT_NOOP
-        ):
+        if _claims_all_done(summary) and next_value not in NEXT_NOOP:
             contradictions.append(
                 "summary заявляет «всё готово», но next указывает следующий шаг: "
                 + f"«{str(state.get('next')).strip()[:120]}»"
@@ -306,8 +370,18 @@ def sync_comment(
     записи нет вовсе. Список ``comments`` передаётся готовым (health уже
     скачал комментарии), чтобы не дёргать API второй раз.
     """
-    body = render_check_comment(contradictions)
-    has_items = "найдены взаимоисключающие" in body
+    # has_items решает, что делать с комментарием, и не должен зависеть от
+    # текста рендера (подстрочный поиск ломался, если фраза попадала в сам
+    # текст противоречия). Источник истины — список items.
+    items = sorted(
+        dict.fromkeys(
+            str(item).strip()
+            for item in (contradictions or ())
+            if str(item).strip()
+        )
+    )
+    body = render_check_comment(items)
+    has_items = bool(items)
     if comments is None:
         comments = api.issue_comments(repo, number)
     existing = latest_marked_comment(list(comments), CONTRADICTION_MARKER, bot)

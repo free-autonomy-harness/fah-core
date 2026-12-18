@@ -239,7 +239,7 @@ class ProfilesAndMetadataTest(unittest.TestCase):
 
     def test_pr_body_and_refresh_have_current_iteration(self) -> None:
         body = pr_body(
-            issue_repo="o/harness-core",
+            issue_repo="o/fah-core",
             issue=10,
             target="sandbox",
             route="mistral-large-4-nvidia",
@@ -248,7 +248,7 @@ class ProfilesAndMetadataTest(unittest.TestCase):
             base_sha="base",
             head="head",
         )
-        self.assertIn("https://github.com/o/harness-core/issues/10", body)
+        self.assertIn("https://github.com/o/fah-core/issues/10", body)
         self.assertIn("mistral-large-4-nvidia", body)
         self.assertIn("Head SHA: `head`", body)
         api = FakeAPI()

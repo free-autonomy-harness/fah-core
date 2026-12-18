@@ -51,10 +51,13 @@ class DispatchKernelMergeTest(unittest.TestCase):
     def setUp(self) -> None:
         self.pr = {
             "number": 59,
-            "html_url": "https://github.com/o/harness-core/pull/59",
+            "html_url": "https://github.com/o/fah-core/pull/59",
+            "state": "open",
+            "head": {"sha": "a" * 40, "ref": "harness/issue-7"},
         }
         self.core = mock.Mock(name="core")
         self.target_api = mock.Mock(name="target_api")
+        self.target_api.get_pull.return_value = self.pr
 
     def _dispatch(self, env: dict[str, str], github_factory=None):
         github_factory = github_factory or (lambda token: mock.Mock(name=f"gh:{token}"))
@@ -66,9 +69,9 @@ class DispatchKernelMergeTest(unittest.TestCase):
             ok = publish_run.dispatch_kernel_merge(
                 self.core,
                 self.target_api,
-                "o/harness-core",
+                "o/fah-core",
                 7,
-                target_repo="o/harness-core",
+                target_repo="o/fah-core",
                 pr=self.pr,
                 head="a" * 40,
                 approval_paths=["publish/run.py"],
@@ -94,7 +97,7 @@ class DispatchKernelMergeTest(unittest.TestCase):
             {
                 "event_type": "meta-review",
                 "client_payload": {
-                    "repo": "o/harness-core",
+                    "repo": "o/fah-core",
                     "pr": 59,
                     "head_sha": "a" * 40,
                 },
@@ -105,11 +108,11 @@ class DispatchKernelMergeTest(unittest.TestCase):
             {
                 "event_type": "kernel-merge",
                 "client_payload": {
-                    "repo": "o/harness-core",
+                    "repo": "o/fah-core",
                     "pr": 59,
                     "head_sha": "a" * 40,
                     "issue": 7,
-                    "issue_repo": "o/harness-core",
+                    "issue_repo": "o/fah-core",
                 },
             },
         )
@@ -180,6 +183,28 @@ class DispatchKernelMergeTest(unittest.TestCase):
         self.assertFalse(ok)
         # meta-review был отправлен, но merge не будет — issue уйдёт в fallback.
         clients["verify-token"].post.assert_called_once()
+
+    def test_exact_head_guard_blocks_both_kernel_dispatches(self) -> None:
+        """TC7: payload head ≠ PR head → HeadSyncError до любых dispatch."""
+        from publish.pr import HeadSyncError
+
+        with mock.patch.dict(os.environ, _env(), clear=True), mock.patch.object(
+            publish_run, "GitHub"
+        ) as gh_cls:
+            with self.assertRaises(HeadSyncError) as ctx:
+                publish_run.dispatch_kernel_merge(
+                    self.core,
+                    self.target_api,
+                    "o/fah-core",
+                    7,
+                    target_repo="o/fah-core",
+                    pr=self.pr,
+                    head="b" * 40,
+                    approval_paths=["publish/run.py"],
+                    run_url="https://run/1",
+                )
+        self.assertEqual(ctx.exception.classification, "stale_api")
+        gh_cls.assert_not_called()
 
 
 if __name__ == "__main__":

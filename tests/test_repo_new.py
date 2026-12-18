@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import io
 import json
 import unittest
@@ -9,10 +10,12 @@ import urllib.error
 from unittest import mock
 
 from scripts.repo_new import (
+    BOOTSTRAP_ISSUE_MARKER,
     GitHub,
     RepoError,
     _reconcile_first_issue,
     create_initial_commit,
+    pages_homepage,
     plan_repo_bootstrap,
     validate_repo_name,
 )
@@ -69,6 +72,45 @@ class ValidateRepoNameTest(unittest.TestCase):
     def test_error_mentions_expected_format(self) -> None:
         with self.assertRaisesRegex(RepoError, "a-z0-9"):
             validate_repo_name("Bad!")
+
+
+class PagesHomepageTest(unittest.TestCase):
+    """P4.4: Pages URL строится из owner + ИМЕНИ репо, не из alias."""
+
+    def test_url_is_owner_github_io_repo_slash(self) -> None:
+        self.assertEqual(
+            pages_homepage("acme", "app-vite"), "https://acme.github.io/app-vite/"
+        )
+
+    def test_repo_name_used_not_alias_shape(self) -> None:
+        # targets/*.yml: alias console → репо fah-console, base_path
+        # /fah-console/ — сегмент пути всегда имя репозитория.
+        self.assertEqual(
+            pages_homepage("free-autonomy-harness", "fah-console"),
+            "https://free-autonomy-harness.github.io/fah-console/",
+        )
+
+    def test_empty_owner_returns_empty_not_placeholder(self) -> None:
+        # Owner неизвестен — URL не выдумываем (никакого OWNER.github.io
+        # в значении homepage быть не должно).
+        self.assertEqual(pages_homepage("", "app-vite"), "")
+        self.assertEqual(pages_homepage("   ", "app-vite"), "")
+
+    def test_whitespace_is_stripped(self) -> None:
+        self.assertEqual(
+            pages_homepage("  acme  ", "  app-vite  "),
+            "https://acme.github.io/app-vite/",
+        )
+
+    def test_invalid_name_rejected_fail_explicit(self) -> None:
+        with self.assertRaises(RepoError):
+            pages_homepage("acme", "Bad Name")
+
+    def test_invalid_name_rejected_even_without_owner(self) -> None:
+        # Пустой owner не отключает проверку имени: опечатка в имени репо
+        # не должна проглатываться молча.
+        with self.assertRaises(RepoError):
+            pages_homepage("", "Bad Name")
 
 
 class PlanRepoBootstrapTest(unittest.TestCase):
@@ -149,14 +191,14 @@ class PlanRepoBootstrapTest(unittest.TestCase):
 
     def test_first_issue_lives_in_core_not_in_target_repo(self) -> None:
         # Живой баг A5: задача в target-репо осиротела — dispatch читает только
-        # core. Значит первое issue обязано жить в <org>/harness-core.
+        # core. Значит первое issue обязано жить в <org>/fah-core.
         plan = self.plan()
         issue = plan["first_issue"]
-        self.assertEqual(issue["repo"], "acme/harness-core")
+        self.assertEqual(issue["repo"], "acme/fah-core")
         step = next(s for s in plan["steps"] if s["id"] == "first_issue")
-        self.assertEqual(step["repo"], "acme/harness-core")
+        self.assertEqual(step["repo"], "acme/fah-core")
         self.assertNotEqual(issue["repo"], plan["full_name"])
-        self.assertEqual(plan["issue_repo"], "acme/harness-core")
+        self.assertEqual(plan["issue_repo"], "acme/fah-core")
 
     def test_first_issue_labels_are_task_and_target(self) -> None:
         labels = self.plan()["first_issue"]["labels"]
@@ -175,10 +217,10 @@ class PlanRepoBootstrapTest(unittest.TestCase):
         self.assertNotIn("OWNER", body)
 
     def test_issue_repo_can_be_overridden(self) -> None:
-        plan = self.plan(issue_repo="other/harness-core")
-        self.assertEqual(plan["first_issue"]["repo"], "other/harness-core")
+        plan = self.plan(issue_repo="other/fah-core")
+        self.assertEqual(plan["first_issue"]["repo"], "other/fah-core")
         step = next(s for s in plan["steps"] if s["id"] == "first_issue")
-        self.assertEqual(step["repo"], "other/harness-core")
+        self.assertEqual(step["repo"], "other/fah-core")
 
     def test_labels_include_harness_task_and_backlog(self) -> None:
         names = [x["name"] for x in self.plan()["labels"]]
@@ -204,10 +246,51 @@ class PlanRepoBootstrapTest(unittest.TestCase):
         self.assertEqual(variables["HARNESS_TARGET"], "vite-app")
         self.assertEqual(variables["HARNESS_TEMPLATE"], "vite")
 
+    def test_runtime_variables_are_create_only(self) -> None:
+        # RN-4: повторный repo-new не сбрасывает счётчики.
+        variables = {v["name"]: v for v in self.plan()["variables"]}
+        self.assertTrue(variables["HARNESS_FAILURES"].get("create_only"))
+        self.assertTrue(variables["HARNESS_MAX_ITERATIONS"].get("create_only"))
+        self.assertFalse(variables["HARNESS_TARGET"].get("create_only"))
+
     def test_full_name_uses_org(self) -> None:
         plan = self.plan()
         self.assertEqual(plan["full_name"], "acme/app-vite")
         self.assertEqual(plan["steps"][0]["repo"], "acme/app-vite")
+
+    def test_homepage_is_pages_url_in_create_step_and_top_level(self) -> None:
+        # P4.4: автоматически при создании — в шаге create_repo (его
+        # executor отдаёт в POST /orgs/{org}/repos) и зеркально сверху.
+        plan = self.plan()
+        expected = "https://acme.github.io/app-vite/"
+        self.assertEqual(plan["homepage"], expected)
+        self.assertEqual(plan["steps"][0]["homepage"], expected)
+
+    def test_homepage_uses_repo_name_not_alias(self) -> None:
+        # alias=console, репо fah-console (как targets/console.yml):
+        # URL обязан быть /fah-console/, а не /console/.
+        plan = plan_repo_bootstrap(
+            "fah-console", org="free-autonomy-harness", alias="console",
+            template="vite",
+        )
+        self.assertEqual(
+            plan["homepage"],
+            "https://free-autonomy-harness.github.io/fah-console/",
+        )
+
+    def test_homepage_empty_when_owner_unknown(self) -> None:
+        # Без org owner неизвестен: homepage честно пуст, а не заглушка.
+        plan = self.plan(org="")
+        self.assertEqual(plan["homepage"], "")
+        self.assertEqual(plan["steps"][0]["homepage"], "")
+
+    def test_settings_step_does_not_duplicate_homepage(self) -> None:
+        # settings-PATCH исполнитель шлёт всегда; homepage там дублировать
+        # нельзя — существующий корректный не перезаписываем без нужды
+        # (для него есть ensure_homepage).
+        plan = self.plan()
+        settings = next(s for s in plan["steps"] if s["id"] == "settings")
+        self.assertNotIn("homepage", settings["settings"])
 
     def test_explicit_vite_template(self) -> None:
         plan = plan_repo_bootstrap("app-vite", org="acme", alias="t", template="vite")
@@ -246,12 +329,17 @@ class PlanRepoBootstrapTest(unittest.TestCase):
         with self.assertRaises(RepoError):
             plan_repo_bootstrap("app", org="acme", alias="Bad Alias", template="vite")
 
+    def test_unknown_template_rejected(self) -> None:
+        # RN-10: template валидируется ровно как vite|leaf, а не «всё кроме leaf».
+        with self.assertRaisesRegex(RepoError, "template"):
+            plan_repo_bootstrap("app", org="acme", alias="t", template="vite-plus")
+
 
 class LeafPlanTest(unittest.TestCase):
     """template=leaf: служебный лист — public + auto_init + Pages из ветки.
 
     Лист — не target: у него нет очереди задач, поэтому ни первого issue
-    в harness-core, ни target-лейблов/variables, ни манифеста target'а.
+    в fah-core, ни target-лейблов/variables, ни манифеста target'а.
     """
 
     def plan(self, **kwargs):
@@ -289,6 +377,22 @@ class LeafPlanTest(unittest.TestCase):
         self.assertIs(step["private"], False)
         self.assertIs(step["auto_init"], True)
         self.assertEqual(step["repo"], "acme/fah-chronicle")
+
+    def test_homepage_is_pages_url_in_create_step_and_top_level(self) -> None:
+        # P4.4 для листа: homepage = тот Pages URL, что включит шаг
+        # pages_branch (Deploy from a branch, main /).
+        plan = self.plan()
+        expected = "https://acme.github.io/fah-chronicle/"
+        self.assertEqual(plan["homepage"], expected)
+        self.assertEqual(self.step("create_repo")["homepage"], expected)
+
+    def test_homepage_empty_when_owner_unknown(self) -> None:
+        plan = plan_repo_bootstrap(
+            "fah-chronicle", org="", alias="chronicle", template="leaf"
+        )
+        self.assertEqual(plan["homepage"], "")
+        create = next(s for s in plan["steps"] if s["id"] == "create_repo")
+        self.assertEqual(create["homepage"], "")
 
     def test_description_is_service_leaf(self) -> None:
         description = self.step("create_repo")["description"]
@@ -366,6 +470,25 @@ class ReconcileFirstIssueTest(unittest.TestCase):
             "app-vite", org="acme", alias="vite-app", template="vite"
         )["first_issue"]
 
+    def issue(
+        self,
+        number: int,
+        created: str,
+        *,
+        labels: list[str] | None = None,
+        body: str = "",
+        title: str | None = None,
+    ) -> dict:
+        return {
+            "number": number,
+            "created_at": created,
+            "title": title or "[vite-app] Bootstrap acme/app-vite: репозиторий к работе",
+            "body": body,
+            "labels": [{"name": name} for name in (
+                labels or ["harness:task", "target:vite-app"]
+            )],
+        }
+
     def test_no_match_creates_exactly_one(self) -> None:
         gh = mock.Mock()
         gh.list_open_issues.return_value = []
@@ -374,15 +497,65 @@ class ReconcileFirstIssueTest(unittest.TestCase):
         self.assertEqual(outcome, "created")
         self.assertEqual(payload["number"], 10)
         gh.create_issue.assert_called_once()
+        # RN-10: тело созданной задачи несёт маркер идемпотентного поиска.
+        self.assertIn(BOOTSTRAP_ISSUE_MARKER, gh.create_issue.call_args.args[2])
 
-    def test_existing_match_is_not_created_again(self) -> None:
+    def test_all_labels_ensured_before_create(self) -> None:
+        # RN-1: GitHub отклоняет create_issue с несуществующим лейблом.
+        gh = mock.Mock()
+        gh.list_open_issues.return_value = []
+        gh.create_issue.return_value = {"number": 10}
+        _reconcile_first_issue(gh, self.plan_issue())
+        gh.ensure_label.assert_any_call(
+            "acme/fah-core", "harness:task", "1D76DB"
+        )
+        # target:* получает единый цвет, а не дефолтный EDEDED.
+        gh.ensure_label.assert_any_call(
+            "acme/fah-core", "target:vite-app", "BFD4F2"
+        )
+        self.assertEqual(gh.ensure_label.call_count, 2)
+
+    def test_existing_match_body_is_canonicalized(self) -> None:
+        # RN-9: старый bootstrap-ишью без маркера обновляется до канонического
+        # тела (маркер + актуальный текст), а не остаётся как был.
         gh = mock.Mock()
         gh.list_open_issues.return_value = [self.issue(10, "2026-01-01T00:00:00Z")]
         outcome, payload = _reconcile_first_issue(gh, self.plan_issue())
-        self.assertEqual(outcome, "existing")
+        self.assertEqual(outcome, "updated")
         self.assertEqual(payload["number"], 10)
         gh.create_issue.assert_not_called()
-        gh.close_issue.assert_not_called()
+        gh.update_issue.assert_called_once()
+        number, kwargs = gh.update_issue.call_args.args[1], gh.update_issue.call_args.kwargs
+        self.assertEqual(number, 10)
+        self.assertIn(BOOTSTRAP_ISSUE_MARKER, kwargs["body"])
+        self.assertIn("Target-репозиторий (код, PR, SPEC): acme/app-vite", kwargs["body"])
+
+    def test_existing_match_with_same_body_is_noop(self) -> None:
+        gh = mock.Mock()
+        planned = self.plan_issue()
+        body = f"{BOOTSTRAP_ISSUE_MARKER}\n\n{planned['body']}"
+        gh.list_open_issues.return_value = [
+            self.issue(10, "2026-01-01T00:00:00Z", body=body)
+        ]
+        outcome, _ = _reconcile_first_issue(gh, planned)
+        self.assertEqual(outcome, "existing")
+        gh.update_issue.assert_not_called()
+
+    def test_marker_finds_issue_even_if_title_changed(self) -> None:
+        # RN-10: идемпотентный поиск по маркеру, а не только по title.
+        gh = mock.Mock()
+        gh.list_open_issues.return_value = [
+            self.issue(
+                10,
+                "2026-01-01T00:00:00Z",
+                body=f"{BOOTSTRAP_ISSUE_MARKER}\n\nстарое тело",
+                title="[vite-app] Bootstrap (переименовано)",
+            )
+        ]
+        outcome, payload = _reconcile_first_issue(gh, self.plan_issue())
+        self.assertEqual(payload["number"], 10)
+        self.assertEqual(outcome, "updated")
+        gh.create_issue.assert_not_called()
 
     def test_duplicates_keep_oldest_and_close_newer(self) -> None:
         gh = mock.Mock()
@@ -393,9 +566,39 @@ class ReconcileFirstIssueTest(unittest.TestCase):
         outcome, payload = _reconcile_first_issue(gh, self.plan_issue())
         self.assertEqual(outcome, "deduplicated")
         self.assertEqual(payload["number"], 178)
-        gh.close_issue.assert_called_once_with("acme/harness-core", 179, mock.ANY)
+        gh.close_issue.assert_called_once_with("acme/fah-core", 179, mock.ANY)
         self.assertIn("#178", gh.close_issue.call_args.args[2])
         gh.create_issue.assert_not_called()
+
+    def test_duplicate_with_state_label_is_not_closed(self) -> None:
+        # RN-8: дубликат уже в работе (harness:active) закрывать нельзя.
+        gh = mock.Mock()
+        gh.list_open_issues.return_value = [
+            self.issue(178, "2026-01-01T00:00:00Z"),
+            self.issue(
+                179,
+                "2026-02-01T00:00:00Z",
+                labels=["harness:task", "target:vite-app", "harness:active"],
+            ),
+        ]
+        _, payload = _reconcile_first_issue(gh, self.plan_issue())
+        self.assertEqual(payload["number"], 178)
+        gh.close_issue.assert_not_called()
+
+    def test_canonical_prefers_exact_label_set(self) -> None:
+        # RN-8: canonical — ишью с ТОЧНЫМ набором лейблов, а не «старшая».
+        gh = mock.Mock()
+        busy = self.issue(
+            178,
+            "2026-01-01T00:00:00Z",
+            labels=["harness:task", "target:vite-app", "harness:active"],
+        )
+        exact = self.issue(179, "2026-02-01T00:00:00Z")
+        gh.list_open_issues.return_value = [busy, exact]
+        outcome, payload = _reconcile_first_issue(gh, self.plan_issue())
+        self.assertEqual(payload["number"], 179)
+        # busy-ишью с state-лейблом не закрывается.
+        gh.close_issue.assert_not_called()
 
 
 class InitialCommitPlanTest(unittest.TestCase):
@@ -422,7 +625,7 @@ class InitialCommitPlanTest(unittest.TestCase):
         self.assertEqual(
             step["content"],
             "# app-vite\n\nTarget-репозиторий harness; задачи и надзор — "
-            "в `harness-core` (target:vite-app).\n",
+            "в `fah-core` (target:vite-app).\n",
         )
         # Двойной \n после заголовка, финальный \n, без лишних пробелов.
         self.assertTrue(step["content"].endswith("\n"))
@@ -435,7 +638,7 @@ class InitialCommitPlanTest(unittest.TestCase):
         step = self.step(alias="task-42")
         self.assertEqual(step["content"], (
             "# app-vite\n\nTarget-репозиторий harness; задачи и надзор — "
-            "в `harness-core` (target:task-42).\n"
+            "в `fah-core` (target:task-42).\n"
         ))
         self.assertEqual(
             step["message"], "bootstrap: initial commit for target app-vite"
@@ -463,7 +666,7 @@ class CreateInitialCommitTest(unittest.TestCase):
         "path": "README.md",
         "content": (
             "# app-vite\n\nTarget-репозиторий harness; задачи и надзор — "
-            "в `harness-core` (target:vite-app).\n"
+            "в `fah-core` (target:vite-app).\n"
         ),
         "message": "bootstrap: initial commit for target app-vite",
     }
@@ -503,31 +706,45 @@ class CreateInitialCommitTest(unittest.TestCase):
         create_initial_commit(gh, "acme/app-vite", dict(self.STEP))
         self.assertEqual(gh.request.call_args.args[2]["branch"], "main")
 
-    def test_409_already_exists_is_idempotent_skip(self) -> None:
+    def test_409_existing_file_is_idempotent_skip(self) -> None:
+        # 409 сам по себе не значит «уже есть»: GET contents подтверждает файл.
         gh = self.gh()
-        gh.request = mock.Mock(
-            side_effect=RepoError.api(409, '{"message": "already exists"}', "u")
-        )
+        gh.request = mock.Mock(side_effect=RepoError.api(409, "conflict", "u"))
+        gh.get = mock.Mock(return_value={"path": "README.md"})
         self.assertEqual(
             create_initial_commit(gh, "acme/app-vite", dict(self.STEP)), "exists"
         )
+        gh.get.assert_called_once_with(
+            "/repos/acme/app-vite/contents/README.md?ref=main"
+        )
 
-    def test_422_already_exists_is_idempotent_skip(self) -> None:
+    def test_422_existing_file_is_idempotent_skip(self) -> None:
         gh = self.gh()
         gh.request = mock.Mock(
             side_effect=RepoError.api(422, '{"message": "already_exists"}', "u")
         )
+        gh.get = mock.Mock(return_value={"path": "README.md"})
         self.assertEqual(
             create_initial_commit(gh, "acme/app-vite", dict(self.STEP)), "exists"
         )
 
-    def test_422_without_already_exists_reraises(self) -> None:
+    def test_409_file_missing_reraises_original(self) -> None:
         gh = self.gh()
-        gh.request = mock.Mock(
-            side_effect=RepoError.api(422, '{"message": "Invalid request."}', "u")
-        )
-        with self.assertRaises(RepoError):
+        original = RepoError.api(409, "conflict", "u")
+        gh.request = mock.Mock(side_effect=original)
+        gh.get = mock.Mock(side_effect=RepoError.api(404, "Not Found", "u"))
+        with self.assertRaises(RepoError) as ctx:
             create_initial_commit(gh, "acme/app-vite", dict(self.STEP))
+        self.assertIs(ctx.exception, original)
+
+    def test_422_without_existing_file_reraises(self) -> None:
+        gh = self.gh()
+        original = RepoError.api(422, '{"message": "Invalid request."}', "u")
+        gh.request = mock.Mock(side_effect=original)
+        gh.get = mock.Mock(side_effect=RepoError.api(404, "Not Found", "u"))
+        with self.assertRaises(RepoError) as ctx:
+            create_initial_commit(gh, "acme/app-vite", dict(self.STEP))
+        self.assertIs(ctx.exception, original)
 
     def test_404_reraises_fail_closed(self) -> None:
         gh = self.gh()
@@ -566,16 +783,38 @@ class CreateInitialCommitTest(unittest.TestCase):
 class SyncMethodsTest(unittest.TestCase):
     """Синхронные шаги: настоящий GitHub с подменёнными HTTP-методами."""
 
-    def test_ensure_label_ignores_422(self) -> None:
+    def test_ensure_label_422_confirms_existing_by_get(self) -> None:
+        # 422 может значить и «уже есть», и «невалидный цвет»: exists только
+        # если GET /labels/{name} реально отдал лейбл (200).
         gh = GitHub(token="t0k")
         gh.post = mock.Mock(side_effect=RepoError.api(422, "already_exists", "u"))
+        gh.get = mock.Mock(return_value={"name": "harness:task"})
         self.assertEqual(gh.ensure_label("o/r", "harness:task", "1D76DB", "d"), "exists")
         gh.post.assert_called_once()
+        gh.get.assert_called_once_with("/repos/o/r/labels/harness%3Atask")
 
-    def test_ensure_label_ignores_409(self) -> None:
+    def test_ensure_label_409_confirms_existing_by_get(self) -> None:
         gh = GitHub(token="t0k")
         gh.post = mock.Mock(side_effect=RepoError.api(409, "conflict", "u"))
+        gh.get = mock.Mock(return_value={"name": "x"})
         self.assertEqual(gh.ensure_label("o/r", "x", "ededed"), "exists")
+
+    def test_ensure_label_422_without_label_reraises_original(self) -> None:
+        # GET 404: лейбла нет, значит 422 был настоящей ошибкой (имя/цвет).
+        gh = GitHub(token="t0k")
+        original = RepoError.api(422, '{"message": "Invalid color"}', "u")
+        gh.post = mock.Mock(side_effect=original)
+        gh.get = mock.Mock(side_effect=RepoError.api(404, "Not Found", "u"))
+        with self.assertRaises(RepoError) as ctx:
+            gh.ensure_label("o/r", "x", "ZZZZZZ")
+        self.assertIs(ctx.exception, original)
+
+    def test_ensure_label_get_error_propagates(self) -> None:
+        gh = GitHub(token="t0k")
+        gh.post = mock.Mock(side_effect=RepoError.api(422, "already_exists", "u"))
+        gh.get = mock.Mock(side_effect=RepoError.api(500, "boom", "u"))
+        with self.assertRaisesRegex(RepoError, "GitHub API 500"):
+            gh.ensure_label("o/r", "x", "ededed")
 
     def test_ensure_label_reraises_other_errors(self) -> None:
         gh = GitHub(token="t0k")
@@ -604,10 +843,30 @@ class SyncMethodsTest(unittest.TestCase):
         gh.post = mock.Mock(side_effect=RepoError.api(409, "already exists", "u"))
         gh.patch = mock.Mock(return_value=None)
         self.assertEqual(gh.put_repo_variable("o/r", "HARNESS_TARGET", "v2"), "updated")
+        # GitHub требует в PATCH и name, и value.
         gh.patch.assert_called_once_with(
             "/repos/o/r/actions/variables/HARNESS_TARGET",
-            {"value": "v2"},
+            {"name": "HARNESS_TARGET", "value": "v2"},
         )
+
+    def test_put_repo_variable_create_only_does_not_reset(self) -> None:
+        # RN-4: повторный repo-new не сбрасывает FAILURES/MAX_ITERATIONS.
+        gh = GitHub(token="t0k")
+        gh.post = mock.Mock(side_effect=RepoError.api(409, "already exists", "u"))
+        gh.patch = mock.Mock()
+        for name in ("HARNESS_FAILURES", "HARNESS_MAX_ITERATIONS"):
+            self.assertEqual(gh.put_repo_variable("o/r", name, "0"), "exists")
+        gh.patch.assert_not_called()
+
+    def test_put_repo_variable_explicit_create_only(self) -> None:
+        gh = GitHub(token="t0k")
+        gh.post = mock.Mock(side_effect=RepoError.api(409, "already exists", "u"))
+        gh.patch = mock.Mock()
+        self.assertEqual(
+            gh.put_repo_variable("o/r", "HARNESS_TEMPLATE", "leaf", create_only=True),
+            "exists",
+        )
+        gh.patch.assert_not_called()
 
     def test_put_repo_variable_reraises_other_errors(self) -> None:
         gh = GitHub(token="t0k")
@@ -681,8 +940,9 @@ class PagesBranchTest(unittest.TestCase):
         self.assertEqual(result, "exists")
         self.assertEqual(len(urlopen.call_args_list), 2)  # POST + GET, без PUT
 
-    def test_409_on_workflow_site_keeps_build_type(self) -> None:
-        # Сайт на workflow-сборке не понижаем до legacy-ветки.
+    def test_409_on_workflow_site_is_error_not_silent_keep(self) -> None:
+        # Leaf-репо обязан деплоиться из ветки: workflow-сборку не «оставляем»
+        # молча, а рапортуем ошибку (fail-closed).
         gh = GitHub(token="t0k")
         err = urllib.error.HTTPError(
             "https://api.github.com/repos/o/r/pages", 409, "Conflict", {}, io.BytesIO(b"{}")
@@ -691,8 +951,8 @@ class PagesBranchTest(unittest.TestCase):
         with mock.patch(
             "urllib.request.urlopen", side_effect=[err, current]
         ) as urlopen:
-            result = gh.enable_pages_from_branch("o/r")
-        self.assertEqual(result, "kept")
+            with self.assertRaisesRegex(RepoError, "workflow"):
+                gh.enable_pages_from_branch("o/r")
         self.assertEqual(len(urlopen.call_args_list), 2)  # POST + GET, без PUT
 
     def test_other_error_reraises_fail_closed(self) -> None:
@@ -703,6 +963,67 @@ class PagesBranchTest(unittest.TestCase):
         with mock.patch("urllib.request.urlopen", side_effect=err):
             with self.assertRaises(RepoError):
                 gh.enable_pages_from_branch("o/r")
+
+
+class EnsureHomepageTest(unittest.TestCase):
+    """ensure_homepage: идемпотентно, корректное не трогаем, ошибки — наружу."""
+
+    URL = "https://acme.github.io/app/"
+
+    def gh(self, current_homepage: str) -> GitHub:
+        gh = GitHub(token="t0k")
+        gh.get_repo = mock.Mock(return_value={"homepage": current_homepage})
+        gh.patch = mock.Mock(return_value=None)
+        return gh
+
+    def test_already_correct_is_exists_without_patch(self) -> None:
+        gh = self.gh(self.URL)
+        self.assertEqual(gh.ensure_homepage("acme/app", self.URL), "exists")
+        gh.patch.assert_not_called()
+
+    def test_trailing_slash_difference_is_exists_without_patch(self) -> None:
+        # Тот же URL без завершающего `/` — корректен, PATCH не нужен.
+        gh = self.gh("https://acme.github.io/app")
+        self.assertEqual(gh.ensure_homepage("acme/app", self.URL), "exists")
+        gh.patch.assert_not_called()
+
+    def test_missing_homepage_is_patched(self) -> None:
+        gh = self.gh("")
+        self.assertEqual(gh.ensure_homepage("acme/app", self.URL), "updated")
+        gh.patch.assert_called_once_with(
+            "/repos/acme/app", {"homepage": self.URL}
+        )
+
+    def test_different_homepage_is_patched(self) -> None:
+        gh = self.gh("https://example.com/old/")
+        self.assertEqual(gh.ensure_homepage("acme/app", self.URL), "updated")
+        gh.patch.assert_called_once_with(
+            "/repos/acme/app", {"homepage": self.URL}
+        )
+
+    def test_empty_expected_is_explicit_error_without_requests(self) -> None:
+        gh = self.gh("")
+        with self.assertRaisesRegex(RepoError, "пустой homepage"):
+            gh.ensure_homepage("acme/app", "")
+        gh.get_repo.assert_not_called()
+        gh.patch.assert_not_called()
+
+    def test_read_error_propagates_not_masked_as_exists(self) -> None:
+        gh = self.gh(self.URL)
+        gh.get_repo = mock.Mock(
+            side_effect=RepoError.api(500, "boom", "u")
+        )
+        with self.assertRaisesRegex(RepoError, "GitHub API 500"):
+            gh.ensure_homepage("acme/app", self.URL)
+        gh.patch.assert_not_called()
+
+    def test_patch_error_propagates_not_masked_as_updated(self) -> None:
+        gh = self.gh("")
+        gh.patch = mock.Mock(
+            side_effect=RepoError.api(403, "forbidden", "u")
+        )
+        with self.assertRaisesRegex(RepoError, "GitHub API 403"):
+            gh.ensure_homepage("acme/app", self.URL)
 
 
 class GitHubHttpTest(unittest.TestCase):
@@ -762,6 +1083,28 @@ class GitHubHttpTest(unittest.TestCase):
             )
         payload = json.loads(urlopen.call_args.args[0].data)
         self.assertEqual(payload["homepage"], "https://acme.github.io/app/")
+
+    def test_create_repo_repairs_homepage_missing_in_response(self) -> None:
+        # P4.4: POST принял homepage, но ответ его не подтвердил →
+        # обязателен fallback ensure_homepage, а не молчаливый «успех».
+        gh = GitHub(token="t0k")
+        gh.ensure_homepage = mock.Mock(return_value="updated")
+        resp = _mock_response(b'{"full_name": "acme/app"}')
+        with mock.patch("urllib.request.urlopen", return_value=resp):
+            gh.create_repo("app", org="acme", homepage="https://acme.github.io/app/")
+        gh.ensure_homepage.assert_called_once_with(
+            "acme/app", "https://acme.github.io/app/"
+        )
+
+    def test_create_repo_skips_repair_when_response_homepage_matches(self) -> None:
+        gh = GitHub(token="t0k")
+        gh.ensure_homepage = mock.Mock(return_value="exists")
+        resp = _mock_response(
+            b'{"full_name": "acme/app", "homepage": "https://acme.github.io/app/"}'
+        )
+        with mock.patch("urllib.request.urlopen", return_value=resp):
+            gh.create_repo("app", org="acme", homepage="https://acme.github.io/app/")
+        gh.ensure_homepage.assert_not_called()
 
     def test_create_repo_auto_init_adds_flag(self) -> None:
         # Leaf-репо: auto_init создаёт default-ветку с README — Pages
@@ -836,6 +1179,25 @@ class GitHubHttpTest(unittest.TestCase):
         )
         with mock.patch("urllib.request.urlopen", side_effect=err):
             with self.assertRaisesRegex(RepoError, r"GitHub API 404"):
+                gh.get_repo("o/r")
+
+    def test_timeout_becomes_repo_error(self) -> None:
+        # RN-6: socket timeout не должен вылетать сырым TimeoutError.
+        gh = GitHub(token="t0k")
+        with mock.patch(
+            "urllib.request.urlopen", side_effect=TimeoutError("timed out")
+        ):
+            with self.assertRaisesRegex(RepoError, "timeout"):
+                gh.get_repo("o/r")
+
+    def test_http_exception_becomes_repo_error(self) -> None:
+        # RN-6: RemoteDisconnected/IncompleteRead и т.п. → RepoError.
+        gh = GitHub(token="t0k")
+        with mock.patch(
+            "urllib.request.urlopen",
+            side_effect=http.client.RemoteDisconnected("remote closed"),
+        ):
+            with self.assertRaisesRegex(RepoError, "protocol error"):
                 gh.get_repo("o/r")
 
 

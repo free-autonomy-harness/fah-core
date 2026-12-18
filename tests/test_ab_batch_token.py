@@ -22,6 +22,8 @@ from collections import deque
 from pathlib import Path
 from unittest import mock
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -29,9 +31,16 @@ if str(ROOT) not in sys.path:
 from scripts import ab_batch  # noqa: E402
 from scripts.common import GitHubError, HarnessError  # noqa: E402
 
-CORE = "o/harness-core"
-WORK = "o/harness-work"
+CORE = "o/fah-core"
+WORK = "o/fah-work"
 TARGET_REPO = "o/fain"
+
+# Проверяем только активные значения YAML-ключей repositories/repository во
+# всех workflow: historical comments и prose не являются token scope и не
+# должны заставлять workflow меняться.
+WORKFLOW_DIR = ROOT / ".github" / "workflows"
+STALE_REPO_NAMES = {"harness-core", "harness-work", "harness-console"}
+
 PAIRS = [
     {"pair": "pair11", "baseline": 46, "retrieved": 47},
     {"pair": "pair12", "baseline": 70, "retrieved": 71},
@@ -161,7 +170,7 @@ class AppTokenSourceTest(unittest.TestCase):
         self.assertEqual(len(gets), 1)  # installation закэширован между mint'ами
         self.assertEqual(len(posts), 2)
         self.assertEqual(posts[0][1], "/app/installations/777/access_tokens")
-        self.assertEqual(posts[0][2], {"repositories": ["harness-core", "harness-work", "fain"]})
+        self.assertEqual(posts[0][2], {"repositories": ["fah-core", "fah-work", "fain"]})
         # Аутентификация эндпоинтов — App-JWT (3 сегмента), не installation-токен.
         for instance in FakeAppApi.instances:
             self.assertEqual(len(instance.bearer.split(".")), 3)
@@ -474,6 +483,71 @@ class TokenSourceFromEnvTest(unittest.TestCase):
             source = ab_batch.token_source_from_env(self.CFG)
         self.assertEqual(source.app_id, "123")
         self.assertEqual(source.repositories, [CORE, WORK, TARGET_REPO])
+
+
+def _workflow_scope_values(node) -> list[str]:
+    """Все значения YAML-ключей repositories/repository в workflow."""
+    values: list[str] = []
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key in {"repositories", "repository"}:
+                if isinstance(value, str):
+                    values.append(value)
+                elif isinstance(value, list):
+                    values.extend(str(item) for item in value)
+            values.extend(_workflow_scope_values(value))
+    elif isinstance(node, list):
+        for value in node:
+            values.extend(_workflow_scope_values(value))
+    return values
+
+
+def _literal_repo_names(scope: str) -> set[str]:
+    """Repo names из scope; GitHub-выражения не считаются литералами."""
+    names: set[str] = set()
+    for part in scope.split(","):
+        part = part.strip()
+        if not part or "${{" in part:
+            continue
+        names.add(part.rsplit("/", 1)[-1])
+    return names
+
+
+class WorkflowTokenScopeRenameTest(unittest.TestCase):
+    """Rename-регрессии для App-token scopes во всех workflow."""
+
+    def test_all_workflows_have_no_stale_repo_scopes(self) -> None:
+        stale: list[str] = []
+        for path in sorted(WORKFLOW_DIR.glob("*.yml")):
+            relative = path.relative_to(ROOT)
+            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            for scope in _workflow_scope_values(data):
+                for name in _literal_repo_names(scope):
+                    if name in STALE_REPO_NAMES:
+                        stale.append(f"{relative}: {name}")
+        self.assertEqual(stale, [])
+
+    def test_daily_work_token_targets_fah_work(self) -> None:
+        path = ROOT / ".github" / "workflows" / "daily.yml"
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        steps = data["jobs"]["daily"]["steps"]
+        ids = [s.get("id") for s in steps]
+        resolve = next(s for s in steps if s.get("id") == "work")
+        token = next(s for s in steps if s.get("id") == "work-token")
+        # Токен скоупится именем из resolve-шага (литерального скоупа больше
+        # нет); fallback resolve'а без переменной — fah-work у owner'а репо.
+        self.assertLess(ids.index("work"), ids.index("work-token"))
+        self.assertEqual(
+            token["with"]["repositories"], "${{ steps.work.outputs.name }}"
+        )
+        self.assertEqual(
+            resolve["env"]["WORK_REPO"],
+            "${{ vars.HARNESS_WORK_REPO || format('{0}/fah-work', github.repository_owner) }}",
+        )
+        # Имя для токена — последний сегмент, owner сверяется с репозиторием.
+        self.assertIn("${WORK_REPO##*/}", resolve["run"])
+        self.assertIn('[ "$owner" != "$REPO_OWNER" ]', resolve["run"])
+        self.assertNotIn("harness-work", token["with"]["repositories"])
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       diary_issue:
-        description: "issue-дневник в harness-core (по умолчанию 15)"
+        description: "issue-дневник в fah-core (по умолчанию 15)"
         required: false
         type: string
         default: "15"
@@ -64,6 +64,30 @@ jobs:
           permission-issues: write
           permission-actions: write
 
+      - name: Resolve work repo
+        id: work
+        env:
+          WORK_REPO: ${{ vars.HARNESS_WORK_REPO || format('{0}/fah-work', github.repository_owner) }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          owner="${WORK_REPO%%/*}"
+          name="${WORK_REPO##*/}"
+          case "$WORK_REPO" in
+            */*/*) echo "HARNESS_WORK_REPO must be exactly owner/name (got '$WORK_REPO')" >&2; exit 1 ;;
+            */*) ;;
+            *) echo "HARNESS_WORK_REPO must be owner/name (got '$WORK_REPO')" >&2; exit 1 ;;
+          esac
+          if [ -z "$owner" ] || [ -z "$name" ]; then
+            echo "HARNESS_WORK_REPO must be owner/name (got '$WORK_REPO')" >&2
+            exit 1
+          fi
+          if [ "$owner" != "$REPO_OWNER" ]; then
+            echo "HARNESS_WORK_REPO owner must be '$REPO_OWNER' (got '$owner')" >&2
+            exit 1
+          fi
+          echo "repo=$WORK_REPO" >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
       - name: Work token (dispatch test-user)
         id: work-token
         if: github.event.inputs.dispatch_test_user != 'false'
@@ -72,7 +96,7 @@ jobs:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
-          repositories: harness-work
+          repositories: ${{ steps.work.outputs.name }}
           permission-actions: write
 
       # P4.2: harness-event в fah-connection — ВНЕШНИЙ репо-лист.
@@ -193,6 +217,21 @@ jobs:
             --out report.md \
             --comment-if-changed "$DIARY_ISSUE"
 
+      # P4.7: карточка проекта в umbrella-ишью каждого target'а (founding_issue).
+      # Одно сообщение на проект: update-in-place по маркеру, повтор с теми же
+      # фактами ничего не пишет. Fail-closed внутри: при сбое чтения карточки
+      # новое сообщение не публикуется, а шаг становится красным (exit 1);
+      # continue-on-error оставляет остальные шаги daily рабочими.
+      - name: Project cards -> umbrella issues (P4.7, update-in-place)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.core-token.outputs.token }}
+        run: |
+          python scripts/project_report.py \
+            --issue-repo "$GITHUB_REPOSITORY" \
+            --targets targets \
+            --card
+
       # A/B-пары памяти (маркер <!-- ab-pair: -->): обычная очередь их не берёт
       # (harness:dry-run), поэтому метки приводим к A/B-виду, а task/continue
       # снимаем — иначе пара попадает в общую очередь и ломает эксперимент.
@@ -254,6 +293,7 @@ jobs:
         if: github.event.inputs.dispatch_test_user != 'false'
         env:
           GH_TOKEN: ${{ steps.work-token.outputs.token }}
+          WORK_REPO: ${{ steps.work.outputs.repo }}
           ISSUE_REPO: ${{ github.repository }}
           DIARY_ISSUE: ${{ github.event.inputs.diary_issue || '15' }}
         run: |
@@ -272,7 +312,7 @@ jobs:
                   print(f"skip {project['alias']}: no founding_issue")
                   continue
               gh.dispatch_workflow(
-                  "free-autonomy-harness/harness-work",
+                  os.environ["WORK_REPO"],
                   "test-user.yml",
                   "main",
                   {

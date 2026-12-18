@@ -100,11 +100,78 @@ class TargetsTest(unittest.TestCase):
         self.assertIn("target:influencer", bootstrap_labels.LABELS)
         self.assertIn("influencer", bootstrap_labels.LABELS["target:influencer"])
 
+    def test_oauth_worker_tool_manifest(self) -> None:
+        # Cloudflare Worker, не Vite node-app: без mode/profile проверки
+        # задаются явно листом (node --check / wrangler.toml / npm test),
+        # иначе node_app_checks потребует vite/lockfile/build fail-closed.
+        manifest = load_target("oauth-worker-tool")
+        self.assertEqual(manifest["alias"], "oauth-worker-tool")
+        self.assertEqual(manifest["repo"], "free-autonomy-harness/oauth-worker-tool")
+        self.assertEqual(manifest["branch"], "main")
+        self.assertEqual(manifest["mode"], "")
+        self.assertEqual(manifest["profile"], "")
+        self.assertEqual(manifest["profiles"], [])
+        self.assertNotIn("deployment", manifest)
+        self.assertTrue(manifest["require_native_ci"])
+        self.assertTrue(manifest["require_external_verify"])
+        # Зависимостей/lockfile у воркера нет (npm test = node --test):
+        # allow-deps не нужен, как у fah-docs/fah-shell — только allow-tests.
+        self.assertEqual(manifest["auto_labels"], ["allow-tests"])
+        self.assertNotIn("allow-deps", manifest["auto_labels"])
+        # require_native_ci задан явно в файле (load_target дефолтит его),
+        # а mode: app в манифесте больше нет.
+        raw = (ROOT / "targets" / "oauth-worker-tool.yml").read_text(encoding="utf-8")
+        self.assertIn("require_native_ci: true", raw)
+        self.assertNotIn("mode:", raw)
+        verify = {check["name"]: check for check in manifest["verify"]}
+        self.assertEqual(list(verify), ["worker-syntax", "wrangler-config", "unit-tests"])
+        self.assertEqual(verify["worker-syntax"]["run"], "node --check worker.js")
+        self.assertEqual(verify["wrangler-config"]["run"], "test -s wrangler.toml")
+        self.assertEqual(verify["unit-tests"]["run"], "npm test")
+        for check in manifest["verify"]:
+            self.assertGreaterEqual(check["timeout_seconds"], 60)
+            self.assertTrue(check["run"].strip())
+
+    def test_leaf_python_manifests(self) -> None:
+        """Docs/shell — python targets, а не автодетект node-app по умолчанию."""
+        expected_commands = {
+            "fah-docs": {"unit-tests", "docs-check"},
+            "fah-shell": {"unit-tests", "shell-syntax", "harness2-path-smoke"},
+        }
+        for alias, names in expected_commands.items():
+            with self.subTest(alias=alias):
+                manifest = load_target(alias)
+                self.assertEqual(manifest["mode"], "python")
+                self.assertTrue(manifest["require_native_ci"])
+                self.assertTrue(manifest["require_external_verify"])
+                self.assertEqual({c["name"] for c in manifest["verify"]}, names)
+                self.assertNotIn("deployment", manifest)
+
     def test_core_kernel_paths(self) -> None:
         manifest = load_target("core")
         self.assertIn("guard/", manifest["kernel_paths"])
         self.assertIn(".github/", manifest["kernel_paths"])
         self.assertTrue(manifest["require_native_ci"])
+
+    def test_work_manifest(self) -> None:
+        # fah-work: python-воркер AI-цепочки. Манифест живёт
+        # в core: консоль читает target-манифесты из fah-core.
+        manifest = load_target("work")
+        self.assertEqual(manifest["alias"], "work")
+        self.assertEqual(manifest["repo"], "free-autonomy-harness/fah-work")
+        self.assertEqual(manifest["branch"], "main")
+        self.assertEqual(manifest["mode"], "python")
+        self.assertTrue(manifest["require_native_ci"])
+        self.assertTrue(manifest["require_external_verify"])
+        # Профиль не объявлен: набор проверок задаёт mode python + verify.
+        self.assertEqual(manifest["profile"], "")
+        self.assertEqual(manifest["profiles"], [])
+        verify_names = [check["name"] for check in manifest["verify"]]
+        self.assertEqual(verify_names, ["unit-tests"])
+        unit = manifest["verify"][0]
+        self.assertIn("pip install -r requirements.txt", unit["run"])
+        self.assertIn("bash tests/test_runner.sh", unit["run"])
+        self.assertGreaterEqual(unit["timeout_seconds"], 60)
 
     def test_allow_guard_paths_rejects_globs_and_outside_workflows(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

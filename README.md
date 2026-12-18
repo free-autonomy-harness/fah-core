@@ -1,7 +1,6 @@
 # FAH — Free Autonomy Harness
 
-**Этот репозиторий — `fah-core`** (на GitHub пока `harness-core`; переименование
-в `fah-*` идёт по карте CV156, см. ниже).
+**Этот репозиторий — `fah-core`** (единая нумерация `fah-*` по карте CV156, см. ниже).
 
 **Простыми словами:** FAH — это автономный конвейер разработки. Вы пишете
 задачу в виде issue в этом репозитории — дальше всё делает сам: AI-агент читает
@@ -14,7 +13,7 @@ PR и выкатывает изменения на сайт. Руками зап
 
 ## Быстрый старт: задача за 3 шага
 
-1. Откройте [new issue в этом репо](https://github.com/free-autonomy-harness/harness-core/issues/new/choose),
+1. Откройте [new issue в этом репо](https://github.com/free-autonomy-harness/fah-core/issues/new/choose),
    шаблон **Harness task**.
 2. Заполните поля: заголовок, `Details` (что именно сделать), `Done when`
    (проверяемый критерий готовности), `Constraints` (ограничения). Лейбл
@@ -57,28 +56,27 @@ PR и выкатывает изменения на сайт. Руками зап
 
 ## Архитектура FAH: кто за что
 
-| Репозиторий | На GitHub сейчас | Роль |
-|---|---|---|
-| `fah-core` | `harness-core` | этот репо: очередь (issues), диспетчер, guard/verify, PR+merge, дневник, сборка хроники |
-| `fah-work` | `harness-work` | воркер: AI-цепочка моделей в Docker, патч артефактом |
-| `fah-verify` | `fah-verify` | независимый внешний проверяющий `external/verify` + AI-ревьюер `meta-review` |
-| `fah-manage-settings` | `fah-manage-settings` | настройки GitHub (protection/Pages/репо) отдельным Admin App + доверенные merge (SPEC/meta-edit/kernel) |
-| `fah-connection` | `fah-connection` | шина модулей-интеграций (например, Telegram); модули подключаются через `modules.json` без правок ядра |
-| `fah-console` | `harness-console` | веб-консоль владельца: проекты, задачи, ссылки |
-| `fah-chronicle` | `fah-chronicle` | публичная «Хроника»: что сделано, по дням (сайт на Pages) |
-| `fain` | `fain` | пользовательский проект (лента новостей ИИ) — **не переименовывается** |
+| Репозиторий | Роль |
+|---|---|
+| `fah-core` | этот репо: очередь (issues), диспетчер, guard/verify, PR+merge, дневник, сборка хроники |
+| `fah-work` | воркер: AI-цепочка моделей в Docker, патч артефактом |
+| `fah-verify` | независимый внешний проверяющий `external/verify` + AI-ревьюер `meta-review` |
+| `fah-manage-settings` | настройки GitHub (protection/Pages/репо) отдельным Admin App + доверенные merge (SPEC/meta-edit/kernel) |
+| `fah-connection` | шина модулей-интеграций (например, Telegram); модули подключаются через `modules.json` без правок ядра |
+| `fah-console` | веб-консоль владельца: проекты, задачи, ссылки |
+| `fah-chronicle` | публичная «Хроника»: что сделано, по дням (сайт на Pages) |
+| `fain` | пользовательский проект (лента новостей ИИ) — **не переименовывается** |
 
-Единая нумерация инфраструктуры `fah-*` (CV156, PARTIAL): уже переименованы
-`fah-verify`, `fah-manage-settings`, `fah-connection`, `fah-chronicle`;
-`fah-core`/`fah-work`/`fah-console` — следующие по карте, вне активных прогонов.
+Единая нумерация инфраструктуры `fah-*` (CV156): карта имён и статус
+переименования ведутся в [docs/CAPABILITIES.md](docs/CAPABILITIES.md).
 
 ## Живые ссылки
 
-- Консоль владельца: <https://free-autonomy-harness.github.io/harness-console/>
+- Консоль владельца: <https://free-autonomy-harness.github.io/fah-console/>
 - Проект fain: <https://free-autonomy-harness.github.io/fain/>
 - Хроника: <https://free-autonomy-harness.github.io/fah-chronicle/>
-- Дневник (что происходит каждый день): [issue #15](https://github.com/free-autonomy-harness/harness-core/issues/15)
-- Очередь задач: [issues этого репо](https://github.com/free-autonomy-harness/harness-core/issues?q=label%3Aharness%3Atask)
+- Дневник (что происходит каждый день): [issue #15](https://github.com/free-autonomy-harness/fah-core/issues/15)
+- Очередь задач: [issues этого репо](https://github.com/free-autonomy-harness/fah-core/issues?q=label%3Aharness%3Atask)
 - Организация: <https://github.com/free-autonomy-harness>
 
 ## Секреты и права: что реально нужно завести руками
@@ -104,7 +102,7 @@ PR и выкатывает изменения на сайт. Руками зап
 - `harness-sandbox` / `harness-lab` **удалены** 2026-12-09; их манифесты
   `targets/sandbox.yml`/`lab.yml` остались архивными (`enabled: false`) как
   фикстуры тестов.
-- Имена `harness-*` заменяются на `fah-*` — см. таблицу выше (CV156).
+- Имена `harness-*` заменены на `fah-*` — см. таблицу выше (CV156).
 - Gemini в `fain` заменён на один `NVIDIA_API_KEY` (CV148).
 - Ручной merge — больше не норма: kernel PR сливает автономный контур
   AI-review + trusted merger; `harness:needs-approval` — только fallback, когда
@@ -138,8 +136,14 @@ dostavка Pages workflow в target; `targets/` — манифесты target-р
 pip install -r requirements.txt
 python -m unittest discover -s tests -v
 python scripts/check_config.py   # манифесты, guard rules, workflow всех репо
-python scripts/check_docs.py     # битые относительные ссылки в *.md, нумерация CVxx
+python scripts/check_docs.py     # битые относительные ссылки в *.md, нумерация CVxx (авторитетный гейт CI)
 ```
+
+CI дополнительно запускает `check_docs.py` из закреплённого checkout `fah-docs`
+(shadow, `continue-on-error`): скрипт fah-docs ждёт `guides/CAPABILITIES.md` и
+строгую сортировку CVxx, поэтому авторитетным гейтом остаётся локальная копия,
+пока не сделан cutover (путь реестра + сортировка + удаление локального скрипта
+отдельным изменением).
 
 Все четыре репо сразу: `./check_all.sh` из корня workspace. Числа тестов не
 зашиты в документацию — они растут с каждым регрессионным исправлением.

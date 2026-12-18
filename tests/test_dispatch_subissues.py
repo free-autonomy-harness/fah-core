@@ -52,19 +52,23 @@ class PromoteSubissuesTest(unittest.TestCase):
     def test_promotes_only_marked_subissues(self) -> None:
         api = mock.MagicMock()
         api.list_issues.return_value = [
-            issue(27, "Сделать X\n\nРодитель: free-autonomy-harness/harness-core#25\n\n"),
-            issue(36, "Просто идея без родителя"),
-            issue(38, "Родитель: free-autonomy-harness/harness-core#16"),
+            issue(27, "Сделать X\n\nРодитель: free-autonomy-harness/fah-core#25\n\n", ["harness:backlog"]),
+            issue(36, "Просто идея без родителя", ["harness:backlog"]),
+            issue(38, "Родитель: free-autonomy-harness/fah-core#16", ["harness:backlog"]),
         ]
         promoted = dispatch.promote_subissues(api, "o/core")
         self.assertEqual(promoted, [27, 38])
-        api.post.assert_any_call(
+        # Атомарно: set-labels PUT ставит task и снимает backlog одним запросом.
+        api.put.assert_any_call(
             "/repos/o/core/issues/27/labels", {"labels": ["harness:task"]}
         )
-        api.post.assert_any_call(
+        api.put.assert_any_call(
             "/repos/o/core/issues/38/labels", {"labels": ["harness:task"]}
         )
-        self.assertEqual(api.post.call_count, 2)
+        self.assertEqual(api.put.call_count, 2)
+        api.ensure_label.assert_any_call(
+            "o/core", "harness:task", "fbca04", "задача в очереди dispatch"
+        )
 
     def test_no_subissues_no_promotions(self) -> None:
         api = mock.MagicMock()
@@ -99,12 +103,44 @@ class PromoteSubissuesTest(unittest.TestCase):
     def test_backlog_subissue_without_queue_labels_is_promoted(self) -> None:
         api = mock.MagicMock()
         api.list_issues.return_value = [
-            issue(36, "Задача\n\nРодитель: o/r#1", labels=["harness:backlog"])
+            issue(36, "Задача\n\nРодитель: o/r#1", labels=["harness:backlog", "target:fain"])
         ]
         self.assertEqual(dispatch.promote_subissues(api, "o/core"), [36])
-        api.post.assert_called_once_with(
-            "/repos/o/core/issues/36/labels", {"labels": ["harness:task"]}
+        api.put.assert_called_once_with(
+            "/repos/o/core/issues/36/labels",
+            {"labels": ["target:fain", "harness:task"]},
         )
+
+    def test_paused_does_not_touch_labels(self) -> None:
+        api = mock.MagicMock()
+        api.list_issues.return_value = [
+            issue(36, "Задача\n\nРодитель: o/r#1", labels=["harness:backlog"])
+        ]
+        self.assertEqual(dispatch.promote_subissues(api, "o/core", paused=True), [])
+        api.put.assert_not_called()
+
+    def test_project_parent_subissue_not_promoted(self) -> None:
+        api = mock.MagicMock()
+        api.list_issues.return_value = [
+            issue(48, "Умбрелла\n\nРодитель: o/r#1", labels=["harness:backlog", PROJECT_LABEL])
+        ]
+        self.assertEqual(dispatch.promote_subissues(api, "o/core"), [])
+        api.put.assert_not_called()
+
+    def test_one_broken_issue_does_not_stop_others(self) -> None:
+        api = mock.MagicMock()
+        api.list_issues.return_value = [
+            issue(10, "Первая\n\nРодитель: o/r#1", labels=["harness:backlog"]),
+            issue(11, "Вторая\n\nРодитель: o/r#1", labels=["harness:backlog"]),
+        ]
+
+        def put(path, data):
+            if path.endswith("/10/labels"):
+                raise GitHubError(502, "bad gateway", "url")
+            return {}
+
+        api.put.side_effect = put
+        self.assertEqual(dispatch.promote_subissues(api, "o/core"), [11])
 
 
 class ProjectParentTest(unittest.TestCase):
@@ -263,7 +299,7 @@ class QueueParentGuardTest(unittest.TestCase):
 
         api.get_variable.side_effect = get_variable
         api.set_variable.side_effect = set_variable
-        api.list_issues.side_effect = lambda repo, labels, **kwargs: list(
+        api.list_issues.side_effect = lambda repo, labels=None, **kwargs: list(
             issues_by_label.get(labels, [])
         )
         api.issue_comments.return_value = []

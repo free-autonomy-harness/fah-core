@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -24,6 +25,7 @@ from publish.apply import (  # noqa: E402
     push_branch,
     reconcile_with_remote,
 )
+from publish.pr import resolve_authoritative_head  # noqa: E402
 from scripts.common import HarnessError  # noqa: E402
 
 BRANCH = "harness/issue-175-continue"
@@ -114,6 +116,42 @@ class PushBranchResumeTest(unittest.TestCase):
         returned = push_branch(work, BRANCH, "")
         self.assertEqual(returned, sha)
         self.assertEqual(self.remote_sha(), sha)
+
+    def test_reuse_push_return_and_pr_head_share_one_authoritative_sha(self) -> None:
+        work = clone(self.origin, self.root / "resume-exact")
+        pushed = self.commit(work, {"README.md": "resume\n"}, "harness: resume")
+        returned = push_branch(work, BRANCH, "", force=True)
+        self.assertEqual(returned, pushed)
+        api = mock.Mock()
+        api.get_pull.return_value = {
+            "number": 175,
+            "state": "open",
+            "head": {"sha": returned, "ref": BRANCH},
+        }
+
+        def remote_tip(_api, _repo, _branch):
+            proc = subprocess.run(
+                ["git", "ls-remote", str(self.origin), f"refs/heads/{BRANCH}"],
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            return proc.stdout.split()[0]
+
+        head, fresh, classification = resolve_authoritative_head(
+            api,
+            "o/target",
+            {"number": 175},
+            pushed_sha=returned,
+            branch=BRANCH,
+            timeout=1,
+            poll=0,
+            ls_remote=remote_tip,
+        )
+        self.assertEqual(head, returned)
+        self.assertEqual(fresh["head"]["sha"], returned)
+        self.assertEqual(classification, "exact")
+        self.assertEqual(head, self.remote_sha())
 
     def test_republish_same_tree_adopts_remote_commit(self) -> None:
         """Повтор publish того же патча: деревья равны, push не падает."""

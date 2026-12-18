@@ -26,6 +26,8 @@ if str(ROOT) not in sys.path:
 from scripts.common import (  # noqa: E402
     AB_PAIR_MARK,
     DEFAULT_BOT_LOGIN,
+    GIVE_UP_DETAIL,
+    GIVE_UP_LABEL,
     GitHub,
     GitHubError,
     HarnessError,
@@ -35,6 +37,7 @@ from scripts.common import (  # noqa: E402
     auto_grant_labels,
     env,
     issue_labels,
+    live_issue_labels,
     load_progress,
     load_target,
     parse_state_comment,
@@ -59,9 +62,17 @@ from scripts.slot_lease import (  # noqa: E402
     release_slot_lease,
 )
 from scripts import subissues  # noqa: E402
+from scripts import target_register  # noqa: E402
+from scripts.target_register import new_target_manifest  # noqa: E402
 
 
 ALLOWED_TASK_AUTHORS = frozenset({"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"})
+# Решение владельца 2026-12-14: CONTRIBUTOR по умолчанию разрешён (как раньше),
+# но политику можно ужесточить без правки кода: HARNESS_ALLOW_CONTRIBUTOR=0
+# (env или repo variable через env workflow) оставляет только OWNER/MEMBER/
+# COLLABORATOR. Один переключатель на все пути: и author_allowed (запуск
+# агента), и command_from_comment (`/harness …` команды).
+ALLOW_CONTRIBUTOR_ENV = "HARNESS_ALLOW_CONTRIBUTOR"
 # Доверенные боты харнеса. Тестирующий юзер и Manage App создают задачи
 # своими же токенами: у таких issue author_association=NONE (бот не участник
 # org), хотя автор доверенный. Без этого автономный цикл упирается в свой же
@@ -89,9 +100,18 @@ def trusted_bot(login: str) -> bool:
     return name in TRUSTED_BOT_AUTHORS or name in extra
 
 
+def association_allowed(association: str) -> bool:
+    """Доверенный association автора (CONTRIBUTOR управляется env-переключателем)."""
+    assoc = str(association or "").upper()
+    if assoc == "CONTRIBUTOR":
+        # По умолчанию разрешён (решение владельца); "0"/"false" ужесточает.
+        return truthy(os.environ.get(ALLOW_CONTRIBUTOR_ENV, "1"))
+    return assoc in ALLOWED_TASK_AUTHORS
+
+
 def author_allowed(association: str, login: str = "") -> bool:
     """Может ли автор запускать агента: участник org/владелец или доверенный бот."""
-    if str(association or "").upper() in ALLOWED_TASK_AUTHORS:
+    if association_allowed(association):
         return True
     return trusted_bot(login)
 # Пять маршрутов дают 415 мин только на preflight+model calls. Notify должен
@@ -193,7 +213,7 @@ def command_from_comment(comment: dict[str, Any]) -> str | None:
     ):
         return None
     association = str(comment.get("author_association") or "").upper()
-    if association not in ALLOWED_TASK_AUTHORS:
+    if not association_allowed(association):
         return None
     first_line = next(
         (line.strip().lower() for line in str(comment.get("body") or "").splitlines() if line.strip()),
@@ -236,6 +256,18 @@ def apply_issue_command(api: GitHub, repo: str, number: int, label: str) -> bool
     """Применить разобранную команду: общий путь event-прогона и rescue-скана."""
     issue = api.get_issue(repo, number)
     labels = set(issue_labels(issue))
+    if GIVE_UP_LABEL in labels:
+        # Терминальный give-up не обходится командой retry/continue/publish.
+        # Сначала оператор должен явно снять harness:give-up, затем задать
+        # harness:task или harness:continue.
+        upsert_progress(
+            api,
+            repo,
+            number,
+            queued={"state": "done", "detail": GIVE_UP_DETAIL},
+        )
+        log(f"issue #{number}: {label} command ignored in give-up state")
+        return True
     if label in QUEUE_LABELS and DRY_RUN_LABEL in labels:
         # dry-run задача A/B-эксперимента: команда не должна ни ретраить её
         # (снимать harness:failed), ни ставить queued=running. Возврат в
@@ -263,13 +295,14 @@ def apply_issue_command(api: GitHub, repo: str, number: int, label: str) -> bool
         log(f"issue #{number}: {label} command ignored in current state")
         return True
 
+    api.add_labels(repo, number, [label])
     if label in QUEUE_LABELS:
-        # Старый failure снимаем ДО queue-label: событие issues:labeled не
-        # должно попасть в промежуточное task+failed.
+        # Старые queue/failed снимаем ПОСЛЕ установки нового лейбла: сбой
+        # удаления не теряет команду (новый лейбл уже стоит), и issue ни на
+        # миг не остаётся без queue-лейбла.
         for stale in ("harness:task", "harness:continue", "harness:failed"):
             if stale != label:
                 api.remove_label(repo, number, stale)
-    api.add_labels(repo, number, [label])
     detail = "publish запрошен комментарием" if label == "harness:publish" else "запуск запрошен комментарием"
     upsert_progress(api, repo, number, queued={"state": "running", "detail": detail})
     log(f"issue #{number}: comment command -> {label}")
@@ -365,6 +398,38 @@ def rescue_comment_commands(
         return 0
     if not comments:
         return 0
+    if bool(getattr(comments, "truncated", False)):
+        # Неполное окно: команды НЕ применяем. Порядок id нарушен (прочитаны
+        # только самые новые страницы), а повторный прогон переиграл бы уже
+        # применённые publish/retry.
+        if watermark <= 0:
+            # Bootstrap: следующий прогон пойдёт уже без временного фильтра,
+            # поэтому watermark нельзя опускать ниже самого старого
+            # комментария ВНУТРИ rescue-окна — иначе старые команды
+            # (30-дневный publish) будут применены. Если в окне пусто,
+            # дочитывать нечего: фиксируем верхнюю границу.
+            cutoff = datetime.now(timezone.utc) - timedelta(minutes=rescue_minutes())
+            inside: list[int] = []
+            all_ids: list[int] = []
+            for item in comments:
+                comment_id = int(item.get("id") or 0)
+                if comment_id <= 0:
+                    continue
+                all_ids.append(comment_id)
+                created = _parse_ts(str(item.get("created_at") or ""))
+                if created is not None and created >= cutoff:
+                    inside.append(comment_id)
+            floor = min(inside) - 1 if inside else max(all_ids, default=0)
+            if floor > watermark:
+                try:
+                    api.set_variable(core_repo, COMMENT_WATERMARK_VAR, str(floor))
+                except (GitHubError, HarnessError) as exc:
+                    log(f"comment rescue: bootstrap watermark не сохранён ({str(exc)[:120]})")
+        log(
+            "comment rescue: пагинация упёрлась в safety cap — команды не "
+            "применяю, разрыв дочитает следующий прогон"
+        )
+        return 0
     if watermark > 0:
         fresh = [item for item in comments if int(item.get("id") or 0) > watermark]
     else:
@@ -380,14 +445,18 @@ def rescue_comment_commands(
                 fresh.append(item)
 
     applied = 0
-    failed_ids: list[int] = []
+    processed = watermark
+    stopped_at_failure = False
     for comment in sorted(fresh, key=lambda item: int(item.get("id") or 0)):
         comment_id = int(comment.get("id") or 0)
+        if comment_id <= 0:
+            continue
         if skip_comment_id is not None and comment_id == skip_comment_id:
             # Команда этого события уже применена event-путём в текущем
-            # прогоне; второй раз не применяем. Watermark ниже всё равно
-            # учитывает её id — из списка comments, а не из счётчика applied.
+            # прогоне; второй раз не применяем, но watermark считает её
+            # обработанной.
             log(f"comment rescue: комментарий {comment_id} применён event-путём — пропуск")
+            processed = comment_id
             continue
         try:
             if apply_scanned_comment(api, core_repo, comment):
@@ -395,31 +464,30 @@ def rescue_comment_commands(
         except (GitHubError, HarnessError) as exc:
             # 404/410 — перманентно битый комментарий (issue удалён): пропуск
             # обработан, watermark можно двигать. 5xx/сеть/таймаут — временный
-            # сбой: watermark НЕ должен обогнать его, иначе команда потеряна
-            # ровно так же, как в исходном инциденте #48.
+            # сбой: останавливаем скан на нём, watermark остаётся на последней
+            # успешной команде. Так более новые команды не применяются в этом
+            # прогоне и не переигрываются следующим (он начнёт ровно с этого
+            # комментария, без replay уже применённых publish/retry).
             if isinstance(exc, GitHubError) and exc.status in (404, 410):
                 log(f"comment rescue: комментарий {comment_id} пропущен навсегда: {exc.status}")
-            else:
-                failed_ids.append(comment_id)
-                log(f"comment rescue: комментарий {comment_id} отложен до следующего прогона: {str(exc)[:160]}")
+                processed = comment_id
+                continue
+            log(f"comment rescue: комментарий {comment_id} отложен до следующего прогона: {str(exc)[:160]}")
+            stopped_at_failure = True
+            break
+        processed = comment_id
 
-    ids = [int(item["id"]) for item in comments if isinstance(item.get("id"), int)]
-    new_watermark = max([watermark, *ids])
-    if getattr(comments, "truncated", False):
-        # Предохранитель пагинации остановил скан, не дойдя до watermark:
-        # между старым watermark и самой старой прочитанной страницей могли
-        # остаться необработанные команды. Watermark не двигаем — иначе они
-        # потеряются навсегда; следующий прогон дочитает разрыв.
-        new_watermark = watermark
-        log(
-            "comment rescue: пагинация упёрлась в safety cap — "
-            "watermark не двигаем, разрыв дочитает следующий прогон"
-        )
-    elif failed_ids:
-        # Не продвигаемся мимо самой ранней временной ошибки. Уже применённые
-        # команды после неё следующий прогон применит повторно — это безопасно:
-        # apply_issue_command идемпотентен (guards dry-run/active/blocked/done).
-        new_watermark = min(new_watermark, min(failed_ids) - 1)
+    new_watermark = processed
+    if watermark <= 0 and not stopped_at_failure:
+        # Bootstrap (watermark ещё нет): фиксируем верхнюю границу
+        # прочитанного, чтобы старые команды не переигрывались. При
+        # временном сбое этого делать нельзя — команда потерялась бы.
+        ids = [
+            int(item["id"])
+            for item in comments
+            if isinstance(item.get("id"), int)
+        ]
+        new_watermark = max([processed, *ids]) if ids else processed
     if new_watermark > watermark:
         try:
             api.set_variable(core_repo, COMMENT_WATERMARK_VAR, str(new_watermark))
@@ -431,19 +499,50 @@ def rescue_comment_commands(
     return applied
 
 
-def _release_slot_lease(api: GitHub, repo: str, number: int, context: str) -> None:
-    """Освободить lease слота; ошибка не должна маскировать основной переход."""
+def _release_slot_lease(
+    api: GitHub, repo: str, number: int, context: str, *, holder: str | None = None
+) -> None:
+    """Освободить lease слота; ошибка не должна маскировать основной переход.
+
+    ``holder`` передаётся там, где владелец известен (dispatch-цикл): чужой
+    живой lease для того же issue не удаляем. fail_issue/watchdog освобождают
+    слот безусловно по issue (их прогон уже мёртв).
+    """
     try:
-        release_slot_lease(api, repo, number)
+        release_slot_lease(api, repo, number, holder=holder)
     except (GitHubError, HarnessError) as exc:
         log(f"{context}: slot lease #{number} не освобождён ({exc}) — освободит TTL")
 
 
+def _live_labels(
+    api: GitHub, repo: str, number: int, context: str
+) -> set[str] | None:
+    """Fresh-read лейблов; ``None`` означает fail-closed API error."""
+    try:
+        return live_issue_labels(api, repo, number)
+    except Exception as exc:  # noqa: BLE001 — stale snapshot не заменяет live-read
+        log(f"{context}: issue #{number} live labels unavailable ({exc})")
+        return None
+
+
 def fail_issue(api: GitHub, repo: str, number: int, reason: str, *, stage: str = "dispatch") -> None:
     """Перейти в failed без одновременно живого queue-label."""
+    # Give-up — более строгий terminal, чем transient failed. Live-read ошибка
+    # тоже запрещает mutation: неизвестное состояние не должно перезаписать
+    # terminal-остановку обычной ошибкой dispatch.
+    live = _live_labels(api, repo, number, "fail_issue")
+    if live is None:
+        log(f"issue #{number}: failed transition deferred because live labels unavailable")
+        return
+    if GIVE_UP_LABEL in live:
+        log(f"issue #{number}: failed transition skipped because give-up is terminal")
+        return
     for label in ("harness:active", "harness:task", "harness:continue"):
         api.remove_label(repo, number, label)
     _release_slot_lease(api, repo, number, "fail_issue")
+    # Abandon попытки создания репо освобождает и резерв дневного капа:
+    # иначе harness:autocreated-pending висел бы на issue вечно.
+    _release_autocreate_reservation(api, repo, number)
     api.add_labels(repo, number, ["harness:failed"])
     upsert_progress(
         api,
@@ -555,7 +654,11 @@ def acknowledge_manual_retry(
     """Явный `harness:task` снимает terminal failed и возвращает issue в очередь.
 
     `harness:blocked` по-прежнему обрабатывается отдельно и не обходится retry.
+    `harness:give-up` — ещё более строгий terminal: retry не снимает failure и
+    не меняет состояние, пока оператор явно не снимет give-up.
     """
+    if GIVE_UP_LABEL in labels:
+        return labels
     if "harness:failed" not in labels or "harness:task" not in labels:
         return labels
     api.remove_label(repo, issue, "harness:failed")
@@ -589,44 +692,99 @@ def watchdog(api: GitHub, repo: str, active: list[dict]) -> bool:
     bot = env("HARNESS_BOT_LOGIN") or "free-autonomy-harness-bot[bot]"
     reset = False
     for issue in active:
-        number = int(issue["number"])
-        progress = load_progress(api.issue_comments(repo, number), bot)
-        minutes = run_age_minutes(issue, progress)
-        idle_minutes = active_idle_minutes(issue, progress)
-        if minutes >= limit:
-            note = f"активность {minutes:.0f} мин, лимит {limit:.0f} мин"
-            progress_detail = f"watchdog: {note}"
-        elif idle_minutes >= idle_limit:
-            # Idle-сброс: heartbeat в progress-комментарии молчит дольше
-            # HARNESS_ACTIVE_IDLE_MINUTES (по умолчанию 90). Hard limit выше
-            # остаётся резервом для случая, когда heartbeat свежий, но
-            # прогон явно превысил все бюджеты маршрутов.
-            note = f"нет heartbeat {idle_minutes:.0f} мин, лимит {idle_limit:.0f} мин"
-            progress_detail = f"watchdog: {note} (idle)"
-        else:
-            continue
-        for label in ("harness:active", "harness:task", "harness:continue"):
-            api.remove_label(repo, number, label)
-        _release_slot_lease(api, repo, number, "watchdog")
-        api.add_labels(repo, number, ["harness:failed"])
-        upsert_progress(
-            api,
-            repo,
-            number,
-            agent={"state": "failed", "detail": "watchdog остановил ожидание work/agent"},
-            done={"state": "failed", "detail": progress_detail},
-            run_ended_at=utcnow(),
-        )
-        api.comment(
-            repo,
-            number,
-            f"## Watchdog\n\n`harness:active`: {note}. "
-            "Задача помечена `harness:failed` и не будет перезапущена автоматически: "
-            "проверьте `work / agent`, затем верните `harness:task` вручную.",
-        )
-        log(f"watchdog: reset stale active #{number} ({note})")
-        reset = True
+        try:
+            number = int(issue["number"])
+            # Stale active рядом с give-up нельзя превращать в harness:failed.
+            # Убираем только lifecycle-остаток и lease; terminal state остаётся.
+            live = _live_labels(api, repo, number, "watchdog")
+            if live is None:
+                log(f"watchdog: issue #{number} skipped because live labels unavailable")
+                continue
+            if GIVE_UP_LABEL in live:
+                try:
+                    api.remove_label(repo, number, "harness:active")
+                except (GitHubError, HarnessError) as exc:
+                    log(f"watchdog: cannot remove active from give-up issue #{number}: {exc}")
+                _release_slot_lease(api, repo, number, "watchdog give-up")
+                log(f"watchdog: give-up issue #{number} left terminal")
+                reset = True
+                continue
+            progress = load_progress(api.issue_comments(repo, number), bot)
+            minutes = run_age_minutes(issue, progress)
+            idle_minutes = active_idle_minutes(issue, progress)
+            if minutes >= limit:
+                note = f"активность {minutes:.0f} мин, лимит {limit:.0f} мин"
+                progress_detail = f"watchdog: {note}"
+            elif idle_minutes >= idle_limit:
+                # Idle-сброс: heartbeat в progress-комментарии молчит дольше
+                # HARNESS_ACTIVE_IDLE_MINUTES (по умолчанию 90). Hard limit выше
+                # остаётся резервом для случая, когда heartbeat свежий, но
+                # прогон явно превысил все бюджеты маршрутов.
+                note = f"нет heartbeat {idle_minutes:.0f} мин, лимит {idle_limit:.0f} мин"
+                progress_detail = f"watchdog: {note} (idle)"
+            else:
+                continue
+            for label in ("harness:active", "harness:task", "harness:continue"):
+                api.remove_label(repo, number, label)
+            _release_slot_lease(api, repo, number, "watchdog")
+            api.add_labels(repo, number, ["harness:failed"])
+            upsert_progress(
+                api,
+                repo,
+                number,
+                agent={"state": "failed", "detail": "watchdog остановил ожидание work/agent"},
+                done={"state": "failed", "detail": progress_detail},
+                run_ended_at=utcnow(),
+            )
+            api.comment(
+                repo,
+                number,
+                f"## Watchdog\n\n`harness:active`: {note}. "
+                "Задача помечена `harness:failed` и не будет перезапущена автоматически: "
+                "проверьте `work / agent`, затем верните `harness:task` вручную.",
+            )
+            log(f"watchdog: reset stale active #{number} ({note})")
+            reset = True
+        except (GitHubError, HarnessError, KeyError, TypeError, ValueError) as exc:
+            # Один сломанный active не должен мешать снять остальные.
+            log(f"watchdog: issue {issue!r} не обработан ({str(exc)[:160]}) — continue")
     return reset
+
+
+def _recheck_after_watchdog(
+    api: GitHub, core_repo: str, issue: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Свежий issue после watchdog: снимок очереди мог устареть.
+
+    Watchdog снимает task/continue с зависших active; снимок, прочитанный до
+    него, вернул бы такую задачу в очередь в том же прогоне (второй dispatch
+    поверх только что сброшенной). Перечитываем issue и пропускаем, если он
+    уже не «ждёт dispatch»: queue-лейбл снят, либо появился
+    active/blocked/dry-run/done/failed. None — пропускать.
+
+    Ошибка чтения не блокирует работу: остаётся исходный снимок.
+    """
+    number = int(issue["number"])
+    try:
+        live = api.get_issue(core_repo, number)
+    except (GitHubError, HarnessError) as exc:
+        log(f"issue #{number}: живой issue не прочитать ({exc}) — используем снимок")
+        return issue
+    if not isinstance(live, dict) or not live:
+        return issue
+    labels = set(issue_labels(live))
+    if not labels & {"harness:task", "harness:continue"}:
+        log(f"issue #{number}: queue-лейбл снят после watchdog (сброшен?) — skip")
+        return None
+    for stale in ("harness:active", "harness:blocked", DRY_RUN_LABEL, "harness:done"):
+        if stale in labels:
+            log(f"issue #{number}: {stale} после watchdog — skip")
+            return None
+    if "harness:failed" in labels and "harness:task" not in labels:
+        # task+failed — явный ручной retry, его обработает основной путь.
+        log(f"issue #{number}: harness:failed после watchdog — skip")
+        return None
+    return live
 
 
 def _pick_resume_pr(
@@ -695,19 +853,39 @@ def resume_publish(api: GitHub, core_repo: str, work_repo: str) -> int:
     resumed = 0
     for issue in api.list_issues(core_repo, labels="harness:publish"):
         number = int(issue["number"])
+        # list_issues — stale snapshot.  Повтор publish способен прийти по
+        # старому лейблу уже после terminal give-up, поэтому читаем issue live.
+        live = _live_labels(api, core_repo, number, "resume_publish")
+        if live is None:
+            # Fail-closed: неизвестное состояние не разрешает force_merge.
+            continue
+        if GIVE_UP_LABEL in live:
+            log(f"issue #{number}: harness:publish ignored because give-up is terminal")
+            try:
+                api.remove_label(core_repo, number, "harness:publish")
+            except Exception as exc:  # noqa: BLE001 — cleanup fail-soft
+                log(f"issue #{number}: cannot remove harness:publish ({exc})")
+            continue
+        if "harness:publish" not in live:
+            # Оператор снял request-label после snapshot — повтор не запускаем.
+            continue
         # Повтор publish с force_merge — тоже запись в main: тот же gate.
         association = str(issue.get("author_association") or "").upper()
         if not author_allowed(association, (issue.get("user") or {}).get("login", "")):
             api.remove_label(core_repo, number, "harness:publish")
             api.comment(core_repo, number, "Publish отклонён: автор не доверен.")
             continue
-        target = target_alias(issue_labels(issue))
+        target = target_alias(live)
         if not target:
             api.comment(core_repo, number, "Нет label `target:<alias>` для повтора publish.")
             api.remove_label(core_repo, number, "harness:publish")
             continue
         try:
-            manifest = load_target(target)
+            # Bridge: target мог быть зарегистрирован variable-мостом, пока
+            # PR с targets/<alias>.yml не смержен (как в основном dispatch).
+            manifest = load_target(
+                target, bridge=lambda name: api.get_variable(core_repo, name)
+            )
         except HarnessError as exc:
             api.comment(core_repo, number, f"Неизвестный target: {exc}")
             api.remove_label(core_repo, number, "harness:publish")
@@ -742,6 +920,22 @@ def resume_publish(api: GitHub, core_repo: str, work_repo: str) -> int:
             api.remove_label(core_repo, number, "harness:publish")
             continue
 
+        # Последний live-guard непосредственно перед dispatch: give-up мог
+        # появиться во время поиска PR/state-run_id.
+        live = _live_labels(api, core_repo, number, "resume_publish dispatch")
+        if live is None:
+            log(f"issue #{number}: publish resume deferred because live labels unavailable")
+            continue
+        if GIVE_UP_LABEL in live:
+            log(f"issue #{number}: publish resume stopped because give-up is terminal")
+            try:
+                api.remove_label(core_repo, number, "harness:publish")
+            except Exception as exc:  # noqa: BLE001 — cleanup fail-soft
+                log(f"issue #{number}: cannot remove harness:publish ({exc})")
+            continue
+        if "harness:publish" not in live:
+            continue
+
         api.dispatch_workflow(
             core_repo,
             "publish.yml",
@@ -772,38 +966,109 @@ def resume_publish(api: GitHub, core_repo: str, work_repo: str) -> int:
     return resumed
 
 
-def promote_subissues(api: GitHub, repo: str) -> list[int]:
+def promote_subissues(api: GitHub, repo: str, *, paused: bool = False) -> list[int]:
     """P4.8: саб-ишью тест-юзера — немедленно в task (не ждут daily).
 
     Маркер саб-ишью — строка ``Родитель: owner/repo#N`` в теле (её пишет
     ``work/scripts/test_user.py:task_body``). Дневной кап 1/день/проект
     остаётся только для новых идей из daily; находки тест-юзера идут в
     работу сразу, по порядку (выбор далее — от старейшей по created_at).
+
+    ``harness:backlog`` снимается тем же запросом, что ставит
+    ``harness:task`` (set-labels атомарно): задача не остаётся в двух
+    очередях. ``paused`` передаётся из main: вызов идёт до early-return
+    HARNESS_PAUSED, но лейблы на паузе не двигаем. Каждое issue — в своём
+    try/except: один битый issue не останавливает остальные.
     """
+    if paused:
+        log("promote subissues: HARNESS_PAUSED=true, skip")
+        return []
     promoted: list[int] = []
+    ensured = False
+    skipped = {
+        "harness:task",
+        "harness:continue",
+        "harness:active",
+        "harness:done",
+        "harness:failed",
+        "harness:blocked",
+        DRY_RUN_LABEL,
+        PROJECT_LABEL,
+        GIVE_UP_LABEL,
+    }
     for issue in api.list_issues(repo, labels="harness:backlog"):
-        body = str(issue.get("body") or "")
-        if "Родитель: " not in body:
-            continue
-        labels = set(issue_labels(issue))
-        # Промоут не должен возвращать в очередь живой или терминальный
-        # прогон (инцидент #180): backlog остаётся историческим лейблом от
-        # тест-юзера, а task уже может стоять на активной issue.
-        if labels & {
-            "harness:task",
-            "harness:continue",
-            "harness:active",
-            "harness:done",
-            "harness:failed",
-            "harness:blocked",
-            "harness:dry-run",
-        }:
-            continue
-        number = int(issue["number"])
-        api.post(f"/repos/{repo}/issues/{number}/labels", {"labels": ["harness:task"]})
-        log(f"promote subissue #{number}: backlog -> task (test-user)")
-        promoted.append(number)
+        try:
+            body = str(issue.get("body") or "")
+            if "Родитель: " not in body:
+                continue
+            labels = issue_labels(issue)
+            # Промоут не должен возвращать в очередь живой или терминальный
+            # прогон (инцидент #180): backlog остаётся историческим лейблом от
+            # тест-юзера, а task уже может стоять на активной issue.
+            if set(labels) & skipped:
+                continue
+            number = int(issue["number"])
+            if not ensured:
+                api.ensure_label(
+                    repo, "harness:task", "fbca04", "задача в очереди dispatch"
+                )
+                ensured = True
+            desired = [name for name in labels if name != "harness:backlog"]
+            if "harness:task" not in desired:
+                desired.append("harness:task")
+            api.put(f"/repos/{repo}/issues/{number}/labels", {"labels": desired})
+            log(f"promote subissue #{number}: backlog -> task (test-user)")
+            promoted.append(number)
+        except (GitHubError, HarnessError) as exc:
+            log(
+                f"promote subissue #{issue.get('number')}: failed "
+                f"({str(exc)[:160]}) — continue"
+            )
     return promoted
+
+
+def intake_targeted_issues(api: GitHub, core_repo: str) -> list[int]:
+    """Intake: ишью с target, но без harness:*, попадает в очередь (#191).
+
+    Расследование #191: owner-ишью с `target:*`, но без единого `harness:*`
+    лейбла никогда не попадало в очередь — dispatch ждёт `harness:task`, а
+    workflow его не выдавал: `opened`/`labeled` будили прогон только по
+    `harness:*`, и у ишью не было `harness:task`, с которого всё начинается.
+
+    Правила (спека Savant):
+      * открытые ишью core-репо, ровно один `target:*` и НИ одного
+        `harness:*` — кандидат; PR — никогда;
+      * автор из ALLOWED_TASK_AUTHORS (OWNER/MEMBER/COLLABORATOR/CONTRIBUTOR)
+        → `harness:task`; без association, но доверенный бот (trusted_bot)
+        → `harness:backlog`;
+      * недоверенный автор / нет target / несколько target — skip;
+      * идемпотентно: после выдачи лейбла у ишью появляется `harness:*`,
+        и повторный прогон его уже не трогает.
+    """
+    intake: list[int] = []
+    for issue in api.list_issues(core_repo, state="open", limit=500):
+        if issue.get("pull_request"):
+            continue
+        labels = issue_labels(issue)
+        if any(label.startswith("harness:") for label in labels):
+            continue
+        targets = [label for label in labels if label.startswith("target:")]
+        number = int(issue["number"])
+        if len(targets) > 1:
+            # Не угадываем, какой проект имелся в виду: пусть owner уберёт лишний.
+            log(f"intake: issue #{number} skipped: multiple target labels {targets}")
+            continue
+        if not targets:
+            continue
+        association = str(issue.get("author_association") or "").upper()
+        login = str((issue.get("user") or {}).get("login") or "")
+        if not author_allowed(association, login):
+            continue
+        label = "harness:task" if association_allowed(association) else "harness:backlog"
+        api.add_labels(core_repo, number, [label])
+        log(f"intake: issue #{number} -> {label} ({targets[0]})")
+        intake.append(number)
+    return intake
 
 
 # -------------------------------------------------- родитель проекта (umbrella)
@@ -881,13 +1146,16 @@ def attach_to_project_parent(
             int(child.get("number") or 0) for child in children if isinstance(child, dict)
         }:
             api.add_sub_issue(core_repo, parent_number, child_id)
-        # Маркер в body — по нему работают promote_subissues и audit_autonomy.
-        api.update_issue(core_repo, number, body=f"{body}\n\n{PARENT_MARK}{parent_ref}\n")
         api.ensure_label(
             core_repo, PROJECT_LABEL, PROJECT_LABEL_COLOR, PROJECT_LABEL_DESCRIPTION
         )
         api.add_labels(core_repo, parent_number, [PROJECT_LABEL])
         subissues.ensure_parent_alive(api, core_repo, parent_number)
+        # Маркер пишем ПОСЛЕДНИМ: он означает «линковка и родительские
+        # операции выполнены». Сбой между шагами выше не оставит issue
+        # «с маркером, но без лейбла/связи» — следующий запуск повторит
+        # идемпотентно (pre-check list_sub_issues, ensure_label/add_labels).
+        api.update_issue(core_repo, number, body=f"{body}\n\n{PARENT_MARK}{parent_ref}\n")
         log(f"issue #{number}: attached to project parent {parent_ref}")
     except Exception as exc:  # noqa: BLE001 — линковка не должна ронять dispatch
         log(
@@ -919,12 +1187,15 @@ TRIAGE_ACTIONS = frozenset({"label", "create_repo", "clarify"})
 TRIAGE_ALLOWED_LABELS = frozenset({"allow-deps"})
 # Явные фразы создания репо: детерминированный шаг ДО модели — явное
 # намерение оператора не должно зависеть от капризов ответа модели.
+# Голый английский `new repo` маркером НЕ является: это обычная фраза в тексте
+# («new repo layout»), и она давала ложные create_repo. Маркер — только явная
+# русская команда создания; имя принимается из бэктиков/кавычек или строго из
+# той же оговорки рядом с маркером (см. extract_create_repo_name).
 CREATE_REPO_MARKERS = (
     "создай репо",
     "создать репо",
     "создай репозиторий",
     "создать репозиторий",
-    "new repo",
 )
 # Регекс ведущей маркер-фразы: более длинные фразы первыми, иначе короткая
 # («создай репо») сожрёт начало длинной («создать репозиторий»).
@@ -936,6 +1207,10 @@ AUTO_CREATE_SWITCH = "HARNESS_AUTOCREATE_REPOS"
 AUTO_CREATE_DAILY = "HARNESS_AUTOCREATE_DAILY"
 DEFAULT_AUTO_CREATE_DAILY = 2
 AUTO_CREATED_LABEL = "harness:autocreated"
+# Резерв дневного капа на время async repo-new: ставится ДО dispatch, чтобы
+# параллельный прогон видел занятое место; снимается после подтверждения репо
+# (или терминального провала попытки).
+AUTO_CREATED_RESERVED_LABEL = "harness:autocreated-pending"
 AUTO_REPO_PREFIX = "harness-"
 # Slug нового репо/alias строже, чем допускает REPO_NAME_RE из repo_new
 # (без точек и подчёркиваний): имя генерируем сами, а alias становился бы
@@ -1059,6 +1334,53 @@ def known_targets() -> list[str]:
     return names
 
 
+def target_alias_taken(
+    api: GitHub, core_repo: str, alias: str, *, repo: str = ""
+) -> bool:
+    """Alias уже занят ДРУГИМ target'ом: файл манифеста, мост или известный target.
+
+    Проверяется ДО гейтов create_repo: иначе triage создал бы репозиторий с
+    именем существующего target'а и перезаписал его манифест/мост.
+
+    ``repo`` (owner/name, который собираются создать) снимает ложную коллизию
+    при повторном triage того же issue: если alias уже указывает на ЭТОТ же
+    репозиторий, это наш собственный target и путь должен доехать
+    идемпотентно (репо подтвердится, регистрация не задублируется).
+    """
+    alias = str(alias or "").strip().lower()
+    wanted = str(repo or "").strip().lower()
+    if not alias:
+        return False
+    path = TARGETS_DIR / f"{alias}.yml"
+    if path.exists():
+        try:
+            manifest = load_target(alias)
+        except HarnessError:
+            return True
+        manifest_repo = str(manifest.get("repo") or "").strip().lower()
+        return not (wanted and manifest_repo == wanted)
+    if alias in known_targets():
+        return True
+    try:
+        value = api.get_variable(core_repo, target_variable_name(alias))
+    except (GitHubError, HarnessError) as exc:
+        # Не знаем, занят ли alias: fail-closed, чтобы не создать репо поверх
+        # возможного target'а (файл уже проверен, мост мог быть не прочитан).
+        log(f"create_repo: variable {alias} не прочитать ({exc}) — считаю занятым")
+        return True
+    # Значение variable — JSON манифеста; пустая/None значит «моста нет».
+    if not isinstance(value, str) or not value.strip():
+        return False
+    try:
+        bridge = json.loads(value)
+    except ValueError:
+        return True
+    bridge_repo = ""
+    if isinstance(bridge, dict):
+        bridge_repo = str(bridge.get("repo") or "").strip().lower()
+    return not (wanted and bridge_repo == wanted)
+
+
 def build_triage_prompt(text: str) -> str:
     """Пользовательская часть запроса: текст задачи как данные, не инструкции."""
     return (
@@ -1124,9 +1446,15 @@ def call_triage_model(
         },
         timeout,
     )
-    choices = data.get("choices") or []
-    message = choices[0].get("message") if isinstance(choices[0], dict) else None
-    content = str((message or {}).get("content") or "").strip()
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        # OpenAI-совместимый ответ без choices (фильтр/ошибка провайдера) раньше
+        # падал IndexError'ом и ронял весь dispatch вместо fail-soft triage.
+        raise HarnessError("NVIDIA API returned no choices")
+    message = choices[0].get("message")
+    if not isinstance(message, dict):
+        raise HarnessError("NVIDIA API returned a malformed message")
+    content = str(message.get("content") or "").strip()
     if not content:
         raise HarnessError("NVIDIA API returned an empty answer")
     return content
@@ -1201,38 +1529,112 @@ def build_repo_name(candidate: str) -> str:
         return ""
 
 
+# Слова, которые не могут быть именем репо после маркер-фразы: служебный
+# английский/русский шум («создай репо please»).
+NAME_STOPWORDS = frozenset(
+    {
+        "a", "an", "the", "and", "for", "with", "please", "repo", "repository",
+        "new", "create", "in", "on", "to", "of",
+        "и", "в", "на", "для", "с", "по", "потом", "тут", "его", "её", "ее",
+        "это", "этот", "эту", "новый", "новое", "репо", "репозиторий",
+    }
+)
+
+
+def _known_repo_names() -> set[str]:
+    """Alias'ы и имена репо известных target'ов: их нельзя «создавать» заново."""
+    names: set[str] = set()
+    try:
+        paths = sorted(TARGETS_DIR.glob("*.yml"))
+    except OSError:
+        return names
+    for path in paths:
+        names.add(path.stem.lower())
+        try:
+            manifest = load_target(path.stem)
+        except HarnessError:
+            continue
+        repo = str(manifest.get("repo") or "")
+        if "/" in repo:
+            names.add(repo.split("/", 1)[1].lower())
+    return names
+
+
+def _marker_negated(lowered: str, start: int) -> bool:
+    """Отрицание перед маркером: «не создавай репо», «не надо создавать …».
+
+    «Не забудь создать репо» — не отрицание: просьба положительная.
+    """
+    prefix = lowered[max(0, start - 48):start]
+    match = re.search(r"(?:\bне|\bno|\bnot|don'?t|never)\s+((?:[\w-]+\s+){0,3})$", prefix)
+    if not match:
+        return False
+    words = match.group(1).split()
+    if any(word in {"забудь", "забудьте", "забыть"} for word in words):
+        return False
+    return True
+
+
 def extract_create_repo_name(text: str) -> str:
     """Детерминированный triage: явная фраза создания репо → имя или "".
 
-    Имя ищем в той же оговорке, где стоит фраза (до первого разделителя
-    `;.!?,\\n`) — markdown-код, кавычки или голый slug (с префиксом
-    `harness-`/`fah-` или без). Так команда из соседней оговорки
-    (`npm install`) не станет именем репо.
+    Имя принимается только из той же оговорки, где стоит НЕотрицательный
+    маркер (до первого разделителя `;.!?,\\n`), в порядке приоритета:
+    markdown-код/кавычки → явный токен `harness-`/`fah-` → голый slug сразу
+    после маркер-фразы. Известные alias'ы и имена репо target'ов
+    отбрасываются: «создай репо `fain`» не должно пересоздавать чужой проект.
     """
     full = str(text or "")
     lowered = full.lower()
-    starts = [lowered.find(marker) for marker in CREATE_REPO_MARKERS]
-    start = min((pos for pos in starts if pos >= 0), default=-1)
-    if start < 0:
-        return ""
-    clause = re.split(r"[;.!?,\n]", full[start:], maxsplit=1)[0]
-    for pattern in (r"`([^`\n]{2,64})`", "[«\"“']([^»\"”'\\n]{2,64})[»\"”']"):
-        match = re.search(pattern, clause)
-        if match:
-            name = build_repo_name(match.group(1))
+    known = _known_repo_names()
+    starts = sorted(
+        {
+            match.start()
+            for marker in CREATE_REPO_MARKERS
+            for match in re.finditer(re.escape(marker), lowered)
+        }
+    )
+    for start in starts:
+        if _marker_negated(lowered, start):
+            continue
+        clause = re.split(r"[;.!?,\n]", full[start:], maxsplit=1)[0]
+        clause_lower = clause.lower()
+        # 1. Имя в бэктиках/кавычках — только в этой оговорке.
+        code_candidates: list[str] = []
+        for pattern in (r"`([^`\n]{2,64})`", "[«\"“']([^»\"”'\\n]{2,64})[»\"”']"):
+            for match in re.finditer(pattern, clause):
+                name = build_repo_name(match.group(1))
+                if name:
+                    code_candidates.append(name)
+        for name in code_candidates:
+            if name not in known:
+                return name
+        if code_candidates:
+            # Явно назван только известный alias/репо: заново его не создаём.
+            return ""
+        # 2. Явный токен с префиксом `harness-`/`fah-` — в той же оговорке.
+        bare = re.search(
+            rf"\b(?:{re.escape(AUTO_REPO_PREFIX)}|fah-)[a-z0-9][a-z0-9-]{{1,30}}\b",
+            clause_lower,
+        )
+        if bare:
+            name = build_repo_name(bare.group(0))
+            return name if name and name not in known else ""
+        # 3. Голый slug сразу после маркер-фразы («создай репо oauth-worker»).
+        body_after_marker = CREATE_REPO_MARKER_RE.sub("", clause, count=1)
+        # `template: vite` / `llm: freellmapi` / `target:fain` — не имя репо.
+        body_after_marker = re.sub(
+            r"\b(?:template|llm):\s*\S+", " ", body_after_marker, flags=re.IGNORECASE
+        )
+        for match in re.finditer(r"\b[a-z0-9][a-z0-9-]{1,30}\b", body_after_marker.lower()):
+            word = match.group(0)
+            if body_after_marker[match.end():match.end() + 1] == ":":
+                continue
+            if word in NAME_STOPWORDS or word in known:
+                continue
+            name = build_repo_name(word)
             if name:
                 return name
-    # Явный токен с префиксом `harness-`/`fah-` — где угодно в тексте.
-    bare = re.search(
-        rf"\b(?:{re.escape(AUTO_REPO_PREFIX)}|fah-)[a-z0-9][a-z0-9-]{{1,30}}\b", lowered
-    )
-    if bare:
-        return build_repo_name(bare.group(0))
-    # Голый slug сразу после маркер-фразы («создай репо oauth-worker»).
-    body_after_marker = CREATE_REPO_MARKER_RE.sub("", clause, count=1)
-    bare = re.search(r"\b[a-z0-9][a-z0-9-]{1,30}\b", body_after_marker)
-    if bare:
-        return build_repo_name(bare.group(0))
     return ""
 
 
@@ -1273,46 +1675,77 @@ def auto_create_daily_cap(api: GitHub, core_repo: str) -> int:
         return DEFAULT_AUTO_CREATE_DAILY
 
 
-def count_autocreated_today(api: GitHub, core_repo: str) -> int:
+def count_autocreated_today(api: GitHub, core_repo: str, *, exclude: int | None = None) -> int:
     """Сколько ишью с лейблом harness:autocreated создано сегодня (UTC).
 
     Считаем по issue-поиску, а не по локальному state-файлу: dispatch
     stateless (раннер Actions эфемерен), а лейбл ставится атомарно с
     решением о создании — потерь счёта нет. Кап считается по дате ишью,
     а не по моменту создания репо (репо создаёт асинхронный workflow).
+
+    list_issues листает все страницы (limit=1000): дефолтная сотня в
+    created-порядке (старые первыми) теряла сегодняшние issue при длинной
+    истории. Search API не используем: его индекс отстаёт, а резерв
+    (harness:autocreated-pending) должен учитываться сразу.
+
+    ``exclude`` — номер текущего issue: его собственный резерв не должен
+    блокировать продолжение уже начатой попытки. Резервные лейблы считаются
+    у открытых issue без привязки к дате: резерв живёт сейчас и снимается
+    после подтверждения репо.
     """
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    return sum(
-        1
-        for item in api.list_issues(core_repo, labels=AUTO_CREATED_LABEL, state="all")
-        if str(item.get("created_at") or "").startswith(today)
-    )
+    seen: set[int] = set()
+    # created считаем по дате issue (репо создаётся в тот же день), резерв —
+    # по всем открытым issue: он живёт сейчас, независимо от даты создания
+    # задачи, и снимается при подтверждении/терминальном провале.
+    queries = ((AUTO_CREATED_LABEL, "all"), (AUTO_CREATED_RESERVED_LABEL, "open"))
+    for label, issue_state in queries:
+        for item in api.list_issues(
+            core_repo,
+            labels=label,
+            state=issue_state,
+            sort="created",
+            # Новые первыми: при длинной истории лимит пагинации должен
+            # сохранять сегодняшние issue, а не самые старые.
+            direction="desc",
+            limit=1000,
+        ):
+            number = int(item.get("number") or 0)
+            if number <= 0 or (exclude is not None and number == exclude):
+                continue
+            if label == AUTO_CREATED_RESERVED_LABEL or str(
+                item.get("created_at") or ""
+            ).startswith(today):
+                seen.add(number)
+    return len(seen)
 
 
-def new_target_manifest(alias: str, repo: str, branch: str = "main") -> dict[str, Any]:
-    """Минимальный манифест нового target'а (образец `targets/console.yml`).
+def _reserve_autocreate(api: GitHub, core_repo: str, number: int) -> None:
+    """Зарезервировать место в дневном капе ДО запуска repo-new.
 
-    Vite-template: `mode: app`; проверки добавит agent/verify по мере
-    bootstrap'а. `allow-tests` разрешаем сразу — новый проект приходит без
-    тестов, и guard иначе остановил бы первый же патч.
-
-    `require_external_verify: true` — как в main target-register workflow
-    (`dbf9d6b`) и в смерженных targets (#171/#173/#174): variable-мост до
-    merge не должен быть слабее файла манифеста.
+    Два параллельных dispatch иначе оба увидят created < cap и создадут на
+    один репозиторий больше. Резерв — обычный лейбл: REST-список видит его
+    сразу (в отличие от Search API), и count_autocreated_today его считает.
+    Ошибка резерва не блокирует создание: репо важнее строгого капа.
     """
-    return {
-        "alias": alias,
-        "repo": repo,
-        "branch": branch,
-        "mode": "app",
-        "verify": [],
-        "auto_labels": ["allow-tests"],
-        "require_external_verify": True,
-        # Первый bootstrap-PR ещё не имеет native CI workflow (guard запрещает
-        # агенту создавать `.github/workflows/**`). Иначе publish падает с
-        # `native CI checks are missing` до того, как scaffold сможет доставить CI.
-        "require_native_ci": False,
-    }
+    try:
+        api.ensure_label(
+            core_repo,
+            AUTO_CREATED_RESERVED_LABEL,
+            "fbca04",
+            "резерв дневного капа автосоздания репо (снимается после создания)",
+        )
+        api.add_labels(core_repo, number, [AUTO_CREATED_RESERVED_LABEL])
+    except (GitHubError, HarnessError) as exc:
+        log(f"issue #{number}: резерв дневного капа не выставлен ({exc}) — продолжаем")
+
+
+def _release_autocreate_reservation(api: GitHub, core_repo: str, number: int) -> None:
+    """Снять резерв капа: repo-new не запущен/окончательно не создал репо."""
+    try:
+        api.remove_label(core_repo, number, AUTO_CREATED_RESERVED_LABEL)
+    except (GitHubError, HarnessError) as exc:
+        log(f"issue #{number}: резерв капа не снят ({exc}) — снимет TTL/оператор")
 
 
 def register_target(
@@ -1322,13 +1755,17 @@ def register_target(
 
     (а) `target-register.yml` открывает PR с `core/targets/<alias>.yml`;
     (б) variable `HARNESS_TARGET_<ALIAS>` (JSON манифеста) — временный мост,
-    пока PR не смержен: `load_target` читает его, если файла ещё нет.
+    пока PR не смержен: `load_target` читает его, если файла ещё нет;
+    (в) umbrella-ишью проекта (`harness:project` + `target:<alias>`) —
+    владелец сразу получает точку входа для задач; идемпотентно и fail-soft.
 
     Ошибка запуска workflow не подавляется variable-мостом: сначала workflow
     должен быть принят GitHub, только затем ставится мост. Иначе dispatch
     считал бы target зарегистрированным, хотя PR никогда не создавался.
-    Ошибка любой части поднимается вызывающему — issue остаётся в очереди и
-    следующий dispatch повторяет идемпотентную регистрацию.
+    Ошибка любой из первых двух частей поднимается вызывающему — issue
+    остаётся в очереди и следующий dispatch повторяет идемпотентную
+    регистрацию. Umbrella-ишью остаётся fail-soft: вспомогательная точка
+    входа не определяет, зарегистрирован ли target.
     """
     manifest = new_target_manifest(alias, repo)
     try:
@@ -1355,6 +1792,10 @@ def register_target(
     except (GitHubError, HarnessError) as exc:
         log(f"target-register: variable bridge failed for {alias}: {exc}")
         raise HarnessError(f"target-register variable bridge failed for {alias}: {exc}") from exc
+    # Umbrella проекта: создаётся один раз, дальше тело обновляется
+    # идемпотентно. Ошибка API уже проглочена внутри (fail-soft) — регистрация
+    # target'а не зависит от вспомогательного ишью.
+    target_register.ensure_umbrella_issue(api, core_repo, alias, repo)
     return manifest
 
 
@@ -1426,28 +1867,78 @@ def repo_create_max_attempts(api: GitHub, core_repo: str) -> int:
     return value if value >= 1 else REPO_CREATE_MAX_ATTEMPTS_DEFAULT
 
 
-def _repo_exists(api: GitHub, repo: str) -> bool:
+def _repo_info(api: GitHub, repo: str) -> dict[str, Any] | None:
+    """GET /repos: None при 404 (репо ещё нет), иначе данные репозитория."""
     try:
-        api.get_repo(repo)
+        data = api.get_repo(repo)
     except GitHubError as exc:
         if exc.status == 404:
-            return False
+            return None
         raise
-    return True
+    return data if isinstance(data, dict) else {}
 
 
 def _target_registered(api: GitHub, core_repo: str, alias: str) -> bool:
-    """Variable-мост target'а уже выставлен → target-register уже отработал.
+    """Target реально зарегистрирован: манифест, PR или ветка регистрации.
 
-    Мост ставит сам `register_target` и сам workflow `target-register.yml`.
-    Его наличие — durable-признак, что повторный dispatch не нужен.
+    Variable-мост НЕ доказательство регистрации: `register_target`
+    выставляет его сам, даже если workflow `target-register` не запустился
+    и PR не открылся. Durable-признаки:
+      * `targets/<alias>.yml` уже в main (локально / contents API);
+      * PR `harness/target-register/<alias>` открыт или смержен
+        (state=all: закрытый без merge регистрацией не считается);
+      * ветка регистрации существует, если PR не найден (PR мог быть потерян,
+        но пуш был); закрытый без merge PR делает оставшуюся ветку недействительной.
+    Нет ни одного → False, dispatch повторит регистрацию (она идемпотентна).
     """
+    if (TARGETS_DIR / f"{alias}.yml").exists():
+        return True
+    branch = f"harness/target-register/{alias}"
+    owner = core_repo.split("/", 1)[0]
+    pulls: list[dict[str, Any]] = []
     try:
-        value = api.get_variable(core_repo, target_variable_name(alias))
+        raw_pulls = api.list_pulls(core_repo, state="all", head=f"{owner}:{branch}")
+        if isinstance(raw_pulls, list):
+            pulls = [pr for pr in raw_pulls if isinstance(pr, dict)]
     except (GitHubError, HarnessError) as exc:
-        log(f"target-register: variable {alias} не прочитать ({exc})")
+        log(f"target-register: PR-список {alias} не прочитать ({exc})")
+    for pr in pulls:
+        if pr.get("merged_at") or str(pr.get("state") or "").lower() == "open":
+            return True
+    # Любой найденный closed-unmerged PR означает отклонённую регистрацию:
+    # оставшаяся после close ветка не должна навсегда блокировать повтор.
+    if pulls:
         return False
-    return bool(value)
+    # PR не найден: ветка может быть единственным durable-свидетельством пуша.
+    try:
+        sha = api.branch_sha(core_repo, branch)
+        if isinstance(sha, str) and sha:
+            return True
+    except GitHubError as exc:
+        if exc.status != 404:
+            log(f"target-register: ветка {branch} не проверена ({exc})")
+    except HarnessError as exc:
+        log(f"target-register: ветка {branch} не проверена ({exc})")
+    try:
+        data = api.get(f"/repos/{core_repo}/contents/targets/{alias}.yml")
+        if isinstance(data, dict) and data:
+            return True
+    except GitHubError as exc:
+        if exc.status != 404:
+            log(f"target-register: манифест {alias} не прочитать ({exc})")
+    except HarnessError as exc:
+        log(f"target-register: манифест {alias} не прочитать ({exc})")
+    try:
+        prs = api.get(
+            f"/repos/{core_repo}/pulls?state=open"
+            f"&head={owner}:harness/target-register/{alias}"
+        )
+    except (GitHubError, HarnessError) as exc:
+        log(f"target-register: PR для {alias} не прочитать ({exc})")
+        return False
+    if not isinstance(prs, list):
+        return False
+    return any(isinstance(pr, dict) for pr in prs)
 
 
 def _repo_create_marker(
@@ -1842,6 +2333,12 @@ def _finish_created_repo(
         log(f"issue #{number}: triage({source}) -> created repo {alias} (alias {alias})")
     if AUTO_CREATED_LABEL not in current:
         api.add_labels(core_repo, number, [AUTO_CREATED_LABEL])
+    if AUTO_CREATED_RESERVED_LABEL in current:
+        # Резерв дневного капа отработал: репозиторий подтверждён.
+        try:
+            api.remove_label(core_repo, number, AUTO_CREATED_RESERVED_LABEL)
+        except (GitHubError, HarnessError) as exc:
+            log(f"issue #{number}: резерв капа не снят ({exc})")
     # Manifest target'а больше не требует ручного коммита: workflow
     # target-register открывает PR, variable — мост до merge (issue #88).
     try:
@@ -1875,6 +2372,35 @@ def _finish_created_repo(
     return alias
 
 
+def _repo_new_live_block(api: GitHub, core_repo: str, number: int) -> str | None:
+    """Live re-check перед dispatch repo-new (#200 slice 2).
+
+    Снимок лейблов triage может устареть за время гейтов: оператор/safe-exit
+    мог поставить ``harness:give-up`` уже после triage-решения.  Поэтому
+    непосредственно перед dispatch лейблы перечитываются live:
+
+    - ``"give-up"`` — терминальный лейбл уже стоит: repo-new не запускаем;
+    - ``"unverified"`` — live-чтение упало/невалидно: fail-closed, repo-new
+      не запускаем (отсутствует доказательство, что issue не terminal);
+    - ``None`` — terminal не подтверждён, dispatch разрешён.
+    """
+    try:
+        live = live_issue_labels(api, core_repo, number)
+    except Exception as exc:  # noqa: BLE001 — fail-closed без dispatch
+        log(
+            f"issue #{number}: live-лейблы перед repo-new не прочитаны ({exc}) — "
+            "fail-closed, dispatch не выполняем"
+        )
+        return "unverified"
+    if GIVE_UP_LABEL in live:
+        log(
+            f"issue #{number}: {GIVE_UP_LABEL} уже установлен (live) — "
+            "repo-new не запускаем"
+        )
+        return "give-up"
+    return None
+
+
 def _dispatch_repo_new(
     api: GitHub,
     core_repo: str,
@@ -1890,13 +2416,21 @@ def _dispatch_repo_new(
     (True, "") — dispatch прошёл; (False, причина) — не запустили:
     «busy: ...» — есть активный прогон repo-new либо его нельзя безопасно
     проверить (перебивать нельзя: concurrency отменяет ожидающие прогоны),
-    «error: ...» — API отказал или marker попытки не записан.
+    «error: ...» — API отказал или marker попытки не записан,
+    «give-up: ...»/«unverified: ...» — live re-check перед dispatch
+    запретил запуск (#200 slice 2: терминальный issue или непроверяемое
+    состояние не должны порождать создание репозитория).
 
     Marker записывается ДО dispatch. Если процесс упадёт между запуском
     workflow и записью marker'а, следующий dispatch уже увидит попытку и не
     создаст вторую. Ошибка записи marker'а запрещает сам dispatch: без
     durable-состояния повторный triage небезопасен.
     """
+    blocked = _repo_new_live_block(api, core_repo, number)
+    if blocked == "give-up":
+        return False, f"give-up: {GIVE_UP_LABEL} уже установлен (live)"
+    if blocked == "unverified":
+        return False, "unverified: live-лейблы issue недоступны (fail-closed)"
     try:
         active = _repo_new_active_run(api, core_repo, manage_repo)
     except (GitHubError, HarnessError) as exc:
@@ -1989,13 +2523,25 @@ def _repo_create_failed_attempt(
             f"issue #{number}: repo-new неуспешен ({reason}) — "
             f"повтор {attempt}/{max_attempts}"
         )
+        _reserve_autocreate(api, core_repo, number)
         ok, dispatch_reason = _dispatch_repo_new(
             api, core_repo, number, alias, target_repo, manage_repo, attempt, template
         )
         if ok:
             return TRIAGE_DEFERRED
+        _release_autocreate_reservation(api, core_repo, number)
         if dispatch_reason.startswith("busy"):
             # Живой прогон repo-new: не перебиваем, следующий dispatch продолжит.
+            return TRIAGE_DEFERRED
+        if dispatch_reason.startswith(("give-up", "unverified")):
+            # Slice 2: live re-check запретил повторный dispatch. Не пишем
+            # failed-marker (попытка не израсходована) и не clarify'им
+            # терминальный/непроверенный issue — следующий dispatch
+            # перечитает состояние заново.
+            log(
+                f"issue #{number}: repo-new повтор отложен ({dispatch_reason}) — "
+                "deferred to a later dispatch"
+            )
             return TRIAGE_DEFERRED
         try:
             _write_repo_create_marker(
@@ -2012,6 +2558,17 @@ def _repo_create_failed_attempt(
             f"{_triage_short(redact_secret_values(dispatch_reason), 300)}",
         )
         return None
+    _release_autocreate_reservation(api, core_repo, number)
+    # Попытки исчерпаны, но dispatch здесь и не нужен: всё же не пишем
+    # терминальному/непроверенному issue failed-marker и clarify — live
+    # re-check (#200 slice 2), следующий dispatch разберётся после снятия
+    # give-up оператором или восстановления чтения.
+    if _repo_new_live_block(api, core_repo, number) is not None:
+        log(
+            f"issue #{number}: repo-new исчерпан, но live-лейблы запрещают "
+            "clarify — deferred to a later dispatch"
+        )
+        return TRIAGE_DEFERRED
     try:
         _write_repo_create_marker(
             api,
@@ -2035,6 +2592,63 @@ def _repo_create_failed_attempt(
     return None
 
 
+def _repo_create_artifact_error_attempt(
+    api: GitHub,
+    core_repo: str,
+    number: int,
+    alias: str,
+    target_repo: str,
+    manage_repo: str,
+    attempts: int,
+    template: str,
+    artifact: dict[str, Any],
+) -> "TriageDeferred | None":
+    """BR-4 (#274): репо есть, но bootstrap-result несёт ``error``.
+
+    ``conclusion=success`` прогона repo-new не отменяет внутреннюю ошибку
+    bootstrap'а: в этом случае НЕ ставим done — повторяем идемпотентный
+    repo-new в пределах лимита попыток, иначе вопрос оператору.
+    """
+    reason = (
+        "bootstrap-result: "
+        + _triage_short(redact_secret_values(str(artifact.get("error"))), 300)
+    )
+    max_attempts = repo_create_max_attempts(api, core_repo)
+    if attempts < max_attempts:
+        ok, dispatch_reason = _dispatch_repo_new(
+            api, core_repo, number, alias, target_repo,
+            manage_repo, attempts + 1, template,
+        )
+        if ok or dispatch_reason.startswith("busy"):
+            log(
+                f"issue #{number}: репо {target_repo} есть, но "
+                f"bootstrap не завершён ({reason}) — повторяю repo-new"
+            )
+            return TRIAGE_DEFERRED
+        clarify_issue(
+            api,
+            core_repo,
+            number,
+            f"не удалось повторить создание `{alias}` через "
+            f"`{manage_repo}`: "
+            f"{_triage_short(redact_secret_values(dispatch_reason), 300)}",
+        )
+        return None
+    _write_repo_create_marker(
+        api, core_repo, number, target_repo, max(1, attempts),
+        "failed", conclusion="failed", detail=reason,
+    )
+    clarify_issue(
+        api,
+        core_repo,
+        number,
+        f"repo `{target_repo}` существует, но bootstrap не "
+        f"завершился за {max(1, attempts)} попыток ({reason}) — "
+        "верните harness:task для повтора",
+    )
+    return None
+
+
 def _triage_create_repo(
     api: GitHub,
     core_repo: str,
@@ -2046,20 +2660,40 @@ def _triage_create_repo(
 ) -> "str | TriageDeferred | None":
     """Ветка create_repo: гейты → доверенное создание → регистрация target.
 
-    Гейты до нового запуска (до любых мутаций): явный template — только целая
-    строка `template: vite` в теле issue (#228: missing/unknown/non-web шаблоны
-    и leaf через обычный target triage не создаются), variable-выключатель
-    HARNESS_AUTOCREATE_REPOS=1, валидное имя <slug> и дневной кап
-    HARNESS_AUTOCREATE_DAILY. Marker и существование репозитория проверяются
-    ДО капа: продолжение уже начатой попытки и идемпотентное подтверждение не
-    должны превращаться в новый «кап исчерпан».
+    Гейты (до любых мутаций): коллизия alias с существующим target'ом/репо,
+    явный template — только целая строка `template: vite` в теле issue (#228:
+    missing/unknown/non-web шаблоны и leaf через обычный target triage не
+    создаются), variable-выключатель HARNESS_AUTOCREATE_REPOS=1, валидное имя
+    <slug>. Дневной кап HARNESS_AUTOCREATE_DAILY проверяется перед первой
+    попыткой создания, и место резервируется ДО dispatch repo-new. Marker и
+    существование репозитория проверяются ДО капа: продолжение уже начатой
+    попытки и идемпотентное подтверждение не должны превращаться в новый
+    «кап исчерпан».
 
     `manage / repo-new` асинхронен, поэтому «создано» подтверждается только
-    успешным завершением bootstrap'а и его артефактом `bootstrap-result` для
-    нужного репозитория. GET /repos=200 сам по себе недостаточен: cancelled/
-    failed/in-progress run мог уже создать пустое репо, но ещё не завершить
-    bootstrap. До подтверждения issue откладывается (TRIAGE_DEFERRED).
+    успешным завершением bootstrap'а и его артефактом `bootstrap-result`
+    (create/exists именно нужного репозитория). GET /repos=200 сам по себе
+    недостаточен: cancelled/failed/in-progress run мог уже создать пустое
+    репо, но ещё не завершить bootstrap. До подтверждения issue откладывается
+    (TRIAGE_DEFERRED), отменённый или упавший прогон — неуспешная попытка
+    (bounded-повтор, потом вопрос оператору), а не «создано» (инцидент #169).
+    Имя, занятое известным target'ом/репо, до гейтов уходит в clarify с
+    просьбой выбрать другое.
     """
+    proposed = build_repo_name(decision["repo_name"])
+    proposed_repo = f"{core_repo.split('/', 1)[0]}/{proposed}" if proposed else ""
+    # Коллизия alias — ДО гейтов: иначе triage создал бы репозиторий с именем
+    # существующего target'а и перезаписал его манифест/мост. Тот же alias,
+    # указывающий на этот же репо, не коллизия (повторный triage идемпотентен).
+    if proposed and target_alias_taken(api, core_repo, proposed, repo=proposed_repo):
+        clarify_issue(
+            api,
+            core_repo,
+            number,
+            f"имя `{proposed}` уже занято target'ом/репозиторием ({source}): "
+            "укажите другое имя, например «создай репо `другое-имя`»",
+        )
+        return None
     template = extract_repo_template(issue_body)
     if not template:
         # #228: fail-closed до repo-new dispatch, лейблов, variables и
@@ -2096,7 +2730,7 @@ def _triage_create_repo(
             f"`1`, сейчас `{switch or 'не задана'}`",
         )
         return None
-    repo_name = build_repo_name(decision["repo_name"])
+    repo_name = proposed
     if not repo_name:
         clarify_issue(
             api,
@@ -2111,15 +2745,18 @@ def _triage_create_repo(
     target_repo = f"{owner}/{repo_name}"
     manage_repo = env(MANAGE_REPO_ENV) or f"{owner}/fah-manage-settings"
     # Метка предыдущей попытки (progress-комментарий): состояние прогона,
-    # номер попытки и id прогона repo-new.
+    # номер попытки и id прогона repo-new. Marker и существование репозитория
+    # проверяются ДО капа: продолжение уже начатой попытки и идемпотентное
+    # подтверждение не должны превращаться в новый «кап исчерпан».
     marker = _repo_create_marker(api, core_repo, number, target_repo)
     state = str(marker.get("state") or "")
     attempts = _repo_create_attempts(marker)
     try:
-        repo_exists = _repo_exists(api, target_repo)
+        repo_info = _repo_info(api, target_repo)
     except (GitHubError, HarnessError) as exc:
         log(f"issue #{number}: проверка репо {target_repo} не удалась ({exc}) — defer")
         return TRIAGE_DEFERRED
+    repo_exists = repo_info is not None
     if state == "unknown":
         # Progress не прочитали — второй repo-new не запускаем (живой run
         # не отменяем), следующий dispatch проверит снова.
@@ -2133,10 +2770,50 @@ def _triage_create_repo(
         info = _repo_new_attempt_state(api, manage_repo, target_repo, marker)
         kind = str(info.get("kind") or "unknown")
         age = float(info.get("age") or 0.0)
+        if kind == "unavailable":
+            # Временный сбой API не является неуспешной попыткой: повторный
+            # workflow может отменить/продублировать живой bootstrap.
+            return _defer_repo_create(api, core_repo, number, target_repo, marker, info)
         if kind == "success" and repo_exists:
             # Репозиторий существует, bootstrap успешно завершён и его
-            # bootstrap-result подтверждён — только теперь можно фиксировать
-            # создание и запускать target-register.
+            # bootstrap-result (create/exists) подтверждён — только теперь
+            # можно фиксировать создание и запускать target-register.
+            # conclusion=success не отменяет внутреннюю ошибку bootstrap'а:
+            # артефакт с error — не done, повторяем repo-new (#274 BR-4).
+            # Сбой чтения артефакта — unavailable: defer, не failed-попытка.
+            run = info.get("run") if isinstance(info, dict) else None
+            try:
+                artifact = _repo_new_run_artifact(api, manage_repo, run) if run else None
+            except (GitHubError, HarnessError) as exc:
+                return _defer_repo_create(
+                    api, core_repo, number, target_repo, marker,
+                    {
+                        "kind": "unavailable",
+                        "run": run,
+                        "run_id": info.get("run_id"),
+                        "run_url": info.get("run_url"),
+                        "age": age,
+                        "detail": f"bootstrap-result временно недоступен: {exc}",
+                    },
+                )
+            if artifact and artifact.get("error"):
+                return _repo_create_artifact_error_attempt(
+                    api, core_repo, number, alias, target_repo,
+                    manage_repo, attempts, template, artifact,
+                )
+            default_branch = str(repo_info.get("default_branch") or "")
+            if default_branch and default_branch != "main":
+                # Abandon: резерв капа не должен остаться на issue.
+                _release_autocreate_reservation(api, core_repo, number)
+                clarify_issue(
+                    api,
+                    core_repo,
+                    number,
+                    f"репозиторий {target_repo} существует, но default branch "
+                    f"`{default_branch}` вместо `main` ({source}) — новый target "
+                    "создаётся от `main`; приведите ветку или укажите её в манифесте",
+                )
+                return None
             result = _finish_created_repo(
                 api,
                 core_repo,
@@ -2166,10 +2843,6 @@ def _triage_create_repo(
                 # target-register. Done-marker best-effort, не роняем очередь.
                 log(f"issue #{number}: не удалось записать done-marker ({exc})")
             return result
-        if kind == "unavailable":
-            # Временный сбой API не является неуспешной попыткой: повторный
-            # workflow может отменить/продублировать живой bootstrap.
-            return _defer_repo_create(api, core_repo, number, target_repo, marker, info)
         if kind == "running":
             if age < repo_create_run_wait_minutes(api, core_repo):
                 return _defer_repo_create(api, core_repo, number, target_repo, marker, info)
@@ -2191,7 +2864,51 @@ def _triage_create_repo(
     if repo_exists and state != "failed":
         # Репозиторий существует и не связан с незавершённой/неуспешной
         # попыткой: подтверждаем создание (или повторяем идемпотентно, без
-        # дублей комментария и target-register).
+        # дублей комментария и target-register). Если bootstrap ещё идёт или
+        # состояние прогона нечитаемо — не объявляем done; артефакт с error —
+        # повтор (#274 BR-4).
+        if state != "done" and marker:
+            info = _repo_new_attempt_state(api, manage_repo, target_repo, marker)
+            kind = str(info.get("kind") or "")
+            if kind in {"running", "unavailable"}:
+                # Bootstrap ещё идёт или состояние недоступно: репо уже виден,
+                # но настройки/лейблы/ишью могут быть не применены — не done.
+                return _defer_repo_create(
+                    api, core_repo, number, target_repo, marker, info
+                )
+            run = info.get("run") if isinstance(info, dict) else None
+            try:
+                artifact = _repo_new_run_artifact(api, manage_repo, run) if run else None
+            except (GitHubError, HarnessError) as exc:
+                return _defer_repo_create(
+                    api, core_repo, number, target_repo, marker,
+                    {
+                        "kind": "unavailable",
+                        "run": run,
+                        "run_id": info.get("run_id"),
+                        "run_url": info.get("run_url"),
+                        "age": float(info.get("age") or 0.0),
+                        "detail": f"bootstrap-result временно недоступен: {exc}",
+                    },
+                )
+            if artifact and artifact.get("error"):
+                return _repo_create_artifact_error_attempt(
+                    api, core_repo, number, alias, target_repo,
+                    manage_repo, attempts, template, artifact,
+                )
+        default_branch = str((repo_info or {}).get("default_branch") or "")
+        if default_branch and default_branch != "main":
+            # Abandon: резерв капа не должен остаться на issue.
+            _release_autocreate_reservation(api, core_repo, number)
+            clarify_issue(
+                api,
+                core_repo,
+                number,
+                f"репозиторий {target_repo} существует, но default branch "
+                f"`{default_branch}` вместо `main` ({source}) — новый target "
+                "создаётся от `main`; приведите ветку или укажите её в манифесте",
+            )
+            return None
         result = _finish_created_repo(
             api,
             core_repo,
@@ -2205,6 +2922,9 @@ def _triage_create_repo(
             template=template,
         )
         if state != "done":
+            # Ставим marker после эффектов: падение между комментарием и
+            # marker'ом не приведёт к пропуску комментария при следующем
+            # dispatch (лейбл harness:autocreated уже служит признаком).
             try:
                 _write_repo_create_marker(
                     api, core_repo, number, target_repo, attempts or 1, "done"
@@ -2214,11 +2934,11 @@ def _triage_create_repo(
                 # блокируем остальную очередь из-за временного сбоя comments.
                 log(f"issue #{number}: не удалось записать done-marker ({exc})")
         return result
-    # Только теперь действительно нужен новый запуск. Кап не должен блокировать
-    # продолжение pending-попытки или идемпотентное подтверждение уже
-    # существующего репозитория, поэтому он проверяется после marker/existence.
+    # Только теперь действительно нужен новый запуск (репо нет, либо прошлые
+    # попытки исчерпаны и репо не подтверждён): первая попытка или ручной
+    # retry после неуспеха.
     cap = auto_create_daily_cap(api, core_repo)
-    created = count_autocreated_today(api, core_repo)
+    created = count_autocreated_today(api, core_repo, exclude=number)
     if created >= cap:
         clarify_issue(
             api,
@@ -2229,11 +2949,14 @@ def _triage_create_repo(
             f"(variable `{AUTO_CREATE_DAILY}`)",
         )
         return None
-    # Новый запуск: первая попытка или ручной retry после неуспеха.
+    # Резерв капа ДО repo-new: параллельный dispatch увидит занятое место и
+    # не создаст лишний репозиторий сверх дневного лимита.
+    _reserve_autocreate(api, core_repo, number)
     ok, dispatch_reason = _dispatch_repo_new(
         api, core_repo, number, alias, target_repo, manage_repo, 1, template
     )
     if not ok:
+        _release_autocreate_reservation(api, core_repo, number)
         if dispatch_reason.startswith("busy"):
             upsert_progress(
                 api,
@@ -2242,6 +2965,31 @@ def _triage_create_repo(
                 queued={
                     "state": "pending",
                     "detail": f"жду завершения repo-new: {dispatch_reason}",
+                },
+            )
+            log(
+                f"issue #{number}: {dispatch_reason} — deferred to a later dispatch"
+            )
+            return TRIAGE_DEFERRED
+        if dispatch_reason.startswith("give-up"):
+            # Slice 2: give-up появился между triage и dispatch. Терминальный
+            # issue не clarify'им и не помечаем pending repo-new — следующий
+            # dispatch увидит terminal в снимке очереди и пропустит issue.
+            log(
+                f"issue #{number}: repo-new не запущен ({dispatch_reason}) — "
+                "issue terminal, deferred to a later dispatch"
+            )
+            return TRIAGE_DEFERRED
+        if dispatch_reason.startswith("unverified"):
+            # Fail-closed: live-лейблы не прочитаны — оставляем pending,
+            # следующий dispatch перечитает и решит заново.
+            upsert_progress(
+                api,
+                core_repo,
+                number,
+                queued={
+                    "state": "pending",
+                    "detail": f"repo-new отложен: {dispatch_reason}",
                 },
             )
             log(
@@ -2257,11 +3005,13 @@ def _triage_create_repo(
             f"{_triage_short(redact_secret_values(dispatch_reason), 300)}",
         )
         return None
-    # repo-new асинхронен: сам факт запуска ничего не подтверждает. Успешный
-    # run + bootstrap-result будут проверены следующим dispatch'ем.
+    # repo-new асинхронен: GET 200 сразу после dispatch ничего не
+    # подтверждает (репо мог появиться до падения bootstrap). Успех
+    # объявляет следующий прогон: conclusion=success + create/exists-артефакт
+    # + репо + default branch.
     log(
-        f"issue #{number}: repo-new запущен для {target_repo}, ждём подтверждённый "
-        "bootstrap — deferred to a later dispatch"
+        f"issue #{number}: repo-new запущен для {target_repo}, "
+        "подтверждение на следующем dispatch"
     )
     return TRIAGE_DEFERRED
 
@@ -2403,11 +3153,14 @@ def triage_issue(
 def main() -> int:
     core_repo = env("GITHUB_REPOSITORY", required=True)
     owner = core_repo.split("/", 1)[0]
-    work_repo = env("WORK_REPO") or f"{owner}/harness-work"
+    work_repo = env("WORK_REPO") or f"{owner}/fah-work"
     api = GitHub()
     # Лейблы создаются сами — чтобы новый механизм не требовал ручного bootstrap.
     api.ensure_label(core_repo, "harness:publish", "0e8a16", "replay publish для открытого PR")
     api.ensure_label(core_repo, "harness:continue", "fbca04", "продолжить многошаговую задачу")
+    api.ensure_label(
+        core_repo, GIVE_UP_LABEL, "b60205", "терминальная остановка; снимает оператор"
+    )
     api.ensure_label(
         core_repo, "harness:needs-labels", "fbca04", "guard ждёт allow-deps / allow-tests"
     )
@@ -2423,11 +3176,18 @@ def main() -> int:
     skip_comment_id: int | None = None
     if env("GITHUB_EVENT_NAME") == "issue_comment":
         event_path = env("GITHUB_EVENT_PATH", required=True)
-        event = json.loads(Path(event_path).read_text(encoding="utf-8"))
-        apply_comment_command(api, core_repo, event)
-        # Тот же комментарий не должен примениться второй раз в rescue-скане
-        # ниже: иначе лишние get_issue/add_labels/upsert_progress на прогон.
-        skip_comment_id = event_comment_id(event)
+        try:
+            event = json.loads(Path(event_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            # Битый/недоступный event не должен ронять прогон: rescue-скан
+            # ниже всё равно дособерёт команду из комментариев.
+            log(f"event не прочитан ({exc}) — пропускаю event-путь")
+            event = {}
+        if isinstance(event, dict):
+            apply_comment_command(api, core_repo, event)
+            # Тот же комментарий не должен примениться второй раз в rescue-скане
+            # ниже: иначе лишние get_issue/add_labels/upsert_progress на прогон.
+            skip_comment_id = event_comment_id(event)
 
     # Вариант A (инцидент #48): на ЛЮБОМ событии дособираем `/harness …`-
     # команды, потерянные отменённым или упавшим issue_comment-прогоном.
@@ -2442,7 +3202,13 @@ def main() -> int:
         log(f"comment rescue: пропущен ({str(exc)[:160]})")
 
     paused = truthy(api.get_variable(core_repo, "HARNESS_PAUSED"))
-    promote_subissues(api, core_repo)
+    # promote идёт ДО раннего return по паузе, но сам уважает паузу: на
+    # HARNESS_PAUSED лейблы саб-ишью не двигаем (флаг передаётся явно).
+    promote_subissues(api, core_repo, paused=paused)
+    # Owner/member-ишью с target, но без harness:* (#191): выдать им
+    # harness:task/backlog ДО выборки очереди, чтобы задача стартовала
+    # в этом же прогоне, а не ждала cron.
+    intake_targeted_issues(api, core_repo)
     issues = api.list_issues(core_repo, labels="harness:task")
     continuing = api.list_issues(core_repo, labels="harness:continue")
     merged = {int(i["number"]): i for i in issues + continuing}
@@ -2454,6 +3220,18 @@ def main() -> int:
         if "harness:project" in labels:
             # Umbrella-родитель проекта вне очереди: он не задача, а точка
             # обзора проекта (daily/хроника). Никаких queued-статусов.
+            continue
+        if GIVE_UP_LABEL in labels:
+            # Терминальный give-up не ждёт свободный слот и не является
+            # ручным retry. Оставляем явный terminal-статус в progress.
+            # Эта ветка идёт перед harness:active (main, #180): give-up+active
+            # — terminal, а не «dispatch выполнен, issue в работе».
+            upsert_progress(
+                api,
+                core_repo,
+                number,
+                queued={"state": "done", "detail": GIVE_UP_DETAIL},
+            )
             continue
         if "harness:active" in labels:
             # Dispatch уже выполнен: активный агент не может одновременно
@@ -2476,6 +3254,16 @@ def main() -> int:
                 core_repo,
                 number,
                 queued={"state": "pending", "detail": DRY_RUN_PENDING_DETAIL},
+            )
+            continue
+        if "harness:done" in labels:
+            # Завершённая issue, у которой остался queue-лейбл: не «ожидает
+            # dispatch» и не должна получать queued=running.
+            upsert_progress(
+                api,
+                core_repo,
+                number,
+                queued={"state": "done", "detail": "issue завершён (harness:done)"},
             )
             continue
         if "harness:blocked" in labels:
@@ -2507,7 +3295,8 @@ def main() -> int:
     # Считаем его busy до явного снятия лейбла, иначе cleanup закрытой issue
     # может ошибочно освободить слот ещё живого A/B-прогона.
     active = api.list_issues(core_repo, labels="harness:active", state="all")
-    if active and watchdog(api, core_repo, active):
+    watchdog_reset = bool(active) and watchdog(api, core_repo, active)
+    if watchdog_reset:
         # Часть active могла быть снята watchdog'ом — перечитываем,
         # чтобы освободившиеся слоты сразу занялись.
         active = api.list_issues(core_repo, labels="harness:active", state="all")
@@ -2532,11 +3321,29 @@ def main() -> int:
     dispatch_holder = new_holder("dispatch")
     for issue in issues:
         number = int(issue["number"])
+        if watchdog_reset:
+            # Снимок очереди прочитан ДО watchdog: он мог снять с issue
+            # task/continue. Перечитываем живой issue перед любыми мутациями.
+            live = _recheck_after_watchdog(api, core_repo, issue)
+            if live is None:
+                continue
+            issue = live
         labels = issue_labels(issue)
         if "harness:project" in labels:
             # Guard родителя проекта: umbrella никогда не dispatch'ится —
             # даже если на нём вручную поставили harness:task.
             log(f"issue #{number}: harness:project — umbrella вне очереди, skip")
+            continue
+        if "harness:done" in labels:
+            # Завершённая задача с оставшимся queue-лейблом не запускается
+            # повторно: терминальный done сильнее случайного task.
+            log(f"issue #{number}: harness:done — завершённая задача, skip")
+            continue
+        if GIVE_UP_LABEL in labels:
+            # Даже task+failed+give-up не является ручным retry: terminal
+            # снимается только оператором, после чего задача снова попадёт
+            # в очередь через task/continue.
+            log(f"issue #{number}: harness:give-up — terminal state, skip")
             continue
         if DRY_RUN_LABEL in labels:
             # Задача A/B-эксперимента: PR существует, обычный прогон создал бы
@@ -2574,7 +3381,9 @@ def main() -> int:
         if not target:
             match = re.match(r"\s*\[([a-z0-9_-]+)\]", str(issue.get("title") or ""), re.IGNORECASE)
             if match:
-                target = match.group(1)
+                # Alias'ы всегда нижним регистром: [CORE] должен резолвиться
+                # в targets/core.yml, а не искать targets/CORE.yml.
+                target = match.group(1).lower()
         if target and f"target:{target}" not in labels:
             api.add_labels(core_repo, number, [f"target:{target}"])
         if not target:
@@ -2619,13 +3428,33 @@ def main() -> int:
         # здесь же: triage_issue возвращает alias, и путь проходит через
         # load_target выше.
         attach_to_project_parent(api, core_repo, issue, target)
-        # Гонка с асинхронным `manage / repo-new`: манифест уже есть (мост), а
-        # репозиторий ещё не создан (GitHub API 404). Не фейлим issue — просто
-        # откладываем, следующий dispatch подхватит после создания репо.
-        if bridge_manifest and not target_repo_ready(api, manifest):
+        # Гонка с асинхронным `manage / repo-new`: репозитория может ещё не
+        # быть (GitHub API 404). Поведение ОДИНАКОВО для файлового манифеста и
+        # bridge: не фейлим issue, откладываем с progress, следующий dispatch
+        # подхватит после создания репо.
+        try:
+            repo_ready = target_repo_ready(api, manifest)
+        except (GitHubError, HarnessError) as exc:
+            upsert_progress(
+                api,
+                core_repo,
+                number,
+                queued={
+                    "state": "pending",
+                    "detail": f"target repo не проверен: {str(exc)[:120]}",
+                },
+            )
+            log(f"issue #{number}: target repo {manifest['repo']} не проверен ({exc}) — deferred")
+            continue
+        if not repo_ready:
+            detail = f"target {target}: репозиторий {manifest['repo']} ещё не готов"
+            upsert_progress(
+                api, core_repo, number, queued={"state": "pending", "detail": detail}
+            )
             log(
-                f"issue #{number}: target {target} repo {manifest['repo']} ещё не "
-                "создан (repo-new async) — deferred to a later dispatch"
+                f"issue #{number}: {detail} "
+                f"(manifest={'file' if not bridge_manifest else 'bridge'}) "
+                "— deferred to a later dispatch"
             )
             continue
 
@@ -2669,14 +3498,44 @@ def main() -> int:
             try:
                 base_sha = api.branch_sha(target_repo, manifest["branch"])
             except GitHubError as exc:
-                # Тот же race: репо исчез/ещё не готов — откладываем, а не падаем.
-                if exc.status == 404 and bridge_manifest:
-                    log(
-                        f"issue #{number}: target {target} repo {target_repo} "
-                        "недоступен (404) — deferred to a later dispatch"
-                    )
-                    continue
-                raise
+                if exc.status != 404:
+                    raise
+                # Ветки нет при ЛЮБОМ источнике манифеста: у bridge это мог быть
+                # тот же async race, но вечно откладывать нельзя. Fail с
+                # progress и понятным комментарием; retry вернёт задачу.
+                fail_issue(
+                    api,
+                    core_repo,
+                    number,
+                    f"target {target}: ветка {manifest['branch']} не найдена в {target_repo}",
+                )
+                api.comment(
+                    core_repo,
+                    number,
+                    f"Target `{target}`: ветка `{manifest['branch']}` не найдена в "
+                    f"`{target_repo}` "
+                    f"(manifest={'bridge' if bridge_manifest else 'file'}). "
+                    "Проверьте манифест/репозиторий, затем верните `harness:task`.",
+                )
+                continue
+        # Fresh-read перед lease: очередной snapshot мог устареть после
+        # give-up.  Ошибка чтения — fail-closed defer, а не dispatch по stale
+        # данным.
+        live = _live_labels(api, core_repo, number, "dispatch before lease")
+        if live is None:
+            log(f"issue #{number}: dispatch deferred because live labels unavailable")
+            continue
+        if GIVE_UP_LABEL in live:
+            log(f"issue #{number}: harness:give-up — terminal state wins before lease")
+            upsert_progress(
+                api,
+                core_repo,
+                number,
+                queued={"state": "done", "detail": GIVE_UP_DETAIL},
+            )
+            continue
+        labels = list(live)
+        iterative = "harness:continue" in labels
         # Single-flight gate: dispatch and the A/B batch may both have seen the
         # same free slot. Acquire the shared lease immediately before the
         # non-atomic active-label mutation, and verify ownership once more just
@@ -2707,105 +3566,229 @@ def main() -> int:
             continue
         if not owns_lease:
             log(f"issue #{number}: slot lease перехвачен другим holder, deferred")
-            _release_slot_lease(api, core_repo, number, "dispatch")
+            _release_slot_lease(api, core_repo, number, "dispatch", holder=dispatch_holder)
+            continue
+        # Второй fresh-read: give-up мог появиться после acquire, пока lease
+        # ещё не был занят issue-ом.
+        live = _live_labels(api, core_repo, number, "dispatch before active")
+        if live is None:
+            log(f"issue #{number}: dispatch deferred before active because live labels unavailable")
+            _release_slot_lease(api, core_repo, number, "dispatch", holder=dispatch_holder)
+            continue
+        if GIVE_UP_LABEL in live:
+            log(f"issue #{number}: harness:give-up — terminal state wins before active")
+            _release_slot_lease(api, core_repo, number, "dispatch", holder=dispatch_holder)
             continue
         try:
             api.add_labels(core_repo, number, ["harness:active"])
         except Exception:
             # The slot was not actually taken; do not leave our lease behind.
-            _release_slot_lease(api, core_repo, number, "dispatch")
+            _release_slot_lease(api, core_repo, number, "dispatch", holder=dispatch_holder)
             raise
-        api.remove_label(core_repo, number, "harness:task")
-        if iterative:
-            api.remove_label(core_repo, number, "harness:continue")
+        try:
+            os.environ["WORK_RUN_REPO"] = work_repo
+            # Ранний маркер старта: watchdog считает возраст от
+            # run_started_at, и он обязан появиться сразу после active,
+            # до тяжёлых чтений/записи state.
+            upsert_progress(
+                api,
+                core_repo,
+                number,
+                run_started_at=utcnow(),
+                queued={"state": "running", "detail": f"dispatch: target `{target}`"},
+                dispatch={"state": "running", "detail": f"base `{base_sha[:12]}`"},
+            )
+            api.remove_label(core_repo, number, "harness:task")
+            if iterative:
+                api.remove_label(core_repo, number, "harness:continue")
 
-        os.environ["WORK_RUN_REPO"] = work_repo
-        # Архив прошлого прогона уходит в тот же комментарий, чтобы в issue
-        # был один живой отчёт со ссылками, а не отдельное «старое» сообщение.
-        existing_comments = api.issue_comments(core_repo, number)
-        bot_login = env("HARNESS_BOT_LOGIN") or "free-autonomy-harness-bot[bot]"
-
-        # Состояние/план обязаны существовать в issue с момента dispatch, а не
-        # только после успешного publish. Иначе при падении агента в issue
-        # остаётся только старый прогресс и оператору приходится писать план
-        # вручную. Существующий незавершённый state (и план в нём) сохраняем.
-        previous_state: dict[str, Any] | None = None
-        for comment in reversed(existing_comments):
-            author = str((comment.get("user") or {}).get("login") or "")
-            if bot_login and author != bot_login:
-                continue
-            parsed = parse_state_comment(str(comment.get("body") or ""))
-            if parsed is not None:
-                previous_state = parsed
-                break
-        state_action = upsert_state(
-            api, core_repo, number, seed_state(previous_state), bot_login=bot_login
-        )
-        log(f"issue #{number}: state {state_action} by dispatch")
-
-        # Удаляем отдельные комментарии-архивы старой версии: теперь архив
-        # лежит внутри живого progress-комментария.
-        for comment in existing_comments:
-            if "<!-- harness-run-ledger v1 -->" in str(comment.get("body") or ""):
+            # Третий fresh-read после active mutation: если give-up успел появиться,
+            # откатываем active/lease до любых progress/state-обновлений.
+            live = _live_labels(api, core_repo, number, "dispatch after active")
+            if live is None or GIVE_UP_LABEL in live:
+                if live is None:
+                    # Fail-closed defer, НЕ terminal (#200): без подтверждённого
+                    # лейбла нельзя писать done=give-up, а issue уже лишилась
+                    # task/continue выше — возвращаем queue-лейбл, иначе задача
+                    # молча теряется из очереди. Следующий dispatch перечитает
+                    # live-labels; подтверждённый give-up там всё равно победит.
+                    log(f"issue #{number}: dispatch rolled back to queue because live labels unavailable (fail-closed, not give-up)")
+                    try:
+                        api.add_labels(
+                            core_repo, number,
+                            ["harness:continue" if iterative else "harness:task"],
+                        )
+                    except Exception as exc:  # noqa: BLE001 — rollback fail-soft
+                        log(f"issue #{number}: cannot restore queue label after live-read failure ({exc})")
+                else:
+                    log(f"issue #{number}: harness:give-up — terminal state wins after active")
                 try:
-                    api.delete_comment(core_repo, int(comment["id"]))
-                except HarnessError as exc:
-                    log(f"cannot delete legacy ledger comment: {exc}")
-        previous = previous_run_snapshot(load_progress(existing_comments, bot_login))
-        reset_updates: dict[str, Any] = {"previous_run": previous} if previous else {}
-        upsert_progress(
-            api,
-            core_repo,
-            number,
-            **reset_updates,
-            # Явное время запуска: watchdog читает его, а не issue.updated_at,
-            # который обновляется каждые 10 минут heartbeat'ом health.
-            run_started_at=utcnow(),
-            queued={"state": "done", "detail": f"target: `{target}`"},
-            dispatch={"state": "running", "detail": f"base `{base_sha[:12]}`"},
-            agent={"state": "pending"},
-            patch={"state": "pending"},
-            verify={"state": "pending"},
-            pr={"state": "pending"},
-            external={"state": "pending"},
-            merge={"state": "pending"},
-            deploy={"state": "pending" if manifest.get("deployment") else "skipped"},
-            done={"state": "pending"},
-        )
+                    api.remove_label(core_repo, number, "harness:active")
+                except Exception as exc:  # noqa: BLE001 — cleanup fail-soft
+                    log(f"issue #{number}: cannot remove active after terminal race ({exc})")
+                _release_slot_lease(
+                    api, core_repo, number, "dispatch", holder=dispatch_holder
+                )
+                continue
+
+            # Архив прошлого прогона уходит в тот же комментарий, чтобы в issue
+            # был один живой отчёт со ссылками, а не отдельное «старое» сообщение.
+            existing_comments = api.issue_comments(core_repo, number)
+            bot_login = env("HARNESS_BOT_LOGIN") or "free-autonomy-harness-bot[bot]"
+
+            # Состояние/план обязаны существовать в issue с момента dispatch, а не
+            # только после успешного publish. Иначе при падении агента в issue
+            # остаётся только старый прогресс и оператору приходится писать план
+            # вручную. Существующий незавершённый state (и план в нём) сохраняем.
+            previous_state: dict[str, Any] | None = None
+            for comment in reversed(existing_comments):
+                author = str((comment.get("user") or {}).get("login") or "")
+                if bot_login and author != bot_login:
+                    continue
+                parsed = parse_state_comment(str(comment.get("body") or ""))
+                if parsed is not None:
+                    previous_state = parsed
+                    break
+            state_action = upsert_state(
+                api, core_repo, number, seed_state(previous_state), bot_login=bot_login
+            )
+            log(f"issue #{number}: state {state_action} by dispatch")
+
+            # Удаляем отдельные комментарии-архивы старой версии: теперь архив
+            # лежит внутри живого progress-комментария.
+            for comment in existing_comments:
+                if "<!-- harness-run-ledger v1 -->" in str(comment.get("body") or ""):
+                    try:
+                        api.delete_comment(core_repo, int(comment["id"]))
+                    except HarnessError as exc:
+                        log(f"cannot delete legacy ledger comment: {exc}")
+            previous = previous_run_snapshot(load_progress(existing_comments, bot_login))
+            reset_updates: dict[str, Any] = {"previous_run": previous} if previous else {}
+            upsert_progress(
+                api,
+                core_repo,
+                number,
+                **reset_updates,
+                queued={"state": "done", "detail": f"target: `{target}`"},
+                dispatch={"state": "running", "detail": f"base `{base_sha[:12]}`"},
+                agent={"state": "pending"},
+                patch={"state": "pending"},
+                verify={"state": "pending"},
+                pr={"state": "pending"},
+                external={"state": "pending"},
+                merge={"state": "pending"},
+                deploy={"state": "pending" if manifest.get("deployment") else "skipped"},
+                done={"state": "pending"},
+            )
+
+            # Финальный fresh-read стоит непосредственно перед dispatch_workflow.
+            # Это последняя точка, где give-up может выиграть гонку без запуска
+            # агента; после неё terminal всё равно защищает publish-side merge.
+            live = _live_labels(api, core_repo, number, "dispatch before workflow")
+            if live is None or GIVE_UP_LABEL in live:
+                confirmed_give_up = live is not None and GIVE_UP_LABEL in live
+                if live is None:
+                    # Ядро гонки #200: failed live-read НЕ означает give-up.
+                    # Писать done=give-up без лейбла нельзя; задачу возвращаем в
+                    # очередь (task/continue), progress помечаем только отложенной
+                    # — следующий dispatch повторит live-read fail-closed.
+                    log(
+                        f"issue #{number}: dispatch rolled back before workflow "
+                        "because live labels unavailable (fail-closed error, "
+                        "not give-up); queue label restored"
+                    )
+                    try:
+                        api.add_labels(
+                            core_repo, number,
+                            ["harness:continue" if iterative else "harness:task"],
+                        )
+                    except Exception as exc:  # noqa: BLE001 — rollback fail-soft
+                        log(f"issue #{number}: cannot restore queue label before workflow ({exc})")
+                else:
+                    log(f"issue #{number}: harness:give-up — terminal state wins before workflow")
+                try:
+                    api.remove_label(core_repo, number, "harness:active")
+                except Exception as exc:  # noqa: BLE001 — cleanup fail-soft
+                    log(f"issue #{number}: cannot remove active before workflow ({exc})")
+                _release_slot_lease(
+                    api, core_repo, number, "dispatch", holder=dispatch_holder
+                )
+                if confirmed_give_up:
+                    # Лейбл подтверждён live-read — только тогда terminal-progress
+                    # законен (чинит и возможную перезапись done=pending выше).
+                    upsert_progress(
+                        api,
+                        core_repo,
+                        number,
+                        queued={"state": "done", "detail": GIVE_UP_DETAIL},
+                        done={"state": "give-up", "detail": GIVE_UP_DETAIL},
+                    )
+                else:
+                    upsert_progress(
+                        api,
+                        core_repo,
+                        number,
+                        queued={
+                            "state": "pending",
+                            "detail": "dispatch отложен: live labels unavailable (fail-closed)",
+                        },
+                    )
+                continue
+
+            try:
+                api.dispatch_workflow(
+                    work_repo,
+                    "agent.yml",
+                    work_ref,
+                    {
+                        "target": target,
+                        "issue": number,
+                        "base_sha": base_sha,
+                        "issue_repo": core_repo,
+                        "target_repo": target_repo,
+                        # work/agent отклоняет патч, если проверки target не прошли,
+                        # и пробует следующий маршрут до вызова publish.
+                        "verify_json": verify_payload(manifest),
+                        # P5.1: слот ключа — work/agent берёт ключ NVIDIA_API_KEY_<slot>.
+                        "key_slot": str(slot),
+                        # FreeLLMAPI opt-in: маркер `llm: freellmapi` в теле issue.
+                        # Без маркера ключ не передаём — agent.yml оставляет прежний путь.
+                        **({"llm": llm} if (llm := issue_llm(issue)) else {}),
+                    },
+                )
+            except (GitHubError, HarnessError) as exc:
+                # Ошибка dispatch — terminal failed до явного retry лейблом task.
+                # Не оставляем task+failed: такая комбинация раньше навсегда молчала.
+                fail_issue(api, core_repo, number, str(exc))
+                api.comment(core_repo, number, f"Не удалось запустить `work/agent`: {exc}")
+                return 1
+        except (GitHubError, HarnessError) as exc:
+            # Окно после active: сбой подготовки не должен оставлять issue
+            # в active без агента (слот держится до watchdog).
+            log(f"issue #{number}: подготовка dispatch упала ({str(exc)[:160]})")
+            try:
+                fail_issue(api, core_repo, number, f"dispatch setup: {exc}")
+            except (GitHubError, HarnessError) as fail_exc:
+                log(f"issue #{number}: fail_issue тоже упал ({str(fail_exc)[:160]})")
+            try:
+                api.comment(
+                    core_repo, number, f"Не удалось подготовить запуск `work/agent`: {exc}"
+                )
+            except (GitHubError, HarnessError):
+                pass
+            continue
 
         try:
-            api.dispatch_workflow(
-                work_repo,
-                "agent.yml",
-                work_ref,
-                {
-                    "target": target,
-                    "issue": number,
-                    "base_sha": base_sha,
-                    "issue_repo": core_repo,
-                    "target_repo": target_repo,
-                    # work/agent отклоняет патч, если проверки target не прошли,
-                    # и пробует следующий маршрут до вызова publish.
-                    "verify_json": verify_payload(manifest),
-                    # P5.1: слот ключа — work/agent берёт ключ NVIDIA_API_KEY_<slot>.
-                    "key_slot": str(slot),
-                    # FreeLLMAPI opt-in: маркер `llm: freellmapi` в теле issue.
-                    # Без маркера ключ не передаём — agent.yml оставляет прежний путь.
-                    **({"llm": llm} if (llm := issue_llm(issue)) else {}),
-                },
+            upsert_progress(
+                api, core_repo, number,
+                queued={"state": "done", "detail": f"dispatch выполнен: target `{target}`"},
+                dispatch={"state": "done", "detail": "work/agent dispatch'ован"},
+                agent={"state": "running", "detail": "ожидаем запуск контейнера"},
             )
         except (GitHubError, HarnessError) as exc:
-            # Ошибка dispatch — terminal failed до явного retry лейблом task.
-            # Не оставляем task+failed: такая комбинация раньше навсегда молчала.
-            fail_issue(api, core_repo, number, str(exc))
-            api.comment(core_repo, number, f"Не удалось запустить `work/agent`: {exc}")
-            return 1
-
-        upsert_progress(
-            api, core_repo, number,
-            dispatch={"state": "done", "detail": "work/agent dispatch'ован"},
-            agent={"state": "running", "detail": "ожидаем запуск контейнера"},
-        )
+            # Агент уже запущен: сбой косметического progress не откатывает
+            # dispatch и не фейлит issue (heartbeat допишет health/agent).
+            log(f"issue #{number}: progress после dispatch не обновлён ({str(exc)[:160]})")
         dispatched += 1
         free_slots.discard(slot)
         log(f"dispatched #{number} target={target} base={base_sha[:12]} slot={slot} -> {work_repo}")

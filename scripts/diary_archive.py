@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Гигиена дневника (harness-core#15): минимизация старых однотипных комментариев.
+"""Гигиена дневника (fah-core#15): минимизация старых однотипных комментариев.
 
 Повод (владелец, 2026-12-07): «куча мусора, много текста и таблиц, сути ноль;
 почему бы не скрывать прошлые дни или куда-нибудь их сувать». История не
@@ -30,7 +30,7 @@ fail-soft: ошибка минимизации одного комментари
 
 CLI::
 
-    python scripts/diary_archive.py --issue-repo o/harness-core --issue 15 \
+    python scripts/diary_archive.py --issue-repo o/fah-core --issue 15 \
         [--keep-days 2] [--dry-run] [--out file.md]
 """
 from __future__ import annotations

@@ -13,7 +13,14 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.common import GitHub, HarnessError, env, upsert_progress  # noqa: E402
+from scripts.common import (  # noqa: E402
+    GIVE_UP_LABEL,
+    GitHub,
+    HarnessError,
+    env,
+    live_issue_labels,
+    upsert_progress,
+)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -29,6 +36,34 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     api = GitHub()
+    try:
+        live = live_issue_labels(api, args.repo, args.issue)
+    except Exception as exc:  # noqa: BLE001 — без live-state publish не запускаем
+        print(
+            f"cannot verify give-up state for #{args.issue}: {exc}; "
+            "publish dispatch skipped",
+            file=sys.stderr,
+        )
+        return 1
+    if GIVE_UP_LABEL in live:
+        print(f"publish skipped for #{args.issue}: {GIVE_UP_LABEL} is terminal")
+        return 0
+
+    # Повторный live-read нужен перед записью progress: give-up мог появиться
+    # между первым чтением и этим переходом.
+    try:
+        live = live_issue_labels(api, args.repo, args.issue)
+    except Exception as exc:  # noqa: BLE001 — fail-closed, без progress-mutation
+        print(
+            f"cannot recheck give-up state for #{args.issue}: {exc}; "
+            "publish dispatch skipped",
+            file=sys.stderr,
+        )
+        return 1
+    if GIVE_UP_LABEL in live:
+        print(f"publish skipped for #{args.issue}: {GIVE_UP_LABEL} is terminal")
+        return 0
+
     upsert_progress(
         api,
         args.repo,
@@ -36,6 +71,22 @@ def main(argv: list[str] | None = None) -> int:
         verify={"state": "running", "detail": f"notify запускает publish для run `{args.run_id}`"},
         done={"state": "running", "detail": "ожидаем core / publish"},
     )
+
+    # Финальный live-guard стоит непосредственно перед dispatch_workflow.
+    # После него terminal-защита publish-side всё равно проверяет issue повторно.
+    try:
+        live = live_issue_labels(api, args.repo, args.issue)
+    except Exception as exc:  # noqa: BLE001 — fail-closed, без dispatch
+        print(
+            f"cannot verify give-up state before publish dispatch for "
+            f"#{args.issue}: {exc}; publish dispatch skipped",
+            file=sys.stderr,
+        )
+        return 1
+    if GIVE_UP_LABEL in live:
+        print(f"publish skipped for #{args.issue}: {GIVE_UP_LABEL} is terminal")
+        return 0
+
     try:
         ref = api.default_branch(args.repo)
         api.dispatch_workflow(
@@ -50,6 +101,20 @@ def main(argv: list[str] | None = None) -> int:
             },
         )
     except HarnessError as exc:
+        # Dispatch мог упасть уже после появления give-up. В таком случае
+        # failed-лейбл/progress нельзя записывать поверх terminal-состояния.
+        try:
+            live = live_issue_labels(api, args.repo, args.issue)
+        except Exception as live_exc:  # noqa: BLE001 — fail-closed, без failed-mutation
+            print(
+                f"cannot verify give-up state after publish dispatch error for "
+                f"#{args.issue}: {live_exc}",
+                file=sys.stderr,
+            )
+            return 1
+        if GIVE_UP_LABEL in live:
+            print(f"publish skipped for #{args.issue}: {GIVE_UP_LABEL} is terminal")
+            return 0
         try:
             for label in ("harness:active", "harness:task", "harness:continue"):
                 api.remove_label(args.repo, args.issue, label)

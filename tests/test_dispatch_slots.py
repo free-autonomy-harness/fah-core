@@ -86,7 +86,7 @@ class DispatchSlotsTest(unittest.TestCase):
         api.set_variable.side_effect = set_variable
         api.variable_store = variables
 
-        def list_issues(repo, labels, state="open"):
+        def list_issues(repo, labels=None, state="open", **kwargs):
             issues = list(issues_by_label.get(labels, []))
             wanted = {
                 "open": {"open"},
@@ -96,6 +96,15 @@ class DispatchSlotsTest(unittest.TestCase):
             return [issue for issue in issues if issue.get("state", "open") in wanted]
 
         api.list_issues.side_effect = list_issues
+
+        def get_issue(repo: str, number: int) -> dict:
+            for items in issues_by_label.values():
+                for item in items:
+                    if int(item["number"]) == number:
+                        return item
+            return make_issue(number, ["harness:task", "target:sandbox"])
+
+        api.get_issue.side_effect = get_issue
         comments = comments or {}
         api.issue_comments.side_effect = lambda repo, number: list(comments.get(number, []))
         api.default_branch.return_value = "main"
@@ -338,7 +347,7 @@ class DispatchSlotsTest(unittest.TestCase):
         # (до и после снятия застрявшего).
         calls = {"n": 0}
 
-        def list_issues(repo, labels, state="open"):
+        def list_issues(repo, labels=None, state="open", **kwargs):
             if labels == "harness:active":
                 calls["n"] += 1
                 return [make_issue(1, ["harness:active", "target:sandbox"])] if calls["n"] == 1 else []
@@ -366,6 +375,10 @@ class DispatchSlotsTest(unittest.TestCase):
         }
         api = mock.Mock()
         api.issue_comments.side_effect = lambda repo, number: comments[number]
+        api.get_issue.side_effect = lambda repo, number: {
+            "number": number,
+            "labels": [{"name": "harness:active"}],
+        }
         issues = [
             make_issue(1, ["harness:active"]),
             make_issue(2, ["harness:active"]),

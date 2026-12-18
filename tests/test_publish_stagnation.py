@@ -39,6 +39,12 @@ class StagnationTest(unittest.TestCase):
     ) -> tuple[int, mock.Mock, mock.Mock]:
         core = mock.Mock()
         target = target or mock.Mock()
+        target.get_pull.return_value = {
+            "number": 7,
+            "state": "open",
+            "mergeable_state": "clean",
+            "head": {"sha": "b" * 40, "ref": "harness/issue-9-continue"},
+        }
         core.default_branch.return_value = "main"
         core.get_issue.return_value = {
             "number": 9,
@@ -114,7 +120,9 @@ class StagnationTest(unittest.TestCase):
             stack.enter_context(
                 mock.patch.object(publish_run, "head_sha", return_value="b" * 40)
             )
-            stack.enter_context(mock.patch.object(publish_run, "push_branch"))
+            stack.enter_context(
+                mock.patch.object(publish_run, "push_branch", return_value="b" * 40)
+            )
             stack.enter_context(
                 mock.patch.object(
                     publish_run,

@@ -133,6 +133,10 @@ class PublishTest(unittest.TestCase):
             if labels == "harness:failed"
             else []
         )
+        api.get_issue.return_value = {
+            "number": 9,
+            "labels": [{"name": "harness:failed"}],
+        }
         api.issue_comments.return_value = [
             {
                 "user": {"login": "free-autonomy-harness-bot[bot]"},
@@ -190,9 +194,14 @@ class PublishTest(unittest.TestCase):
 
     def test_wait_for_checks_fails_fast_on_bad_status(self) -> None:
         api = mock.Mock()
-        api.combined_status.return_value = {
-            "statuses": [{"context": "harness/verify", "state": "failure"}]
-        }
+        api.list_statuses.return_value = [
+            {
+                "id": 11,
+                "context": "harness/verify",
+                "state": "failure",
+                "creator": {"login": "free-autonomy-harness-bot[bot]"},
+            }
+        ]
         api.check_runs.return_value = []
         with mock.patch("publish.pr.time.sleep") as sleep:
             ok, message = wait_for_checks(
@@ -204,9 +213,14 @@ class PublishTest(unittest.TestCase):
 
     def test_wait_for_checks_requires_external_status(self) -> None:
         api = mock.Mock()
-        api.combined_status.return_value = {
-            "statuses": [{"context": "harness/verify", "state": "success"}]
-        }
+        api.list_statuses.return_value = [
+            {
+                "id": 11,
+                "context": "harness/verify",
+                "state": "success",
+                "creator": {"login": "free-autonomy-harness-bot[bot]"},
+            }
+        ]
         api.check_runs.return_value = []
         with mock.patch("publish.pr.time.sleep"):
             ok, message = wait_for_checks(
@@ -223,16 +237,21 @@ class PublishTest(unittest.TestCase):
     def test_wait_for_checks_ignores_stale_external_success(self) -> None:
         """Retry того же SHA: старый external success не должен закрывать merge."""
         api = mock.Mock()
-        api.combined_status.return_value = {
-            "statuses": [
-                {"context": "harness/verify", "state": "success"},
-                {
-                    "context": "external/verify",
-                    "state": "success",
-                    "created_at": "2026-12-05T11:58:25Z",
-                },
-            ]
-        }
+        api.list_statuses.return_value = [
+            {
+                "id": 11,
+                "context": "harness/verify",
+                "state": "success",
+                "creator": {"login": "free-autonomy-harness-bot[bot]"},
+            },
+            {
+                "id": 12,
+                "context": "external/verify",
+                "state": "success",
+                "created_at": "2026-12-05T11:58:25Z",
+                "creator": {"login": "free-autonomy-harness-bot[bot]"},
+            },
+        ]
         api.check_runs.return_value = []
         with mock.patch("publish.pr.time.sleep"):
             ok, message = wait_for_checks(
@@ -249,16 +268,21 @@ class PublishTest(unittest.TestCase):
 
     def test_wait_for_checks_accepts_fresh_external_success(self) -> None:
         api = mock.Mock()
-        api.combined_status.return_value = {
-            "statuses": [
-                {"context": "harness/verify", "state": "success"},
-                {
-                    "context": "external/verify",
-                    "state": "success",
-                    "created_at": "2026-12-05T12:01:37Z",
-                },
-            ]
-        }
+        api.list_statuses.return_value = [
+            {
+                "id": 11,
+                "context": "harness/verify",
+                "state": "success",
+                "creator": {"login": "free-autonomy-harness-bot[bot]"},
+            },
+            {
+                "id": 12,
+                "context": "external/verify",
+                "state": "success",
+                "created_at": "2026-12-05T12:01:37Z",
+                "creator": {"login": "free-autonomy-harness-bot[bot]"},
+            },
+        ]
         api.check_runs.return_value = []
         ok, message = wait_for_checks(
             api,
@@ -273,8 +297,16 @@ class PublishTest(unittest.TestCase):
     def test_find_open_pr_reuses_same_head_and_base(self) -> None:
         api = mock.Mock()
         api.list_pulls.return_value = [
-            {"number": 1, "head": {"ref": "harness/issue-2-999"}, "base": {"ref": "main"}},
-            {"number": 7, "head": {"ref": "harness/issue-1-123"}, "base": {"ref": "main"}},
+            {
+                "number": 1,
+                "head": {"ref": "harness/issue-2-999", "repo": {"full_name": "org/harness-sandbox"}},
+                "base": {"ref": "main"},
+            },
+            {
+                "number": 7,
+                "head": {"ref": "harness/issue-1-123", "repo": {"full_name": "org/harness-sandbox"}},
+                "base": {"ref": "main"},
+            },
         ]
         pr = find_open_pr(
             api, "org/harness-sandbox", head="harness/issue-1-123", base="main"
@@ -323,7 +355,7 @@ class PublishTest(unittest.TestCase):
 
     def test_pr_body_marks_partial_result(self) -> None:
         body = pr_body(
-            issue_repo="org/harness-core",
+            issue_repo="org/fah-core",
             issue=13,
             target="sandbox",
             route="mistral-large-4-nvidia",
@@ -336,7 +368,7 @@ class PublishTest(unittest.TestCase):
         self.assertIn("partial", body)
         self.assertIn("не мержится автоматически", body)
         plain = pr_body(
-            issue_repo="org/harness-core",
+            issue_repo="org/fah-core",
             issue=13,
             target="sandbox",
             route="r",
@@ -363,10 +395,10 @@ class PublishTest(unittest.TestCase):
         core = mock.Mock()
         core.issue_comments.return_value = []
         state = {"iteration": 1, "finished": True, "plan": ["a", "b"], "pr": "old"}
-        post_state(core, "org/harness-core", 3, state, 2, pr_url="new")
+        post_state(core, "org/fah-core", 3, state, 2, pr_url="new")
 
         args, _ = core.comment.call_args
-        self.assertEqual(args[:2], ("org/harness-core", 3))
+        self.assertEqual(args[:2], ("org/fah-core", 3))
         body = args[2]
         self.assertIn("1. a", body)
         self.assertIn("2. b", body)
@@ -384,7 +416,7 @@ class PublishTest(unittest.TestCase):
                 "body": body,
             }
         ]
-        post_state(core, "org/harness-core", 3, state, 2, pr_url="new")
+        post_state(core, "org/fah-core", 3, state, 2, pr_url="new")
         core.update_comment.assert_called_once()
         self.assertEqual(core.comment.call_count, 1)
 

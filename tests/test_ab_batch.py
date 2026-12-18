@@ -17,8 +17,8 @@ if str(ROOT) not in sys.path:
 from scripts import ab_batch, slot_lease  # noqa: E402
 from scripts.common import GitHubError, HarnessError  # noqa: E402
 
-CORE = "o/harness-core"
-WORK = "o/harness-work"
+CORE = "o/fah-core"
+WORK = "o/fah-work"
 TARGET_REPO = "o/fain"
 
 
@@ -279,6 +279,20 @@ class ParseTest(unittest.TestCase):
         with self.assertRaises(HarnessError):
             ab_batch.disabled_routes(ab_batch.DEFAULT_CHAIN, "nope")
 
+    def test_normalize_and_pair_seed(self):
+        self.assertIsNone(ab_batch.normalize_seed(None))
+        self.assertIsNone(ab_batch.normalize_seed(""))
+        self.assertEqual(ab_batch.normalize_seed(0), 0)  # 0 валиден, не absent
+        self.assertEqual(ab_batch.normalize_seed("42"), 42)
+        self.assertEqual(ab_batch.pair_seed({}, None), None)
+        self.assertEqual(ab_batch.pair_seed({}, 42), 42)
+        self.assertEqual(ab_batch.pair_seed({"seed": 0}, 42), 0)  # пара важнее
+        self.assertEqual(ab_batch.pair_seed({"seed": 7}, 42), 7)
+        with self.assertRaises(HarnessError):
+            ab_batch.normalize_seed("bogus")
+        with self.assertRaises(HarnessError):
+            ab_batch.normalize_seed(True)  # bool — не seed
+
     def test_load_pairs_file_yaml(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "m.yml"
@@ -289,6 +303,22 @@ class ParseTest(unittest.TestCase):
             pairs, defaults = ab_batch.load_pairs_file(path)
         self.assertEqual(pairs, [{"pair": "pair11", "baseline": 46, "retrieved": 47}])
         self.assertEqual(defaults["target"], "fain")
+
+    def test_load_pairs_file_yaml_seed_per_pair(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.yml"
+            path.write_text(
+                "target: fain\nmodel_route: glm-5.3-flash-nvidia\nseed: 42\npairs:\n"
+                "  - {pair: pair11, baseline: 46, retrieved: 47}\n"
+                "  - {pair: pair12, baseline: 70, retrieved: 71, seed: 0}\n"
+                "  - {pair: pair13, baseline: 72, retrieved: 73, seed: 7}\n",
+                encoding="utf-8",
+            )
+            pairs, defaults = ab_batch.load_pairs_file(path)
+        self.assertNotIn("seed", pairs[0])  # без per-pair — применится batch seed
+        self.assertEqual(pairs[1]["seed"], 0)
+        self.assertEqual(pairs[2]["seed"], 7)
+        self.assertEqual(defaults["seed"], 42)
 
 
 class FindPrTest(unittest.TestCase):
@@ -382,6 +412,111 @@ class BatchTest(unittest.TestCase):
         self.assertEqual(pair["baseline"]["cost_usd"], 0.01)
         self.assertTrue(pair["baseline"]["pr"])
         self.assertEqual(pair["base_sha"], "a" * 40)
+
+    def test_seed_pinned_to_both_legs(self):
+        self.good_artifacts()
+        cfg = make_config(self.tmp.name, PAIRS[:1], seed=42)
+        report = run_batch(self.fake, cfg)
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(report["seed"], 42)
+        pair = report["pairs"][0]
+        self.assertEqual(pair["seed"], 42)
+        self.assertEqual(pair["baseline"]["seed"], 42)
+        self.assertEqual(pair["retrieved"]["seed"], 42)
+
+    def test_seed_zero_pair_overrides_batch_seed(self):
+        self.good_artifacts()
+        pairs = [{"pair": "pair11", "baseline": 46, "retrieved": 47, "seed": 0}]
+        cfg = make_config(self.tmp.name, pairs, seed=42)
+        report = run_batch(self.fake, cfg)
+        self.assertEqual(report["seed"], 42)  # batch-default в мета отчёта
+        pair = report["pairs"][0]
+        self.assertEqual(pair["seed"], 0)
+        self.assertEqual(pair["baseline"]["seed"], 0)
+        self.assertEqual(pair["retrieved"]["seed"], 0)
+
+    def test_without_seed_legs_record_seed_none(self):
+        # Старое поведение: без пина seed=None во всех записях (не выдуман 0).
+        self.good_artifacts()
+        cfg = make_config(self.tmp.name, PAIRS[:1])
+        report = run_batch(self.fake, cfg)
+        self.assertIsNone(report["seed"])
+        pair = report["pairs"][0]
+        self.assertIsNone(pair["seed"])
+        self.assertIsNone(pair["baseline"]["seed"])
+        self.assertIsNone(pair["retrieved"]["seed"])
+
+    def test_seed_from_artifact_meta_when_no_pin(self):
+        meta = json.dumps({
+            "status": "success", "seed": 9,
+            "attempts": [{"kind": "route", "duration_s": 1.0}],
+        })
+        for run_id in (1002, 1004):
+            self.fake.artifacts[run_id] = fake_artifact(meta)
+        cfg = make_config(self.tmp.name, PAIRS[:1])
+        report = run_batch(self.fake, cfg)
+        pair = report["pairs"][0]
+        self.assertEqual(pair["baseline"]["seed"], 9)
+        self.assertEqual(pair["retrieved"]["seed"], 9)
+
+    def _seed_report(self, entry):
+        report_path = Path(self.tmp.name) / "ab_batch_report.json"
+        report_path.write_text(json.dumps({
+            "version": 1,
+            "pairs": [entry],
+        }), encoding="utf-8")
+
+    def test_resume_with_new_seed_keeps_finished_leg_seed(self):
+        self._seed_report({
+            "pair": "pair11", "status": "pending", "seed": 42,
+            "baseline": {"status": "success", "run_id": 555, "seed": 42},
+            "retrieved": None,
+        })
+        self.good_artifacts()
+        report = run_batch(self.fake, make_config(self.tmp.name, [PAIRS[0]], seed=43))
+        pair11 = report["pairs"][0]
+        self.assertEqual(pair11["status"], "done")
+        self.assertEqual(pair11["seed"], 42)  # новый пин не перетёр старый
+        self.assertEqual(pair11["baseline"]["seed"], 42)
+        self.assertEqual(pair11["retrieved"]["seed"], 42)
+        self.assertTrue(any("seed 43 не применён" in w for w in report.get("warnings", [])))
+
+    def test_resume_without_seed_keeps_finished_leg_seed(self):
+        self._seed_report({
+            "pair": "pair11", "status": "pending", "seed": 42,
+            "baseline": {"status": "success", "run_id": 555, "seed": 42},
+            "retrieved": None,
+        })
+        self.good_artifacts()
+        report = run_batch(self.fake, make_config(self.tmp.name, [PAIRS[0]]))
+        pair11 = report["pairs"][0]
+        self.assertEqual(pair11["seed"], 42)  # снятый пин не стирает историю
+        self.assertEqual(pair11["retrieved"]["seed"], 42)
+        self.assertTrue(any("не применён" in w for w in report.get("warnings", [])))
+
+    def test_resume_with_new_seed_updates_when_no_leg_finished(self):
+        self._seed_report({
+            "pair": "pair11", "status": "pending", "seed": 42,
+            "baseline": {"status": "failed", "run_id": 555, "seed": 42},
+            "retrieved": None,
+        })
+        self.good_artifacts()
+        report = run_batch(self.fake, make_config(self.tmp.name, [PAIRS[0]], seed=43))
+        pair11 = report["pairs"][0]
+        self.assertEqual(pair11["seed"], 43)
+        self.assertEqual(pair11["baseline"]["seed"], 43)
+        self.assertEqual(pair11["retrieved"]["seed"], 43)
+        self.assertFalse(report.get("warnings"))
+
+    def test_done_pair_seed_not_rewritten_on_resume(self):
+        self._seed_report({
+            "pair": "pair11", "status": "done", "seed": 42,
+            "baseline": {"status": "success", "run_id": 555, "seed": 42},
+            "retrieved": {"status": "success", "run_id": 556, "seed": 42},
+        })
+        report = run_batch(self.fake, make_config(self.tmp.name, [PAIRS[0]], seed=43))
+        self.assertEqual(report["pairs"][0]["seed"], 42)
+        self.assertFalse(report.get("warnings"))
 
     def test_variables_restored_on_dispatch_error(self):
         self.fake.variables[(CORE, "HARNESS_DRY_RUN")] = "false"
@@ -837,7 +972,7 @@ class BuildConfigNewPairsTest(unittest.TestCase):
             path.write_text(
                 "target: fain\n"
                 "model_route: glm-5.3-flash-nvidia\n"
-                "issue_repo: o/harness-core\n"
+                "issue_repo: o/fah-core\n"
                 "pairs:\n"
                 "  - {pair: pair11, baseline: 46, retrieved: 47}\n"
                 "new_pairs:\n"
@@ -859,6 +994,41 @@ class BuildConfigNewPairsTest(unittest.TestCase):
         self.assertTrue(cfg["create_issues"])
         self.assertEqual([p["pair"] for p in cfg["pairs"]], ["pair11", "pair15"])
         self.assertEqual([s["pair"] for s in cfg["new_pairs"]], ["pair14"])
+        self.assertIsNone(cfg["seed"])  # Namespace без seed — прежний default
+
+    def test_seed_precedence_cli_over_manifest_pair_over_batch(self):
+        from argparse import Namespace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.yml"
+            path.write_text(
+                "target: fain\n"
+                "model_route: glm-5.3-flash-nvidia\n"
+                "issue_repo: o/fah-core\n"
+                "seed: 42\n"
+                "pairs:\n"
+                "  - {pair: pair11, baseline: 46, retrieved: 47}\n"
+                "  - {pair: pair12, baseline: 70, retrieved: 71, seed: 7}\n",
+                encoding="utf-8",
+            )
+
+            def build(cli_seed):
+                args = Namespace(
+                    pairs=None, pairs_file=str(path), create_issues=False,
+                    target=None, model_route=None, issue_repo=None, work_repo=None,
+                    routes=None, dry_run=True, max_pairs=None, max_new_pairs=None,
+                    report=str(Path(tmp) / "r.json"), poll_interval=0,
+                    run_timeout=60, publish_timeout=60, preflight_timeout=60,
+                    skip_preflight=False, seed=cli_seed,
+                )
+                return ab_batch.build_config(args)
+
+            cfg = build(None)
+            self.assertEqual(cfg["seed"], 42)  # манифест
+            self.assertEqual(ab_batch.pair_seed(cfg["pairs"][0], cfg["seed"]), 42)
+            self.assertEqual(ab_batch.pair_seed(cfg["pairs"][1], cfg["seed"]), 7)
+            cfg_cli = build(0)
+            self.assertEqual(cfg_cli["seed"], 0)  # CLI важнее, 0 не absent
 
 
 class SlotWaitGuardTest(unittest.TestCase):

@@ -38,8 +38,10 @@ class FakeApi:
         self.states = list(states)
         self.put_calls: list[tuple[str, dict]] = []
         self.put_error = put_error
+        self.get_calls = 0
 
     def get_pull(self, repo, number):
+        self.get_calls += 1
         if len(self.states) > 1:
             return self.states.pop(0)
         return self.states[0]
@@ -50,12 +52,30 @@ class FakeApi:
             raise self.put_error
         return {"message": "Updating pull request branch."}
 
+    def get(self, path):
+        # a...b is a fast-forward for the synthetic SHAs used by these tests.
+        return {"status": "ahead"}
+
 
 class EnsureUpToDateBranchTest(unittest.TestCase):
     def test_clean_pr_is_untouched(self) -> None:
         api = FakeApi([pull(7, "a" * 40, "clean")])
         head, pr = ensure_up_to_date_branch(api, "o/target", pull(7, "a" * 40, "clean"), head="a" * 40)
         self.assertEqual(head, "a" * 40)
+        self.assertEqual(api.put_calls, [])
+
+    def test_clean_pr_returns_actual_head(self) -> None:
+        # Внешний push мог сдвинуть head уже после прогона checks: merge обязан
+        # идти по фактическому head PR, а не по переданному ожидаемому.
+        api = FakeApi([pull(7, "b" * 40, "clean")])
+        head, _ = ensure_up_to_date_branch(
+            api,
+            "o/target",
+            pull(7, "a" * 40, "clean"),
+            head="a" * 40,
+            ls_remote=lambda _api, _repo, _branch: "b" * 40,
+        )
+        self.assertEqual(head, "b" * 40)
         self.assertEqual(api.put_calls, [])
 
     def test_dirty_pr_update_branch_called_and_new_head_returned(self) -> None:
@@ -86,6 +106,48 @@ class EnsureUpToDateBranchTest(unittest.TestCase):
                 api, "o/target", pull(7, "a" * 40, "dirty"), head="a" * 40, poll=0
             )
         self.assertEqual(head, "b" * 40)
+
+    def test_update_branch_202_head_is_checked_against_remote_tip(self) -> None:
+        api = FakeApi([
+            pull(7, "a" * 40, "dirty"),
+            pull(7, "b" * 40, "clean"),
+            pull(7, "b" * 40, "clean"),
+            pull(7, "b" * 40, "clean"),
+        ])
+        remote = mock.Mock(return_value="b" * 40)
+        with mock.patch("publish.pr.time.sleep"):
+            head, _ = ensure_up_to_date_branch(
+                api,
+                "o/target",
+                pull(7, "a" * 40, "dirty"),
+                head="a" * 40,
+                poll=0,
+                ls_remote=remote,
+            )
+        self.assertEqual(head, "b" * 40)
+        self.assertGreaterEqual(remote.call_count, 2)
+        self.assertEqual(api.put_calls, [
+            ("/repos/o/target/pulls/7/update-branch", {"expected_head_sha": "a" * 40})
+        ])
+
+    def test_update_branch_422_requires_stable_caller_head_double_read(self) -> None:
+        api = FakeApi(
+            [pull(7, "a" * 40, "dirty"), pull(7, "a" * 40, "clean")],
+            put_error=GitHubError(
+                422, '{"message":"branch is already up to date"}', "url"
+            ),
+        )
+        remote = mock.Mock(return_value="a" * 40)
+        head, _ = ensure_up_to_date_branch(
+            api,
+            "o/target",
+            pull(7, "a" * 40, "dirty"),
+            head="a" * 40,
+            ls_remote=remote,
+        )
+        self.assertEqual(head, "a" * 40)
+        self.assertEqual(api.get_calls, 2)
+        remote.assert_not_called()
 
     def test_update_branch_403_gives_operator_reason(self) -> None:
         api = FakeApi(
@@ -118,6 +180,7 @@ class DirtyPrFlowTest(unittest.TestCase):
 
         core = mock.Mock()
         target = mock.Mock()
+        target.pull_files.return_value = [{"filename": "x.py"}]
         core.get_issue.return_value = {
             "number": 66,
             "title": "[console] P6.4",
@@ -126,7 +189,7 @@ class DirtyPrFlowTest(unittest.TestCase):
         # Последовательность ответов get_pull: dirty → (после update) clean@new head.
         pr_dirty = pull(7, "a" * 40, "dirty")
         pr_clean = pull(7, "b" * 40, "clean")
-        target.get_pull.side_effect = [pr_dirty, pr_clean]
+        target.get_pull.side_effect = [pr_dirty] + [pr_clean] * 8
         target.put.return_value = {"message": "Updating pull request branch."}
         args = SimpleNamespace(
             artifact_dir="artifact", target="sandbox", issue=66, run_id="777"
@@ -182,15 +245,59 @@ class DirtyPrFlowTest(unittest.TestCase):
                 )
             )
             stack.enter_context(mock.patch.object(publish_run, "checkout_ref", return_value="b" * 40))
+            stack.enter_context(
+                mock.patch("publish.merge.git_ls_remote", return_value="b" * 40)
+            )
+            # update-branch сменил head: publish обязан перегнать guard/verify.
+            stack.enter_context(
+                mock.patch.object(
+                    publish_run, "git", return_value=mock.Mock(stdout="")
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    publish_run,
+                    "guard_check",
+                    return_value={
+                        "ok": True,
+                        "violations": [],
+                        "requires_approval": False,
+                        "approval_paths": [],
+                        "files": [],
+                    },
+                )
+            )
             wait = stack.enter_context(
                 mock.patch.object(
                     publish_run, "wait_for_checks", return_value=(True, "ok")
                 )
             )
-            merge = stack.enter_context(
+
+            def fake_merge(*args, **kwargs):
+                # merge_pr обязан получить callback повторного gate: если он
+                # сдвинет head, checks должны быть перепройдены до merge.
+                target.get_pull.side_effect = None
+                target.get_pull.return_value = pull(7, "d" * 40, "clean")
+                callback = kwargs.get("wait_checks")
+                self.assertIsNotNone(callback)
+                ok, _ = callback("d" * 40)
+                self.assertTrue(ok)
+                return {"sha": "c" * 40}
+
+            review = stack.enter_context(
                 mock.patch.object(
-                    publish_run, "merge_pr", return_value={"sha": "c" * 40}
+                    publish_run,
+                    "dispatch_and_wait_meta_review",
+                    return_value={"id": "88"},
                 )
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    publish_run, "premerge_gate", return_value=(True, [])
+                )
+            )
+            merge = stack.enter_context(
+                mock.patch.object(publish_run, "merge_pr", side_effect=fake_merge)
             )
             stack.enter_context(
                 mock.patch.object(publish_run, "wait_for_ref", return_value=True)
@@ -218,10 +325,17 @@ class DirtyPrFlowTest(unittest.TestCase):
             "/repos/free-autonomy-harness/harness-sandbox/pulls/7/update-branch",
             {"expected_head_sha": "a" * 40},
         )
-        # checks и merge ушли на НОВЫЙ head, а не на старый
-        self.assertEqual(wait.call_args.args[2], "b" * 40)
+        # checks и merge ушли на НОВЫЙ head, а не на старый; повторный gate
+        # callback'а merge_pr относится уже к сдвинутому head.
+        self.assertEqual(
+            [call.args[2] for call in wait.call_args_list], ["b" * 40, "d" * 40]
+        )
+        self.assertEqual(review.call_count, 2)
+        self.assertEqual(review.call_args_list[0].args[5], "b" * 40)
+        self.assertEqual(review.call_args.args[5], "d" * 40)
         self.assertEqual(merge.call_args.args[2], 7)
         self.assertEqual(merge.call_args.args[3], "b" * 40)
+        self.assertIsNotNone(merge.call_args.kwargs.get("wait_checks"))
 
 
 if __name__ == "__main__":

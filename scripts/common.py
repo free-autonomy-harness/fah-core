@@ -17,6 +17,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+# Единственный канонический regex alias'а target'а: определён в
+# scripts/repo_new.py (stdlib-only библиотека bootstrap'а) и переиспользуется
+# здесь, в target_register и repo_new — без трёх разных копий.
+from scripts.repo_new import ALIAS_RE, TARGET_LABEL_COLOR  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS_DIR = ROOT / "targets"
 DEFAULT_API = "https://api.github.com"
@@ -30,6 +35,10 @@ DEFAULT_BOT_LOGIN = "free-autonomy-harness-bot[bot]"
 # `Родитель: owner/repo#N` (его же ищет promote_subissues) и линкуются
 # нативным sub_issues API. A/B-пары (ab_batch) к родителю не привязываются.
 PROJECT_LABEL = "harness:project"
+# Терминальная остановка задачи. Снимать этот лейбл может только оператор;
+# автоматические retry/resume не возвращают такую задачу в очередь.
+GIVE_UP_LABEL = "harness:give-up"
+GIVE_UP_DETAIL = "give-up: задача остановлена; вернуть в очередь может только оператор"
 PARENT_MARK = "Родитель: "
 AB_PAIR_MARK = "<!-- ab-pair:"
 # A2/A4: итерации как концепция уходят — закрытие задачи решает тестирующий
@@ -398,13 +407,41 @@ def normalize_progress_transitions(progress: dict[str, Any]) -> None:
     queued["detail"] = "dispatch выполнен, issue в работе"
 
 
-def upsert_progress(api: GitHub, repo: str, issue: int, **updates: dict[str, Any]) -> bool:
+def pending_stage_updates(*, keep: Iterable[str] = ()) -> dict[str, dict[str, str]]:
+    """Сбросить этапы прошлого прогона в pending перед возвратом issue в очередь.
+
+    core / resume возвращает задачу из blocked/failed/dry-run в очередь, но
+    старые этапы (agent running, verify failed, merge done, ...) оставались в
+    progress-комментарии и читались как состояние нового прогона. Один общий
+    helper вместо ручного списка в каждом вызывающем.
+    """
+    kept = set(keep)
+    return {
+        key: {"state": "pending"}
+        for key, _label in PROGRESS_STAGES
+        if key not in kept
+    }
+
+
+def upsert_progress(
+    api: GitHub,
+    repo: str,
+    issue: int,
+    *,
+    bump_heartbeat: bool = True,
+    expected: dict[str, str] | None = None,
+    **updates: dict[str, Any],
+) -> bool:
     """Обновить один комментарий-статус в issue (не создавать новый каждый раз).
 
-    Возвращает ``True``, если progress записан. Ошибку API по-прежнему не
-    поднимаем (большинство вызывающих не должны ронять dispatch), но вызывающий
-    может проверить результат и применить fail-closed-политику там, где
-    отсутствие marker'а опасно.
+    ``bump_heartbeat=False`` не трогает ``heartbeat_at``: health-обзор не
+    должен выглядеть как признак жизни прогона (idle watchdog dispatch
+    считает именно ``heartbeat_at``).
+
+    ``expected`` — compare-and-set: писать только если у перечисленных этапов
+    в свежем progress-блоке всё ещё ожидаемое состояние. Иначе запись
+    пропускается (не воскрешаем ``running`` поверх уже завершённого этапа) и
+    возвращается False.
     """
     try:
         # Installation token не имеет права GET /user (403). Логин бота фиксирован.
@@ -437,12 +474,28 @@ def upsert_progress(api: GitHub, repo: str, issue: int, **updates: dict[str, Any
             )
         comments = api.issue_comments(repo, issue)
         progress = load_progress(comments, bot_login)
+        if expected:
+            moved = {
+                key: {
+                    "expected": want,
+                    "actual": str((progress.get(key) or {}).get("state") or ""),
+                }
+                for key, want in expected.items()
+                if str((progress.get(key) or {}).get("state") or "") != want
+            }
+            if moved:
+                print(
+                    f"[progress] skip {repo}#{issue}: state moved on: {moved}",
+                    file=sys.stderr,
+                )
+                return False
         progress.update(updates)
         if "queued" not in updates and ({"dispatch", "agent", "merge", "done"} & set(updates)):
             normalize_progress_transitions(progress)
         # Любой существенный переход оставляет видимый heartbeat. Health
         # обновляет тот же комментарий, поэтому оператор видит, что harness жив.
-        progress["heartbeat_at"] = utcnow()
+        if bump_heartbeat:
+            progress["heartbeat_at"] = utcnow()
         body = render_progress(progress)
         # Действие — изменение комментария: PATCH последнего живого блока,
         # POST только если его ещё нет. Иначе при нескольких старых блоках
@@ -515,15 +568,35 @@ def upsert_state(
     state: dict[str, Any],
     *,
     bot_login: str | None = None,
+    comments: list[dict[str, Any]] | None = None,
+    expected_comment_id: int | None = None,
 ) -> str:
     """Опубликовать состояние в одном комментарии (PATCH), вернуть 'updated'/'created'.
 
     Используется и dispatch (заготовка состояния до прогона), и publish
     (реальный план из патча), и manual `core / state`. Все пишут в одно место.
+
+    ``comments`` позволяет передать уже скачанный снапшот комментариев (один
+    GET на read-modify-write вместо двух). ``expected_comment_id`` добавляет
+    compare-and-set: если самый свежий state-комментарий в снапшоте уже не
+    тот, который читал вызывающий, запись отменяется с HarnessError вместо
+    затирания чужого обновления.
     """
     bot = bot_login if bot_login is not None else (env("HARNESS_BOT_LOGIN") or DEFAULT_BOT_LOGIN)
-    comments = api.issue_comments(repo, issue)
+    if comments is None:
+        comments = api.issue_comments(repo, issue)
     existing = latest_marked_comment(comments, STATE_MARKER, bot)
+    if expected_comment_id is not None:
+        actual_id = (
+            int(existing["id"])
+            if existing is not None and existing.get("id") is not None
+            else None
+        )
+        if actual_id != int(expected_comment_id):
+            raise HarnessError(
+                "state comment changed concurrently: "
+                f"expected {expected_comment_id}, latest {actual_id}; retry"
+            )
     body = state_comment(state)
     if existing is not None:
         # Сохраняем «хвост» комментария (cost-отчёт notify и т.п.): общий
@@ -950,6 +1023,7 @@ class GitHub:
         """
         out: "CommentPage" = CommentPage()
         if stop_at_id is None or int(stop_at_id) <= 0:
+            complete = False
             for page in range(1, max(1, max_pages) + 1):
                 batch = self.get(
                     f"/repos/{repo}/issues/comments"
@@ -957,8 +1031,20 @@ class GitHub:
                 ) or []
                 out.extend(item for item in batch if isinstance(item, dict))
                 if len(batch) < 100:
+                    complete = True
                     break
             out.oldest_id = _oldest_comment_id(out)
+            # Упёрлись в max_pages на полной странице: за ней могли остаться
+            # свежие команды. Bootstrap-скан (без watermark) не должен молча
+            # считать окно прочитанным целиком.
+            out.truncated = not complete
+            if out.truncated:
+                print(
+                    "warning: repo_issue_comments упёрся в max_pages "
+                    f"{max(1, max_pages)} (bootstrap, без watermark) — "
+                    "окно прочитано не полностью",
+                    file=sys.stderr,
+                )
             return out
 
         stop = int(stop_at_id)
@@ -1112,6 +1198,47 @@ class GitHub:
     def get_pull(self, repo: str, number: int) -> dict[str, Any]:
         return self.get(f"/repos/{repo}/pulls/{number}")
 
+    def pull_files(
+        self,
+        repo: str,
+        number: int,
+        *,
+        max_pages: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Return every page of a PR's changed-file list.
+
+        The merge gate treats this list as security evidence (immune paths),
+        so pagination exhaustion and malformed responses must fail closed
+        instead of silently returning the first page (or an empty list).
+        """
+        if int(number) <= 0:
+            raise HarnessError(f"invalid PR number for changed files: {number}")
+        if int(max_pages) <= 0:
+            raise HarnessError("invalid max_pages for changed files")
+        out: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            data = self.get(
+                f"/repos/{repo}/pulls/{int(number)}/files?per_page=100&page={page}"
+            )
+            if not isinstance(data, list):
+                raise HarnessError(
+                    f"GitHub returned a non-list PR files payload for {repo}#{number}"
+                )
+            if any(not isinstance(item, dict) for item in data):
+                raise HarnessError(
+                    f"GitHub returned a malformed PR files payload for {repo}#{number}"
+                )
+            out.extend(data)
+            if len(data) < 100:
+                break
+            page += 1
+            if page > int(max_pages):
+                raise HarnessError(
+                    f"PR files pagination exceeded {max_pages} pages for {repo}#{number}"
+                )
+        return out
+
     def list_pulls(
         self,
         repo: str,
@@ -1179,6 +1306,13 @@ class GitHub:
         return self.post(f"/repos/{repo}/statuses/{sha}", payload)
 
     def combined_status(self, repo: str, ref: str) -> dict[str, Any]:
+        """Combined status payload for ``ref`` (signature/shape unchanged).
+
+        NOTE: the combined payload carries the commit SHA only at the top
+        level and its per-status entries have no ``sha`` and no ``creator``.
+        Trusted evidence paths must therefore use :meth:`commit_statuses`,
+        whose endpoint is bound to the exact SHA and returns creators.
+        """
         try:
             return self.get(f"/repos/{repo}/commits/{ref}/status")
         except GitHubError as exc:
@@ -1193,29 +1327,77 @@ class GitHub:
         creator НЕ содержат (drycheck #233), поэтому creator-гейты по ней
         работать не могут. Этот endpoint сам привязан к ref (SHA из пути),
         а каждый статус несёт creator.login.
+
+        Страницы обходятся целиком (per_page=100): выбор «самого нового»
+        статуса не должен зависеть от того, на какую страницу попал status.
         """
-        try:
-            data = self.get(f"/repos/{repo}/commits/{ref}/statuses?per_page=100")
-        except GitHubError as exc:
-            if exc.status == 404:
-                return []
-            raise
-        if isinstance(data, list):
-            return [item for item in data if isinstance(item, dict)]
-        if isinstance(data, dict):
-            items = data.get("statuses") or []
-            if isinstance(items, list):
-                return [item for item in items if isinstance(item, dict)]
-        return []
+        out: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            try:
+                data = self.get(
+                    f"/repos/{repo}/commits/{ref}/statuses?per_page=100&page={page}"
+                )
+            except GitHubError as exc:
+                if exc.status == 404:
+                    return out
+                raise
+            if isinstance(data, dict):
+                batch = [
+                    item for item in (data.get("statuses") or []) if isinstance(item, dict)
+                ]
+            elif isinstance(data, list):
+                batch = [item for item in data if isinstance(item, dict)]
+            else:
+                batch = []
+            out.extend(batch)
+            if len(batch) < 100:
+                return out
+            page += 1
+
+    def commit_statuses(self, repo: str, ref: str) -> list[dict[str, Any]]:
+        """Creator-bearing commit statuses for one exact ``ref``/SHA.
+
+        ``GET /repos/{repo}/commits/{ref}/statuses`` lists every status for
+        that SHA — unlike the combined endpoint each entry carries
+        ``creator.login`` (and no per-status ``sha``: binding to the SHA is
+        guaranteed by the endpoint itself).  Callers that prove provenance
+        (premerge gate, channel/native-CI evidence) must use this
+        list instead of the combined payload.
+
+        Alias of :meth:`list_statuses` (the name introduced on main); kept
+        because the premerge-gate call sites spell it this way.
+        """
+        return self.list_statuses(repo, ref)
 
     def check_runs(self, repo: str, ref: str) -> list[dict[str, Any]]:
-        try:
-            data = self.get(f"/repos/{repo}/commits/{ref}/check-runs?per_page=100")
-        except GitHubError as exc:
-            if exc.status == 404:
-                return []
-            raise
-        return (data or {}).get("check_runs", [])
+        """GET /commits/{ref}/check-runs со всеми страницами.
+
+        Один PR может иметь >100 check-runs (матрица job'ов): первая
+        страница не должна решать, что «всё completed».
+        """
+        out: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            try:
+                data = self.get(
+                    f"/repos/{repo}/commits/{ref}/check-runs?per_page=100&page={page}"
+                )
+            except GitHubError as exc:
+                if exc.status == 404:
+                    return out
+                raise
+            payload = data if isinstance(data, dict) else {}
+            batch = [
+                item for item in (payload.get("check_runs") or []) if isinstance(item, dict)
+            ]
+            out.extend(batch)
+            total = payload.get("total_count")
+            if len(batch) < 100:
+                return out
+            if isinstance(total, int) and not isinstance(total, bool) and len(out) >= total:
+                return out
+            page += 1
 
     # --------------------------------------------------------------- variables
     def get_variable(self, repo: str, name: str) -> str | None:
@@ -1246,6 +1428,34 @@ class GitHub:
         except GitHubError as exc:
             if exc.status != 404:
                 raise
+
+    def list_variables(self, repo: str) -> list[str]:
+        """Имена repo variables (Actions API, все страницы)."""
+        names: list[str] = []
+        page = 1
+        while True:
+            data = self.get(
+                f"/repos/{repo}/actions/variables?per_page=100&page={page}"
+            )
+            if data is None:
+                return names
+            if not isinstance(data, dict):
+                raise HarnessError(
+                    f"unexpected variables response for {repo}: {data!r}"
+                )
+            items = data.get("variables") or []
+            if not isinstance(items, list):
+                raise HarnessError(
+                    f"unexpected variables list for {repo}: {items!r}"
+                )
+            names.extend(
+                str(item["name"])
+                for item in items
+                if isinstance(item, dict) and item.get("name")
+            )
+            if len(items) < 100:
+                return names
+            page += 1
 
 
 # --------------------------------------------------------------------- helpers
@@ -1317,6 +1527,23 @@ def issue_labels(issue: dict[str, Any]) -> list[str]:
     return [x["name"] if isinstance(x, dict) else str(x) for x in issue.get("labels", [])]
 
 
+def live_issue_labels(api: Any, repo: str, issue: int) -> set[str]:
+    """Прочитать **живые** лейблы issue или выбросить ``HarnessError``.
+
+    Снимок очереди может устареть: пока dispatch разбирает issue, оператор или
+    safe-exit может поставить терминальный лейбл.  Все guard'ы перед lease,
+    active-label и workflow-dispatch обязаны использовать этот fresh-read.
+    Невалидный ответ API считается ошибкой, а не «лейблов нет».
+    """
+    data = api.get_issue(repo, int(issue))
+    if not isinstance(data, dict):
+        raise HarnessError(f"invalid issue response for {repo}#{issue}")
+    try:
+        return set(issue_labels(data))
+    except (KeyError, TypeError) as exc:
+        raise HarnessError(f"invalid issue labels for {repo}#{issue}: {exc}") from exc
+
+
 def target_alias(labels: Iterable[str]) -> str | None:
     for label in labels:
         if label.startswith("target:"):
@@ -1341,7 +1568,7 @@ def load_target(
     переменной: мост — временный, пока PR `target-register` не смержен.
     Невалидный JSON или пустая переменная — HarnessError.
     """
-    if not re.fullmatch(r"[a-z0-9_-]+", str(alias)):
+    if not ALIAS_RE.fullmatch(str(alias)):
         raise HarnessError(f"invalid target alias {alias!r}")
     path = TARGETS_DIR / f"{alias}.yml"
     if path.exists():
@@ -1368,6 +1595,14 @@ def load_target(
         raise HarnessError(f"unknown target {alias!r}: {path} not found")
     if not isinstance(data, dict):
         raise HarnessError(f"target {alias}: manifest must be a mapping")
+    # Манифест не должен отвечать за другой target: иначе чужой repo/branch
+    # молча уехал бы в dispatch под запрошенным alias'ом.
+    declared = str(data.get("alias") or "").strip()
+    if declared and declared != alias:
+        raise HarnessError(
+            f"target {alias}: manifest declares alias {declared!r}, "
+            f"requested {alias!r}"
+        )
     data.setdefault("alias", alias)
     for field in ("repo", "branch"):
         if not data.get(field):
@@ -1641,6 +1876,9 @@ def auto_grant_labels(body: str, labels: set[str]) -> list[str]:
 
 
 def label_color(name: str) -> str:
+    if str(name).startswith("target:"):
+        # Все target-лейблы одного цвета (fain/core и новые target:*).
+        return TARGET_LABEL_COLOR
     return {
         "harness:task": "1D76DB",
         "harness:active": "FBCA04",
@@ -1652,8 +1890,6 @@ def label_color(name: str) -> str:
         "harness:dry-run": "F9D0C4",
         "allow-tests": "C2E0C6",
         "allow-deps": "C2E0C6",
-        "target:fain": "BFD4F2",
-        "target:core": "BFD4F2",
     }.get(name, "EDEDED")
 
 

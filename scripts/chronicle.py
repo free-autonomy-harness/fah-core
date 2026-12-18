@@ -11,10 +11,16 @@
 - ``site`` — из дерева месячных md собрать один статический ``index.html``;
 - ``sync`` — положить дерево в репозиторий-хронику через ветку+PR.
 
+Сайт и анкоры: канонический URL хроники —
+https://free-autonomy-harness.github.io/fah-chronicle/ (репозиторий
+``fah-chronicle``, не ``harness-chronicle``). Анкоры сайта стабильны и являются
+контрактом для карточки проекта (P4.7) и консоли: ``#r-<alias>`` — секция
+репозитория, ``#d-<alias>-<YYYY-MM-DD>`` — карточка дня.
+
 Что попадает в день (P4.6 «Хроника v2» — только факты, без шума):
 
 - секция на каждый репозиторий (target-репо из ``core/targets/*.yml`` +
-  ``harness-core``), внутри — дни;
+  ``fah-core``), внутри — дни;
 - по репозиторию: задачи тест-юзера (создана/взята/PR/merge) и закрытые
   ``harness:done`` с их финальным блоком «Сделано/Проверено/Осталось»
   (пишет ``core/publish/run.py``);
@@ -34,12 +40,21 @@
 ``redact_secret_values`` из ``scripts/common.py`` — и в md, и в PR. Перед
 публикацией содержимое проверяется на остаточные секреты (fail-closed).
 
+Merge PR хроники (``sync --merge``) идёт только через общий premerge gate
+(``scripts/premerge_gate.py``): свежий meta-review на exact head SHA
+sync-коммита, собранное evidence и pinned merge по этому SHA. Без gate-
+конфига/evidence merge запрещён (fail-closed, PR остаётся открытым);
+`require_native_ci=False`, потому что fah-chronicle — статичный контентный
+репозиторий без CI, а `harness/verify`-producer на репозиторий хроники пока
+не покрывается — до его появления gate будет блокировать auto-merge, и это
+честный результат, а не обещание.
+
 Самодостаточен по стилю соседних скриптов: argparse, stdlib, GitHub-клиент
 инжектится (в проде — ``scripts.common.GitHub``).
 
 CLI::
 
-    python scripts/chronicle.py day  --issue-repo o/harness-core --diary-issue 15 \
+    python scripts/chronicle.py day  --issue-repo o/fah-core --diary-issue 15 \
         --date 2026-12-07 --out chronicle
     python scripts/chronicle.py site --out chronicle
     python scripts/chronicle.py sync --out chronicle --repo o/fah-chronicle
@@ -67,15 +82,25 @@ from scripts.common import (  # noqa: E402
     HarnessError,
     TARGETS_DIR,
     contains_secret_value,
+    env,
     issue_labels,
     load_target,
     redact_secret_values,
     redact_secrets,
     target_alias,
+    truthy,
+)
+from scripts.premerge_gate import (  # noqa: E402
+    REVIEW_MODE_MANUAL_CHANNEL,
+    collect_premerge_inputs,
+    dispatch_and_wait_meta_review,
+    gate_block_error,
+    gate_verdict,
+    premerge_gate,
 )
 from scripts.daily import TEST_USER_MARKER, parse_test_user_fields  # noqa: E402
 
-DEFAULT_ISSUE_REPO = "free-autonomy-harness/harness-core"
+DEFAULT_ISSUE_REPO = "free-autonomy-harness/fah-core"
 DEFAULT_DIARY_ISSUE = 15
 DEFAULT_CHRONICLE_REPO = "fah-chronicle"
 CHRONICLE_REPO_ENV = "HARNESS_CHRONICLE_REPO"
@@ -89,6 +114,13 @@ FAILED_LABEL = "harness:failed"
 # Проект по умолчанию: харнес сам (target `core`). Всё, что не привязано
 # к target-репо, попадает в его секцию.
 TARGET_CORE_ALIAS = "core"
+
+# Дрейф alias'ов: issue и вердикты тест-юзера могли пережить переименование
+# репозитория. `oauth-worker` — первое имя будущего `oauth-worker-tool`
+# (#166); без канонизации один проект разъезжается на две секции хроники.
+ALIAS_DRIFT = {
+    "oauth-worker": "oauth-worker-tool",
+}
 
 # Маркер машинного блока в файле дня: сайт собирается из фактов, а не из
 # разбора markdown (парсер markdown ломался бы на первой же правке формата).
@@ -246,20 +278,38 @@ def _safe_comments(gh: Any, repo: str, number: int) -> list[dict[str, Any]]:
         return []
 
 
-def _safe_events(gh: Any, repo: str, number: int) -> list[dict[str, Any]]:
+EVENTS_MAX_PAGES = 10
+
+
+def _safe_events(
+    gh: Any, repo: str, number: int, *, max_pages: int = EVENTS_MAX_PAGES
+) -> list[dict[str, Any]]:
     """События issue (label/closed/cross-reference) с датами.
 
     Это источник точной хронологии задачи: когда issue взяли в работу
     (``harness:active``), когда закрыли (``harness:done``) и когда
     появилась ссылка на PR. Ошибка API не роняет день — событий не будет.
+
+    У долгой задачи событий бывает больше одной страницы, поэтому
+    страницы докручиваются (``per_page=100``) до неполной/пустой или до
+    ``max_pages``: иначе события после первой сотни терялись бы вместе с
+    PR-ссылками и закрытием.
     """
-    try:
-        raw = gh.get(f"/repos/{repo}/issues/{int(number)}/events?per_page=100")
-    except HarnessError:
-        return []
-    if not isinstance(raw, list):
-        return []
-    return [item for item in raw if isinstance(item, dict)]
+    events: list[dict[str, Any]] = []
+    for page in range(1, max_pages + 1):
+        try:
+            raw = gh.get(
+                f"/repos/{repo}/issues/{int(number)}/events"
+                f"?per_page=100&page={page}"
+            )
+        except HarnessError:
+            break
+        if not isinstance(raw, list) or not raw:
+            break
+        events.extend(item for item in raw if isinstance(item, dict))
+        if len(raw) < 100:
+            break
+    return events
 
 
 def list_issues_by_label(
@@ -294,7 +344,13 @@ def list_issues_by_label(
         })
         try:
             raw = gh.get(f"/repos/{repo}/issues?{query}") or []
-        except HarnessError:
+        except HarnessError as exc:
+            # Молчаливый break прятал сбой API: хроника выглядела пустой,
+            # а причина не видна ни владельцу, ни в логах прогона.
+            print(
+                f"chronicle: issues by label {label!r} in {repo} not read: {exc}",
+                file=sys.stderr,
+            )
             break
         batch = [
             item for item in raw
@@ -313,13 +369,28 @@ def load_target_manifests() -> list[dict[str, Any]]:
     каждого alias нужны: репозиторий, живая ссылка и родительское ишью.
     Битый манифест пропускается (хроника не должна падать из-за одного
     target'а) — но пустой список означает «секций нет».
+
+    Отсутствие PyYAML — не «битый манифест», а сломанное окружение:
+    молчаливый ``[]`` прятал бы все секции репозиториев. Поэтому это
+    громкий ``HarnessError`` (P4.6 S1), а fail-soft остаётся только
+    для пофайловых ошибок манифестов.
     """
+    try:
+        import yaml  # noqa: F401
+    except ImportError as exc:
+        raise HarnessError(
+            "PyYAML is required (pip install -r requirements.txt)"
+        ) from exc
     manifests: list[dict[str, Any]] = []
     for path in sorted(TARGETS_DIR.glob("*.yml")):
         alias = path.stem
         try:
             data = load_target(alias)
-        except HarnessError:
+        except HarnessError as exc:
+            # load_target тоже маппит ImportError yaml в HarnessError —
+            # такой случай нельзя глотать как битый отдельный манифест.
+            if "PyYAML" in str(exc):
+                raise
             continue
         deployment = data.get("deployment")
         live_url = ""
@@ -336,6 +407,25 @@ def load_target_manifests() -> list[dict[str, Any]]:
             "founding_issue": founding_issue,
         })
     return manifests
+
+
+def canonical_alias(alias: str, known: Any = None) -> str:
+    """Каноническое имя alias'а: дрейф после переименования → имя проекта.
+
+    ``known`` — известные alias'ы (target-манифесты + ``core``). Канон из
+    ``ALIAS_DRIFT`` применяется только если он есть в ``known``: иначе
+    старый alias остаётся как есть, чтобы проект не пропал из хроники.
+    """
+    alias = str(alias or "").strip()
+    if not alias:
+        return ""
+    canonical = ALIAS_DRIFT.get(alias, alias)
+    if canonical == alias:
+        return alias
+    known_set = {str(item) for item in (known or ()) if item}
+    if known_set and canonical not in known_set:
+        return alias
+    return canonical
 
 
 def _issue_group_alias(issue: dict[str, Any]) -> str:
@@ -477,9 +567,17 @@ def collect_day_facts(
             "failures": [],
             "verdicts": [],
         }
+    # Канонические имена проектов для склейки дрейфа alias'ов.
+    known_aliases = set(groups)
 
     # Кандидаты: issue по меткам проектов и по служебным меткам харнеса.
     labels_to_query: list[str] = [f"target:{alias}" for alias in sorted(groups)]
+    # Старые имена проектов тоже запрашиваем: issue с `target:oauth-worker`
+    # должны попасть в каноническую секцию, а не потеряться.
+    labels_to_query += [
+        f"target:{legacy}" for legacy, canonical in sorted(ALIAS_DRIFT.items())
+        if canonical in groups
+    ]
     labels_to_query += [
         DONE_LABEL, FAILED_LABEL, "harness:task", "harness:active",
         "harness:backlog", "harness:continue",
@@ -503,7 +601,7 @@ def collect_day_facts(
 
     for number in sorted(issues):
         issue = issues[number]
-        alias = _issue_group_alias(issue)
+        alias = canonical_alias(_issue_group_alias(issue), known_aliases)
         group = groups.setdefault(alias, {
             "alias": alias,
             "repo": "",
@@ -589,7 +687,7 @@ def collect_day_facts(
                 continue
             fields = parse_test_user_fields(body)
             project = str(fields.get("project") or "").strip()
-            alias = project or TARGET_CORE_ALIAS
+            alias = canonical_alias(project or TARGET_CORE_ALIAS, known_aliases)
             group = groups.setdefault(alias, {
                 "alias": alias,
                 "repo": "",
@@ -632,29 +730,51 @@ def collect_day_facts(
         "issue_repo": issue_repo,
         "diary_issue": int(diary_issue or 0),
         "repos": sorted(repos, key=lambda group: group["alias"]),
-        "audit": audit_facts(gh, day=day, issue_repo=issue_repo),
+        "audit": audit_facts(
+            gh, day=day, issue_repo=issue_repo, diary_issue=int(diary_issue or 0)
+        ),
     }
 
 
-def audit_facts(gh: Any, *, day: str, issue_repo: str) -> dict[str, Any]:
+def audit_facts(
+    gh: Any, *, day: str, issue_repo: str, diary_issue: int = DEFAULT_DIARY_ISSUE
+) -> dict[str, Any]:
     """A6-аудит — автоматически в хронике, без ручных запусков (P4.6).
 
     Лёгкая версия audit_autonomy: cap-нарушения и kernel-push за 7 дней.
-    Любая ошибка — пустой факт, хроника не падает.
+    Любая ошибка — пустой факт со статусом ``error`` (и ``passed: false``):
+    хроника не падает, но ошибка аудита не маскируется под PASS.
     """
     try:
         from scripts import audit_autonomy  # локальный импорт: тяжёлый модуль
         report = audit_autonomy.audit(
-            gh, days=7, now=datetime.now(timezone.utc), diary_issue=0,
+            gh, days=7, now=datetime.now(timezone.utc), diary_issue=diary_issue,
             issue_repo=issue_repo,
         )
         return {
+            "status": "ok",
             "cap_violations": report.get("cap_violations") or [],
             "kernel_pushes": report.get("kernel_pushes") or [],
             "passed": bool(report.get("passed")),
         }
     except Exception as exc:  # noqa: BLE001 — аудит не должен ронять хронику
-        return {"error": str(exc)[:200], "cap_violations": [], "kernel_pushes": [], "passed": True}
+        return {
+            "status": "error",
+            "error": str(exc)[:200],
+            "cap_violations": [],
+            "kernel_pushes": [],
+            "passed": False,
+        }
+
+
+def _audit_badge(audit: dict[str, Any]) -> str:
+    """Бейдж аудита: PASS / FAIL / ОШИБКА (ошибка аудита ≠ провал проверки)."""
+    status = str(audit.get("status") or "")
+    if status == "error" or audit.get("error"):
+        return "ОШИБКА"
+    if audit.get("passed"):
+        return "PASS"
+    return "FAIL"
 
 
 # --------------------------------------------------------------------- рендер md
@@ -788,8 +908,7 @@ def render_day_markdown(facts: dict[str, Any]) -> str:
     audit = facts.get("audit") or {}
     if audit:
         lines.extend(["## Аудит автономии", ""])
-        status = "PASS" if audit.get("passed") else "FAIL"
-        lines.append(f"- Итог за 7 дней: **{status}**")
+        lines.append(f"- Итог за 7 дней: **{_audit_badge(audit)}**")
         caps = audit.get("cap_violations") or []
         lines.append(f"- cap-нарушений: {len(caps)}")
         for item in caps:
@@ -911,7 +1030,9 @@ def day_repos(entry: dict[str, Any]) -> list[dict[str, Any]]:
     """Секции репозиториев одного дня.
 
     v2-файлы уже сгруппированы по репозиториям. Старые (v1) дни приводим
-    к тому же виду: их факты относятся к harness-core, а фоновые разделы
+    к тому же виду: задачи и провалы относятся к fah-core, вердикты
+    раскладываются по проекту из поля «Проект» (пусто → core), пустые
+    группы отбрасываются, порядок групп — по alias. Фоновые разделы
     (прогоны Actions, «дневной дайджест») не переносятся — владельцу они
     не нужны, и в новых днях их нет.
     """
@@ -926,15 +1047,36 @@ def day_repos(entry: dict[str, Any]) -> list[dict[str, Any]]:
     verdicts = list(facts.get("verdicts") or [])
     if not tasks and not failures and not verdicts:
         return []
-    return [{
-        "alias": TARGET_CORE_ALIAS,
-        "repo": str(facts.get("issue_repo") or ""),
-        "live_url": "",
-        "founding_issue": 0,
-        "tasks": tasks,
-        "failures": failures,
-        "verdicts": verdicts,
-    }]
+    # v1: задачи и провалы относятся к fah-core (v1 не знал про проекты),
+    # а вердикты тест-юзера раскладываем по проекту из поля «Проект»
+    # (пусто → core). Пустые группы отбрасываем, порядок — по alias.
+    groups: dict[str, dict[str, Any]] = {}
+
+    def _group(alias: str) -> dict[str, Any]:
+        return groups.setdefault(alias, {
+            "alias": alias,
+            "repo": str(facts.get("issue_repo") or "") if alias == TARGET_CORE_ALIAS else "",
+            "live_url": "",
+            "founding_issue": 0,
+            "tasks": [],
+            "failures": [],
+            "verdicts": [],
+        })
+
+    if tasks or failures:
+        core = _group(TARGET_CORE_ALIAS)
+        core["tasks"] = tasks
+        core["failures"] = failures
+    for verdict in verdicts:
+        if not isinstance(verdict, dict):
+            continue
+        alias = str(verdict.get("project") or "").strip() or TARGET_CORE_ALIAS
+        _group(alias)["verdicts"].append(verdict)
+    groups = {
+        alias: group for alias, group in groups.items()
+        if group["tasks"] or group["failures"] or group["verdicts"]
+    }
+    return [groups[alias] for alias in sorted(groups)]
 
 
 def render_site(days: list[dict[str, Any]]) -> str:
@@ -946,6 +1088,10 @@ def render_site(days: list[dict[str, Any]]) -> str:
     комментарии дневника) на сайте нет.
     """
     # Репозитории → дни: индексируем факты по alias'у.
+    # Аудит один на день: показываем его только в первой (по порядку
+    # репозиториев) карточке этого дня, иначе он дублировался бы в каждой
+    # секции репозитория.
+    audit_shown: set[str] = set()
     repo_days: dict[str, list[dict[str, Any]]] = {}
     repo_meta: dict[str, dict[str, Any]] = {}
     for entry in days:
@@ -996,7 +1142,11 @@ def render_site(days: list[dict[str, Any]]) -> str:
         if extra:
             body.append(f'<p class="meta">{" · ".join(extra)}</p>')
         for item in repo_days[alias]:
-            body.extend(_render_day_card(alias, item))
+            date = str(item.get("date") or "")
+            show_audit = date not in audit_shown
+            if (item.get("facts") or {}).get("audit"):
+                audit_shown.add(date)
+            body.extend(_render_day_card(alias, item, show_audit=show_audit))
             group = item["group"]
             total_tasks += len(group.get("tasks") or [])
             total_verdicts += len(group.get("verdicts") or [])
@@ -1076,8 +1226,14 @@ code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 
 """
 
 
-def _render_day_card(alias: str, item: dict[str, Any]) -> list[str]:
-    """Карточка дня внутри секции репозитория."""
+def _render_day_card(
+    alias: str, item: dict[str, Any], show_audit: bool = True
+) -> list[str]:
+    """Карточка дня внутри секции репозитория.
+
+    ``show_audit=False`` — аудит на этой дате уже показан в другой секции
+    (аудит один на день, не по разу на репозиторий).
+    """
     day = str(item.get("date") or "")
     group = item.get("group") or {}
     anchor = f"d-{alias}-{day}"
@@ -1106,13 +1262,12 @@ def _render_day_card(alias: str, item: dict[str, Any]) -> list[str]:
 
     # A6-аудит — автоматически в карточке (без ручных запусков).
     audit = (item.get("facts") or {}).get("audit") or {}
-    if audit:
-        audit_status = "PASS" if audit.get("passed") else "FAIL"
+    if audit and show_audit:
         caps = audit.get("cap_violations") or []
         pushes = audit.get("kernel_pushes") or []
         parts.append(
             '<div class="counts">'
-            f'<span>аудит: {audit_status}</span>'
+            f'<span>аудит: {_audit_badge(audit)}</span>'
             f"<span>cap: {len(caps)}</span>"
             f"<span>push вне PR: {len(pushes)}</span>"
             "</div>"
@@ -1445,8 +1600,10 @@ def build_pr_body(result: dict[str, Any], facts_date: str = "") -> str:
         lines.append(f"- День в фокусе: `{facts_date}`")
     lines += [
         "",
-        "Merge не выполняется автоматически: оператор смотрит diff. Содержимое "
-        "прошло redact секретов (`scripts/common.py`).",
+        "Автоматический merge (`sync --merge`) выполняется лишь после "
+        "premerge gate на exact head SHA коммита этого PR; без gate PR "
+        "остаётся открытым для оператора. Содержимое прошло redact "
+        "секретов (`scripts/common.py`).",
         "",
     ]
     if files:
@@ -1464,6 +1621,90 @@ def build_pr_body(result: dict[str, Any], facts_date: str = "") -> str:
             lines.append(f"- …и ещё {len(removed) - 50}")
         lines.append("")
     return "\n".join(lines)
+
+
+def merge_chronicle_pr(
+    api: Any,
+    repo: str,
+    pr_number: int,
+    head_sha: str,
+    *,
+    branch: str = DEFAULT_SYNC_BRANCH,
+) -> dict[str, Any]:
+    """Merge своего sync PR только через premerge gate, по exact head SHA.
+
+    Fail-closed: без exact SHA, без gate-конфига
+    (``VERIFY_REPO``/``VERIFY_TOKEN``/``META_REVIEW_APP_ID``) или при
+    непрохождении gate merge не выполняется — поднимается ``HarnessError``
+    (с structured verdict для blocked gate), PR остаётся открытым и
+    следующий запуск обновит ветку/PR. Прямой PUT merge без ``sha`` pin'а
+    запрещён: ``merge_pull`` всегда отправляет exact head SHA.
+
+    ``require_native_ci=False``: fah-chronicle — статичный контентный
+    репозиторий (md + index.html), native CI на head PR нет.
+    ``require_external=False``: external/verify producer репозиторий
+    хроники не покрывает. Evidence = свежий meta-review (manual-channel,
+    канал ``chronicle``) + обязательный gate-канал ``harness/verify``, если
+    он присутствует на SHA с доверенным creator'ом; пока producer'а
+    harness/verify для хроники нет, gate честно блокирует auto-merge.
+    ``FORCE_MERGE`` — единственный явный bypass (как в publish).
+    """
+    head_sha = str(head_sha or "").strip()
+    if not head_sha:
+        raise HarnessError(
+            "chronicle merge blocked: exact head SHA is missing (sync commit_sha)"
+        )
+    if not callable(getattr(api, "merge_pull", None)):
+        raise HarnessError(
+            "chronicle merge blocked: GitHub client cannot merge_pull with exact head pin"
+        )
+    force_merge = truthy(env("FORCE_MERGE"))
+    verify_repo = str(env("VERIFY_REPO") or "").strip()
+    verify_token = str(env("VERIFY_TOKEN") or "").strip()
+    review_run = None
+    if not force_merge:
+        if not verify_repo or not verify_token:
+            raise HarnessError(
+                "chronicle merge blocked: premerge gate unavailable "
+                "(VERIFY_REPO/VERIFY_TOKEN not configured); PR left open"
+            )
+        review_run = dispatch_and_wait_meta_review(
+            api,
+            verify_repo,
+            verify_token,
+            repo,
+            int(pr_number),
+            head_sha,
+            timeout=int(env("META_REVIEW_WAIT_SECONDS", "600")),
+            mode=REVIEW_MODE_MANUAL_CHANNEL,
+            channel_id="chronicle",
+            issue_repo="",
+            issue_number=0,
+            head_ref=branch,
+        )
+    gate_inputs = collect_premerge_inputs(
+        api,
+        repo,
+        head_sha,
+        finished=True,
+        force_merge=force_merge,
+        review_run_id=(review_run or {}).get("id"),
+        review_repo=verify_repo,
+        require_native_ci=False,
+        require_external=False,
+    )
+    gate_ok, gate_reasons = premerge_gate(gate_inputs)
+    if not gate_ok:
+        raise gate_block_error(
+            "chronicle merge", gate_inputs, (gate_ok, list(gate_reasons))
+        )
+    verdict = gate_verdict(gate_inputs, (gate_ok, list(gate_reasons)))
+    merged = api.merge_pull(repo, int(pr_number), head_sha, method="squash")
+    if not isinstance(merged, dict) or not merged.get("merged"):
+        raise HarnessError(
+            f"chronicle merge blocked: merge_pull did not merge PR #{pr_number}: {merged}"
+        )
+    return {"merged": True, "premerge_gate": verdict, "head_sha": head_sha}
 
 
 # ---------------------------------------------------------------------------- CLI
@@ -1525,19 +1766,26 @@ def _cmd_sync(args: argparse.Namespace) -> int:
     )
     if args.merge and result.get("pr_number"):
         # Автономный режим (решение владельца 2026-12-08: «обновления —
-        # задача харнеса»): PR хроники мержится самим прогоном, без ручного
-        # review. Merge только своего PR, только что созданного/обновлённого
-        # sync'ом. Если merge невозможен (например dirty), PR остаётся
-        # открытым — следующий прогон обновит ветку и смержит.
+        # задача харнеса»): PR хроники мержит сам прогон — но только своего
+        # PR, только что созданного/обновлённого sync'ом, только по exact
+        # head SHA sync-коммита и только после premerge gate
+        # (merge_chronicle_pr). Если gate недоступен/заблокировал merge или
+        # merge невозможен (например dirty), PR остаётся открытым —
+        # следующий прогон обновит ветку и повторит gate на новом head.
         pr_number = int(result["pr_number"])
         try:
-            gh.put(
-                f"/repos/{repo}/pulls/{pr_number}/merge",
-                {"merge_method": "squash"},
+            gate_result = merge_chronicle_pr(
+                gh,
+                repo,
+                pr_number,
+                str(result.get("commit_sha") or ""),
+                branch=args.branch,
             )
-            result["merged"] = True
+            result["merged"] = bool(gate_result.get("merged"))
+            result["premerge_gate"] = gate_result.get("premerge_gate")
         except HarnessError as exc:
             result["merged"] = False
+            result["merge_blocked"] = str(exc)
             print(f"chronicle merge PR #{pr_number} не выполнен: {exc}", file=sys.stderr)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
@@ -1552,9 +1800,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     day = sub.add_parser("day", help="собрать факты дня → YYYY-MM/YYYY-MM-DD.md")
     day.add_argument("--issue-repo", default=_default_issue_repo(),
-                     help="owner/harness-core (источник фактов)")
+                     help="owner/fah-core (источник фактов)")
     day.add_argument("--diary-issue", type=int, default=_default_diary_issue(),
-                     help="issue-дневник в harness-core (по умолчанию 15)")
+                     help="issue-дневник в fah-core (по умолчанию 15)")
     day.add_argument("--date", default="",
                      help="день YYYY-MM-DD (пусто = сегодня, UTC)")
     day.add_argument("--out", type=Path, default=Path("chronicle"),
@@ -1575,7 +1823,7 @@ def build_parser() -> argparse.ArgumentParser:
     sync.add_argument("--repo", default=_default_chronicle_repo(),
                       help="owner/fah-chronicle (env HARNESS_CHRONICLE_REPO)")
     sync.add_argument("--issue-repo", default=_default_issue_repo(),
-                      help="owner/harness-core (владелец по умолчанию для --repo)")
+                      help="owner/fah-core (владелец по умолчанию для --repo)")
     sync.add_argument("--base", default="", help="base-ветка (по умолчанию default branch)")
     sync.add_argument("--branch", default=DEFAULT_SYNC_BRANCH,
                       help="ветка для PR (по умолчанию harness/chronicle)")
@@ -1586,7 +1834,8 @@ def build_parser() -> argparse.ArgumentParser:
     sync.add_argument("--dry-run", action="store_true",
                       help="собрать план публикации, ничего не отправляя")
     sync.add_argument("--merge", action="store_true",
-                      help="автоматически squash-merge своего PR после sync")
+                      help="squash-merge своего PR после sync только через "
+                           "premerge gate по exact head SHA (fail-closed без gate)")
     sync.set_defaults(func=_cmd_sync)
     return parser
 
