@@ -57,7 +57,7 @@ CONTRADICTION_MARKER = "<!-- harness-progress-check v1 -->"
 STAGE_LABEL_RU: dict[str, str] = {key: label for key, label in PROGRESS_STAGES}
 STAGE_LABEL_BY_RU: dict[str, str] = {label.lower(): key for key, label in PROGRESS_STAGES}
 
-_STAGE_STATES = {"pending", "running", "done", "failed", "skipped"}
+_STAGE_STATES = {"pending", "running", "done", "failed", "skipped", "give-up"}
 
 # done-утверждения в тексте комментария.
 DONE_LABEL = "harness:done"
@@ -69,7 +69,7 @@ FAILED_LABEL = "harness:failed"
 
 # markdown-строка этапа: «- ⏳ **[Pull request](url)**: pending» либо
 # «- ✅ **Итог**: done». Достаточно двух форм: с ссылкой и без.
-_MARKDOWN_STATE_RE = r"(?:\]\([^)]*\))?\s*\*\*\s*:\s*([a-z]+)"
+_MARKDOWN_STATE_RE = r"(?:\]\([^)]*\))?\s*\*\*\s*:\s*([a-z-]+)"
 
 # Фразы «всё готово» в summary state-комментария (правило оркестратора).
 # Только полные утверждения: широкий префикс «задача полностью» ловил
@@ -271,11 +271,12 @@ def find_contradictions(text: str) -> list[str]:
     # Все записанные этапы терминальны (и хотя бы один done) при лейбле
     # failed: skipped-only отчёт не считается «всё завершено».
     all_stages_finished = bool(stages) and all(
-        st in {"done", "skipped"} for st in stages.values()
+        st in {"done", "skipped", "give-up"} for st in stages.values()
     )
     if failed_claim and "done" in stages.values() and all_stages_finished:
         contradictions.append(
-            f"все этапы progress-блока завершены (done/skipped), но задача помечена `{FAILED_LABEL}`"
+            f"все этапы progress-блока завершены (done/skipped/give-up), "
+            f"но задача помечена `{FAILED_LABEL}`"
         )
 
     if _state_finished(state) and failed_stages:

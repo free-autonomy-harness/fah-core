@@ -15,7 +15,8 @@
 
 Никогда не трогаются: дневник (``harness-diary``), активные
 (``harness:active``/``harness:task``/``harness:continue``/``harness:blocked``/
-``harness:needs-approval``) и молодые ишью (моложе порога возраста).
+``harness:needs-approval``), терминальные ``harness:give-up`` (safe exit #200:
+их снимает только оператор) и молодые ишью (моложе порога возраста).
 Каждое правило можно выключить флагом. ``--dry-run`` печатает план без
 изменений. Секретов нет: только номера ишью и публичные заголовки.
 """
@@ -32,7 +33,13 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.common import GitHub, HarnessError, redact_obj  # noqa: E402
+from scripts.common import (  # noqa: E402
+    GIVE_UP_LABEL,
+    GitHub,
+    HarnessError,
+    live_issue_labels,
+    redact_obj,
+)
 
 KEEP_LABELS = {
     "harness-diary",
@@ -41,6 +48,7 @@ KEEP_LABELS = {
     "harness:continue",
     "harness:blocked",
     "harness:needs-approval",
+    GIVE_UP_LABEL,
 }
 ARCHIVE_LABEL = "harness:archive"
 AB_MARKER = "<!-- ab-pair:"
@@ -78,6 +86,10 @@ def plan_autocreated_done(
     bootstrap_aliases: set[str] = set()
     for issue in issues:
         labels = _issue_labels(issue)
+        if GIVE_UP_LABEL in labels:
+            # Терминальный give-up cleanup не закрывает и не использует как
+            # «живой bootstrap» для закрытия чужого issue.
+            continue
         title = str(issue.get("title") or "")
         if "harness:task" not in labels:
             continue
@@ -90,6 +102,8 @@ def plan_autocreated_done(
     plan: list[tuple[int, str, str]] = []
     for issue in issues:
         labels = _issue_labels(issue)
+        if GIVE_UP_LABEL in labels:
+            continue
         if "harness:autocreated" not in labels:
             continue
         aliases = [label.removeprefix("target:") for label in labels if label.startswith("target:")]
@@ -118,6 +132,8 @@ def plan_duplicates(
     """
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for issue in issues:
+        if GIVE_UP_LABEL in _issue_labels(issue):
+            continue
         if is_experiment(issue):
             continue
         if int(issue.get("number") or 0) <= 0:
@@ -171,6 +187,10 @@ def plan_closures(
             continue
         labels = {str(label.get("name") or "") for label in issue.get("labels", [])}
         number = int(issue["number"])
+        if GIVE_UP_LABEL in labels:
+            # Терминальный safe exit (#200) — раньше любых правил (orphan/A/B/
+            # failed/dry): cleanup никогда не закрывает give-up issue.
+            continue
         if number in duplicate_numbers:
             continue
         age_h = _age_hours(issue, now)
@@ -262,6 +282,24 @@ def run_cleanup(
     closed = []
     if not dry_run:
         for number, reason, label in plan:
+            # План построен по snapshot list_issues: give-up мог появиться
+            # между планом и закрытием. Перечитываем live-labels и в сомнении
+            # (ошибка чтения / give-up) закрытие пропускаем — fail-closed,
+            # следующий прогон перепроверит.
+            try:
+                live = live_issue_labels(gh, repo, number)
+            except Exception as exc:  # noqa: BLE001
+                print(
+                    f"issues-cleanup: #{number} live labels unavailable ({exc}); skip",
+                    file=sys.stderr,
+                )
+                continue
+            if GIVE_UP_LABEL in live:
+                print(
+                    f"issues-cleanup: #{number} harness:give-up terminal; skip",
+                    file=sys.stderr,
+                )
+                continue
             comment = (
                 f"Гигиена ишью (issues-cleanup): закрыто автоматически.\n\n"
                 f"Причина: {reason}\n\n"

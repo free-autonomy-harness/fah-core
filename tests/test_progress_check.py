@@ -110,6 +110,36 @@ class FindContradictionsTest(unittest.TestCase):
         self.assertEqual(len(contradictions), 1)
         self.assertIn("harness:failed", contradictions[0])
 
+    def test_give_up_state_is_a_known_terminal_stage(self) -> None:
+        """``done.state="give-up"`` не теряется валидатором как неизвестное."""
+        progress = {
+            "agent": {"state": "done"},
+            "done": {"state": "give-up"},
+        }
+        comments = [bot_comment(render_progress(progress))]
+        self.assertEqual(progress_check.scan_issue(comments, [], bot=BOT), [])
+
+        # Если failed остался рядом с terminal give-up, это уже противоречие.
+        contradictions = progress_check.scan_issue(
+            comments, ["harness:failed"], bot=BOT
+        )
+        self.assertEqual(len(contradictions), 1)
+        self.assertIn("harness:failed", contradictions[0])
+
+    def test_give_up_state_is_recognized_in_markdown_fallback(self) -> None:
+        """Старый markdown-комментарий без JSON тоже понимает give-up."""
+        body = (
+            "## Harness: что происходит\n"
+            "- ✅ **Агент и модель**: done\n"
+            "- ⏹️ **Итог**: give-up\n"
+        )
+        text = progress_check.collect_issue_text(
+            body, "", ["harness:failed"]
+        )
+        contradictions = progress_check.find_contradictions(text)
+        self.assertEqual(len(contradictions), 1)
+        self.assertIn("harness:failed", contradictions[0])
+
     def test_failed_stage_with_failed_label_is_consistent(self) -> None:
         """Упавший этап + лейбл harness:failed — это согласовано, не противоречие."""
         progress = {
