@@ -342,6 +342,120 @@ class KeyCapacityUnitTest(unittest.TestCase):
         without_subq = {"HARNESS_KEY_SLOTS": "мусор"}
         self.assertEqual(dispatch.dispatch_slot_capacity(env=without_subq), 1)
 
+    def test_second_subq_key_adds_its_per_key_limit(self) -> None:
+        """Ёмкость = Σ лимитов живых ключей: второй ключ добавляет свою долю."""
+        config = {"providers": {"subq": {"limit": 5}}}
+        one = {"SUBQ_API_KEY": "test-key"}
+        two = {"SUBQ_API_KEY": "test-key", "SUBQ_API_KEY_2": "test-key-2"}
+        self.assertEqual(
+            dispatch.dispatch_slot_capacity(env=one, config=config), 5
+        )
+        self.assertEqual(
+            dispatch.dispatch_slot_capacity(env=two, config=config), 10
+        )
+        # Лимит на ключ масштабируется через env: 2 ключа × 3 = 6.
+        env = {
+            "SUBQ_API_KEY": "k1",
+            "SUBQ_API_KEY_2": "k2",
+            "HARNESS_KEY_LIMIT_SUBQ": "3",
+        }
+        self.assertEqual(dispatch.dispatch_slot_capacity(env=env, config=config), 6)
+
+    def test_any_subq_key_activates_route(self) -> None:
+        self.assertTrue(dispatch.subq_route_active({"SUBQ_API_KEY": "k1"}))
+        self.assertTrue(dispatch.subq_route_active({"SUBQ_API_KEY_2": "k2"}))
+        self.assertTrue(
+            dispatch.subq_route_active({"SUBQ_API_KEY": "", "SUBQ_API_KEY_2": "k2"})
+        )
+        self.assertFalse(
+            dispatch.subq_route_active({"SUBQ_API_KEY": "", "SUBQ_API_KEY_2": "  "})
+        )
+
+    def test_key_enumeration_is_dynamic_and_ordered(self) -> None:
+        env = {"SUBQ_API_KEY_3": "three", "SUBQ_API_KEY": "one", "SUBQ_API_KEY_2": "two"}
+        self.assertEqual(
+            dispatch.subq_key_names(env),
+            ["SUBQ_API_KEY", "SUBQ_API_KEY_2", "SUBQ_API_KEY_3"],
+        )
+        # Второй ключ не обязателен; нумерация работает и без bare-ключа.
+        self.assertEqual(
+            dispatch.subq_key_names({"SUBQ_API_KEY_2": "two"}), ["SUBQ_API_KEY_2"]
+        )
+        self.assertEqual(dispatch.subq_key_names({}), [])
+
+    def test_garbage_key_names_ignored(self) -> None:
+        env = {
+            "SUBQ_API_KEY": "k1",
+            "SUBQ_API_KEY_1": "dup-of-bare",  # N>=2: форма _1 не слот
+            "SUBQ_API_KEY_02": "leading-zero",
+            "SUBQ_API_KEY_0": "zero",
+            "SUBQ_API_KEY_17": "beyond-16",
+            "SUBQ_API_KEY_X": "not-digits",
+            "SUBQ_API_KEY_2_EXTRA": "suffix",
+            "subq_api_key_2": "lowercase",
+            "SUBQ_API_KEY_2": "k2",
+        }
+        self.assertEqual(
+            dispatch.subq_key_names(env), ["SUBQ_API_KEY", "SUBQ_API_KEY_2"]
+        )
+
+    def test_slot_mapping_round_robin_deterministic(self) -> None:
+        env = {"SUBQ_API_KEY": "k1", "SUBQ_API_KEY_2": "k2"}
+        self.assertEqual(
+            [dispatch.subq_key_for_slot(slot, env) for slot in range(1, 6)],
+            [
+                "SUBQ_API_KEY",
+                "SUBQ_API_KEY_2",
+                "SUBQ_API_KEY",
+                "SUBQ_API_KEY_2",
+                "SUBQ_API_KEY",
+            ],
+        )
+        # Повторный вызов даёт тот же ключ для того же слота.
+        self.assertEqual(dispatch.subq_key_for_slot(4, env), "SUBQ_API_KEY_2")
+        self.assertEqual(dispatch.subq_key_for_slot(4, env), "SUBQ_API_KEY_2")
+        # Один ключ: все слоты на него, без хардкода числа слотов.
+        self.assertEqual(
+            [
+                dispatch.subq_key_for_slot(slot, {"SUBQ_API_KEY": "k1"})
+                for slot in (1, 2, 9)
+            ],
+            ["SUBQ_API_KEY"] * 3,
+        )
+        self.assertIsNone(dispatch.subq_key_for_slot(1, {}))
+        self.assertIsNone(dispatch.subq_key_for_slot(0, env))
+
+    def test_key_values_never_leak(self) -> None:
+        env = {"SUBQ_API_KEY": "secret-one", "SUBQ_API_KEY_2": "secret-two"}
+        with redirect_stdout(io.StringIO()) as out:
+            dispatch.subq_key_names(env)
+            dispatch.subq_route_active(env)
+            dispatch.subq_key_for_slot(2, env)
+            dispatch.dispatch_slot_capacity(env=env)
+        text = out.getvalue()
+        for secret in ("secret-one", "secret-two"):
+            self.assertNotIn(secret, text)
+            self.assertNotIn(secret, repr(dispatch.subq_key_names(env)))
+            self.assertNotIn(secret, repr(dispatch.subq_key_for_slot(2, env)))
+
+    def test_missing_slot_key_fails_closed_without_substitution(self) -> None:
+        class FlakyEnv(dict):
+            """Перечисление видит ключ, но к моменту выбора он уже пуст."""
+
+            def get(self, key, default=None):
+                if key == "SUBQ_API_KEY_2":
+                    return ""
+                return super().get(key, default)
+
+        env = FlakyEnv({"SUBQ_API_KEY": "k1", "SUBQ_API_KEY_2": "k2"})
+        self.assertEqual(
+            dispatch.subq_key_names(env), ["SUBQ_API_KEY", "SUBQ_API_KEY_2"]
+        )
+        # Слот 2 выбрал бы SUBQ_API_KEY_2, но он пуст: None, не чужой ключ.
+        self.assertIsNone(dispatch.subq_key_for_slot(2, env))
+        self.assertEqual(dispatch.subq_key_for_slot(1, env), "SUBQ_API_KEY")
+        self.assertEqual(dispatch.subq_key_for_slot(3, env), "SUBQ_API_KEY")
+
 
 class DispatchSlotsTest(unittest.TestCase):
     def _api(self, issues_by_label: dict[str, list[dict]], comments: dict[int, list[dict]] | None = None):
@@ -673,6 +787,31 @@ class DispatchSlotsTest(unittest.TestCase):
         for call in api.dispatch_workflow.call_args_list:
             self.assertNotIn("key_slot", call.args[3])
 
+    def test_subq_two_keys_add_capacity_and_hide_values(self) -> None:
+        # 2 ключа × лимит 5 = 10 слотов; 3 pending → ровно 3 запуска.
+        api = self._api(
+            {
+                "harness:task": [
+                    make_issue(n, ["harness:task", "target:sandbox"])
+                    for n in (4, 7, 10)
+                ]
+            }
+        )
+        code, out = self._run_dispatch(
+            api,
+            None,
+            subq=True,
+            extra_env={"SUBQ_API_KEY_2": "test-subq-key-2"},
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(api.dispatch_workflow.call_count, 3)
+        self.assertIn("slots=10", out)
+        self.assertIn("2 key(s) configured", out)
+        # В логах только имена, значения ключей не печатаются.
+        self.assertNotIn("test-subq-key", out)
+        for call in api.dispatch_workflow.call_args_list:
+            self.assertNotIn("key_slot", call.args[3])
+
     def test_without_subq_key_fixed_corridor_still_limits(self) -> None:
         api = self._api(
             {
@@ -948,9 +1087,14 @@ class DispatchWorkflowSecretScopeTest(unittest.TestCase):
         self.assertEqual(
             step["env"]["SUBQ_API_KEY"], "${{ secrets.SUBQ_API_KEY }}"
         )
-        # Ровно одно обращение к секрету во всём workflow (не расширено).
+        # #332: второй SubQ-ключ передаётся явным именем, без toJSON(secrets).
+        self.assertEqual(
+            step["env"]["SUBQ_API_KEY_2"], "${{ secrets.SUBQ_API_KEY_2 }}"
+        )
         text = self.WORKFLOW.read_text(encoding="utf-8")
-        self.assertEqual(text.count("secrets.SUBQ_API_KEY"), 1)
+        self.assertEqual(text.count("secrets.SUBQ_API_KEY }}"), 1)
+        self.assertEqual(text.count("secrets.SUBQ_API_KEY_2 }}"), 1)
+        self.assertNotIn("toJSON(secrets)", text)
 
     def test_nvidia_key_scoped_to_dispatch_step_only(self) -> None:
         # Другие ключи не расширены тем же способом: NVIDIA нужен только

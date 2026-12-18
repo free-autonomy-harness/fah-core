@@ -199,6 +199,51 @@ NVIDIA_API_KEY_PREFIX = "NVIDIA_API_KEY_"
 NVIDIA_MAX_KEY_INDEX = 16
 # Q4 = SUBQ_API_KEY, Q5 = SUBQ_API_KEY_2 (нумерация владельца 2026-12-19).
 SUBQ_API_KEY_ENV = "SUBQ_API_KEY"
+SUBQ_API_KEY_PREFIX = "SUBQ_API_KEY_"
+# Та же граница, что у NVIDIA allowlist: ключи 1..16 (bare SUBQ_API_KEY = 1).
+SUBQ_MAX_KEY_INDEX = 16
+_SUBQ_NUMBERED_RE = re.compile(r"^SUBQ_API_KEY_([0-9]+)$")
+
+
+def _subq_key_index(name: str) -> int | None:
+    """Индекс SubQ-ключа по имени: SUBQ_API_KEY → 1, SUBQ_API_KEY_<N> → N.
+
+    Принимаются только канонические имена: N>=2, ASCII-цифры, без ведущих
+    нулей, в границе 1..16. Остальное (SUBQ_API_KEY_1, _02, _17, _X, ...) —
+    мусор, который не должен превращаться в слот.
+    """
+    if name == SUBQ_API_KEY_ENV:
+        return 1
+    match = _SUBQ_NUMBERED_RE.fullmatch(name)
+    if not match:
+        return None
+    raw = match.group(1)
+    if raw != str(int(raw)):  # ведущие нули → не каноническое имя
+        return None
+    index = int(raw)
+    if not 2 <= index <= SUBQ_MAX_KEY_INDEX:
+        return None
+    return index
+
+
+def subq_key_names(env: Mapping[str, str] | None = None) -> list[str]:
+    """Имена непустых SubQ-ключей по возрастанию индекса.
+
+    Источник ключа всегда динамический: ``SUBQ_API_KEY`` (1) и
+    ``SUBQ_API_KEY_<N>`` (2..16). Пустое значение = ключа нет; количество
+    ключей не хардкодится. Возвращаются только имена — значения ключей не
+    раскрываются ни в строках, ни в логах.
+    """
+    source = os.environ if env is None else env
+    found: dict[int, str] = {}
+    for name, value in source.items():
+        if not isinstance(name, str) or not isinstance(value, str):
+            continue
+        index = _subq_key_index(name)
+        if index is None or index in found or not value.strip():
+            continue
+        found[index] = name
+    return [found[index] for index in sorted(found)]
 
 
 def _load_fah_config(path: Path | None = None) -> dict[str, Any]:
@@ -357,14 +402,6 @@ def nvidia_key_indices(env: Mapping[str, str] | None = None) -> list[int]:
     return indices
 
 
-def subq_key_names(env: Mapping[str, str] | None = None) -> list[str]:
-    """Имена живых SubQ-ключей (#329: один ключ Q4; #332 добавит SUBQ_API_KEY_N)."""
-    source = os.environ if env is None else env
-    if (source.get(SUBQ_API_KEY_ENV) or "").strip():
-        return [SUBQ_API_KEY_ENV]
-    return []
-
-
 def subq_route_active(env: Mapping[str, str] | None = None) -> bool:
     """SubQ-маршрут активен: хотя бы один непустой SubQ-ключ (Q4/Q5)."""
     return bool(subq_key_names(env))
@@ -435,6 +472,27 @@ def dispatch_slot_capacity(
         log(f"capacity: nvidia slots={len(indices)}")
         return len(indices)
     return _slots_from_raw((source.get("HARNESS_KEY_SLOTS") or "1").strip())
+
+
+def subq_key_for_slot(slot: int, env: Mapping[str, str] | None = None) -> str | None:
+    """Имя SubQ-ключа для слота k: 1=SUBQ_API_KEY, 2=SUBQ_API_KEY_2, ... по кругу.
+
+    Слотов ``dispatch_slot_capacity`` (Σ лимитов живых ключей) может быть
+    больше, чем ключей: распределение детерминированное,
+    ``((slot - 1) % len(keys)) + 1``. Лимит на ключ священен: при N ключах и
+    лимите L на каждый слоты делятся поровну — по L на ключ.
+
+    Если выбранный ключ отсутствует/пуст (env изменился между перечислением и
+    выбором), возвращается None: fail-closed, без подмены чужим ключом.
+    """
+    source = os.environ if env is None else env
+    names = subq_key_names(source)
+    if not names or slot < 1:
+        return None
+    name = names[(slot - 1) % len(names)]
+    if not (source.get(name) or "").strip():
+        return None
+    return name
 
 
 def log(message: str) -> None:
@@ -3695,6 +3753,10 @@ def main() -> int:
     # work не передаётся); без него — NVIDIA-слоты, иначе коридор
     # HARNESS_KEY_SLOTS.
     subq = subq_route_active()
+    if subq:
+        # Только имена/количество: значения ключей не логируются.
+        subq_keys = subq_key_names()
+        log(f"subq route active: {len(subq_keys)} key(s) configured ({', '.join(subq_keys)})")
     # Closed issue с оставшимся harness:active всё ещё занимает слот.
     # Считаем его busy до явного снятия лейбла, иначе cleanup закрытой issue
     # может ошибочно освободить слот ещё живого A/B-прогона.
@@ -3906,11 +3968,19 @@ def main() -> int:
         if subq:
             # SubQ: слот — токен параллелизма, не индекс NVIDIA-ключа;
             # key_slot в work не передаём (см. dispatch_slot_capacity).
-            slot = ""
+            # Номер слота нужен только для детерминированного распределения
+            # SubQ-ключей по кругу: отсутствие ключа слота fail-closed, без
+            # подмены чужим ключом.
+            slot = key_slot(number, slots)
+            subq_key = subq_key_for_slot(slot)
+            if not subq_key:
+                log(f"issue #{number}: SubQ key for slot {slot} missing, deferred (fail-closed)")
+                continue
             if free_slots <= 0:
                 log(f"issue #{number}: SubQ capacity {slots} exhausted, deferred to a later dispatch")
                 continue
         else:
+            subq_key = ""
             slot = key_slot(number, slots)
             if slot not in free_slots:
                 log(f"issue #{number}: slot {slot} busy, deferred to a later dispatch")
@@ -4241,9 +4311,10 @@ def main() -> int:
             free_slots -= 1
         else:
             free_slots.discard(slot)
+        slot_label = f"subq:{subq_key}" if subq else slot
         log(
             f"dispatched #{number} target={target} base={base_sha[:12]} "
-            f"slot={slot or 'subq'} "
+            f"slot={slot_label} "
             f"key={key_index if key_index is not None else '-'} -> {work_repo}"
         )
 

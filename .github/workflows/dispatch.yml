@@ -124,6 +124,10 @@ jobs:
           # ключ из fah.config.yml. Пусто/недоступен → явная деградация на
           # NVIDIA-коридор.
           SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
+          # Второй SubQ-ключ (резерв/5-я очередь): явное имя, без toJSON.
+          # Наличие любого ключа включает динамическую ёмкость, число ключей
+          # ёмкость не умножает (scripts/dispatch.py).
+          SUBQ_API_KEY_2: ${{ secrets.SUBQ_API_KEY_2 }}
           # LLM-triage target/лейблов: ключ нужен и здесь, не только в work.
           # Org secret NVIDIA_API_KEY должен быть доступен fah-core
           # (selected repositories), иначе triage fail-soft -> clarify.
