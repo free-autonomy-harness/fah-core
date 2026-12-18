@@ -143,8 +143,9 @@ DRY_RUN_LABEL = "harness:dry-run"
 DRY_RUN_PENDING_DETAIL = "dry-run: PR ждёт решения оператора"
 
 
-# P5.1: сколько прогонов разрешено одновременно (= числу ключей).
-# Worker'ы получают ключ по issue % N (см. work/scripts/key_slots.py);
+# P5.1: сколько прогонов разрешено одновременно. Число слотов не хардкодится:
+# оно складывается из лимитов ЖИВЫХ ключей провайдеров (решение владельца
+# 2026-12-19). Worker'ы получают ключ по issue % N (см. work/scripts/key_slots.py);
 # здесь только лимит и тот же слот для передачи в work/agent.
 def _slots_from_raw(raw: str) -> int:
     """HARNESS_KEY_SLOTS с прежней fail-soft валидацией (мусор/0 → 1)."""
@@ -174,50 +175,192 @@ def key_slot(issue: int, slots: int) -> int:
     return issue % slots or slots
 
 
-# Решение владельца 2026-12-18: пока живой безлимитный SubQ-ключ, SubQ-очередь
-# не режется фиксированным коридором слотов. Наличие непустого SUBQ_API_KEY и
-# есть признак живого ключа; значение никогда не логируется.
+# --- Ёмкость по лимитам живых ключей (решение владельца 2026-12-19) -------
+# Сколько задач одновременно выдерживает ОДИН ключ провайдера, задаётся
+# декларативно: fah.config.yml `providers.<name>.limit` или env
+# HARNESS_KEY_LIMIT_<PROVIDER>. Магических чисел в коде нет: у SubQ дефолта
+# нет вовсе (лимит не задан → fail-closed 0), у NVIDIA остаётся существующий
+# контракт 1 ключ = 1 слот. Значения ключей не читаются и не логируются.
+FAH_CONFIG_FILE = ROOT / "fah.config.yml"
+KEY_LIMIT_ENV = {
+    "nvidia": "HARNESS_KEY_LIMIT_NVIDIA",
+    "subq": "HARNESS_KEY_LIMIT_SUBQ",
+}
+# Существующий контракт NVIDIA: без явного лимита один ключ = один слот.
+NVIDIA_FALLBACK_LIMIT = 1
+NVIDIA_API_KEY_ENV = "NVIDIA_API_KEY"
+NVIDIA_API_KEY_PREFIX = "NVIDIA_API_KEY_"
+# Та же граница, что у allowlist ключей в планах: индексы 1..16.
+NVIDIA_MAX_KEY_INDEX = 16
+# Q4 = SUBQ_API_KEY, Q5 = SUBQ_API_KEY_2 (нумерация владельца 2026-12-19).
 SUBQ_API_KEY_ENV = "SUBQ_API_KEY"
 
 
-def subq_route_active(env: Mapping[str, str] | None = None) -> bool:
-    """SubQ-маршрут активен: SUBQ_API_KEY задан непустым.
+def _load_fah_config(path: Path | None = None) -> dict[str, Any]:
+    """fah.config.yml → dict; нет файла/битый YAML → {} (лимиты останутся из env)."""
+    config_path = FAH_CONFIG_FILE if path is None else path
+    try:
+        import yaml
+    except ImportError:
+        log("fah.config.yml: PyYAML недоступен — лимиты провайдеров только из env")
+        return {}
+    try:
+        data = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    except FileNotFoundError:
+        return {}
+    except Exception as exc:  # noqa: BLE001 - битый конфиг не должен ронять dispatch
+        log(
+            f"fah.config.yml не прочитан ({type(exc).__name__}) — "
+            "лимиты провайдеров только из env"
+        )
+        return {}
+    if not isinstance(data, dict):
+        log("fah.config.yml: корень не mapping — лимиты провайдеров только из env")
+        return {}
+    return data
 
-    Пустая строка/пробелы = ключа нет, режим выключен (прежний коридор).
+
+def _parse_key_limit(raw: Any, source: str) -> int | None:
+    """Положительный целый лимит из сырого значения или None (без секретов в логе)."""
+    parsed: int | None
+    if isinstance(raw, bool):
+        parsed = None
+    else:
+        try:
+            parsed = int(str(raw).strip())
+        except (TypeError, ValueError):
+            parsed = None
+    if parsed is None or parsed < 1:
+        log(f"{source}={raw!r} — не положительное целое, лимит игнорируется")
+        return None
+    return parsed
+
+
+def provider_key_limit(
+    provider: str,
+    env: Mapping[str, str] | None = None,
+    config: Mapping[str, Any] | None = None,
+) -> int:
+    """Лимит задач на ОДИН живой ключ провайдера.
+
+    Приоритет: валидный env HARNESS_KEY_LIMIT_<PROVIDER> → providers.<name>.limit
+    из fah.config.yml → существующий NVIDIA-контракт 1 / SubQ fail-closed 0.
+    Мусорное значение логируется и не подменяет валидный конфиг.
     """
     source = os.environ if env is None else env
-    return bool((source.get(SUBQ_API_KEY_ENV) or "").strip())
+    cfg = _load_fah_config() if config is None else config
+    providers = cfg.get("providers") if isinstance(cfg, dict) else None
+    provider_cfg = providers.get(provider) if isinstance(providers, dict) else None
+    limit: int | None = None
+    if isinstance(provider_cfg, dict) and "limit" in provider_cfg:
+        limit = _parse_key_limit(
+            provider_cfg.get("limit"), f"fah.config.yml providers.{provider}.limit"
+        )
+    env_name = KEY_LIMIT_ENV.get(provider, "")
+    raw_env = (source.get(env_name) or "").strip() if env_name else ""
+    if raw_env:
+        env_limit = _parse_key_limit(raw_env, env_name)
+        if env_limit is not None:
+            limit = env_limit
+        else:
+            log(f"{env_name} мусорный — остаётся лимит {limit!r} (config/default)")
+    if limit is not None:
+        return limit
+    if provider == "nvidia":
+        log("providers.nvidia.limit не задан — существующий контракт: 1 ключ = 1 слот")
+        return NVIDIA_FALLBACK_LIMIT
+    log(
+        f"providers.{provider}.limit не задан и {env_name or 'env'} пуст — "
+        "fail-closed: 0 слотов"
+    )
+    return 0
+
+
+def _live_numbered_key_names(
+    prefix: str, max_index: int, env: Mapping[str, str]
+) -> list[str]:
+    """Имена непустых <prefix><N> для N=1..max_index (значения не возвращаются)."""
+    return [
+        f"{prefix}{index}"
+        for index in range(1, max_index + 1)
+        if (env.get(f"{prefix}{index}") or "").strip()
+    ]
+
+
+def nvidia_key_names(env: Mapping[str, str] | None = None) -> list[str]:
+    """Имена живых NVIDIA-ключей: legacy/base + нумерованные 1..16."""
+    source = os.environ if env is None else env
+    names: list[str] = []
+    if (source.get(NVIDIA_API_KEY_ENV) or "").strip():
+        names.append(NVIDIA_API_KEY_ENV)
+    names.extend(
+        _live_numbered_key_names(NVIDIA_API_KEY_PREFIX, NVIDIA_MAX_KEY_INDEX, source)
+    )
+    return names
+
+
+def subq_key_names(env: Mapping[str, str] | None = None) -> list[str]:
+    """Имена живых SubQ-ключей (#329: один ключ Q4; #332 добавит SUBQ_API_KEY_N)."""
+    source = os.environ if env is None else env
+    if (source.get(SUBQ_API_KEY_ENV) or "").strip():
+        return [SUBQ_API_KEY_ENV]
+    return []
+
+
+def subq_route_active(env: Mapping[str, str] | None = None) -> bool:
+    """SubQ-маршрут активен: хотя бы один непустой SubQ-ключ (Q4/Q5)."""
+    return bool(subq_key_names(env))
+
+
+def subq_configured_key_names(env: Mapping[str, str] | None = None) -> list[str]:
+    """Имена SubQ-ключей, ПРИСУТСТВУЮЩИХ в env, даже с пустым значением.
+
+    GitHub Actions подставляет пустую строку для недоступного секрета: так
+    отличаем «ключ настроен, но отказал/недоступен» от «ключа не было».
+    """
+    source = os.environ if env is None else env
+    return [name for name in (SUBQ_API_KEY_ENV,) if name in source]
 
 
 def dispatch_slot_capacity(
-    pending: int,
+    pending: int = 0,
     active: int = 0,
     env: Mapping[str, str] | None = None,
+    config: Mapping[str, Any] | None = None,
 ) -> int:
-    """Ёмкость dispatch-очереди на этот прогон.
+    """Ёмкость dispatch-очереди = Σ лимитов ЖИВЫХ ключей провайдеров.
 
-    Без живого SubQ-ключа поведение прежнее: HARNESS_KEY_SLOTS (default 1),
-    один ключ = один слот; ``pending``/``active`` на коридор не влияют.
+    Решение владельца 2026-12-19: лимит задаётся ЯВНО на ключ
+    (providers.<name>.limit / HARNESS_KEY_LIMIT_<PROVIDER>), слоты = сумма
+    лимитов живых ключей. NVIDIA: 1 задача/ключ (существующий контракт),
+    SubQ: 5 задач/ключ (значение живёт в fah.config.yml, не в коде).
 
-    С живым SubQ-ключом один безлимитный ключ обслуживает весь объём:
-    ``capacity = max(HARNESS_KEY_SLOTS, active + pending)``, без магических
-    констант. ``active`` занимает токены, но НЕ уменьшает место для
-    ``pending``: ёмкость вмещает и уже идущие прогоны, и всю очередь, поэтому
-    при любом числе active все pending стартуют. ``pending``/``active`` —
-    снимки harness:task/continue и harness:active этого прогона (верхняя
-    оценка: лейбл-скипы внутри цикла только уменьшают число запусков,
-    ёмкость они не занижают).
-
-    Ёмкость здесь — только счётчик параллелизма. В SubQ-режиме dispatch НЕ
-    передаёт work'у key_slot: единственный SubQ-ключ обслуживает все задачи,
-    NVIDIA-слоты не делятся, а work уходит в per-issue concurrency group.
-    Поэтому capacity может быть больше числа NVIDIA-ключей, не ломая mapping.
+    - ``pending`` НЕ раздувает ёмкость: лимит на ключ священен, недозапуск
+      очереди допустим и логируется в main.
+    - ``active`` занимает токены, но ёмкость их вмещает: free = capacity -
+      active считается в main, поэтому 3 active + 1 pending при SubQ-лимите 5
+      → pending стартует (5 > 3), голодания нет.
+    - Нет ни одного живого ключа → прежний коридор HARNESS_KEY_SLOTS
+      (default 1); мусор/0 там по-прежнему → 1.
     """
     source = os.environ if env is None else env
-    base = _slots_from_raw((source.get("HARNESS_KEY_SLOTS") or "1").strip())
-    if subq_route_active(source):
-        return max(base, max(0, int(active)) + max(0, int(pending)))
-    return base
+    live = {
+        "nvidia": len(nvidia_key_names(source)),
+        "subq": len(subq_key_names(source)),
+    }
+    if not any(live.values()):
+        # Явная деградация: ключи настроены (env-имена есть), но все пусты.
+        if subq_configured_key_names(source):
+            log("все SubQ-ключи пусты/недоступны → явная деградация на NVIDIA-коридор")
+        return _slots_from_raw((source.get("HARNESS_KEY_SLOTS") or "1").strip())
+    cfg = _load_fah_config() if config is None else config
+    capacity = 0
+    for provider, count in live.items():
+        if count:
+            limit = provider_key_limit(provider, source, cfg)
+            capacity += count * limit
+            log(f"capacity: {provider} keys={count} × limit={limit} = {count * limit}")
+    return max(0, capacity)
 
 
 def log(message: str) -> None:
@@ -3344,8 +3487,9 @@ def main() -> int:
     if resumed:
         log(f"resumed {resumed} publish(es)")
 
-    # Решение владельца 2026-12-18: с живым SubQ-ключом ёмкость растёт от
-    # объёма очереди, без SubQ-ключа остаётся коридор HARNESS_KEY_SLOTS.
+    # Решение владельца 2026-12-19: ёмкость = Σ лимитов живых ключей
+    # (providers.<name>.limit / HARNESS_KEY_LIMIT_*), без max(HARNESS_KEY_SLOTS,
+    # pending). Без живых ключей остаётся коридор HARNESS_KEY_SLOTS.
     subq = subq_route_active()
     # Closed issue с оставшимся harness:active всё ещё занимает слот.
     # Считаем его busy до явного снятия лейбла, иначе cleanup закрытой issue
@@ -3356,20 +3500,28 @@ def main() -> int:
         # Часть active могла быть снята watchdog'ом — перечитываем,
         # чтобы освободившиеся слоты сразу занялись.
         active = api.list_issues(core_repo, labels="harness:active", state="all")
-    # Ёмкость считается от живой очереди и active: в SubQ-режиме active
-    # занимает токены, но не отнимает место у pending (см.
-    # dispatch_slot_capacity). Без SubQ-ключа аргументы на коридор не влияют.
+    # active занимает токены ёмкости: free = capacity - active (см.
+    # dispatch_slot_capacity). pending НЕ раздувает ёмкость: если очередь
+    # больше free, стартует сколько помещается, остальное отложится.
     slots = dispatch_slot_capacity(len(issues), len(active))
     free_slots: set[int] | int
     if subq:
-        # SubQ: единственный безлимитный ключ обслуживает все задачи, поэтому
-        # key_slot не считается и в work не передаётся (NVIDIA-слоты не
-        # делятся). Ёмкость здесь — счётчик параллелизма: active-прогон
-        # занимает один токен, но ёмкость включает их все.
+        # SubQ: key_slot не считается и в work не передаётся (см.
+        # dispatch_slot_capacity). Ёмкость здесь — счётчик параллелизма:
+        # каждый active-прогон занимает один токен.
         free_slots = max(0, slots - len(active))
         if free_slots == 0:
-            log(f"already {len(active)} active issue(s), SubQ capacity {slots} busy — skip")
+            log(
+                f"already {len(active)} active issue(s), capacity {slots} "
+                "(Σ лимитов живых ключей) busy — skip"
+            )
             return 0
+        if len(issues) > free_slots:
+            log(
+                f"pending={len(issues)} > free={free_slots} "
+                f"(capacity {slots} - active {len(active)}): стартуют только "
+                f"{free_slots}, остальные deferred (лимит на ключ священен)"
+            )
     else:
         # P5.1: свободный слот = слот, который не занят active-прогоном.
         # Два issue с одним слотом в одном прогоне не диспетчеризуем: вторая
