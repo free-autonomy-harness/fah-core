@@ -39,16 +39,17 @@ class DispatchTriggersTest(unittest.TestCase):
 
     def test_opened_with_task_label_starts_dispatch(self) -> None:
         # Задача, созданная сразу с harness:task (форма/API), не должна ждать cron.
+        # #322: opened будит dispatch для ЛЮБОГО issue (в т.ч. unlabelled) —
+        # intake_untriaged выдаёт стартовый лейбл до dispatch.py, поэтому
+        # label-условие в opened-ветке больше не требуется.
         self.assertIn("opened", self.on["issues"]["types"])
-        self.assertIn("github.event.action == 'opened'", self.job_if)
-        self.assertIn("contains(github.event.issue.labels.*.name, 'harness:task')", self.job_if)
+        self.assertIn("github.event_name == 'issues' && github.event.action == 'opened'", self.job_if)
 
     def test_opened_with_target_label_starts_dispatch(self) -> None:
-        # #191: issue, созданный сразу с target:* (без harness:*), должен будить
-        # dispatch: intake выдаст harness:task/backlog, иначе очередь не стартует.
+        # #191/#322: issue с target:* или полностью unlabelled будит dispatch;
+        # opened-ветка больше не требует label-условий.
         self.assertIn("opened", self.on["issues"]["types"])
-        self.assertIn("github.event.action == 'opened'", self.job_if)
-        self.assertIn("contains(join(github.event.issue.labels.*.name, ','), 'target:')", self.job_if)
+        self.assertIn("github.event_name == 'issues' && github.event.action == 'opened'", self.job_if)
 
     def test_labeled_with_target_prefix_starts_dispatch(self) -> None:
         # Снятие/постановка target:* на существующий issue тоже будит dispatch
