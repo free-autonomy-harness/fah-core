@@ -3,7 +3,7 @@
 Руководство для владельца, который не читает код: где смотреть статус, какие
 «краны» есть и что делает каждый, что нужно завести руками, чем закончился
 живой A/B и что делать утром. Техническая версия тех же фактов —
-[`operations.md`](operations.md).
+[`operations.md`](https://github.com/free-autonomy-harness/fah-docs/blob/main/operations/operations.md).
 
 > **Имена репозиториев после rename (проверено 2026-12-15 через GitHub API:
 > прежние имена `harness-*` отдают 301 на новые):** `harness-core` → `fah-core`,
@@ -48,8 +48,8 @@
 ### Issue задач (`fah-core`)
 
 Одна issue = одна задача; статус виден по меткам, в логи Actions лезть не нужно.
-Описания лейблов — `core/scripts/bootstrap_labels.py`, таблица статусов —
-`core/docs/plan/WORKSPACE.md`, раздел «Как читать статус»:
+Описания лейблов — `core/scripts/bootstrap_labels.py`, таблица статусов и
+переходов — в [`operations.md`](https://github.com/free-autonomy-harness/fah-docs/blob/main/operations/operations.md), раздел «Конечный автомат labels и ручной retry»:
 
 | Лейбл | Что значит |
 |---|---|
@@ -120,7 +120,8 @@ checks:
 
 Зелёный run сам по себе не всегда означает merge: при dry-run merge намеренно
 пропущен, а при `harness:needs-labels` Actions job может быть зелёным. Итог
-сверяйте с progress-комментарием и лейблами issue (`core/docs/operations.md`).
+сверяйте с progress-комментарием и лейблами issue
+([`operations.md`](https://github.com/free-autonomy-harness/fah-docs/blob/main/operations/operations.md)).
 
 ### Новый пользовательский проект: «создай репо» одной issue (#88, `6039d97`)
 
@@ -717,7 +718,7 @@ github.com → callback → консоль открылась с сессией 
 3. **sed-замены** `harness-core→fah-core`, `harness-work→fah-work` по 4 репо
    (core, work, verify, manage-settings), кроме исключений:
    `verify/tests/test_immunity.py` (immunity-лист иголок — не слепая замена),
-   `core/docs/plan/`, `AGENTS.md`;
+   `docs/plan/` (внутренние планы, локально), `AGENTS.md`;
 4. **тесты** всех 4 репо (`python -m unittest discover -s tests`) — коммиты
    только при зелёных;
 5. **точечные коммиты + push** по каждому репо.
@@ -890,7 +891,7 @@ endpoint'е. Варианты:
 # Что остаётся руками (инвентарь P4.3)
 
 > Факты — на 2026-12-08 (вечер), по коду, планам и журналу
-> `core/docs/CAPABILITIES.md`.
+> [`CAPABILITIES.md`](https://github.com/free-autonomy-harness/fah-docs/blob/main/guides/CAPABILITIES.md).
 >
 > Правило раздела: в регулярном цикле
 > **daily → dispatch → agent → publish → verify → done** оператор не нужен.
@@ -1107,7 +1108,7 @@ endpoint'е. Варианты:
    README обновлён по живым фактам (pulls — run `47627002710`, checks —
    merge run `48067435843`); окончательный факт добирает
    `manage / app-permissions`.
-2. ~~**`core/docs/bootstrap.md` устарел по правам бота.**~~ **Исправлено
+2. ~~**[`bootstrap.md`](https://github.com/free-autonomy-harness/fah-docs/blob/main/guides/bootstrap.md) устарел по правам бота.**~~ **Исправлено
    2026-12-10:** checks write и установка App на все репо уже в документе,
    sandbox/lab заменены на target-репо, актуальные labels и первый push.
 3. **PAT для Pages не упомянут в runbook §3.** Раздел 3 перечисляет секреты и
