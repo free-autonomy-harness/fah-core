@@ -1,15 +1,12 @@
-"""Проводка docs-проверки в core/.github/workflows/ci.yml.
+"""Проводка docs-проверки в core/.github/workflows/ci.yml после C2.
 
-Подготовка consumer-switch на check_docs из fah-docs: CI чекаутит
-fah-docs по закреплённому ref и прогоняет его скрипт в shadow-режиме
-(continue-on-error), а авторитетным гейтом остаётся локальный
-scripts/check_docs.py, который пока не удалён. Cutover (путь
-guides/CAPABILITIES.md + сортировка CVxx в реестре core) — отдельное
-изменение; здесь фиксируем только текущую staged-конфигурацию.
-
-Пин FAH_DOCS_REF — main squash SHA fah-docs после merge PR #17
-(cb19173a; дерево того же PR #17 в main после squash), синхронно с
-ref в .github/workflows/ci.yml.
+Документация переехала в fah-docs, оригиналы docs/ и локальный
+scripts/check_docs.py удалены. Shadow-шаг fah-docs из core CI убран:
+check_docs листа ждёт guides/CAPABILITIES.md и REQUIRED_GUIDES, которых
+в core-дереве после удаления оригиналов нет, поэтому shadow не мог
+быть зелёным. Локальный Docs check тоже убран вместе со скриптом;
+нового link-check в этой задаче не заводим. CI гоняет только
+Unit tests и Config check.
 """
 from __future__ import annotations
 
@@ -21,7 +18,6 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
-FAH_DOCS_REF = "cb19173a852cf5f2d3a354456b7554f5237535ae"
 BAD_INTERPOLATION = re.compile(r"\$\{\{\s*(inputs\.|github\.event\.inputs\.)")
 
 
@@ -34,39 +30,36 @@ class CiDocsWorkflowTest(unittest.TestCase):
     def _step(self, name: str) -> dict:
         return next(step for step in self.steps if step.get("name") == name)
 
-    def test_fah_docs_checkout_is_pinned(self) -> None:
-        step = self._step("Checkout fah-docs (docs check, shadow)")
-        self.assertEqual(step["uses"], "actions/checkout@v4")
-        with_block = step["with"]
-        self.assertEqual(with_block["repository"], "free-autonomy-harness/fah-docs")
-        self.assertEqual(with_block["ref"], FAH_DOCS_REF)
-        self.assertRegex(with_block["ref"], r"^[0-9a-f]{40}$")
-        self.assertEqual(with_block["path"], "fah-docs-checkout")
-        self.assertEqual(with_block["persist-credentials"], False)
+    def test_no_fah_docs_checkout(self) -> None:
+        for step in self.steps:
+            with_block = step.get("with") or {}
+            self.assertNotEqual(
+                with_block.get("repository"),
+                "free-autonomy-harness/fah-docs",
+                step.get("name"),
+            )
+            run = step.get("run") or ""
+            self.assertNotIn("fah-docs-checkout", run)
+        self.assertNotIn("Checkout fah-docs (docs check, shadow)", self.names)
+        self.assertNotIn("Docs check (fah-docs, shadow)", self.names)
 
-    def test_fah_docs_docs_check_runs_in_shadow(self) -> None:
-        step = self._step("Docs check (fah-docs, shadow)")
-        self.assertEqual(step.get("continue-on-error"), True)
-        self.assertIn("fah-docs-checkout/scripts/check_docs.py", step["run"])
-        self.assertIn("--root .", step["run"])
+    def test_no_local_docs_check(self) -> None:
+        self.assertNotIn("Docs check", self.names)
+        for step in self.steps:
+            run = step.get("run") or ""
+            self.assertNotIn("scripts/check_docs.py", run)
+            self.assertNotIn("check_docs.py", run)
+        # Локальный скрипт удалён вместе с docs-оригиналами (C2).
+        self.assertFalse((ROOT / "scripts" / "check_docs.py").exists())
 
-    def test_local_docs_check_stays_authoritative(self) -> None:
-        step = self._step("Docs check")
-        self.assertEqual(step["run"], "python scripts/check_docs.py")
-        self.assertNotIn("continue-on-error", step)
-        # Локальный скрипт пока не удалён: он и есть авторитетный гейт.
-        self.assertTrue((ROOT / "scripts" / "check_docs.py").is_file())
-
-    def test_step_order(self) -> None:
-        checkout_at = self.names.index("Checkout fah-docs (docs check, shadow)")
-        shadow_at = self.names.index("Docs check (fah-docs, shadow)")
-        local_at = self.names.index("Docs check")
-        config_at = self.names.index("Config check")
-        unit_at = self.names.index("Unit tests")
-        self.assertLess(unit_at, checkout_at)
-        self.assertLess(checkout_at, shadow_at)
-        self.assertLess(shadow_at, local_at)
-        self.assertLess(local_at, config_at)
+    def test_unit_and_config_steps_present_in_order(self) -> None:
+        unit = self._step("Unit tests")
+        config = self._step("Config check")
+        self.assertEqual(unit["run"], "python -m unittest discover -s tests -v")
+        self.assertEqual(config["run"], "python scripts/check_config.py")
+        self.assertLess(
+            self.names.index("Unit tests"), self.names.index("Config check")
+        )
 
     def test_no_input_interpolation_in_run_blocks(self) -> None:
         problems = []
