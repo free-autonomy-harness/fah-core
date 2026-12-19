@@ -234,10 +234,12 @@ class PushBranchResumeTest(unittest.TestCase):
         может получить объект. Ошибка обязана дойти до вызывающего, а не
         превратиться в пустую строку «ветки нет».
         """
+        # Сначала рабочий clone: некоторые git (CI) не клонируют origin с
+        # битой ссылкой, а для теста важен только сбой fetch.
+        work = clone(self.origin, self.root / "a")
         broken = self.origin / "refs" / "heads" / BRANCH
         broken.parent.mkdir(parents=True, exist_ok=True)
         broken.write_text("1" * 40 + "\n", encoding="utf-8")
-        work = clone(self.origin, self.root / "a")
         with self.assertRaises(HarnessError):
             remote_branch_sha(work, BRANCH, "")
 
@@ -291,9 +293,11 @@ class PushBranchResumeTest(unittest.TestCase):
     def test_push_gives_up_after_three_attempts(self) -> None:
         work = clone(self.origin, self.root / "a")
         self.commit(work, {"README.md": "v1\n"}, "harness: change")
+        pushes = {"count": 0}
 
         def failing_git(repo_dir, *args, **kwargs):
             if args and args[0] == "push":
+                pushes["count"] += 1
                 return subprocess.CompletedProcess(
                     args, 1, "", "remote: non-fast-forward"
                 )
@@ -306,6 +310,7 @@ class PushBranchResumeTest(unittest.TestCase):
             with self.assertRaises(HarnessError) as ctx:
                 push_branch(work, BRANCH, "")
         self.assertIn("git push failed", str(ctx.exception))
+        self.assertEqual(pushes["count"], 3)
         self.assertEqual(reconcile.call_count, 2)
 
     def remote_log_commits(self, branch: str = BRANCH) -> list[str]:
