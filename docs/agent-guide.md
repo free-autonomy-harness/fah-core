@@ -36,7 +36,7 @@
   backlog → task (кап 1/день/проект).
 - `core/scripts/resume.py` — `core / resume`: снять паузу, вернуть failed/blocked в очередь.
 - `core/.github/workflows/` — dispatch.yml, publish.yml, daily.yml, health.yml, lessons.yml,
-  target-register.yml, ab-batch.yml, harness2-lab.yml.
+  target-register.yml, ab-batch.yml.
 
 ## Verify mode (site|app|python|bot) #87
 
@@ -195,6 +195,9 @@ dispatch/poll → restore).
 
 ## Harness² durable lab
 
+Запуск и сам workflow живут в `fah-shell` (`fah-shell / harness2-lab`); в core
+копии нет — thin caller удалён 2026-12-19 как дубль листа.
+
 Лаборатория живёт в `.harness-state/harness2-lab` (переопределить `HARNESS2_LAB_DIR`) — не в
 `/tmp` (эфемерный). Путь приводится к абсолютному **до** `cd "$LAB_DIR"`.
 Режимы `scripts/harness2_lab.sh`:
@@ -202,7 +205,7 @@ dispatch/poll → restore).
 - `check` — конфигурация без модельных вызовов;
 - `run` — k=1, один домен/одна задача + judge + report (нужен `NVIDIA_API_KEY`);
 - `path` — печатает разрешённые durable-пути, без сети и клонов; guard на не-clone каталог.
-В CI: `actions/cache` на `.harness-state/harness2-lab` (ключ по `hashFiles('scripts/harness2_lab.sh')`)
+В CI (`fah-shell / harness2-lab`): `actions/cache` на `.harness-state/harness2-lab` (ключ по `hashFiles('scripts/harness2_lab.sh')`)
 + `actions/upload-artifact` для `runs/jb/` (персистентная копия результатов). `.gitignore`:
 `.harness-state/`.
 
