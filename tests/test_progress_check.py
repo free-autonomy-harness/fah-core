@@ -47,7 +47,9 @@ def all_done_progress() -> dict[str, Any]:
         "patch": {"state": "done"},
         "verify": {"state": "done"},
         "pr": {"state": "done"},
+        "external": {"state": "done"},
         "merge": {"state": "done"},
+        "deploy": {"state": "done"},
         "done": {"state": "done"},
     }
 
@@ -543,6 +545,43 @@ class FinishedStageConsistencyTest(unittest.TestCase):
         self.assertEqual(len(contradictions), 1)
         self.assertIn("Pull request", contradictions[0])
         self.assertIn("running", contradictions[0])
+
+    def test_finished_true_with_unfinished_external(self) -> None:
+        """external в наборе обязательных: и pending, и running флагаются."""
+        for stage_state in ("pending", "running"):
+            with self.subTest(stage_state=stage_state):
+                text = self.collect(
+                    {"external": {"state": stage_state}},
+                    {"iteration": 2, "finished": True},
+                )
+                contradictions = progress_check.find_contradictions(text)
+                self.assertEqual(len(contradictions), 1)
+                self.assertIn("Внешняя проверка", contradictions[0])
+                self.assertIn(stage_state, contradictions[0])
+
+    def test_finished_true_with_multiple_unfinished_stages_lists_all(self) -> None:
+        """Несколько незавершённых этапов — одно сообщение с перечислением."""
+        text = self.collect(
+            {"patch": {"state": "pending"}, "verify": {"state": "running"}},
+            {"iteration": 2, "finished": True},
+        )
+        contradictions = progress_check.find_contradictions(text)
+        self.assertEqual(len(contradictions), 1)
+        self.assertIn("Патч и guard", contradictions[0])
+        self.assertIn("Проверки target", contradictions[0])
+        self.assertIn("этапы", contradictions[0])
+        self.assertIn("не завершены", contradictions[0])
+
+    def test_finished_true_with_failed_stage_reports_only_rule_3(self) -> None:
+        """failed-этап не дублируется правилом 5 (оно только pending/running)."""
+        text = self.collect(
+            {"patch": {"state": "failed"}},
+            {"iteration": 2, "finished": True},
+        )
+        contradictions = progress_check.find_contradictions(text)
+        self.assertEqual(len(contradictions), 1)
+        self.assertIn("failed", contradictions[0])
+        self.assertNotIn("не завершён", contradictions[0])
 
     def test_finished_true_with_pending_patch_markdown_fallback(self) -> None:
         """Fallback без JSON: markdown-строка patch=pending тоже ловится."""

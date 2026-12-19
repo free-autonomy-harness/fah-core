@@ -69,7 +69,18 @@ _STAGE_STATES = {"pending", "running", "done", "failed", "skipped", "give-up"}
 _UNFINISHED_STATES = {"pending", "running"}
 
 # Этапы конвейера, которые обязаны быть завершены при finished: true.
-# pr/merge проверяет правило 1, failed-этапы — правило 3; здесь остальные.
+# Набор намеренно ограничен этапами между агентом и merge:
+# - pr/merge проверяет правило 1 (done-утверждение при pending/running), а не
+#   это правило, иначе на одно противоречие было бы два сообщения;
+# - failed-этапы любого вида ловит правило 3;
+# - agent идёт до patch: незавершённый агент при finished обычно тянет за
+#   собой pending patch/verify и будет виден там;
+# - deploy/done относятся к публикации после merge и могут законно отставать
+#   от finished в state (живой smoke, внешний оператор), поэтому не флагаются.
+# external здесь — этап «Внешняя проверка» progress-конвейера (core
+# external/verify), а не «внешние требования» агента из CV166: откладывание
+# последних на оператора не отменяет незавершённый этап конвейера; если этап
+# неприменим, его помечают skipped, а не pending.
 _FINISHED_REQUIRED_STAGES = ("patch", "verify", "external")
 
 # done-утверждения в тексте комментария.
@@ -312,9 +323,18 @@ def find_contradictions(text: str) -> list[str]:
             names = ", ".join(
                 f"«{STAGE_LABEL_RU[key]}» ({stages[key]})" for key in unfinished
             )
-            contradictions.append(
-                "state утверждает `finished: true`, но этап " + names + " не завершён"
-            )
+            if len(unfinished) == 1:
+                contradictions.append(
+                    "state утверждает `finished: true`, но этап "
+                    + names
+                    + " не завершён"
+                )
+            else:
+                contradictions.append(
+                    "state утверждает `finished: true`, но этапы "
+                    + names
+                    + " не завершены"
+                )
 
     if isinstance(state, dict):
         summary = _norm(state.get("summary"))
