@@ -319,27 +319,37 @@ def nvidia_key_indices(env: Mapping[str, str] | None = None) -> list[int]:
     поэтому разреженные индексы (жив только ``_16``) и дыры в нумерации
     (_1 и _3 без _2) резолвятся в реальные env-имена.
 
-    Один ключ = один токен: concurrency-группа work при переданном
-    key_slot — ``work-agent-slot-<K>`` (fah-work/.github/workflows/agent.yml:89),
-    поэтому два одновременных прогона с одним key_slot отменили бы друг
-    друга. NVIDIA-лимит >1 параллельных слотов не даёт; лимит реален там,
-    где key_slot не передаётся (SubQ: группа per-issue).
+    Формула:
+    - живых ключей (различных индексов) больше одного → по одному слоту на
+      ключ: concurrency-группа work при переданном key_slot —
+      ``work-agent-slot-<K>`` (fah-work/.github/workflows/agent.yml:89),
+      поэтому дубли key_slot отменили бы часть прогонов, а лимит >1
+      параллельных слотов не даёт;
+    - жив только базовый ``NVIDIA_API_KEY`` → прежний коридор
+      ``HARNESS_KEY_SLOTS`` (1..N): work для отсутствующих
+      ``NVIDIA_API_KEY_<N>`` падает обратно на базовый ключ
+      (agent.yml: ``secrets[...] || secrets.NVIDIA_API_KEY``), группы
+      ``work-agent-slot-1..N`` разные — multi-slot dispatch не деградирует;
+    - один нумерованный ключ → один слот с его реальным индексом.
 
     Базовое ``NVIDIA_API_KEY`` и ``NVIDIA_API_KEY_1`` резолвятся в один и тот
-    же секрет (work предпочитает _1), поэтому индекс дедуплицируется: иначе
-    один ключ получил бы двойную ёмкость. Без живых NVIDIA-ключей остаётся
-    прежний коридор ``HARNESS_KEY_SLOTS``: слот = номер 1..N.
+    же секрет (work предпочитает _1), поэтому индекс дедуплицируется.
     """
     source = os.environ if env is None else env
+    corridor = _slots_from_raw((source.get("HARNESS_KEY_SLOTS") or "1").strip())
     names = nvidia_key_names(source)
     if not names:
-        corridor = _slots_from_raw((source.get("HARNESS_KEY_SLOTS") or "1").strip())
         return list(range(1, corridor + 1))
     indices: list[int] = []
     for name in names:
         index = _nvidia_key_index(name)
         if index not in indices:
             indices.append(index)
+    if len(indices) > 1:
+        return indices
+    numbered_live = any(name != NVIDIA_API_KEY_ENV for name in names)
+    if indices == [1] and not numbered_live:
+        return list(range(1, corridor + 1))
     return indices
 
 
@@ -407,8 +417,9 @@ def dispatch_slot_capacity(
         log(f"capacity: subq keys={subq_live} × limit={limit} = {capacity}{note}")
         return max(0, capacity)
     if nvidia_live:
-        # Один живой ключ = один параллельный слот: group work-agent-slot-K
-        # (fah-work/.github/workflows/agent.yml:89) отменяет дубли key_slot.
+        # Формула — в nvidia_key_indices: >1 живого ключа → по слоту на ключ
+        # (concurrency-группа work-agent-slot-K не даёт дублей), жив только
+        # базовый → прежний коридор HARNESS_KEY_SLOTS.
         indices = nvidia_key_indices(source)
         declared = provider_key_limit("nvidia", source, cfg)
         if declared > 1:
@@ -417,7 +428,7 @@ def dispatch_slot_capacity(
                 "слотов: concurrency-группа work по key_slot "
                 "(fah-work/.github/workflows/agent.yml:89)"
             )
-        log(f"capacity: nvidia keys={len(indices)} × 1 = {len(indices)}")
+        log(f"capacity: nvidia slots={len(indices)}")
         return len(indices)
     return _slots_from_raw((source.get("HARNESS_KEY_SLOTS") or "1").strip())
 

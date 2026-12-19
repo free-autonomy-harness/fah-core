@@ -192,6 +192,26 @@ class KeyCapacityUnitTest(unittest.TestCase):
             dispatch.nvidia_key_indices({"HARNESS_KEY_SLOTS": "3"}), [1, 2, 3]
         )
 
+    def test_base_key_only_uses_harness_key_slots(self) -> None:
+        # Meta-review round 4: при живом только базовом ключе capacity не
+        # должна деградировать до 1 — прежний коридор HARNESS_KEY_SLOTS.
+        # work для отсутствующих NVIDIA_API_KEY_<N> падает обратно на
+        # базовый ключ, группы work-agent-slot-1..N разные.
+        env = {"NVIDIA_API_KEY": "base", "HARNESS_KEY_SLOTS": "3"}
+        self.assertEqual(dispatch.nvidia_key_indices(env), [1, 2, 3])
+        self.assertEqual(dispatch.dispatch_slot_capacity(env=env), 3)
+
+    def test_base_and_numbered_key_capacity_from_live_keys(self) -> None:
+        # Больше одного живого ключа → по слоту на ключ; коридор не
+        # применяется (иначе слот указывал бы на чужой/несуществующий ключ).
+        env = {
+            "NVIDIA_API_KEY": "base",
+            "NVIDIA_API_KEY_2": "b",
+            "HARNESS_KEY_SLOTS": "9",
+        }
+        self.assertEqual(dispatch.nvidia_key_indices(env), [1, 2])
+        self.assertEqual(dispatch.dispatch_slot_capacity(env=env), 2)
+
     def test_without_keys_capacity_is_fixed_corridor(self) -> None:
         self.assertEqual(dispatch.dispatch_slot_capacity(env={}), 1)
         self.assertEqual(
@@ -308,6 +328,13 @@ class KeyCapacityUnitTest(unittest.TestCase):
         logs = out.getvalue()
         self.assertNotIn("secret-subq-value", logs)
         self.assertNotIn("secret-nvidia-value", logs)
+        # Коридор базового ключа тоже логирует только индексы, не значения.
+        out = io.StringIO()
+        with redirect_stdout(out):
+            dispatch.dispatch_slot_capacity(
+                env={"NVIDIA_API_KEY": "secret-base-value", "HARNESS_KEY_SLOTS": "3"}
+            )
+        self.assertNotIn("secret-base-value", out.getvalue())
 
     def test_garbage_slots_env_keeps_fail_soft_fallback(self) -> None:
         with_subq = {"SUBQ_API_KEY": "test-key", "HARNESS_KEY_SLOTS": "мусор"}
@@ -721,6 +748,24 @@ class DispatchSlotsTest(unittest.TestCase):
         ]
         self.assertEqual(keys, ["1", "3"])
 
+    def test_base_key_only_fills_legacy_corridor_slots(self) -> None:
+        # Только базовый ключ + HARNESS_KEY_SLOTS=3: три параллельных слота,
+        # как до перехода на лимиты ключей (work резолвит их в базовый ключ).
+        api = self._api(
+            {
+                "harness:task": [
+                    make_issue(n, ["harness:task", "target:sandbox"])
+                    for n in (1, 2, 3)
+                ]
+            }
+        )
+        code, _ = self._run_dispatch(api, "3", nvidia=True)
+        self.assertEqual(code, 0)
+        keys = [
+            call.args[3]["key_slot"] for call in api.dispatch_workflow.call_args_list
+        ]
+        self.assertEqual(keys, ["1", "2", "3"])
+
     def test_subq_active_runs_do_not_starve_pending(self) -> None:
         # 1 active + 3 pending: SubQ-ключ с лимитом 5 задач, ёмкость включает
         # active, поэтому стартуют все 3 pending (прежде тест закреплял недозапуск 2).
@@ -928,6 +973,25 @@ class DispatchWorkflowSecretScopeTest(unittest.TestCase):
         self.assertNotIn("SUBQ_API_KEY", env)
         self.assertNotIn("NVIDIA_API_KEY", env)
         self.assertIn("GH_TOKEN", env)
+
+    def test_dispatch_step_declares_explicit_nvidia_key_allowlist(self) -> None:
+        # Meta-review round 4: только явные имена NVIDIA_API_KEY_1..16, иначе
+        # в проде nvidia_key_names не увидит разреженные индексы/дыры.
+        job = self._job()
+        steps = [
+            step
+            for step in job.get("steps") or []
+            if "scripts/dispatch.py" in (step.get("run") or "")
+        ]
+        self.assertEqual(len(steps), 1)
+        env = steps[0].get("env") or {}
+        for index in range(1, 17):
+            self.assertEqual(
+                env[f"NVIDIA_API_KEY_{index}"],
+                f"${{{{ secrets.NVIDIA_API_KEY_{index} }}}}",
+            )
+        text = self.WORKFLOW.read_text(encoding="utf-8")
+        self.assertNotIn("toJSON(secrets)", text)
 
 
 if __name__ == "__main__":
