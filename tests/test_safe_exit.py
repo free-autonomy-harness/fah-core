@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from publish import run as publish_run
-from scripts import dispatch, notify, resume
+from scripts import bootstrap_labels, dispatch, notify, resume
 from scripts.common import (
     GIVE_UP_DETAIL,
     GIVE_UP_LABEL,
@@ -1051,6 +1051,32 @@ class ResumePublishTerminalTest(unittest.TestCase):
         self.assertEqual(resumed, 0)
         api.dispatch_workflow.assert_not_called()
 
+    def test_give_up_after_resume_dispatch_skips_progress(self) -> None:
+        api = self._api(
+            [
+                make_issue(9, ["harness:publish", "target:sandbox"]),
+                make_issue(9, ["harness:publish", "target:sandbox"]),
+                make_issue(9, ["harness:publish", "target:sandbox", GIVE_UP_LABEL]),
+            ]
+        )
+
+        with (
+            mock.patch.object(
+                dispatch, "load_target", return_value={"repo": "o/target", "branch": "main"}
+            ),
+            mock.patch.object(dispatch, "upsert_progress") as progress,
+        ):
+            resumed = dispatch.resume_publish(api, "o/core", "o/work")
+
+        # Dispatch уже состоялся (publish его увидит и остановится сам),
+        # но progress/comment поверх terminal не записываем.
+        self.assertEqual(resumed, 1)
+        api.dispatch_workflow.assert_called_once()
+        progress.assert_not_called()
+        api.comment.assert_not_called()
+        api.remove_label.assert_any_call("o/core", 9, "harness:publish")
+
+
 
 class DispatchGiveUpRaceTest(unittest.TestCase):
     def _api(self, issue: dict) -> mock.Mock:
@@ -1443,6 +1469,125 @@ class PublishTerminalGuardTest(unittest.TestCase):
         merge.assert_not_called()
         failure.assert_not_called()
 
+    def test_publish_stops_before_status_when_give_up_during_commit(self) -> None:
+        # Mid-run: оператор ставит give-up, пока publish коммитит/пушит.
+        # PR мог успеть создаться, но success-статус и merge запрещены.
+        core = mock.Mock()
+        core.issue_comments.return_value = []
+        core.get_variable.return_value = ""
+        terminal = {"give_up": False}
+
+        def get_issue(repo: str, number: int) -> dict:
+            labels = [GIVE_UP_LABEL] if terminal["give_up"] else ["harness:active"]
+            return {
+                "number": number,
+                "title": "[sandbox] test",
+                "body": "",
+                "labels": [{"name": label} for label in labels],
+            }
+
+        def commit_flips(*args: object, **kwargs: object) -> None:
+            terminal["give_up"] = True
+
+        core.get_issue.side_effect = get_issue
+        target = mock.Mock()
+        pr = {"number": 7, "html_url": "https://example.invalid/pr/7"}
+        head = "b" * 40
+
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(os.environ, self.ENV, clear=True))
+            stack.enter_context(
+                mock.patch.object(publish_run, "GitHub", side_effect=[core, target])
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    publish_run,
+                    "load_target",
+                    return_value={"repo": "o/target", "branch": "main"},
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    publish_run,
+                    "load_meta",
+                    return_value={
+                        "base_sha": "a" * 40,
+                        "route": "test",
+                        "status": "success",
+                    },
+                )
+            )
+            stack.enter_context(mock.patch.object(publish_run, "validate_meta"))
+            stack.enter_context(
+                mock.patch.object(publish_run, "load_patch", return_value=Path(__file__))
+            )
+            stack.enter_context(mock.patch.object(publish_run, "clone_target"))
+            stack.enter_context(mock.patch.object(publish_run, "apply_patch"))
+            stack.enter_context(
+                mock.patch.object(publish_run, "take_state", return_value=None)
+            )
+            stack.enter_context(
+                mock.patch.object(publish_run, "has_staged_changes", return_value=True)
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    publish_run,
+                    "guard_check",
+                    return_value={
+                        "ok": True,
+                        "violations": [],
+                        "requires_approval": False,
+                        "approval_paths": [],
+                        "files": [],
+                    },
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    publish_run,
+                    "verify_in_copy",
+                    return_value={"ok": True, "checks": []},
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(publish_run, "commit_all", side_effect=commit_flips)
+            )
+            stack.enter_context(
+                mock.patch.object(publish_run, "head_sha", return_value=head)
+            )
+            stack.enter_context(
+                mock.patch.object(publish_run, "find_open_pr", return_value=None)
+            )
+            stack.enter_context(
+                mock.patch.object(publish_run, "push_branch", return_value=head)
+            )
+            stack.enter_context(
+                mock.patch.object(publish_run, "create_pr", return_value=pr)
+            )
+            stack.enter_context(
+                mock.patch.object(publish_run, "pr_body", return_value="body")
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    publish_run,
+                    "ensure_base_updated",
+                    return_value=(head, pr),
+                )
+            )
+            set_status = stack.enter_context(mock.patch.object(publish_run, "set_status"))
+            stack.enter_context(mock.patch.object(publish_run, "upsert_progress"))
+            merge = stack.enter_context(mock.patch.object(publish_run, "merge_pr"))
+            failure = stack.enter_context(
+                mock.patch.object(publish_run, "record_failure")
+            )
+            code = publish_run.publish(self._args())
+
+        self.assertEqual(code, 0)
+        set_status.assert_not_called()
+        merge.assert_not_called()
+        failure.assert_not_called()
+
+
 
 class NotifyTerminalGuardTest(unittest.TestCase):
     ARGS = [
@@ -1516,6 +1661,307 @@ class NotifyTerminalGuardTest(unittest.TestCase):
 
         self.assertEqual(code, 0)
         api.add_labels.assert_not_called()
+
+    def test_notify_give_up_after_dispatch_skips_final_progress(self) -> None:
+        api = mock.Mock()
+        api.get_issue.side_effect = [
+            {"number": 9, "labels": []},
+            {"number": 9, "labels": []},
+            {"number": 9, "labels": []},
+            {"number": 9, "labels": [{"name": GIVE_UP_LABEL}]},
+        ]
+
+        with (
+            mock.patch.object(notify, "GitHub", return_value=api),
+            mock.patch.object(notify, "upsert_progress") as progress,
+        ):
+            code = notify.main(self.ARGS)
+
+        self.assertEqual(code, 0)
+        api.dispatch_workflow.assert_called_once()
+        # Только pre-dispatch progress; финальный поверх terminal — нет.
+        self.assertEqual(progress.call_count, 1)
+
+
+
+class GiveUpBootstrapTest(unittest.TestCase):
+    def test_give_up_label_is_bootstrapped(self) -> None:
+        # Терминальный лейбл создаётся bootstrap'ом наравне с queue-лейблами,
+        # иначе give-up не найти на чистом репозитории.
+        self.assertIn(GIVE_UP_LABEL, bootstrap_labels.LABELS)
+        self.assertTrue(bootstrap_labels.LABELS[GIVE_UP_LABEL].strip())
+
+
+class OperatorGiveUpCommandTest(unittest.TestCase):
+    """`/harness give-up <причина>` — операторный trigger терминальной остановки."""
+
+    def _comment(
+        self,
+        body: str,
+        *,
+        association: str = "OWNER",
+        login: str = "alice",
+        user_type: str = "User",
+    ) -> dict:
+        return {
+            "body": body,
+            "author_association": association,
+            "user": {"login": login, "type": user_type},
+        }
+
+    def _event(self, body: str, **kwargs: object) -> dict:
+        return {
+            "issue": {"number": 9},
+            "comment": self._comment(body, **kwargs),  # type: ignore[arg-type]
+        }
+
+    def test_trusted_give_up_parses_reason_preserving_case(self) -> None:
+        comment = self._comment(
+            "/harness give-up Нужен OAuth-доступ\nподробности второй строкой"
+        )
+        self.assertEqual(dispatch.command_from_comment(comment), GIVE_UP_LABEL)
+        self.assertEqual(
+            dispatch.give_up_reason_from_comment(comment),
+            "Нужен OAuth-доступ\nподробности второй строкой",
+        )
+        self.assertEqual(
+            dispatch.COMMENT_COMMANDS["/harness give-up"], GIVE_UP_LABEL
+        )
+
+    def test_untrusted_bot_and_lookalike_give_up_rejected(self) -> None:
+        for comment in (
+            self._comment("/harness give-up причина", association="NONE"),
+            self._comment("/harness give-up причина", user_type="Bot"),
+            self._comment("/harness give-up причина", login="some-bot[bot]"),
+            self._comment(
+                "/harness give-up причина",
+                login="free-autonomy-harness-bot[bot]",
+            ),
+            self._comment("/harness give-upxyz причина"),
+        ):
+            with self.subTest(comment=comment):
+                self.assertIsNone(dispatch.command_from_comment(comment))
+                self.assertEqual(dispatch.give_up_reason_from_comment(comment), "")
+
+    def test_empty_reason_refused_without_any_mutation(self) -> None:
+        for body in ("/harness give-up", "/harness give-up   ", "/harness give-up\n  "):
+            api = mock.Mock()
+            api.get_issue.return_value = make_issue(
+                9, ["harness:active", "harness:task"]
+            )
+            with mock.patch.object(dispatch, "upsert_progress") as progress:
+                self.assertTrue(
+                    dispatch.apply_comment_command(api, "o/r", self._event(body))
+                )
+            api.add_labels.assert_not_called()
+            api.remove_label.assert_not_called()
+            api.comment.assert_not_called()
+            progress.assert_not_called()
+
+    def test_trusted_give_up_during_active_delegates_to_transaction(self) -> None:
+        api = mock.Mock()
+        api.get_issue.return_value = make_issue(
+            9,
+            [
+                "harness:active",
+                "harness:task",
+                "harness:failed",
+                "harness:publish",
+                "harness:blocked",
+            ],
+        )
+        with mock.patch.object(
+            publish_run, "give_up_issue", return_value=0
+        ) as give_up:
+            self.assertTrue(
+                dispatch.apply_comment_command(
+                    api, "o/r", self._event("/harness give-up внешний сервис недоступен")
+                )
+            )
+        give_up.assert_called_once_with(api, "o/r", 9, "внешний сервис недоступен")
+        api.add_labels.assert_not_called()
+
+    def test_trusted_give_up_during_active_full_cleanup(self) -> None:
+        api = mock.Mock()
+        api.get_issue.return_value = make_issue(
+            9,
+            [
+                "harness:active",
+                "harness:task",
+                "harness:continue",
+                "harness:failed",
+                "harness:publish",
+                "harness:blocked",
+                "target:sandbox",
+            ],
+        )
+        with (
+            mock.patch.object(
+                publish_run, "upsert_progress", return_value=True
+            ) as progress,
+            mock.patch.object(publish_run, "release_slot_lease") as release,
+        ):
+            self.assertTrue(
+                dispatch.apply_comment_command(
+                    api, "o/r", self._event("/harness give-up нужна ручная проверка")
+                )
+            )
+
+        api.add_labels.assert_called_once_with("o/r", 9, [GIVE_UP_LABEL])
+        removed = {call.args[2] for call in api.remove_label.call_args_list}
+        self.assertTrue(
+            {
+                "harness:active",
+                "harness:task",
+                "harness:continue",
+                "harness:failed",
+                "harness:publish",
+                "harness:blocked",
+            }.issubset(removed)
+        )
+        self.assertIn("нужна ручная проверка", api.comment.call_args.args[2])
+        self.assertEqual(progress.call_args.kwargs["done"]["state"], "give-up")
+        release.assert_called_once_with(api, "o/r", 9)
+
+    def test_rescue_scanned_give_up_applies_and_empty_reason_refused(self) -> None:
+        def scanned(body: str) -> dict:
+            return {
+                "id": 5,
+                "body": body,
+                "author_association": "OWNER",
+                "user": {"login": "alice", "type": "User"},
+                "issue_url": "https://api.github.com/repos/o/r/issues/9",
+            }
+
+        api = mock.Mock()
+        api.get_issue.return_value = make_issue(9, ["harness:active"])
+        with mock.patch.object(
+            publish_run, "give_up_issue", return_value=0
+        ) as give_up:
+            self.assertTrue(dispatch.apply_scanned_comment(api, "o/r", scanned("/harness give-up причина оператора")))
+        give_up.assert_called_once_with(api, "o/r", 9, "причина оператора")
+
+        api_empty = mock.Mock()
+        api_empty.get_issue.return_value = make_issue(9, ["harness:active"])
+        with mock.patch.object(publish_run, "give_up_issue") as give_up_empty:
+            self.assertTrue(
+                dispatch.apply_scanned_comment(api_empty, "o/r", scanned("/harness give-up"))
+            )
+        give_up_empty.assert_not_called()
+        api_empty.add_labels.assert_not_called()
+
+    def test_give_up_command_on_terminal_issue_is_noop(self) -> None:
+        api = mock.Mock()
+        api.get_issue.return_value = make_issue(9, [GIVE_UP_LABEL])
+        with (
+            mock.patch.object(publish_run, "give_up_issue") as give_up,
+            mock.patch.object(dispatch, "upsert_progress"),
+        ):
+            self.assertTrue(
+                dispatch.apply_comment_command(
+                    api, "o/r", self._event("/harness give-up повторная причина")
+                )
+            )
+        give_up.assert_not_called()
+        api.add_labels.assert_not_called()
+
+    def test_acknowledge_manual_retry_live_give_up_blocks(self) -> None:
+        api = mock.Mock()
+        api.get_issue.return_value = make_issue(9, [GIVE_UP_LABEL])
+        with mock.patch.object(dispatch, "upsert_progress") as progress:
+            result = dispatch.acknowledge_manual_retry(
+                api, "o/r", 9, ["harness:task", "harness:failed"]
+            )
+        self.assertIn(GIVE_UP_LABEL, result)
+        api.remove_label.assert_not_called()
+        api.add_labels.assert_not_called()
+        progress.assert_not_called()
+
+
+class PublishWriterTerminalGuardTest(unittest.TestCase):
+    """Каждый publish-писатель обязан останавливаться на live give-up."""
+
+    def _core(self, labels: list[str]) -> mock.Mock:
+        core = mock.Mock()
+        core.get_issue.return_value = {"number": 9, "labels": [{"name": n} for n in labels]}
+        return core
+
+    def test_dispatch_next_iteration_skips_give_up_and_unknown(self) -> None:
+        core = self._core([GIVE_UP_LABEL])
+        with mock.patch.object(publish_run, "upsert_progress") as progress:
+            publish_run.dispatch_next_iteration(core, "o/core", 9, 2)
+        core.dispatch_workflow.assert_not_called()
+        progress.assert_not_called()
+
+        core_unknown = mock.Mock()
+        core_unknown.get_issue.side_effect = HarnessError("network down")
+        with mock.patch.object(publish_run, "upsert_progress") as progress_unknown:
+            publish_run.dispatch_next_iteration(core_unknown, "o/core", 9, 2)
+        core_unknown.dispatch_workflow.assert_not_called()
+        progress_unknown.assert_not_called()
+
+    def test_transition_to_continue_skips_give_up(self) -> None:
+        core = self._core([GIVE_UP_LABEL])
+        self.assertFalse(publish_run.transition_to_continue(core, "o/core", 9))
+        core.add_labels.assert_not_called()
+        core.remove_label.assert_not_called()
+
+    def test_post_state_and_dry_run_labels_skip_give_up(self) -> None:
+        core = self._core([GIVE_UP_LABEL])
+        core.issue_comments.return_value = []
+        publish_run.post_state(core, "o/core", 9, {"finished": False}, 1)
+        core.comment.assert_not_called()
+        core.update_comment.assert_not_called()
+
+        core_dry = self._core([GIVE_UP_LABEL])
+        publish_run.apply_dry_run_labels(core_dry, "o/core", 9)
+        core_dry.add_labels.assert_not_called()
+        core_dry.remove_label.assert_not_called()
+
+    def test_record_success_second_check_blocks_done_and_close(self) -> None:
+        core = mock.Mock()
+        core.get_issue.side_effect = [
+            {"number": 9, "labels": []},
+            {"number": 9, "labels": [{"name": GIVE_UP_LABEL}]},
+        ]
+        core.issue_comments.return_value = []
+        with mock.patch.object(publish_run, "upsert_progress"):
+            publish_run.record_success(
+                core,
+                "o/core",
+                9,
+                pr={"number": 5, "html_url": "https://example.invalid/pr/5"},
+                route="test",
+                files=[],
+                verify_report={"checks": []},
+                external_enabled=False,
+            )
+        core.add_labels.assert_not_called()
+        core.close_issue.assert_not_called()
+
+    def test_record_needs_labels_and_approval_skip_give_up(self) -> None:
+        core = self._core([GIVE_UP_LABEL])
+        with mock.patch.object(publish_run, "upsert_progress") as progress:
+            code = publish_run.record_needs_labels(
+                core, "o/core", 9, "guard", needed=["allow-deps"], run_id="1", run_url=None
+            )
+        self.assertEqual(code, 0)
+        progress.assert_not_called()
+        core.add_labels.assert_not_called()
+
+        core_approval = self._core([GIVE_UP_LABEL])
+        with mock.patch.object(publish_run, "upsert_progress") as progress_approval:
+            publish_run.record_approval(
+                core_approval,
+                "o/core",
+                9,
+                pr={"number": 5, "html_url": "https://example.invalid/pr/5"},
+                approval_paths=["publish/run.py"],
+                run_url=None,
+            )
+        progress_approval.assert_not_called()
+        core_approval.add_labels.assert_not_called()
+
 
 
 if __name__ == "__main__":

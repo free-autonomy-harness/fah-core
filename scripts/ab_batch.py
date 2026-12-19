@@ -67,6 +67,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1100,7 +1101,28 @@ class Batch:
         return True
 
     # ---- метрики из артефакта ------------------------------------------
-    def collect_metrics(self, run_id: int) -> dict[str, Any]:
+    def collect_metrics(
+        self, run_id: int, probe_dir: Path | None = None
+    ) -> dict[str, Any]:
+        """Метрики run'а из скачанного артефакта.
+
+        ``probe_dir`` (опционально) сохраняет артефакт на диске вместо
+        временного каталога: каталог нужен probe-гейту
+        (``fah-shell/scripts/probe_budget.py``), который считает пробы по
+        ``meta.json``/``memory.json``/``usage*.json`` всех прогонов пакета.
+        Без ``probe_dir`` поведение прежнее: временный каталог, ничего не
+        остаётся.
+        """
+        if probe_dir is None:
+            with tempfile.TemporaryDirectory(prefix=f"ab-run-{run_id}-") as tmp:
+                return self._collect_metrics(Path(tmp) / "harness-output", run_id)
+        # Перезапуск пары/режима не должен смешивать старый артефакт с новым.
+        if probe_dir.exists():
+            shutil.rmtree(probe_dir)
+        probe_dir.mkdir(parents=True)
+        return self._collect_metrics(probe_dir, run_id)
+
+    def _collect_metrics(self, dest: Path, run_id: int) -> dict[str, Any]:
         # Quality (#208) считается из того же артефакта, что и в ab_report:
         # patch.diff → patch_size/patch_files, verify-чеки attempts →
         # verify_passed, явные retries/retry_reason/merge_sha/review из meta.
@@ -1123,71 +1145,69 @@ class Batch:
             "regression_files": None,
             "seed": None,
         }
-        with tempfile.TemporaryDirectory(prefix=f"ab-run-{run_id}-") as tmp:
-            dest = Path(tmp) / "harness-output"
+        try:
+            self.api.download_artifact_named(self.cfg["work_repo"], run_id, ARTIFACT_NAME, dest)
+        except Exception as exc:  # noqa: BLE001 — артефакта может не быть
+            if is_auth_error(exc):
+                metrics["error"] = f"{TOKEN_EXPIRED_MSG} (artifact: {exc})"
+            else:
+                metrics["error"] = f"artifact: {exc}"
+            return metrics
+        meta_path = dest / "meta.json"
+        meta: dict[str, Any] = {}
+        if meta_path.exists():
             try:
-                self.api.download_artifact_named(self.cfg["work_repo"], run_id, ARTIFACT_NAME, dest)
-            except Exception as exc:  # noqa: BLE001 — артефакта может не быть
-                if is_auth_error(exc):
-                    metrics["error"] = f"{TOKEN_EXPIRED_MSG} (artifact: {exc})"
-                else:
-                    metrics["error"] = f"artifact: {exc}"
-                return metrics
-            meta_path = dest / "meta.json"
-            meta: dict[str, Any] = {}
-            if meta_path.exists():
-                try:
-                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                except json.JSONDecodeError:
-                    metrics["error"] = "artifact: meta.json не парсится"
-            if meta:
-                attempts = [a for a in meta.get("attempts") or [] if a.get("kind") != "preflight"]
-                metrics["attempts"] = len(attempts)
-                route_time = sum(float(a.get("duration_s") or 0) for a in attempts)
-                metrics["wall_s"] = round(route_time, 1) if route_time else None
-                metrics["meta_status"] = meta.get("status")
-                blob = json.dumps(meta, ensure_ascii=False)
-                if PROVIDER_ERROR_RE.search(blob):
-                    metrics["provider_error"] = True
-                if meta.get("error"):
-                    metrics["error"] = str(meta["error"])[:500]
-            memory_path = dest / "memory.json"
-            if memory_path.exists():
-                try:
-                    memory = json.loads(memory_path.read_text(encoding="utf-8"))
-                    metrics["lessons"] = len(memory.get("lesson_ids") or [])
-                except json.JSONDecodeError:
-                    pass
-            usage_report = aggregate(dest)
-            metrics["cost_usd"] = usage_cost_usd(usage_report)
-            patch_size, patch_files = patch_stats_from_dir(dest)
-            if patch_size is None and meta:
-                patch_size = int_or_none(meta.get("patch_size"))
-            if patch_files is None and meta:
-                patch_files = file_list_or_none(meta.get("patch_files"))
-                if patch_files is None:
-                    patch_files = file_list_or_none(meta.get("files"))
-            metrics["patch_size"] = patch_size
-            metrics["patch_files"] = patch_files
-            if meta:
-                metrics["verify_passed"] = verify_passed_from_sources([meta])
-                metrics["review_passed"] = review_passed_from_sources([meta])
-                metrics["merge_sha"] = (
-                    str_or_none(meta.get("merge_sha"))
-                    or str_or_none(meta.get("merge_commit_sha"))
-                )
-                retries = int_or_none(meta.get("retries"))
-                if retries is None:
-                    retries = int_or_none(meta.get("retry_count"))
-                metrics["retries"] = retries
-                metrics["retry_reason"] = (
-                    None if retries == 0 else str_or_none(meta.get("retry_reason"))
-                )
-                scope_files = file_list_or_none(meta.get("scope_files"))
-                if scope_files is None:
-                    scope_files = file_list_or_none(meta.get("allowed_files"))
-                metrics["regression_files"] = regression_from(patch_files, scope_files)
-                metrics["seed"] = seed_or_none(meta.get("seed"))
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                metrics["error"] = "artifact: meta.json не парсится"
+        if meta:
+            attempts = [a for a in meta.get("attempts") or [] if a.get("kind") != "preflight"]
+            metrics["attempts"] = len(attempts)
+            route_time = sum(float(a.get("duration_s") or 0) for a in attempts)
+            metrics["wall_s"] = round(route_time, 1) if route_time else None
+            metrics["meta_status"] = meta.get("status")
+            blob = json.dumps(meta, ensure_ascii=False)
+            if PROVIDER_ERROR_RE.search(blob):
+                metrics["provider_error"] = True
+            if meta.get("error"):
+                metrics["error"] = str(meta["error"])[:500]
+        memory_path = dest / "memory.json"
+        if memory_path.exists():
+            try:
+                memory = json.loads(memory_path.read_text(encoding="utf-8"))
+                metrics["lessons"] = len(memory.get("lesson_ids") or [])
+            except json.JSONDecodeError:
+                pass
+        usage_report = aggregate(dest)
+        metrics["cost_usd"] = usage_cost_usd(usage_report)
+        patch_size, patch_files = patch_stats_from_dir(dest)
+        if patch_size is None and meta:
+            patch_size = int_or_none(meta.get("patch_size"))
+        if patch_files is None and meta:
+            patch_files = file_list_or_none(meta.get("patch_files"))
+            if patch_files is None:
+                patch_files = file_list_or_none(meta.get("files"))
+        metrics["patch_size"] = patch_size
+        metrics["patch_files"] = patch_files
+        if meta:
+            metrics["verify_passed"] = verify_passed_from_sources([meta])
+            metrics["review_passed"] = review_passed_from_sources([meta])
+            metrics["merge_sha"] = (
+                str_or_none(meta.get("merge_sha"))
+                or str_or_none(meta.get("merge_commit_sha"))
+            )
+            retries = int_or_none(meta.get("retries"))
+            if retries is None:
+                retries = int_or_none(meta.get("retry_count"))
+            metrics["retries"] = retries
+            metrics["retry_reason"] = (
+                None if retries == 0 else str_or_none(meta.get("retry_reason"))
+            )
+            scope_files = file_list_or_none(meta.get("scope_files"))
+            if scope_files is None:
+                scope_files = file_list_or_none(meta.get("allowed_files"))
+            metrics["regression_files"] = regression_from(patch_files, scope_files)
+            metrics["seed"] = seed_or_none(meta.get("seed"))
         return metrics
 
     # ---- один прогон agent + publish -----------------------------------
@@ -1314,7 +1334,15 @@ class Batch:
         conclusion = str(run.get("conclusion") or "")
         created = str(run.get("created_at") or "")
         updated = str(run.get("updated_at") or "")
-        metrics = self.collect_metrics(run_id)
+        # Probe-гейт (fah-shell/scripts/probe_budget.py) считает пробы по
+        # артефактам; без --probe-artifacts-dir артефакт остаётся временным.
+        probe_dir = None
+        if self.cfg.get("probe_artifacts_dir"):
+            probe_dir = Path(self.cfg["probe_artifacts_dir"]) / f"{pair['pair']}-{mode}"
+        if probe_dir is not None:
+            metrics = self.collect_metrics(run_id, probe_dir=probe_dir)
+        else:
+            metrics = self.collect_metrics(run_id)
         if metrics.get("wall_s") is None and created and updated:
             try:
                 t0 = datetime.fromisoformat(created.replace("Z", "+00:00"))
@@ -1904,6 +1932,9 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
         "max_pairs": args.max_pairs,
         "max_new_pairs": args.max_new_pairs if args.max_new_pairs is not None else manifest.get("max_new_pairs"),
         "report": args.report,
+        "probe_artifacts_dir": (
+            str(args.probe_artifacts_dir) if getattr(args, "probe_artifacts_dir", None) else None
+        ),
         "poll_interval": args.poll_interval,
         "slot_wait_seconds": getattr(args, "slot_wait_seconds", 0),
         "run_timeout": args.run_timeout,
@@ -1983,6 +2014,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="максимум новых пар, создаваемых из new_pairs манифеста при --create-issues "
                              "(без флага — весь манифест; для добора до чекпоинта --max-new-pairs 6)")
     parser.add_argument("--report", default="ab_batch_report.json", help="путь к отчёту (по умолчанию ./ab_batch_report.json)")
+    parser.add_argument("--probe-artifacts-dir", type=Path, default=None,
+                        help="сохранять скачанные артефакты прогонов в этот каталог "
+                             "(<pair>-<mode>/ на прогон) для probe-гейта; без флага артефакты временные")
     parser.add_argument("--poll-interval", type=int, default=30)
     parser.add_argument("--slot-wait-seconds", type=int, default=0,
                         help="сколько ждать свободный слот при harness:active (0 = сразу slot_busy)")

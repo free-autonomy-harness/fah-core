@@ -196,7 +196,9 @@ jobs:
         with:
           name: verify-pr-result
           path: ${{ runner.temp }}/verify-pr-result.json
-          if-no-files-found: warn
+          # Молчаливый warn терял единственный advisory result: отсутствие
+          # evidence обязано быть видно как ошибка check job.
+          if-no-files-found: error
           retention-days: 1
 
   report:
@@ -227,7 +229,8 @@ jobs:
           print("name=" + manifest["repo"].split("/", 1)[1])
           PY
 
-      # Plan — только из outputs prepare; при упавшем prepare файл пуст,
+      # Plan — только из outputs prepare; при упавшем prepare файл не
+      # создаётся (пустой plan выдавал бы «Expecting value» вместо причины),
       # и report-шаг ниже постит generic failure по inputs.
       - name: Write plan from prepare outputs
         env:
@@ -235,19 +238,30 @@ jobs:
           PLAN_PATH: ${{ runner.temp }}/verify-pr-plan.json
         run: |
           set -euo pipefail
+          if [ -z "$PLAN_JSON" ]; then
+            echo "::warning::prepare produced no plan (job failed before outputs); report will fail closed with a generic failure."
+            rm -f "$PLAN_PATH"
+            exit 0
+          fi
           printf '%s' "$PLAN_JSON" > "$PLAN_PATH"
 
       # Artifact может отсутствовать (check упал до result / guard fail
       # пропустил check): download не должен ронять job до report-шага,
       # иначе failure не будет опубликован. continue-on-error + result=None
-      # в скрипте дают честный failure.
+      # в скрипте дают честный failure. При skipped check скачивать нечего.
       - name: Download advisory result artifact
         id: download-result
+        if: ${{ needs.check.result != 'skipped' }}
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           name: verify-pr-result
           path: ${{ runner.temp }}/result-artifact
+
+      - name: Explain missing advisory result
+        if: ${{ needs.check.result == 'skipped' }}
+        run: |
+          echo "::warning::check job was skipped (guard failed or prepare produced no plan); no verify-pr-result artifact exists. report will fail closed."
 
       # Status-токен: только statuses:write (+ read PR/contents) и только
       # на harness-core. Dispatch здесь нет (его делал prepare после

@@ -273,13 +273,15 @@ jobs:
           target_repo = os.environ["TARGET_REPO"]
           pr = int(os.environ["PR"])
           head_sha = os.environ["HEAD_SHA"]
-          issue = int(os.environ["ISSUE"])
+          # ISSUE сюда НЕ передаём: kernel-merge финализирует issue из payload
+          # (harness:done + close). Регистрация target не выполняет задачу из
+          # issue — иначе прототип закрывался бы вместе с PR регистрации (#340).
           requests = (
               (os.environ["VERIFY_REPO"], "meta-review", {
                   "repo": target_repo, "pr": pr, "head_sha": head_sha,
               }),
               (os.environ["MANAGE_REPO"], "kernel-merge", {
-                  "repo": target_repo, "pr": pr, "head_sha": head_sha, "issue": issue,
+                  "repo": target_repo, "pr": pr, "head_sha": head_sha,
               }),
           )
           for repo, event_type, client_payload in requests:
