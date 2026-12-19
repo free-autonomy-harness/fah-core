@@ -5,8 +5,11 @@ import io
 import unittest
 from unittest import mock
 
+from scripts import premerge_gate as premerge_gate_module
 from scripts.premerge_gate import (
+    ReviewerUnavailableError,
     check_run_source_repo,
+    dispatch_and_wait_meta_review,
     gate_block_error,
     gate_verdict,
     premerge_gate,
@@ -337,6 +340,144 @@ class GateVerdictTest(unittest.TestCase):
         self.assertIn("finished is not true", message)
         self.assertIn("premerge_gate=", message)
         self.assertIn("premerge_gate=", err.getvalue())
+
+
+class DispatchStreamSelectionTest(unittest.TestCase):
+    """Stream selection in dispatch is fail-closed and separately reported."""
+
+    HEAD = "c" * 40
+
+    class TargetAPI:
+        def __init__(self, head: str) -> None:
+            self.head = head
+            self.calls = 0
+
+        def check_runs(self, repo: str, head_sha: str) -> list[dict]:
+            self.calls += 1
+            if self.calls == 1:
+                return []
+            return [
+                {
+                    "id": 501,
+                    "name": "meta-review",
+                    "head_sha": self.head,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "details_url": (
+                        "https://github.com/o/fah-verify/actions/runs/1/job/2"
+                    ),
+                    "app": {"id": 4242},
+                }
+            ]
+
+    class VerifyClient:
+        def __init__(self) -> None:
+            self.payloads: list[dict] = []
+
+        def post(self, path: str, data: dict) -> None:
+            self.payloads.append(data)
+
+    def _dispatch(self, verify: "DispatchStreamSelectionTest.VerifyClient") -> dict:
+        with mock.patch.object(
+            premerge_gate_module, "GitHub", return_value=verify
+        ):
+            return dispatch_and_wait_meta_review(
+                self.TargetAPI(self.HEAD),
+                "o/fah-verify",
+                "verify-token",
+                "o/fah-core",
+                309,
+                self.HEAD,
+                timeout=5,
+                poll=1,
+                reviewer_app_id=4242,
+                issue_repo="o/fah-core",
+                issue_number=309,
+                head_ref="harness/issue-309",
+            )
+
+    def test_payload_carries_stream_metadata(self) -> None:
+        verify = self.VerifyClient()
+        with mock.patch.object(
+            premerge_gate_module,
+            "select_review_stream",
+            return_value=(2, [1], "1,3,4"),
+        ):
+            run = self._dispatch(verify)
+        self.assertEqual(run["id"], 501)
+        payload = verify.payloads[0]["client_payload"]
+        self.assertEqual(payload["stream"], 2)
+        self.assertEqual(payload["assumed_busy"], "1")
+        self.assertEqual(payload["fallback_streams"], "1,3,4")
+
+    def test_selection_exception_is_reported_as_selection_error(self) -> None:
+        verify = self.VerifyClient()
+        with mock.patch.object(
+            premerge_gate_module,
+            "select_review_stream",
+            side_effect=RuntimeError("boom"),
+        ):
+            with self.assertRaises(ReviewerUnavailableError) as raised:
+                self._dispatch(verify)
+        message = str(raised.exception)
+        self.assertIn("cannot select meta-review stream", message)
+        self.assertNotIn("cannot dispatch meta-review", message)
+        self.assertEqual(verify.payloads, [])
+
+    def test_malformed_selection_is_fail_closed(self) -> None:
+        for selection in (
+            None,
+            (2,),
+            (1, 2, 3, 4),
+            "2,3",
+            (0, [], None),
+            (True, [], None),
+            (1, "1,2", None),
+            (1, [0], "2,3"),
+            (1, [True], "2,3"),
+            (1, [1], ["2", "3"]),
+        ):
+            with self.subTest(selection=selection):
+                verify = self.VerifyClient()
+                with mock.patch.object(
+                    premerge_gate_module,
+                    "select_review_stream",
+                    return_value=selection,
+                ):
+                    with self.assertRaises(ReviewerUnavailableError) as raised:
+                        self._dispatch(verify)
+                self.assertIn("malformed data", str(raised.exception))
+                self.assertEqual(verify.payloads, [])
+
+    def test_api_error_selection_is_logged_distinctly(self) -> None:
+        verify = self.VerifyClient()
+        with mock.patch.object(
+            premerge_gate_module,
+            "select_review_stream",
+            return_value=(None, None, None),
+        ), mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            run = self._dispatch(verify)
+        self.assertEqual(run["id"], 501)
+        self.assertIn("verify API unavailable", err.getvalue())
+        self.assertNotIn("streams exhausted", err.getvalue())
+        payload = verify.payloads[0]["client_payload"]
+        for field in ("stream", "fallback_streams", "assumed_busy"):
+            self.assertNotIn(field, payload)
+
+    def test_exhausted_selection_is_logged_distinctly(self) -> None:
+        verify = self.VerifyClient()
+        with mock.patch.object(
+            premerge_gate_module,
+            "select_review_stream",
+            return_value=(None, [1, 2, 3, 4], None),
+        ), mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            run = self._dispatch(verify)
+        self.assertEqual(run["id"], 501)
+        self.assertIn("streams exhausted (busy=[1, 2, 3, 4])", err.getvalue())
+        self.assertNotIn("API unavailable", err.getvalue())
+        payload = verify.payloads[0]["client_payload"]
+        for field in ("stream", "fallback_streams", "assumed_busy"):
+            self.assertNotIn(field, payload)
 
 
 if __name__ == "__main__":

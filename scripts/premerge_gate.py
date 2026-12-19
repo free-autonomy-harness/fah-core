@@ -737,6 +737,36 @@ def _validate_review_context(
     return mode, issue_repo, issue_number
 
 
+def _validated_stream_selection(
+    value: Any,
+) -> tuple[int | None, list[int] | None, str | None]:
+    """Validate the stream selection returned by the dispatcher.
+
+    Stream selection is an optimisation, not a gate, so a malformed result
+    must never leak a traceback or a partially wrong payload: anything that is
+    not the documented ``(stream, busy, fallbacks)`` shape is rejected here and
+    the caller turns it into a fail-closed reviewer-unavailable verdict.
+    """
+    if not isinstance(value, tuple) or len(value) != 3:
+        raise ValueError(f"expected a 3-tuple, got {value!r}")
+    stream, busy, fallbacks = value
+    if stream is not None and (
+        isinstance(stream, bool) or not isinstance(stream, int) or stream < 1
+    ):
+        raise ValueError(f"invalid stream {stream!r}")
+    if busy is not None and (
+        not isinstance(busy, list)
+        or any(
+            isinstance(sid, bool) or not isinstance(sid, int) or sid < 1
+            for sid in busy
+        )
+    ):
+        raise ValueError(f"invalid busy stream list {busy!r}")
+    if fallbacks is not None and not isinstance(fallbacks, str):
+        raise ValueError(f"invalid fallback streams {fallbacks!r}")
+    return stream, busy, fallbacks
+
+
 def dispatch_and_wait_meta_review(
     target_api: Any,
     verify_repo: str,
@@ -881,17 +911,43 @@ def dispatch_and_wait_meta_review(
         client_payload["issue_number"] = issue_number
 
     verify_api = GitHub(verify_token)
+    # Выбор потока ревью (схема владельца 2026-12-17): свободный поток с
+    # наименьшим номером по live active meta-review runs. Сбой API —
+    # dispatch без stream-полей (ревьюер выберет поток сам); на гейт это
+    # не влияет.
     try:
-        # Выбор потока ревью (схема владельца 2026-12-17): свободный поток с
-        # наименьшим номером по live active meta-review runs. Сбой API —
-        # dispatch без stream-полей (ревьюер выберет поток сам); на гейт это
-        # не влияет.
-        stream, assumed_active, fallback_streams = select_review_stream(
-            verify_api, verify_repo
+        selection = select_review_stream(verify_api, verify_repo)
+    except Exception as exc:  # noqa: BLE001 — unavailable reviewer is not a task reject
+        raise ReviewerUnavailableError(
+            f"cannot select meta-review stream for {repo}#{pr_number} @ "
+            f"{head_sha[:12]}: {exc}"
+        ) from exc
+    try:
+        stream, assumed_active, fallback_streams = _validated_stream_selection(
+            selection
         )
-        client_payload.update(
-            stream_payload_fields(stream, assumed_active, fallback_streams)
-        )
+    except ValueError as exc:
+        raise ReviewerUnavailableError(
+            f"meta-review stream selection returned malformed data for "
+            f"{repo}#{pr_number} @ {head_sha[:12]}: {exc}"
+        ) from exc
+    client_payload.update(
+        stream_payload_fields(stream, assumed_active, fallback_streams)
+    )
+    if stream is None:
+        if assumed_active is None:
+            print(
+                "meta-review stream selection failed (verify API unavailable) "
+                f"for {repo}#{pr_number}; dispatching without stream",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"meta-review streams exhausted (busy={assumed_active}) "
+                f"for {repo}#{pr_number}; dispatching without stream",
+                file=sys.stderr,
+            )
+    try:
         verify_api.post(
             f"/repos/{verify_repo}/dispatches",
             {
