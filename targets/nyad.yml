@@ -1,0 +1,9 @@
+# Target `nyad`: репозиторий зарегистрирован харнесом автоматически.
+# Манифест минимальный: verify/профили дополняются по мере bootstrap.
+repo: "free-autonomy-harness/nyad"
+branch: "main"
+mode: "app"
+verify: []
+auto_labels: ["allow-tests"]
+require_external_verify: true
+require_native_ci: false
