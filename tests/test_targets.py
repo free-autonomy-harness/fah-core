@@ -106,7 +106,7 @@ class TargetsTest(unittest.TestCase):
         # иначе node_app_checks потребует vite/lockfile/build fail-closed.
         manifest = load_target("oauth-worker-tool")
         self.assertEqual(manifest["alias"], "oauth-worker-tool")
-        self.assertEqual(manifest["repo"], "free-autonomy-harness/oauth-worker-tool")
+        self.assertEqual(manifest["repo"], "free-autonomy-harness/dev-oauth")
         self.assertEqual(manifest["branch"], "main")
         self.assertEqual(manifest["mode"], "")
         self.assertEqual(manifest["profile"], "")
