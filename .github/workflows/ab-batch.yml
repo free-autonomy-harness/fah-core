@@ -207,7 +207,7 @@ jobs:
             echo "slot_wait_seconds должен быть неотрицательным целым, получено: $SLOT_WAIT_SECONDS" >&2
             exit 1
           fi
-          args=(--model-route "$MODEL_ROUTE" --target "$TARGET" --max-pairs "$MAX_PAIRS" --report ab_batch_report.json --slot-wait-seconds "$SLOT_WAIT_SECONDS")
+          args=(--model-route "$MODEL_ROUTE" --target "$TARGET" --max-pairs "$MAX_PAIRS" --report ab_batch_report.json --slot-wait-seconds "$SLOT_WAIT_SECONDS" --probe-artifacts-dir .harness-state/ab-probes)
           if [ -n "$PAIRS" ]; then
             args+=(--pairs "$PAIRS")
           else
@@ -225,6 +225,43 @@ jobs:
             args+=(--llm "$LLM")
           fi
           python scripts/ab_batch.py "${args[@]}" 2>&1 | tee ab_batch.log
+
+      # Probe-гейт P-H2.6: probe_budget живёт в fah-shell (leaf), а
+      # HARNESS_PROBE_BUDGET — repo variable core. ab_batch.py сохраняет
+      # артефакты прогонов (--probe-artifacts-dir) в формате meta/memory/usage,
+      # который читает гейт. Токен отдельный и read-only: батчу fah-shell не нужен.
+      - name: GitHub App token (fah-shell read)
+        id: fah-shell-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: fah-shell
+          permission-contents: read
+
+      - name: Checkout fah-shell (probe_budget)
+        uses: actions/checkout@v4
+        with:
+          repository: free-autonomy-harness/fah-shell
+          ref: main
+          token: ${{ steps.fah-shell-token.outputs.token }}
+          path: fah-shell
+          persist-credentials: false
+
+      # Fail-closed: exit 1 = бюджет проб исчерпан (новые пробы не запускать),
+      # exit 2 = конфиг-ошибка (нет/не число HARNESS_PROBE_BUDGET и т.п.).
+      # При бюджете в норме шаг ничего не меняет (exit 0).
+      - name: Probe budget gate
+        env:
+          PROBE_BUDGET: ${{ vars.HARNESS_PROBE_BUDGET }}
+        run: |
+          set -euo pipefail
+          mkdir -p .harness-state/ab-probes
+          python fah-shell/scripts/probe_budget.py \
+            --artifacts .harness-state/ab-probes \
+            --budget "$PROBE_BUDGET" \
+            --report probe_budget.json | tee probe_budget.md
 
       - name: Step summary
         if: always()
@@ -282,6 +319,9 @@ jobs:
           else:
               print("- лог не найден")
           PY
+          if [ -f probe_budget.md ]; then
+            { echo; echo "## Probe budget"; cat probe_budget.md; } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Upload report
         if: always()
@@ -291,5 +331,7 @@ jobs:
           path: |
             ab_batch_report.json
             ab_batch.log
+            probe_budget.json
+            probe_budget.md
           if-no-files-found: warn
           retention-days: 90

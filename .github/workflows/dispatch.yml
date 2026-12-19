@@ -96,20 +96,63 @@ jobs:
           # Явных permission-* нет: action не умеет выдавать право Variables
           # отдельным input, поэтому токен наследует все права установки.
 
+      # Intake ПЕРЕД dispatch: open issue без harness:*/target:* получает
+      # стартовый лейбл (#322). Отдельный шаг БЕЗ SubQ-секрета: intake не
+      # делает LLM-вызовов, ключ ему не нужен. Ошибка intake не блокирует
+      # сам dispatch.
+      - name: Intake untriaged
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: python scripts/intake_untriaged.py || echo "intake-untriaged failed (see log); continuing to dispatch"
+
       - name: Dispatch oldest task
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           WORK_REPO: ${{ vars.HARNESS_WORK_REPO || format('{0}/fah-work', github.repository_owner) }}
-          # P5.1: число слотов = числу ключей NVIDIA_API_KEY_1..N (та же
-          # variable, что и в fah-work). Пусто/нечисло → 1 (старое поведение).
+          # Fallback-коридор, когда НЕТ ни одного живого ключа провайдеров.
+          # Ёмкость dispatch = Σ лимитов ЖИВЫХ ключей активного маршрута
+          # (scripts/dispatch.py): NVIDIA 1 задача/ключ, SubQ 5 задач/ключ.
+          # Лимиты декларативны (fah.config.yml providers.<name>.limit,
+          # override HARNESS_KEY_LIMIT_*); объём очереди ёмкость НЕ раздувает.
+          # Пусто/нечисло → 1 (прежнее поведение).
           HARNESS_KEY_SLOTS: ${{ vars.HARNESS_KEY_SLOTS || '1' }}
+          # Живой SubQ-ключ (Q4): ТОЛЬКО в этом шаге (scripts/dispatch.py) —
+          # другие шаги job'а, включая intake, секрет не видят. Только имя
+          # секрета, значение в логи не попадает. Не «безлимит»: 5 задач на
+          # ключ из fah.config.yml. Пусто/недоступен → явная деградация на
+          # NVIDIA-коридор.
+          SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
+          # Второй SubQ-ключ (Q5): явное имя, без toJSON. Ёмкость = число
+          # живых ключей × лимит на ключ (декларативно: fah.config.yml /
+          # HARNESS_KEY_LIMIT_SUBQ). core передаёт слот в work как key_slot,
+          # но подстановка SUBQ_API_KEY_<N> на стороне work — зависимость
+          # T117 (см. scripts/dispatch.py).
+          SUBQ_API_KEY_2: ${{ secrets.SUBQ_API_KEY_2 }}
           # LLM-triage target/лейблов: ключ нужен и здесь, не только в work.
           # Org secret NVIDIA_API_KEY должен быть доступен fah-core
           # (selected repositories), иначе triage fail-soft -> clarify.
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
-        # Intake ПЕРЕД dispatch: open issue без harness:*/target:* получает
-        # стартовый лейбл (#322). Ошибка intake не блокирует сам dispatch.
-        run: |
-          python scripts/intake_untriaged.py || echo "intake-untriaged failed (see log); continuing to scripts/dispatch.py"
-          python scripts/dispatch.py
+          # Нумерованные NVIDIA-ключи: ЯВНЫЕ имена по allowlist 1..16 (как в
+          # fah-work test-user), без подстановки всех секретов разом. Без них
+          # nvidia_key_names в проде видел бы только базовый ключ и не знал бы
+          # разреженные индексы/дыры нумерации. Пустой секрет = пустая строка =
+          # не живой ключ; значения не логируются.
+          NVIDIA_API_KEY_1: ${{ secrets.NVIDIA_API_KEY_1 }}
+          NVIDIA_API_KEY_2: ${{ secrets.NVIDIA_API_KEY_2 }}
+          NVIDIA_API_KEY_3: ${{ secrets.NVIDIA_API_KEY_3 }}
+          NVIDIA_API_KEY_4: ${{ secrets.NVIDIA_API_KEY_4 }}
+          NVIDIA_API_KEY_5: ${{ secrets.NVIDIA_API_KEY_5 }}
+          NVIDIA_API_KEY_6: ${{ secrets.NVIDIA_API_KEY_6 }}
+          NVIDIA_API_KEY_7: ${{ secrets.NVIDIA_API_KEY_7 }}
+          NVIDIA_API_KEY_8: ${{ secrets.NVIDIA_API_KEY_8 }}
+          NVIDIA_API_KEY_9: ${{ secrets.NVIDIA_API_KEY_9 }}
+          NVIDIA_API_KEY_10: ${{ secrets.NVIDIA_API_KEY_10 }}
+          NVIDIA_API_KEY_11: ${{ secrets.NVIDIA_API_KEY_11 }}
+          NVIDIA_API_KEY_12: ${{ secrets.NVIDIA_API_KEY_12 }}
+          NVIDIA_API_KEY_13: ${{ secrets.NVIDIA_API_KEY_13 }}
+          NVIDIA_API_KEY_14: ${{ secrets.NVIDIA_API_KEY_14 }}
+          NVIDIA_API_KEY_15: ${{ secrets.NVIDIA_API_KEY_15 }}
+          NVIDIA_API_KEY_16: ${{ secrets.NVIDIA_API_KEY_16 }}
+        run: python scripts/dispatch.py
