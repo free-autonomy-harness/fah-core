@@ -17,6 +17,7 @@ from scripts.common import (
     canonical_target_alias,
     extract_marked_json,
     load_target,
+    redact_secrets,
     state_comment,
     state_extra,
     target_alias,
@@ -480,6 +481,64 @@ class CommonTest(unittest.TestCase):
             load_state('{"plan":"everything"}')
         with self.assertRaises(Exception):
             load_state('{"iteration":"two"}')
+
+
+class RedactSecretsTest(unittest.TestCase):
+    """Значения секретов не попадают в публичный текст (инвентарь O)."""
+
+    @staticmethod
+    def redact(text: str, env: dict[str, str]) -> str:
+        with mock.patch.dict(os.environ, env, clear=True):
+            return redact_secrets(text)
+
+    def test_numbered_provider_key_names_are_redacted(self) -> None:
+        env = {
+            "NVIDIA_API_KEY_2": "nvapi-secret-value-two",
+            "SUBQ_API_KEY_2": "subq-secret-value-two",
+            "SUBQ_API_KEY_16": "subq-secret-value-sixteen",
+        }
+        text = (
+            "nvidia=nvapi-secret-value-two subq=subq-secret-value-two "
+            "subq16=subq-secret-value-sixteen"
+        )
+        out = self.redact(text, env)
+        for value in env.values():
+            self.assertNotIn(value, out)
+        self.assertEqual(out.count("***"), 3)
+
+    def test_base_names_without_suffix_are_still_redacted(self) -> None:
+        env = {
+            "NVIDIA_API_KEY": "nvapi-secret-value-base",
+            "SUBQ_API_KEY": "subq-secret-value-base",
+            "GH_TOKEN": "gh-secret-value-base",
+        }
+        text = "nvidia=nvapi-secret-value-base subq=subq-secret-value-base gh=gh-secret-value-base"
+        out = self.redact(text, env)
+        for value in env.values():
+            self.assertNotIn(value, out)
+
+    def test_secret_name_may_be_printed_value_must_not(self) -> None:
+        out = self.redact("NVIDIA_API_KEY_2=nvapi-secret-value-two", {"NVIDIA_API_KEY_2": "nvapi-secret-value-two"})
+        self.assertIn("NVIDIA_API_KEY_2", out)
+        self.assertNotIn("nvapi-secret-value-two", out)
+        self.assertIn("***", out)
+
+    def test_unrelated_numbered_variables_are_not_redacted(self) -> None:
+        env = {
+            "HTTP_PORT_2": "port-8080-value",
+            "MAX_TOKENS_2": "tokens-limit-value",
+            "BATCH_SIZE_2": "batch-size-value",
+        }
+        text = "port-8080-value tokens-limit-value batch-size-value"
+        self.assertEqual(self.redact(text, env), text)
+
+    def test_longest_secret_is_replaced_first(self) -> None:
+        env = {"DEMO_API_KEY": "abcdefgh", "DEMO_API_KEY_2": "abcdefgh1234"}
+        self.assertEqual(self.redact("value=abcdefgh1234", env), "value=***")
+
+    def test_short_or_empty_values_are_left_alone(self) -> None:
+        env = {"DEMO_API_KEY_2": "short", "DEMO_API_KEY": ""}
+        self.assertEqual(self.redact("short", env), "short")
 
 
 if __name__ == "__main__":
