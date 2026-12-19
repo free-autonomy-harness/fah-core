@@ -514,9 +514,9 @@ class MainOwnedNewsAllowlistTest(unittest.TestCase):
                 )
 
     def test_deletion_semantics_respect_50_cap_rotation(self) -> None:
-        # T2 (решение владельца R3 по T46): удаление item/source из
-        # PR-снимка объяснимо только ротацией 50-cap — снимок на лимите и
-        # пропал ровно хвост (самые старые). Иначе fail-closed.
+        # R3 (T46): пропажа item объяснима только ротацией 50-cap (снимок на
+        # лимите и пропал ровно хвост). У sources лимита нет: любая пропажа,
+        # которую main не удалял, — ручная дельта (fail-closed).
 
         def items(ids: list[int]) -> list[dict]:
             return [{"id": i, "title": f"item-{i}"} for i in ids]
@@ -524,16 +524,19 @@ class MainOwnedNewsAllowlistTest(unittest.TestCase):
         def sources(ids: list[int]) -> list[str]:
             return [f"src-{i}" for i in ids]
 
+        base_items = list(range(1, 51))
+        base_sources = list(range(1, 51))
         base = {
             "updated_at": "t0",
-            "sources": sources(range(1, 51)),
-            "items": items(range(1, 51)),
+            "sources": sources(base_sources),
+            "items": items(base_items),
         }
-        # Main уже ротировал один элемент: новый 0 в голове, старый 50 ушёл.
+        # Main ротировал ленту (0 в голове) и добавил source 0, но старый
+        # хвост 50 не удалял: его пропажа из PR требует объяснения.
         main = {
             "updated_at": "t2",
-            "sources": sources(range(0, 50)),
-            "items": items(range(0, 50)),
+            "sources": sources([0, *base_sources]),
+            "items": items([0, *base_items]),
         }
 
         def snapshot(item_ids: list[int], source_ids: list[int]) -> dict:
@@ -543,12 +546,11 @@ class MainOwnedNewsAllowlistTest(unittest.TestCase):
                 "items": items(item_ids),
             }
 
-        # Ротация при лимите: снимок ровно на 50, пропал только самый старый.
-        rotated = snapshot(list(range(0, 50)), list(range(0, 50)))
+        # Ротация items при лимите: снимок ровно на 50, пропал только самый
+        # старый; sources не тронуты.
+        rotated = snapshot(list(range(0, 50)), [0, *base_sources])
         self.assertTrue(can_discard_pr_news_snapshot(base, main, rotated))
 
-        base_items = list(range(1, 51))
-        base_sources = list(range(1, 51))
         refused = {
             "middle item dropped": snapshot(
                 [0, *base_items[:24], *base_items[25:]], base_sources
@@ -557,6 +559,8 @@ class MainOwnedNewsAllowlistTest(unittest.TestCase):
                 [0, *base_items[1:]], base_sources
             ),
             "incomplete counter": snapshot(base_items[:-1], base_sources),
+            # sources без 50-cap: пропажа даже хвостового source при снимке
+            # ровно на 50 НЕ объяснима ротацией.
             "middle source dropped": snapshot(
                 base_items, [0, *base_sources[:24], *base_sources[25:]]
             ),
@@ -569,6 +573,18 @@ class MainOwnedNewsAllowlistTest(unittest.TestCase):
                 self.assertFalse(
                     can_discard_pr_news_snapshot(base, main, pr_snapshot)
                 )
+
+    def test_duplicate_entries_are_counted_as_multiset(self) -> None:
+        # Пропажа одной копии дубля: set-identity её не видел, multiset видит.
+        dup = {"id": 7, "title": "dup"}
+        other = {"id": 8, "title": "other"}
+        base = {"updated_at": "t0", "sources": ["a"], "items": [dup, dup, other]}
+        main = {"updated_at": "t2", "sources": ["a"], "items": [dup, dup, other]}
+        pr = {"updated_at": "t1", "sources": ["a"], "items": [dup, other]}
+        self.assertFalse(can_discard_pr_news_snapshot(base, main, pr))
+        # main тоже удалил копию → не ручная дельта PR.
+        main_deleted = {**main, "items": [dup, other]}
+        self.assertTrue(can_discard_pr_news_snapshot(base, main_deleted, pr))
 
     def test_invalid_bytes_are_refused_not_raised(self) -> None:
         # T4: невалидный UTF-8 в bytes-снимке → отказ (False), а не
@@ -809,6 +825,88 @@ class MainOwnedNewsRebaseTest(unittest.TestCase):
         self.assertEqual(
             self._origin_show(sc, f"{sc.branch}:app.js"), "console.log(2)\n"
         )
+        self.assertEqual(self._origin_ref(sc, "main"), sc.main_ref)
+
+    def test_deletion_also_made_by_main_is_not_manual_delta(self) -> None:
+        # «Кроме случая, когда main тоже удалил»: пропажа элемента, которую
+        # main повторил, не ручная дельта PR → снимок выбрасывается в main.
+        base_items = [
+            {"id": 1, "title": "one"},
+            {"id": 2, "title": "two"},
+            {"id": 3, "title": "three"},
+        ]
+        variants = {
+            "main deleted it too": (
+                [base_items[0], base_items[1], {"id": 4, "title": "four"}],
+                True,
+            ),
+            "main kept it": (
+                [*base_items, {"id": 4, "title": "four"}],
+                False,
+            ),
+        }
+        for name, (main_items, discardable) in variants.items():
+            with self.subTest(name=name):
+                main_news = self._news_text("t2", ["a", "b"], main_items)
+                sc = self._build(
+                    base_files={
+                        "data/news.json": self._news_text(
+                            "t0", ["a", "b"], base_items
+                        ),
+                        "app.js": "console.log(1)\n",
+                    },
+                    pr_files={
+                        "data/news.json": self._news_text(
+                            "t1", ["b", "a"], base_items[:2]
+                        ),
+                        "app.js": "console.log(2)\n",
+                    },
+                    main_files={"data/news.json": main_news},
+                )
+                new_head = rebase_pr_branch(sc.work, sc.branch, "main", "")
+                if discardable:
+                    self.assertIsNotNone(new_head)
+                    self.assertEqual(
+                        self._origin_show(sc, f"{sc.branch}:data/news.json"),
+                        main_news,
+                    )
+                    self.assertEqual(
+                        self._origin_show(sc, f"{sc.branch}:app.js"),
+                        "console.log(2)\n",
+                    )
+                else:
+                    self.assertIsNone(new_head)
+                    self.assertEqual(
+                        self._origin_ref(sc, sc.branch), sc.pr_before
+                    )
+                self.assertEqual(self._origin_ref(sc, "main"), sc.main_ref)
+
+    def test_refusal_reason_is_audited(self) -> None:
+        # stderr-аудит несёт новую причину отказа (не содержимое ленты).
+        base_items = [{"id": i, "title": f"item-{i}"} for i in range(1, 4)]
+        sc = self._build(
+            base_files={
+                "data/news.json": self._news_text("t0", ["a"], base_items),
+                "app.js": "console.log(1)\n",
+            },
+            pr_files={
+                # Удаление головы списка короче лимита 50 не объяснимо.
+                "data/news.json": self._news_text("t1", ["a"], base_items[1:]),
+                "app.js": "console.log(2)\n",
+            },
+            main_files={
+                "data/news.json": self._news_text(
+                    "t2", ["a"], [*base_items, {"id": 4, "title": "four"}]
+                )
+            },
+        )
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertIsNone(rebase_pr_branch(sc.work, sc.branch, "main", ""))
+        audit = stderr.getvalue()
+        self.assertIn("news data/news.json: refuse PR snapshot", audit)
+        self.assertIn("dropped entries without 50-cap rotation", audit)
+        self.assertEqual(self._origin_ref(sc, sc.branch), sc.pr_before)
         self.assertEqual(self._origin_ref(sc, "main"), sc.main_ref)
 
     def test_news_without_conflict_is_still_main_owned(self) -> None:
