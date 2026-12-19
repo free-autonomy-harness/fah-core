@@ -260,7 +260,7 @@ elif args[:2] == ["pr", "view"]:
     def test_register_job_is_dispatch_only(self) -> None:
         self.assertEqual(
             self.data["jobs"]["register"]["if"],
-            "github.event_name == 'workflow_dispatch'",
+            "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'",
         )
 
     def test_closed_registration_pr_triggers_cleanup(self) -> None:
