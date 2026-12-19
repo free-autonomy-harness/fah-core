@@ -125,8 +125,8 @@ jobs:
           # NVIDIA-коридор.
           SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
           # Второй SubQ-ключ (резерв/5-я очередь): явное имя, без toJSON.
-          # Наличие любого ключа включает динамическую ёмкость, число ключей
-          # ёмкость не умножает (scripts/dispatch.py).
+          # Ёмкость = число живых ключей × лимит на ключ (декларативно:
+          # fah.config.yml / HARNESS_KEY_LIMIT_SUBQ), см. scripts/dispatch.py.
           SUBQ_API_KEY_2: ${{ secrets.SUBQ_API_KEY_2 }}
           # LLM-triage target/лейблов: ключ нужен и здесь, не только в work.
           # Org secret NVIDIA_API_KEY должен быть доступен fah-core
