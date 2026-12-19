@@ -46,6 +46,11 @@ _NEWS_VOLATILE_KEYS: frozenset[str] = frozenset({
     "lastseenat", "refreshedat", "retrievedat", "crawledat",
     "timestamp",
 })
+# Лимит ленты target'а: генератор держит items/sources в порядке «новые
+# первыми» и на лимите выбрасывает самые старые (хвост списка). Пропажа
+# хвоста из PR-снимка длины >= лимита — штатная ротация, не ручная дельта
+# (решение владельца R3 по T46).
+NEWS_LIST_LIMIT = 50
 # Глубина истории для локального rebase: shallow clone publish не содержит
 # merge-base, а тянуть всю историю target'а незачем.
 REBASE_FETCH_DEPTH = 200
@@ -260,6 +265,43 @@ def _news_list_is_known(
     return True
 
 
+def _news_entry_identity(entry: Any) -> Any:
+    """Hashable identity элемента списка news/sources."""
+    identity = _news_item_identity(entry) if isinstance(entry, dict) else entry
+    try:
+        hash(identity)
+    except TypeError:
+        return ("__json__", _canonical_json(identity))
+    return identity
+
+
+def _news_list_rotation_explains(
+    pr_value: list[Any], known_value: list[Any]
+) -> bool:
+    """Пропавшие из PR известные элементы — только хвост при снимке на лимите.
+
+    Генератор target'а держит items/sources в порядке «новые первыми» и на
+    лимите выбрасывает самые старые (хвост). Поэтому удаление хвоста из
+    PR-снимка длины >= лимита воспроизводимо (ротация), а удаление головы или
+    середины, как и любой пропуск при снимке короче лимита, — ручная дельта:
+    такой снимок не выбрасываем (fail-closed). Ничего не пропало → True.
+    """
+    pr_ids = {_news_entry_identity(entry) for entry in pr_value}
+    last_survivor = -1
+    first_missing = len(known_value)
+    for index, entry in enumerate(known_value):
+        if _news_entry_identity(entry) in pr_ids:
+            last_survivor = index
+        elif first_missing == len(known_value):
+            first_missing = index
+    if first_missing == len(known_value):
+        return True
+    if len(pr_value) < NEWS_LIST_LIMIT:
+        return False
+    # Все пропавшие обязаны идти после всех выживших: ровно хвост.
+    return last_survivor < first_missing
+
+
 def _news_snapshot_decision(base: Any, main: Any, pr: Any) -> tuple[bool, str]:
     """Решение по PR-снимку data/news.json: (выбрасывать ли, причина).
 
@@ -294,6 +336,16 @@ def _news_snapshot_decision(base: Any, main: Any, pr: Any) -> tuple[bool, str]:
     for key in ("items", "sources"):
         if not _news_list_is_known(pr_value, base_value, main_value, key):
             return False, f"{key} contain unknown or changed entries"
+        pr_list = pr_value.get(key, _MISSING)
+        base_list = base_value.get(key, _MISSING)
+        # Удаление судится только относительно base: это дельта самого PR.
+        # Элементы, которых у PR нет, а main их добавил, не удаление PR.
+        if (
+            isinstance(pr_list, list)
+            and isinstance(base_list, list)
+            and not _news_list_rotation_explains(pr_list, base_list)
+        ):
+            return False, f"{key} dropped entries without 50-cap rotation"
     return True, "pr snapshot explained by base/main"
 
 
@@ -304,7 +356,9 @@ def can_discard_pr_news_snapshot(base: Any, main: Any, pr: Any) -> bool:
     каждый item/source PR равен известному item/source из base или main
     (с точностью до volatile timestamp-ключей генератора), каждый прочий
     top-level ключ PR равен base- или main-значению, а новых top-level
-    ключей у PR нет. Ручной новый item/source, поле или значение →
+    ключей у PR нет. Удаление item/source объяснимо только ротацией 50-cap
+    (PR-снимок на лимите и пропал ровно хвост — самые старые); иначе это
+    ручная дельта → False. Ручной новый item/source, поле или значение →
     False (fail-closed: main-owned путь не применяется).
     Аргументы — parsed-значения, JSON-текст или _MISSING/None («нет файла»).
     """
