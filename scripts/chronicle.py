@@ -117,9 +117,13 @@ TARGET_CORE_ALIAS = "core"
 
 # Дрейф alias'ов: issue и вердикты тест-юзера могли пережить переименование
 # репозитория. `oauth-worker` — первое имя будущего `oauth-worker-tool`
-# (#166); без канонизации один проект разъезжается на две секции хроники.
+# (#166); `connection` — ручной legacy-лейбл по имени репо `fah-connection`,
+# зарегистрированный alias листа всегда был `integrations` (канонизация уже
+# есть в scripts/common.py TARGET_ALIAS_DRIFT). Без канонизации один проект
+# разъезжается на две секции хроники (в т.ч. фантомную с пустым repo).
 ALIAS_DRIFT = {
     "oauth-worker": "oauth-worker-tool",
+    "connection": "integrations",
 }
 
 # Служебные префиксы заголовка, которые НЕ являются alias'ами проектов.

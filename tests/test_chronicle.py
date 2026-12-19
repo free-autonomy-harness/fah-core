@@ -574,11 +574,16 @@ DRIFT_TARGETS = TARGETS + [{
     "repo": "o/oauth-worker-tool",
     "live_url": "",
     "founding_issue": 0,
+}, {
+    "alias": "integrations",
+    "repo": "o/fah-connection",
+    "live_url": "",
+    "founding_issue": 0,
 }]
 
 
 class AliasDriftTest(unittest.TestCase):
-    """G8: `oauth-worker` и `oauth-worker-tool` — один проект, не две секции."""
+    """G8: старый alias и новый — один проект, не две секции (oauth-worker, connection)."""
 
     def _facts(
         self,
@@ -591,9 +596,16 @@ class AliasDriftTest(unittest.TestCase):
         )
 
     def test_canonical_alias_map(self) -> None:
-        known = {"oauth-worker-tool", "sandbox"}
+        known = {"oauth-worker-tool", "sandbox", "integrations"}
         self.assertEqual(
             chronicle.canonical_alias("oauth-worker", known), "oauth-worker-tool"
+        )
+        # `connection` — legacy-лейбл по имени репо `fah-connection`; alias листа = integrations.
+        self.assertEqual(
+            chronicle.canonical_alias("connection", known), "integrations"
+        )
+        self.assertEqual(
+            chronicle.canonical_alias("connection", {"sandbox"}), "connection"
         )
         self.assertEqual(
             chronicle.canonical_alias("oauth-worker-tool", known), "oauth-worker-tool"
@@ -618,6 +630,17 @@ class AliasDriftTest(unittest.TestCase):
         group = repo_of(facts, "oauth-worker-tool")
         self.assertEqual(sorted(task["number"] for task in group["tasks"]), [50, 51])
         self.assertEqual(group["repo"], "o/oauth-worker-tool")
+
+    def test_legacy_connection_label_lands_in_integrations(self) -> None:
+        facts = self._facts([
+            make_issue(53, "[integrations] Модульная шина", ["target:connection", "harness:failed"],
+                       closed_at="2026-12-07T11:00:00Z", state="closed"),
+        ])
+        aliases = [group["alias"] for group in facts["repos"]]
+        self.assertNotIn("connection", aliases)
+        group = repo_of(facts, "integrations")
+        self.assertEqual([item["number"] for item in group["failures"]], [53])
+        self.assertEqual(group["repo"], "o/fah-connection")
 
     def test_legacy_title_prefix_is_canonicalized(self) -> None:
         facts = self._facts([
