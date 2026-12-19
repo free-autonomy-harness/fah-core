@@ -220,12 +220,48 @@ class PushBranchResumeTest(unittest.TestCase):
         work = clone(self.origin, self.root / "a")
         self.assertEqual(remote_branch_sha(work, "harness/no-such-branch", ""), "")
 
-    def test_remote_branch_sha_fetch_error_raises(self) -> None:
-        """Сбой fetch (битый origin) — НЕ «ветки нет»: явная ошибка."""
+    def test_remote_branch_sha_ls_remote_error_raises(self) -> None:
+        """Сбой ls-remote (битый origin) — НЕ «ветки нет»: явная ошибка."""
         work = clone(self.origin, self.root / "a")
         git(work, "remote", "set-url", "origin", str(self.root / "no-such-repo.git"))
         with self.assertRaises(HarnessError):
             remote_branch_sha(work, BRANCH, "")
+
+    def test_remote_branch_sha_fetch_error_raises(self) -> None:
+        """ls-remote видит ref, fetch падает (check=True) — явная ошибка.
+
+        Битая ссылка в bare-origin: ls-remote её рекламирует, а fetch не
+        может получить объект. Ошибка обязана дойти до вызывающего, а не
+        превратиться в пустую строку «ветки нет».
+        """
+        broken = self.origin / "refs" / "heads" / BRANCH
+        broken.parent.mkdir(parents=True, exist_ok=True)
+        broken.write_text("1" * 40 + "\n", encoding="utf-8")
+        work = clone(self.origin, self.root / "a")
+        with self.assertRaises(HarnessError):
+            remote_branch_sha(work, BRANCH, "")
+
+    def test_remote_branch_sha_returns_fetched_sha_not_ls_remote(self) -> None:
+        """Гонка: ls-remote отдал устаревший SHA — возвращаем SHA из fetch."""
+        first = clone(self.origin, self.root / "first")
+        remote_commit = self.commit(first, {"README.md": "v1\n"}, "harness: step 1")
+        push_branch(first, BRANCH, "")
+
+        work = clone(self.origin, self.root / "a")
+        stale = "0" * 40
+        real_git = publish_apply.git
+
+        def stale_ls_remote(repo_dir, *args, **kwargs):
+            if args and args[0] == "ls-remote":
+                return subprocess.CompletedProcess(
+                    args, 0, f"{stale}\trefs/heads/{BRANCH}\n", ""
+                )
+            return real_git(repo_dir, *args, **kwargs)
+
+        with mock.patch.object(publish_apply, "git", side_effect=stale_ls_remote):
+            returned = remote_branch_sha(work, BRANCH, "")
+        self.assertEqual(returned, remote_commit)
+        self.assertNotEqual(returned, stale)
 
     def test_push_retries_up_to_three_attempts(self) -> None:
         """push падает twice, reconcile чинит историю — успех с 3-й попытки."""

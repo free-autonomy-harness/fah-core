@@ -116,16 +116,19 @@ def force_allowed(branch: str) -> bool:
 
 
 def remote_branch_sha(repo_dir: Path, branch: str, token: str) -> str:
-    """SHA удалённой ветки через ls-remote; пустая строка — ветки нет.
+    """SHA удалённой ветки; пустая строка — ветки нет.
 
-    `git ls-origin` не зависит от локализации git: вывод машиночитаемый
-    (SHA + ref), локальные сообщения в stderr не парсятся. Ошибка
-    (сеть/auth/битый origin) — НЕ «ветки нет»: бросаем HarnessError,
-    чтобы resume не затирал удалённую работу из-за сбоя сети.
-    Пустая строка возвращается только при явном missing ref.
+    Существование ref проверяется через `git ls-remote`: вывод
+    машиночитаемый (SHA + ref) и не зависит от локализации git, в отличие
+    от парсинга stderr. Ошибка (сеть/auth/битый origin) — НЕ «ветки нет»:
+    бросаем HarnessError, чтобы resume не затирал удалённую работу из-за
+    сбоя сети. Пустая строка возвращается только при явном missing ref.
 
-    После подтверждения существования ref делается fetch, чтобы объект был
-    доступен локально для merge-base/reset в reconcile_with_remote.
+    Возвращается SHA из фактического fetch (FETCH_HEAD), а не из
+    ls-remote: между этими командами ветка могла уйти вперёд, и
+    reconcile_with_remote обязан работать с объектом, который реально есть
+    локально. Fetch идёт с check=True: если ref исчез между ls-remote и
+    fetch, это явная ошибка, а не тихое «ветки нет».
     """
     proc = git(
         repo_dir,
@@ -136,16 +139,14 @@ def remote_branch_sha(repo_dir: Path, branch: str, token: str) -> str:
         raise HarnessError(
             f"cannot ls-remote {branch!r} from origin: {(proc.stderr or '')[-4000:]}"
         )
-    output = (proc.stdout or "").strip()
-    if not output:
+    if not (proc.stdout or "").strip():
         return ""
-    remote_sha = output.split()[0]
     git(
         repo_dir,
         "fetch", "--no-tags", "origin", f"refs/heads/{branch}",
         token=token, check=True, timeout=300,
     )
-    return remote_sha
+    return git(repo_dir, "rev-parse", "FETCH_HEAD").stdout.strip()
 
 
 def _is_ancestor(repo_dir: Path, ancestor: str, descendant: str) -> bool:
@@ -203,13 +204,13 @@ def push_branch(repo_dir: Path, branch: str, token: str, *, force: bool = False)
     """Опубликовать HEAD в ветку, безопасно продолжая существующую continue-ветку.
 
     `force=True` никогда не означает `git push --force`: force-push не
-    выполняется ни при каких условиях. Параметр `force` только разрешает
-    resume (повторный push с сопоставлением истории) для веток harness/*;
-    защищённые ветки (main/master/…) и все остальные — под запретом.
-    Основной путь — fetch + reconcile (см. ``reconcile_with_remote``),
-    затем обычный push; при отказе non-fast-forward — до 3 попыток
-    push+reconcile. Возвращает фактический HEAD (после resume он может
-    стать удалённым коммитом).
+    выполняется ни при каких условиях. `force` управляет только начальной
+    проверкой — при force=True ветка обязана быть harness/* (не
+    main/master/…). На retry-цикл force не влияет: для harness/* при
+    non-fast-forward идёт fetch + reconcile (см. ``reconcile_with_remote``)
+    и повторный обычный push, в том числе при force=False; суммарно до 3
+    попыток push. Возвращает фактический HEAD (после resume он может стать
+    удалённым коммитом).
     """
     if force and not force_allowed(branch):
         raise HarnessError(
