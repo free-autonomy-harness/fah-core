@@ -5,8 +5,11 @@
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -14,9 +17,38 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+DEFAULT_REPO = "free-autonomy-harness/fah-core"
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
 
 def log(message: str) -> None:
     print(f"[app-check] {message}", flush=True)
+
+
+def normalize_repo(raw: str | None) -> str:
+    """Validate and normalize GITHUB_REPOSITORY (owner/repo)."""
+    repo = (raw or "").strip().strip("/")
+    if not repo:
+        return DEFAULT_REPO
+    if not _REPO_RE.match(repo):
+        raise ValueError(f"invalid GITHUB_REPOSITORY: {repo!r}")
+    owner, name = repo.split("/", 1)
+    if owner in {".", ".."} or name in {".", ".."}:
+        raise ValueError(f"invalid GITHUB_REPOSITORY: {repo!r}")
+    return f"{owner}/{name}"
+
+
+def _parse_json_body(raw: bytes) -> dict:
+    if not raw:
+        return {}
+    text = raw.decode("utf-8", "replace").strip()
+    if not text:
+        return {}
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return {"raw": text[:200]}
+    return parsed if isinstance(parsed, dict) else {"data": parsed}
 
 
 def api_get(path: str, token: str) -> tuple[int, dict]:
@@ -31,9 +63,9 @@ def api_get(path: str, token: str) -> tuple[int, dict]:
     )
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
-            return resp.status, json.loads(resp.read() or b"{}")
+            return resp.status, _parse_json_body(resp.read())
     except urllib.error.HTTPError as exc:
-        return exc.code, json.loads(exc.read().decode("utf-8", "replace") or b"{}")
+        return exc.code, _parse_json_body(exc.read())
 
 
 def main() -> int:
@@ -44,6 +76,11 @@ def main() -> int:
         return 1
     if not token:
         print("error: GH_TOKEN is empty", file=sys.stderr)
+        return 1
+    try:
+        repo = normalize_repo(os.environ.get("GITHUB_REPOSITORY"))
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
         return 1
 
     with tempfile.TemporaryDirectory(prefix="harness-app-check-") as tmp:
@@ -58,20 +95,21 @@ def main() -> int:
         log(f"openssl check: rc={check.returncode} {(check.stdout + check.stderr).strip()[:200]}")
         if check.returncode != 0:
             return 1
-        fingerprint = subprocess.run(
-            "openssl rsa -in %s -pubout -outform DER 2>/dev/null | openssl dgst -sha256 -binary | openssl base64 -A"
-            % str(path),
-            shell=True,
-            text=True,
+        pub = subprocess.run(
+            ["openssl", "pkey", "-in", str(path), "-pubout", "-outform", "DER"],
             capture_output=True,
-        ).stdout.strip()
+        )
+        if pub.returncode != 0:
+            log(f"openssl pubkey failed: rc={pub.returncode}")
+            return 1
+        fingerprint = base64.b64encode(hashlib.sha256(pub.stdout).digest()).decode("ascii")
         log(f"key fingerprint (sha256 of public key): {fingerprint}")
 
     status, data = api_get("/installation/repositories?per_page=100", token)
     repos = [r.get("full_name") for r in (data.get("repositories") or [])]
     log(f"GET /installation/repositories -> {status}: {repos}")
 
-    status, data = api_get("/repos/free-autonomy-harness/fah-core/actions/variables/HARNESS_PAUSED", token)
+    status, data = api_get(f"/repos/{repo}/actions/variables/HARNESS_PAUSED", token)
     if status == 403:
         log("GET variable HARNESS_PAUSED -> 403: у App нет права Variables, либо не подтверждена установка")
     elif status == 404:
