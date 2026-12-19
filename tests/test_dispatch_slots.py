@@ -1,8 +1,10 @@
 """P5.1: N слотов ключей в dispatch.
 
 Контракт:
-- HARNESS_KEY_SLOTS (по умолчанию 1) ограничивает число одновременно
-  активных прогонов; один active = один занятый слот;
+- ёмкость = Σ лимитов живых ключей активного маршрута: при живом SubQ-ключе
+  только SubQ-слоты (key_slot в work не передаётся), иначе NVIDIA-слоты;
+  HARNESS_KEY_SLOTS (по умолчанию 1) остаётся fallback-коридором без ключей;
+  один active = один занятый слот;
 - за один запуск dispatch поднимает не больше свободных слотов;
 - слот issue = issue % N (0 → N), тот же, что в work/scripts/key_slots.py;
 - watchdog снимает застрявшие active пачкой (все слоты, не только первый).
@@ -161,13 +163,86 @@ class KeyCapacityUnitTest(unittest.TestCase):
             dispatch.dispatch_slot_capacity(10, env={"SUBQ_API_KEY": "  "}), 1
         )
 
-    def test_all_subq_keys_dead_logs_explicit_nvidia_degradation(self) -> None:
+    def test_all_subq_keys_dead_logs_explicit_degradation(self) -> None:
         # env-имя есть, значение пустое = секрет недоступен/ключ отказал.
         out = io.StringIO()
         with redirect_stdout(out):
             capacity = dispatch.dispatch_slot_capacity(0, env={"SUBQ_API_KEY": ""})
         self.assertEqual(capacity, 1)
+        self.assertIn("деградация", out.getvalue())
+        self.assertIn("HARNESS_KEY_SLOTS", out.getvalue())
+
+    def test_subq_dead_but_nvidia_live_logs_nvidia_degradation(self) -> None:
+        # Meta-review #1: переход на NVIDIA при живом NVIDIA-ключе тоже
+        # должен быть явным в логе, а не молчать до полного отсутствия ключей.
+        out = io.StringIO()
+        with redirect_stdout(out):
+            capacity = dispatch.dispatch_slot_capacity(
+                0,
+                env={"SUBQ_API_KEY": "", "NVIDIA_API_KEY": "test-nvidia"},
+                config={"providers": {"nvidia": {"limit": 1}}},
+            )
+        self.assertEqual(capacity, 1)
         self.assertIn("деградация на NVIDIA", out.getvalue())
+
+    def test_both_subq_and_nvidia_live_capacity_is_subq_only(self) -> None:
+        # Meta-review #2: SubQ-режим не передаёт key_slot в work, NVIDIA-слоты
+        # не обслуживаются и не должны суммироваться с SubQ-лимитом.
+        env = {
+            "SUBQ_API_KEY": "test-subq",
+            "NVIDIA_API_KEY": "test-nvidia",
+            "NVIDIA_API_KEY_2": "test-nvidia-2",
+        }
+        config = {
+            "providers": {"subq": {"limit": 5}, "nvidia": {"limit": 1}}
+        }
+        self.assertEqual(
+            dispatch.dispatch_slot_capacity(0, env=env, config=config), 5
+        )
+
+    def test_both_live_subq_limit_is_declarative(self) -> None:
+        # Лимит SubQ не константа: env-override меняет ёмкость и при живых
+        # NVIDIA-ключах (они по-прежнему не добавляются).
+        env = {
+            "SUBQ_API_KEY": "test-subq",
+            "NVIDIA_API_KEY": "test-nvidia",
+            "HARNESS_KEY_LIMIT_SUBQ": "7",
+        }
+        config = {
+            "providers": {"subq": {"limit": 5}, "nvidia": {"limit": 1}}
+        }
+        self.assertEqual(
+            dispatch.dispatch_slot_capacity(0, env=env, config=config), 7
+        )
+
+    def test_garbage_key_names_are_ignored(self) -> None:
+        # Allowlist: NVIDIA 1..16; индексы 0/17 и не-цифры не считаются ключами.
+        env = {
+            "NVIDIA_API_KEY_0": "a",
+            "NVIDIA_API_KEY_17": "b",
+            "NVIDIA_API_KEY_foo": "c",
+            "SUBQ_API_KEY_0": "d",
+            "SUBQ_API_KEY_17": "e",
+            "SUBQ_API_KEY_foo": "f",
+        }
+        self.assertEqual(dispatch.nvidia_key_names(env), [])
+        self.assertEqual(dispatch.subq_key_names(env), [])
+        self.assertEqual(dispatch.dispatch_slot_capacity(0, env=env), 1)
+
+    def test_key_values_never_logged(self) -> None:
+        env = {
+            "SUBQ_API_KEY": "secret-subq-value",
+            "NVIDIA_API_KEY": "secret-nvidia-value",
+            "HARNESS_KEY_LIMIT_SUBQ": "мусор",
+        }
+        out = io.StringIO()
+        with redirect_stdout(out):
+            dispatch.dispatch_slot_capacity(
+                0, env=env, config={"providers": {"subq": {"limit": 5}}}
+            )
+        logs = out.getvalue()
+        self.assertNotIn("secret-subq-value", logs)
+        self.assertNotIn("secret-nvidia-value", logs)
 
     def test_garbage_slots_env_keeps_fail_soft_fallback(self) -> None:
         with_subq = {"SUBQ_API_KEY": "test-key", "HARNESS_KEY_SLOTS": "мусор"}
@@ -219,14 +294,22 @@ class DispatchSlotsTest(unittest.TestCase):
         return api
 
     def _run_dispatch(
-        self, api: mock.Mock, slots: str | None, *, subq: bool = False
+        self,
+        api: mock.Mock,
+        slots: str | None,
+        *,
+        subq: bool = False,
+        nvidia: bool = False,
     ):
         env = {"GITHUB_REPOSITORY": "o/r"}
         if slots is not None:
             env["HARNESS_KEY_SLOTS"] = slots
         if subq:
-            # Непустой ключ = живой безлимитный SubQ-маршрут; значение в тесте.
+            # Непустой ключ = живой SubQ-маршрут (лимит 5 задач/ключ из
+            # fah.config.yml); значение в тесте.
             env["SUBQ_API_KEY"] = "test-subq-key"
+        if nvidia:
+            env["NVIDIA_API_KEY"] = "test-nvidia-key"
         with ExitStack() as stack:
             stack.enter_context(mock.patch.dict(os.environ, env, clear=True))
             stack.enter_context(mock.patch.object(dispatch, "GitHub", return_value=api))
@@ -439,7 +522,7 @@ class DispatchSlotsTest(unittest.TestCase):
 
     def test_subq_key_dispatches_all_pending_issues(self) -> None:
         # 4, 7, 10 ≡ 1 (mod 3): при фиксированном коридоре они делили бы один
-        # слот. С живым SubQ-ключом ёмкость = объёму очереди, запускаются все.
+        # слот. С живым SubQ-ключом ёмкость = 5 (лимит ключа), все 3 запускаются.
         api = self._api(
             {
                 "harness:task": [
@@ -477,6 +560,25 @@ class DispatchSlotsTest(unittest.TestCase):
         self.assertIn("slots=5", out)
         self.assertIn("лимит на ключ", out)
 
+    def test_live_nvidia_key_does_not_raise_subq_capacity(self) -> None:
+        # Meta-review #2: при одновременно живых ключах SubQ-режим не должен
+        # получать NVIDIA-слоты (key_slot в work не передаётся): 6 pending
+        # → 5 запусков, а не 6.
+        api = self._api(
+            {
+                "harness:task": [
+                    make_issue(n, ["harness:task", "target:sandbox"])
+                    for n in range(1, 7)
+                ]
+            }
+        )
+        code, out = self._run_dispatch(api, None, subq=True, nvidia=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(api.dispatch_workflow.call_count, 5)
+        self.assertIn("slots=5", out)
+        for call in api.dispatch_workflow.call_args_list:
+            self.assertNotIn("key_slot", call.args[3])
+
     def test_without_subq_key_fixed_corridor_still_limits(self) -> None:
         api = self._api(
             {
@@ -492,8 +594,8 @@ class DispatchSlotsTest(unittest.TestCase):
         self.assertEqual(api.dispatch_workflow.call_args.args[3]["key_slot"], "1")
 
     def test_subq_active_runs_do_not_starve_pending(self) -> None:
-        # 1 active + 3 pending: SubQ-ключ безлимитный, ёмкость включает active,
-        # поэтому стартуют все 3 pending (прежде тест закреплял недозапуск 2).
+        # 1 active + 3 pending: SubQ-ключ с лимитом 5 задач, ёмкость включает
+        # active, поэтому стартуют все 3 pending (прежде тест закреплял недозапуск 2).
         api = self._api(
             {
                 "harness:active": [

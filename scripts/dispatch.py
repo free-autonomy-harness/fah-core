@@ -328,39 +328,57 @@ def dispatch_slot_capacity(
     env: Mapping[str, str] | None = None,
     config: Mapping[str, Any] | None = None,
 ) -> int:
-    """Ёмкость dispatch-очереди = Σ лимитов ЖИВЫХ ключей провайдеров.
+    """Ёмкость dispatch-очереди = Σ лимитов ЖИВЫХ ключей активного маршрута.
 
     Решение владельца 2026-12-19: лимит задаётся ЯВНО на ключ
     (providers.<name>.limit / HARNESS_KEY_LIMIT_<PROVIDER>), слоты = сумма
     лимитов живых ключей. NVIDIA: 1 задача/ключ (существующий контракт),
     SubQ: 5 задач/ключ (значение живёт в fah.config.yml, не в коде).
 
+    Маршрут тот же, что в main (subq_route_active): при живом SubQ-ключе
+    key_slot в work НЕ передаётся, поэтому ёмкость SubQ-режима считается
+    только по SubQ-ключам. NVIDIA-слоты в этом режиме не обслуживаются и
+    складывать их нельзя: иначе ёмкость превысит лимит SubQ-ключа. Без
+    живых SubQ-ключей работает NVIDIA-режим (Σ лимитов NVIDIA-ключей);
+    ключей нет вовсе → прежний коридор HARNESS_KEY_SLOTS (default 1),
+    мусор/0 там по-прежнему → 1.
+
     - ``pending`` НЕ раздувает ёмкость: лимит на ключ священен, недозапуск
       очереди допустим и логируется в main.
     - ``active`` занимает токены, но ёмкость их вмещает: free = capacity -
       active считается в main, поэтому 3 active + 1 pending при SubQ-лимите 5
       → pending стартует (5 > 3), голодания нет.
-    - Нет ни одного живого ключа → прежний коридор HARNESS_KEY_SLOTS
-      (default 1); мусор/0 там по-прежнему → 1.
     """
     source = os.environ if env is None else env
-    live = {
-        "nvidia": len(nvidia_key_names(source)),
-        "subq": len(subq_key_names(source)),
-    }
-    if not any(live.values()):
-        # Явная деградация: ключи настроены (env-имена есть), но все пусты.
-        if subq_configured_key_names(source):
-            log("все SubQ-ключи пусты/недоступны → явная деградация на NVIDIA-коридор")
-        return _slots_from_raw((source.get("HARNESS_KEY_SLOTS") or "1").strip())
+    nvidia_live = len(nvidia_key_names(source))
+    subq_live = len(subq_key_names(source))
+    if subq_configured_key_names(source) and not subq_live:
+        # Явная деградация: SubQ-ключ настроен (env-имя есть), но пуст/отказал.
+        # Это переход на NVIDIA и тогда, когда NVIDIA-ключи живы: прежняя
+        # ветка логировала только полное отсутствие живых ключей.
+        log(
+            "все SubQ-ключи пусты/недоступны → явная деградация на NVIDIA-коридор"
+            if nvidia_live
+            else "все SubQ-ключи пусты/недоступны → явная деградация на HARNESS_KEY_SLOTS"
+        )
     cfg = _load_fah_config() if config is None else config
-    capacity = 0
-    for provider, count in live.items():
-        if count:
-            limit = provider_key_limit(provider, source, cfg)
-            capacity += count * limit
-            log(f"capacity: {provider} keys={count} × limit={limit} = {count * limit}")
-    return max(0, capacity)
+    if subq_live:
+        # SubQ-режим: key_slot в work не передаётся, поэтому только SubQ-слоты.
+        limit = provider_key_limit("subq", source, cfg)
+        capacity = subq_live * limit
+        note = (
+            " (NVIDIA-слоты не входят: SubQ-режим не передаёт key_slot)"
+            if nvidia_live
+            else ""
+        )
+        log(f"capacity: subq keys={subq_live} × limit={limit} = {capacity}{note}")
+        return max(0, capacity)
+    if nvidia_live:
+        limit = provider_key_limit("nvidia", source, cfg)
+        capacity = nvidia_live * limit
+        log(f"capacity: nvidia keys={nvidia_live} × limit={limit} = {capacity}")
+        return max(0, capacity)
+    return _slots_from_raw((source.get("HARNESS_KEY_SLOTS") or "1").strip())
 
 
 def log(message: str) -> None:
@@ -3489,7 +3507,9 @@ def main() -> int:
 
     # Решение владельца 2026-12-19: ёмкость = Σ лимитов живых ключей
     # (providers.<name>.limit / HARNESS_KEY_LIMIT_*), без max(HARNESS_KEY_SLOTS,
-    # pending). Без живых ключей остаётся коридор HARNESS_KEY_SLOTS.
+    # pending). При живом SubQ-ключе считаются только SubQ-слоты (key_slot в
+    # work не передаётся); без него — NVIDIA-слоты, иначе коридор
+    # HARNESS_KEY_SLOTS.
     subq = subq_route_active()
     # Closed issue с оставшимся harness:active всё ещё занимает слот.
     # Считаем его busy до явного снятия лейбла, иначе cleanup закрытой issue

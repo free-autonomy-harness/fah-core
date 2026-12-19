@@ -100,14 +100,16 @@ jobs:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           WORK_REPO: ${{ vars.HARNESS_WORK_REPO || format('{0}/fah-work', github.repository_owner) }}
-          # P5.1: число слотов = числу ключей NVIDIA_API_KEY_1..N (та же
-          # variable, что и в fah-work). Пусто/нечисло → 1 (старое поведение).
-          # Решение владельца 2026-12-18: пока SUBQ_API_KEY жив, dispatch
-          # считает ёмкость от объёма очереди (scripts/dispatch.py), а этот
-          # коридор остаётся fallback'ом без SubQ-ключа.
+          # Fallback-коридор, когда НЕТ ни одного живого ключа провайдеров.
+          # Ёмкость dispatch = Σ лимитов ЖИВЫХ ключей активного маршрута
+          # (scripts/dispatch.py): NVIDIA 1 задача/ключ, SubQ 5 задач/ключ.
+          # Лимиты декларативны (fah.config.yml providers.<name>.limit,
+          # override HARNESS_KEY_LIMIT_*); объём очереди ёмкость НЕ раздувает.
+          # Пусто/нечисло → 1 (прежнее поведение).
           HARNESS_KEY_SLOTS: ${{ vars.HARNESS_KEY_SLOTS || '1' }}
-          # Живой безлимитный SubQ-ключ: только имя секрета, значение в логи
-          # не попадает. Пусто → прежний фиксированный коридор слотов.
+          # Живой SubQ-ключ (Q4): только имя секрета, значение в логи не
+          # попадает. Не «безлимит»: 5 задач на ключ из fah.config.yml.
+          # Пусто/недоступен → явная деградация на NVIDIA-коридор.
           SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
           # LLM-triage target/лейблов: ключ нужен и здесь, не только в work.
           # Org secret NVIDIA_API_KEY должен быть доступен fah-core
