@@ -21,5 +21,7 @@ models:
 providers:
   nvidia:
     limit: 1
+    secret: NVIDIA_API_KEY
+    queue: issue
   subq:
     limit: 5
