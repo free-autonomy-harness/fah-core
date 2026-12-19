@@ -14,9 +14,12 @@ from scripts.common import (
     GitHub,
     GitHubError,
     HarnessError,
+    canonical_target_alias,
     extract_marked_json,
+    load_target,
     state_comment,
     state_extra,
+    target_alias,
     upsert_progress,
     upsert_state,
 )
@@ -406,6 +409,38 @@ class CommonTest(unittest.TestCase):
             result = api.combined_status("o/target", "b" * 40)
         self.assertEqual(result, payload)
         self.assertEqual(captured["path"], f"/repos/o/target/commits/{'b' * 40}/status")
+
+    def test_target_alias_canonicalizes_legacy_aliases(self) -> None:
+        self.assertEqual(target_alias(["target:connection"]), "integrations")
+        self.assertEqual(target_alias(["target:oauth-worker"]), "oauth-worker-tool")
+        self.assertEqual(target_alias(["target:integrations"]), "integrations")
+        self.assertEqual(target_alias(["target:core"]), "core")
+        self.assertIsNone(target_alias(["harness:task"]))
+        # Идемпотентность: повторная канонизация ничего не меняет.
+        self.assertEqual(
+            canonical_target_alias(canonical_target_alias("connection")), "integrations"
+        )
+
+    def test_load_target_canonicalizes_legacy_alias(self) -> None:
+        manifest = load_target("connection")
+        self.assertEqual(manifest["alias"], "integrations")
+        self.assertEqual(manifest["repo"], "free-autonomy-harness/fah-connection")
+
+    def test_load_target_canonicalizes_oauth_worker_alias(self) -> None:
+        manifest = load_target("oauth-worker")
+        self.assertEqual(manifest["alias"], "oauth-worker-tool")
+        self.assertEqual(manifest["repo"], "free-autonomy-harness/oauth-worker-tool")
+
+    def test_load_target_unknown_alias_still_fails(self) -> None:
+        with self.assertRaises(HarnessError):
+            load_target("no-such-target-xyz")
+        with self.assertRaises(HarnessError):
+            load_target("connection!!")
+
+    def test_load_target_regular_alias_unchanged(self) -> None:
+        manifest = load_target("integrations")
+        self.assertEqual(manifest["alias"], "integrations")
+        self.assertEqual(manifest["repo"], "free-autonomy-harness/fah-connection")
 
     def test_state_loader_validates_plan_and_iteration(self) -> None:
         state = load_state('{"iteration":"2","plan":[" a ","","b"]}')
