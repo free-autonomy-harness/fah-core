@@ -65,10 +65,10 @@ class TargetsTest(unittest.TestCase):
 
     def test_influencer_manifest(self) -> None:
         # Leaf-модуль Telegram FAH-инфлюенсера: отдельный пользовательский
-        # репозиторий free-autonomy-harness/influencer; манифест fail-closed.
+        # репозиторий free-autonomy-harness/influencer-fah; манифест fail-closed.
         manifest = load_target("influencer")
         self.assertEqual(manifest["alias"], "influencer")
-        self.assertEqual(manifest["repo"], "free-autonomy-harness/influencer")
+        self.assertEqual(manifest["repo"], "free-autonomy-harness/influencer-fah")
         self.assertEqual(manifest["branch"], "main")
         self.assertEqual(manifest["auto_labels"], ["allow-tests"])
         self.assertFalse(manifest["require_native_ci"])
