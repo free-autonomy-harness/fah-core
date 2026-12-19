@@ -21,6 +21,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -876,6 +878,63 @@ class DispatchSlotsTest(unittest.TestCase):
         self.assertIn(1, reset_numbers)
         self.assertIn(2, reset_numbers)
         self.assertEqual(api.add_labels.call_count, 2)
+
+
+class DispatchWorkflowSecretScopeTest(unittest.TestCase):
+    """Workflow-контракт: провайдерские секреты видит только шаг dispatch.py."""
+
+    WORKFLOW = ROOT / ".github" / "workflows" / "dispatch.yml"
+
+    def _job(self) -> dict:
+        workflow = yaml.safe_load(self.WORKFLOW.read_text(encoding="utf-8"))
+        jobs = workflow["jobs"]
+        self.assertEqual(len(jobs), 1)
+        return next(iter(jobs.values()))
+
+    @staticmethod
+    def _steps_with(job: dict, env_name: str) -> list[dict]:
+        return [
+            step
+            for step in job.get("steps") or []
+            if env_name in (step.get("env") or {})
+        ]
+
+    def test_subq_key_scoped_to_dispatch_step_only(self) -> None:
+        # Meta-review: секрет SubQ не должен быть доступен другим шагам job'а.
+        job = self._job()
+        self.assertNotIn("SUBQ_API_KEY", job.get("env") or {})
+        steps = self._steps_with(job, "SUBQ_API_KEY")
+        self.assertEqual(len(steps), 1, [s.get("name") for s in steps])
+        step = steps[0]
+        self.assertIn("scripts/dispatch.py", step.get("run") or "")
+        self.assertEqual(
+            step["env"]["SUBQ_API_KEY"], "${{ secrets.SUBQ_API_KEY }}"
+        )
+        # Ровно одно обращение к секрету во всём workflow (не расширено).
+        text = self.WORKFLOW.read_text(encoding="utf-8")
+        self.assertEqual(text.count("secrets.SUBQ_API_KEY"), 1)
+
+    def test_nvidia_key_scoped_to_dispatch_step_only(self) -> None:
+        # Другие ключи не расширены тем же способом: NVIDIA нужен только
+        # dispatch.py (LLM-triage), intake его не получает.
+        job = self._job()
+        self.assertNotIn("NVIDIA_API_KEY", job.get("env") or {})
+        steps = self._steps_with(job, "NVIDIA_API_KEY")
+        self.assertEqual(len(steps), 1, [s.get("name") for s in steps])
+        self.assertIn("scripts/dispatch.py", steps[0].get("run") or "")
+
+    def test_intake_step_has_no_provider_secrets(self) -> None:
+        job = self._job()
+        intake = [
+            step
+            for step in job.get("steps") or []
+            if "intake_untriaged.py" in (step.get("run") or "")
+        ]
+        self.assertEqual(len(intake), 1)
+        env = intake[0].get("env") or {}
+        self.assertNotIn("SUBQ_API_KEY", env)
+        self.assertNotIn("NVIDIA_API_KEY", env)
+        self.assertIn("GH_TOKEN", env)
 
 
 if __name__ == "__main__":
