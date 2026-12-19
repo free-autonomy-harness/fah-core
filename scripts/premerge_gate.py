@@ -1191,6 +1191,15 @@ def collect_premerge_inputs(
                 checks.append(_check_record(run, repo))
             continue
         if _trusted_check_run(run, repo, head_sha, native_apps):
+            conclusion = str(run.get("conclusion") or "").strip().lower()
+            # Optional target jobs (register/reconcile/cleanup in
+            # target-register.yml and the like) are ``skipped`` when their
+            # ``if:`` does not match; a skipped optional job is not a merge
+            # requirement.  Test/coverage-named native checks stay mandatory
+            # even when skipped (as do the named channels above), and every
+            # other conclusion (failure/cancelled/timed_out/...) still blocks.
+            if conclusion == "skipped" and not is_native_test_name(name):
+                continue
             record = _check_record(run, repo)
             checks.append(record)
             if is_native_test_name(name):

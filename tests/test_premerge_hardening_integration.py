@@ -338,6 +338,72 @@ class ProvenanceTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertTrue(any("native_tests" in reason for reason in reasons), reasons)
 
+    def test_skipped_optional_native_job_is_not_required(self) -> None:
+        register = native_check("register")
+        register["conclusion"] = "skipped"
+        api = EvidenceApi(
+            statuses=[channel_status()],
+            checks=[register, native_check("test"), review_check()],
+        )
+        inputs = collect_premerge_inputs(
+            api,
+            "o/target",
+            SHA,
+            finished=True,
+            force_merge=False,
+            review_run_id=11,
+            review_repo="o/verify",
+            reviewer_app_id=REVIEWER_APP_ID,
+        )
+        self.assertNotIn("register", [item["name"] for item in inputs["checks"]])
+        ok, reasons = premerge_gate(inputs)
+        self.assertTrue(ok, reasons)
+
+    def test_skipped_native_test_still_blocks(self) -> None:
+        skipped_test = native_check("test")
+        skipped_test["conclusion"] = "skipped"
+        api = EvidenceApi(statuses=[channel_status()], checks=[skipped_test])
+        inputs = collect_premerge_inputs(
+            api,
+            "o/target",
+            SHA,
+            finished=True,
+            force_merge=False,
+        )
+        self.assertEqual(
+            [item["conclusion"] for item in inputs["native_tests"]], ["skipped"]
+        )
+        ok, reasons = premerge_gate(inputs)
+        self.assertFalse(ok)
+        self.assertTrue(
+            any("native_tests" in reason for reason in reasons), reasons
+        )
+
+    def test_skipped_harness_channel_still_blocks(self) -> None:
+        harness_check = {
+            "id": 12,
+            "name": HARNESS_CONTEXT,
+            "status": "completed",
+            "conclusion": "skipped",
+            "head_sha": SHA,
+            "app": {"id": int(HARNESS_APP_ID), "slug": "harness-bot"},
+            "details_url": "https://github.com/o/target/actions/runs/12",
+        }
+        api = EvidenceApi(checks=[harness_check, native_check()])
+        with mock.patch.dict(os.environ, {"HARNESS_APP_ID": HARNESS_APP_ID}, clear=True):
+            inputs = collect_premerge_inputs(
+                api,
+                "o/target",
+                SHA,
+                finished=True,
+                force_merge=False,
+            )
+        ok, reasons = premerge_gate(inputs)
+        self.assertFalse(ok)
+        self.assertTrue(
+            any(HARNESS_CONTEXT in reason for reason in reasons), reasons
+        )
+
     def test_reviewer_run_with_wrong_app_id_is_not_review_success(self) -> None:
         wrong = review_check()
         wrong["app"] = {"id": 999, "slug": "reviewer"}
