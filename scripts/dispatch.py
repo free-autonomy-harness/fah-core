@@ -311,17 +311,19 @@ def _nvidia_key_index(name: str) -> int:
     return int(name[len(NVIDIA_API_KEY_PREFIX):])
 
 
-def nvidia_key_indices(
-    env: Mapping[str, str] | None = None,
-    config: Mapping[str, Any] | None = None,
-) -> list[int]:
+def nvidia_key_indices(env: Mapping[str, str] | None = None) -> list[int]:
     """Токен ёмкости NVIDIA-режима → РЕАЛЬНЫЙ индекс ``NVIDIA_API_KEY_<N>``.
 
     Слот, который уходит в work, не должен указывать на несуществующий
     секрет: индексы берутся из имён ЖИВЫХ ключей (а не из их количества),
     поэтому разреженные индексы (жив только ``_16``) и дыры в нумерации
-    (_1 и _3 без _2) резолвятся в реальные env-имена. Каждый ключ повторяется
-    ``limit`` раз: limit задач на ключ, лимит декларативен.
+    (_1 и _3 без _2) резолвятся в реальные env-имена.
+
+    Один ключ = один токен: concurrency-группа work при переданном
+    key_slot — ``work-agent-slot-<K>`` (fah-work/.github/workflows/agent.yml:89),
+    поэтому два одновременных прогона с одним key_slot отменили бы друг
+    друга. NVIDIA-лимит >1 параллельных слотов не даёт; лимит реален там,
+    где key_slot не передаётся (SubQ: группа per-issue).
 
     Базовое ``NVIDIA_API_KEY`` и ``NVIDIA_API_KEY_1`` резолвятся в один и тот
     же секрет (work предпочитает _1), поэтому индекс дедуплицируется: иначе
@@ -333,14 +335,12 @@ def nvidia_key_indices(
     if not names:
         corridor = _slots_from_raw((source.get("HARNESS_KEY_SLOTS") or "1").strip())
         return list(range(1, corridor + 1))
-    cfg = _load_fah_config() if config is None else config
-    limit = provider_key_limit("nvidia", source, cfg)
     indices: list[int] = []
     for name in names:
         index = _nvidia_key_index(name)
         if index not in indices:
             indices.append(index)
-    return [index for index in indices for _ in range(limit)]
+    return indices
 
 
 def subq_key_names(env: Mapping[str, str] | None = None) -> list[str]:
@@ -357,31 +357,29 @@ def subq_route_active(env: Mapping[str, str] | None = None) -> bool:
 
 
 def dispatch_slot_capacity(
-    pending: int = 0,
-    active: int = 0,
     env: Mapping[str, str] | None = None,
     config: Mapping[str, Any] | None = None,
 ) -> int:
-    """Ёмкость dispatch-очереди = Σ лимитов ЖИВЫХ ключей активного маршрута.
+    """Ёмкость dispatch-очереди = Σ реальных параллельных слотов живых ключей.
 
     Решение владельца 2026-12-19: лимит задаётся ЯВНО на ключ
-    (providers.<name>.limit / HARNESS_KEY_LIMIT_<PROVIDER>), слоты = сумма
-    лимитов живых ключей. NVIDIA: 1 задача/ключ (существующий контракт),
-    SubQ: 5 задач/ключ (значение живёт в fah.config.yml, не в коде).
+    (providers.<name>.limit / HARNESS_KEY_LIMIT_<PROVIDER>). NVIDIA: 1
+    параллельный прогон на ключ (concurrency-группа work по key_slot,
+    fah-work/.github/workflows/agent.yml:89), SubQ: 5 задач/ключ (значение
+    живёт в fah.config.yml, не в коде) — в SubQ-режиме key_slot в work не
+    передаётся, группа per-issue, лимит реален.
 
     Маршрут тот же, что в main (subq_route_active): при живом SubQ-ключе
-    key_slot в work НЕ передаётся, поэтому ёмкость SubQ-режима считается
-    только по SubQ-ключам. NVIDIA-слоты в этом режиме не обслуживаются и
-    складывать их нельзя: иначе ёмкость превысит лимит SubQ-ключа. Без
-    живых SubQ-ключей работает NVIDIA-режим (Σ лимитов NVIDIA-ключей);
-    ключей нет вовсе → прежний коридор HARNESS_KEY_SLOTS (default 1),
-    мусор/0 там по-прежнему → 1.
+    ёмкость считается только по SubQ-ключам. NVIDIA-слоты в этом режиме не
+    обслуживаются и складывать их нельзя: иначе ёмкость превысит лимит
+    SubQ-ключа. Без живых SubQ-ключей работает NVIDIA-режим (по одному слоту
+    на живой ключ); ключей нет вовсе → прежний коридор HARNESS_KEY_SLOTS
+    (default 1), мусор/0 там по-прежнему → 1.
 
-    - ``pending`` НЕ раздувает ёмкость: лимит на ключ священен, недозапуск
-      очереди допустим и логируется в main.
-    - ``active`` занимает токены, но ёмкость их вмещает: free = capacity -
-      active считается в main, поэтому 3 active + 1 pending при SubQ-лимите 5
-      → pending стартует (5 > 3), голодания нет.
+    Очередь и active НЕ раздувают ёмкость: лимит на ключ священен,
+    недозапуск очереди логируется в main, а free = capacity - active
+    считается там же (3 active + 1 pending при SubQ-лимите 5 → pending
+    стартует, голодания нет).
     """
     source = os.environ if env is None else env
     nvidia_live = len(nvidia_key_names(source))
@@ -409,14 +407,18 @@ def dispatch_slot_capacity(
         log(f"capacity: subq keys={subq_live} × limit={limit} = {capacity}{note}")
         return max(0, capacity)
     if nvidia_live:
-        # Ёмкость = длина mapping'а слот → реальный индекс ключа (см.
-        # nvidia_key_indices): capacity и mapping всегда согласованы.
-        indices = nvidia_key_indices(source, cfg)
-        capacity = len(indices)
-        unique = len(set(indices))
-        limit = capacity // unique if unique else 0
-        log(f"capacity: nvidia keys={unique} × limit={limit} = {capacity}")
-        return capacity
+        # Один живой ключ = один параллельный слот: group work-agent-slot-K
+        # (fah-work/.github/workflows/agent.yml:89) отменяет дубли key_slot.
+        indices = nvidia_key_indices(source)
+        declared = provider_key_limit("nvidia", source, cfg)
+        if declared > 1:
+            log(
+                f"providers.nvidia.limit={declared} > 1 не даёт параллельных "
+                "слотов: concurrency-группа work по key_slot "
+                "(fah-work/.github/workflows/agent.yml:89)"
+            )
+        log(f"capacity: nvidia keys={len(indices)} × 1 = {len(indices)}")
+        return len(indices)
     return _slots_from_raw((source.get("HARNESS_KEY_SLOTS") or "1").strip())
 
 
@@ -3562,7 +3564,7 @@ def main() -> int:
     # active занимает токены ёмкости: free = capacity - active (см.
     # dispatch_slot_capacity). pending НЕ раздувает ёмкость: если очередь
     # больше free, стартует сколько помещается, остальное отложится.
-    slots = dispatch_slot_capacity(len(issues), len(active))
+    slots = dispatch_slot_capacity()
     free_slots: set[int] | int
     key_indices: list[int] = []
     if subq:
@@ -3590,16 +3592,10 @@ def main() -> int:
         used_by_active = {key_slot(int(i["number"]), slots) for i in active}
         free_slots = set(range(1, slots + 1)) - used_by_active
         # Токен → РЕАЛЬНЫЙ индекс NVIDIA_API_KEY_<N> живого ключа (не число
-        # ключей): разреженные индексы и limit>1 не дают work несуществующий
-        # секрет. Длина mapping'а обязана совпадать с ёмкостью; иначе
-        # fail-closed, а не dispatch наугад.
+        # ключей): разреженные индексы не дают work несуществующий секрет.
+        # Длина mapping'а и есть ёмкость (dispatch_slot_capacity считает её
+        # из того же источника), поэтому отдельная сверка не нужна.
         key_indices = nvidia_key_indices()
-        if len(key_indices) != slots:
-            log(
-                f"key mapping mismatch: capacity {slots} != indices "
-                f"{len(key_indices)} — fail-closed"
-            )
-            return 0
         if not free_slots:
             log(f"already {len(active)} active issue(s), slots busy: {sorted(used_by_active)} of {slots} — skip")
             return 0
@@ -3775,14 +3771,6 @@ def main() -> int:
             slot = key_slot(number, slots)
             if slot not in free_slots:
                 log(f"issue #{number}: slot {slot} busy, deferred to a later dispatch")
-                continue
-            if not 0 < slot <= len(key_indices):
-                # Fail-closed: токен без реального env-имени ключа не должен
-                # уходить в work (тот взял бы несуществующий секрет).
-                log(
-                    f"issue #{number}: slot {slot} не резолвится в живой "
-                    f"NVIDIA-ключ (indices={len(key_indices)}) — fail-closed"
-                )
                 continue
             key_index = key_indices[slot - 1]
         target_repo = manifest["repo"]

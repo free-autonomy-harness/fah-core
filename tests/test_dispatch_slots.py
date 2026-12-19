@@ -80,13 +80,13 @@ class KeyCapacityUnitTest(unittest.TestCase):
         env = {"NVIDIA_API_KEY": "test-key"}
         config = {"providers": {"nvidia": {"limit": 1}}}
         self.assertEqual(
-            dispatch.dispatch_slot_capacity(0, env=env, config=config), 1
+            dispatch.dispatch_slot_capacity(env=env, config=config), 1
         )
 
     def test_one_subq_key_gives_five_slots_from_repo_config(self) -> None:
         # fah.config.yml репозитория: providers.subq.limit = 5 (конфиг, не код).
         self.assertEqual(
-            dispatch.dispatch_slot_capacity(0, env={"SUBQ_API_KEY": "test-key"}), 5
+            dispatch.dispatch_slot_capacity(env={"SUBQ_API_KEY": "test-key"}), 5
         )
 
     def test_repo_config_declares_provider_limits(self) -> None:
@@ -96,20 +96,20 @@ class KeyCapacityUnitTest(unittest.TestCase):
 
     def test_limit_changes_from_env_without_code_changes(self) -> None:
         env = {"SUBQ_API_KEY": "test-key", "HARNESS_KEY_LIMIT_SUBQ": "7"}
-        self.assertEqual(dispatch.dispatch_slot_capacity(0, env=env), 7)
+        self.assertEqual(dispatch.dispatch_slot_capacity(env=env), 7)
 
     def test_limit_from_config_without_env(self) -> None:
         env = {"SUBQ_API_KEY": "test-key"}
         config = {"providers": {"subq": {"limit": 3}}}
         self.assertEqual(
-            dispatch.dispatch_slot_capacity(0, env=env, config=config), 3
+            dispatch.dispatch_slot_capacity(env=env, config=config), 3
         )
 
     def test_env_limit_overrides_config(self) -> None:
         env = {"SUBQ_API_KEY": "test-key", "HARNESS_KEY_LIMIT_SUBQ": "2"}
         config = {"providers": {"subq": {"limit": 5}}}
         self.assertEqual(
-            dispatch.dispatch_slot_capacity(0, env=env, config=config), 2
+            dispatch.dispatch_slot_capacity(env=env, config=config), 2
         )
 
     def test_garbage_env_limit_falls_back_to_config_with_log(self) -> None:
@@ -117,47 +117,41 @@ class KeyCapacityUnitTest(unittest.TestCase):
         config = {"providers": {"subq": {"limit": 5}}}
         out = io.StringIO()
         with redirect_stdout(out):
-            capacity = dispatch.dispatch_slot_capacity(0, env=env, config=config)
+            capacity = dispatch.dispatch_slot_capacity(env=env, config=config)
         self.assertEqual(capacity, 5)
         self.assertIn("HARNESS_KEY_LIMIT_SUBQ", out.getvalue())
 
     def test_garbage_limit_without_config_is_fail_closed(self) -> None:
         env = {"SUBQ_API_KEY": "test-key", "HARNESS_KEY_LIMIT_SUBQ": "мусор"}
-        self.assertEqual(dispatch.dispatch_slot_capacity(0, env=env, config={}), 0)
+        self.assertEqual(dispatch.dispatch_slot_capacity(env=env, config={}), 0)
 
-    def test_pending_does_not_inflate_capacity(self) -> None:
-        # Лимит на ключ священен: очередь не раздувает ёмкость, как раньше
-        # max(HARNESS_KEY_SLOTS, pending).
+    def test_pending_and_active_do_not_inflate_capacity(self) -> None:
+        # Лимит на ключ священен: ни очередь, ни active не входят в capacity
+        # (раньше было max(HARNESS_KEY_SLOTS, pending)); free = capacity -
+        # active считается в main.
         env = {"SUBQ_API_KEY": "test-key"}
-        self.assertEqual(dispatch.dispatch_slot_capacity(50, env=env), 5)
-
-    def test_capacity_covers_active_runs(self) -> None:
-        # 3 active + 1 pending: capacity 5 > 3, pending не голодает
-        # (reject 4aaf5ec: max(base, pending) - active = 0).
-        env = {"SUBQ_API_KEY": "test-key"}
-        self.assertEqual(dispatch.dispatch_slot_capacity(1, active=3, env=env), 5)
+        self.assertEqual(dispatch.dispatch_slot_capacity(env=env), 5)
 
     def test_numbered_nvidia_keys_add_slots(self) -> None:
         env = {"NVIDIA_API_KEY": "a", "NVIDIA_API_KEY_2": "b"}
         config = {"providers": {"nvidia": {"limit": 1}}}
         self.assertEqual(
-            dispatch.dispatch_slot_capacity(0, env=env, config=config), 2
+            dispatch.dispatch_slot_capacity(env=env), 2
         )
 
     def test_nvidia_slot_indices_use_real_key_names(self) -> None:
         # Meta-review #1: слот указывает на РЕАЛЬНОЕ env-имя живого ключа.
-        config = {"providers": {"nvidia": {"limit": 1}}}
         # Разреженный индекс: жив только _16 (раньше слот 1 → несуществующий _1).
         self.assertEqual(
             dispatch.nvidia_key_indices(
-                {"NVIDIA_API_KEY_16": "k"}, config=config
+                {"NVIDIA_API_KEY_16": "k"}
             ),
             [16],
         )
         # Дыра в нумерации: _1 и _3 без _2.
         self.assertEqual(
             dispatch.nvidia_key_indices(
-                {"NVIDIA_API_KEY_1": "a", "NVIDIA_API_KEY_3": "c"}, config=config
+                {"NVIDIA_API_KEY_1": "a", "NVIDIA_API_KEY_3": "c"}
             ),
             [1, 3],
         )
@@ -165,27 +159,29 @@ class KeyCapacityUnitTest(unittest.TestCase):
         # без дедупликации один ключ получил бы двойную ёмкость.
         self.assertEqual(
             dispatch.nvidia_key_indices(
-                {"NVIDIA_API_KEY": "base", "NVIDIA_API_KEY_1": "one"}, config=config
+                {"NVIDIA_API_KEY": "base", "NVIDIA_API_KEY_1": "one"}
             ),
             [1],
         )
         # Базовое имя без нумерованных — индекс 1 (work fallback на base).
         self.assertEqual(
-            dispatch.nvidia_key_indices({"NVIDIA_API_KEY": "base"}, config=config),
+            dispatch.nvidia_key_indices({"NVIDIA_API_KEY": "base"}),
             [1],
         )
 
-    def test_nvidia_slot_indices_repeat_each_key_by_limit(self) -> None:
-        # limit>1: каждый живой ключ получает ровно limit токенов, но слот
-        # всегда указывает на реальный индекс (не 1..capacity).
+    def test_nvidia_limit_gt_one_does_not_duplicate_key_groups(self) -> None:
+        # Meta-review round 3: concurrency-группа work при переданном key_slot
+        # — work-agent-slot-K (fah-work/.github/workflows/agent.yml:89),
+        # поэтому дубли key_slot отменили бы часть прогонов. NVIDIA-лимит >1
+        # параллельных слотов не даёт: mapping без дублей имён.
         env = {"NVIDIA_API_KEY_2": "a", "NVIDIA_API_KEY_5": "b"}
         config = {"providers": {"nvidia": {"limit": 2}}}
-        self.assertEqual(
-            dispatch.nvidia_key_indices(env, config=config), [2, 2, 5, 5]
-        )
-        self.assertEqual(
-            dispatch.dispatch_slot_capacity(0, env=env, config=config), 4
-        )
+        self.assertEqual(dispatch.nvidia_key_indices(env), [2, 5])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            capacity = dispatch.dispatch_slot_capacity(env=env, config=config)
+        self.assertEqual(capacity, 2)
+        self.assertIn("concurrency-группа", out.getvalue())
 
     def test_nvidia_slot_indices_corridor_without_keys(self) -> None:
         # Без живых ключей — прежний коридор: слот = номер 1..HARNESS_KEY_SLOTS.
@@ -197,15 +193,13 @@ class KeyCapacityUnitTest(unittest.TestCase):
         )
 
     def test_without_keys_capacity_is_fixed_corridor(self) -> None:
-        self.assertEqual(dispatch.dispatch_slot_capacity(10, env={}), 1)
+        self.assertEqual(dispatch.dispatch_slot_capacity(env={}), 1)
         self.assertEqual(
-            dispatch.dispatch_slot_capacity(10, env={"HARNESS_KEY_SLOTS": "3"}), 3
+            dispatch.dispatch_slot_capacity(env={"HARNESS_KEY_SLOTS": "3"}), 3
         )
         # Без ключей active/pending не расширяют фиксированный коридор.
         self.assertEqual(
-            dispatch.dispatch_slot_capacity(
-                10, active=7, env={"HARNESS_KEY_SLOTS": "3"}
-            ),
+            dispatch.dispatch_slot_capacity(env={"HARNESS_KEY_SLOTS": "3"}),
             3,
         )
 
@@ -214,14 +208,14 @@ class KeyCapacityUnitTest(unittest.TestCase):
         self.assertFalse(dispatch.subq_route_active({"SUBQ_API_KEY": "   "}))
         self.assertTrue(dispatch.subq_route_active({"SUBQ_API_KEY": "test-key"}))
         self.assertEqual(
-            dispatch.dispatch_slot_capacity(10, env={"SUBQ_API_KEY": "  "}), 1
+            dispatch.dispatch_slot_capacity(env={"SUBQ_API_KEY": "  "}), 1
         )
 
     def test_all_subq_keys_dead_logs_explicit_degradation(self) -> None:
         # env-имя есть, значение пустое = секрет недоступен/ключ отказал.
         out = io.StringIO()
         with redirect_stdout(out):
-            capacity = dispatch.dispatch_slot_capacity(0, env={"SUBQ_API_KEY": ""})
+            capacity = dispatch.dispatch_slot_capacity(env={"SUBQ_API_KEY": ""})
         self.assertEqual(capacity, 1)
         self.assertIn("деградация", out.getvalue())
         self.assertIn("HARNESS_KEY_SLOTS", out.getvalue())
@@ -231,9 +225,7 @@ class KeyCapacityUnitTest(unittest.TestCase):
         # должен быть явным в логе, а не молчать до полного отсутствия ключей.
         out = io.StringIO()
         with redirect_stdout(out):
-            capacity = dispatch.dispatch_slot_capacity(
-                0,
-                env={"SUBQ_API_KEY": "", "NVIDIA_API_KEY": "test-nvidia"},
+            capacity = dispatch.dispatch_slot_capacity(env={"SUBQ_API_KEY": "", "NVIDIA_API_KEY": "test-nvidia"},
                 config={"providers": {"nvidia": {"limit": 1}}},
             )
         self.assertEqual(capacity, 1)
@@ -245,8 +237,7 @@ class KeyCapacityUnitTest(unittest.TestCase):
         # ключи в момент выбора, а не наличие имени в env.
         out = io.StringIO()
         with redirect_stdout(out):
-            dispatch.dispatch_slot_capacity(
-                0, env={"NVIDIA_API_KEY": "test-nvidia"}
+            dispatch.dispatch_slot_capacity(env={"NVIDIA_API_KEY": "test-nvidia"}
             )
         self.assertIn("деградация на NVIDIA", out.getvalue())
 
@@ -254,8 +245,7 @@ class KeyCapacityUnitTest(unittest.TestCase):
         # Обратная сторона #3: при живом ключе лог деградации не постоянен.
         out = io.StringIO()
         with redirect_stdout(out):
-            capacity = dispatch.dispatch_slot_capacity(
-                0, env={"SUBQ_API_KEY": "test-subq"}
+            capacity = dispatch.dispatch_slot_capacity(env={"SUBQ_API_KEY": "test-subq"}
             )
         self.assertEqual(capacity, 5)
         self.assertNotIn("деградация", out.getvalue())
@@ -272,7 +262,7 @@ class KeyCapacityUnitTest(unittest.TestCase):
             "providers": {"subq": {"limit": 5}, "nvidia": {"limit": 1}}
         }
         self.assertEqual(
-            dispatch.dispatch_slot_capacity(0, env=env, config=config), 5
+            dispatch.dispatch_slot_capacity(env=env, config=config), 5
         )
 
     def test_both_live_subq_limit_is_declarative(self) -> None:
@@ -287,7 +277,7 @@ class KeyCapacityUnitTest(unittest.TestCase):
             "providers": {"subq": {"limit": 5}, "nvidia": {"limit": 1}}
         }
         self.assertEqual(
-            dispatch.dispatch_slot_capacity(0, env=env, config=config), 7
+            dispatch.dispatch_slot_capacity(env=env, config=config), 7
         )
 
     def test_garbage_key_names_are_ignored(self) -> None:
@@ -302,7 +292,7 @@ class KeyCapacityUnitTest(unittest.TestCase):
         }
         self.assertEqual(dispatch.nvidia_key_names(env), [])
         self.assertEqual(dispatch.subq_key_names(env), [])
-        self.assertEqual(dispatch.dispatch_slot_capacity(0, env=env), 1)
+        self.assertEqual(dispatch.dispatch_slot_capacity(env=env), 1)
 
     def test_key_values_never_logged(self) -> None:
         env = {
@@ -313,7 +303,7 @@ class KeyCapacityUnitTest(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out):
             dispatch.dispatch_slot_capacity(
-                0, env=env, config={"providers": {"subq": {"limit": 5}}}
+                env=env, config={"providers": {"subq": {"limit": 5}}}
             )
         logs = out.getvalue()
         self.assertNotIn("secret-subq-value", logs)
@@ -321,9 +311,9 @@ class KeyCapacityUnitTest(unittest.TestCase):
 
     def test_garbage_slots_env_keeps_fail_soft_fallback(self) -> None:
         with_subq = {"SUBQ_API_KEY": "test-key", "HARNESS_KEY_SLOTS": "мусор"}
-        self.assertEqual(dispatch.dispatch_slot_capacity(5, env=with_subq), 5)
+        self.assertEqual(dispatch.dispatch_slot_capacity(env=with_subq), 5)
         without_subq = {"HARNESS_KEY_SLOTS": "мусор"}
-        self.assertEqual(dispatch.dispatch_slot_capacity(5, env=without_subq), 1)
+        self.assertEqual(dispatch.dispatch_slot_capacity(env=without_subq), 1)
 
 
 class DispatchSlotsTest(unittest.TestCase):
@@ -682,8 +672,10 @@ class DispatchSlotsTest(unittest.TestCase):
         api.dispatch_workflow.assert_called_once()
         self.assertEqual(api.dispatch_workflow.call_args.args[3]["key_slot"], "16")
 
-    def test_nvidia_limit_two_maps_each_token_to_real_key(self) -> None:
-        # 2 ключа × limit 2 = 4 токена; слоты указывают на реальные _2/_5.
+    def test_nvidia_limit_gt_one_keeps_one_run_per_key_group(self) -> None:
+        # 2 ключа с limit 2: concurrency-группа work по key_slot
+        # (fah-work/.github/workflows/agent.yml:89) не даёт двум прогонам
+        # делить один ключ, поэтому tokens = [2, 5], а не [2, 2, 5, 5].
         api = self._api(
             {
                 "harness:task": [
@@ -705,7 +697,8 @@ class DispatchSlotsTest(unittest.TestCase):
         keys = [
             call.args[3]["key_slot"] for call in api.dispatch_workflow.call_args_list
         ]
-        self.assertEqual(keys, ["2", "2", "5", "5"])
+        self.assertEqual(keys, ["2", "5"])
+        self.assertEqual(len(keys), len(set(keys)))
 
     def test_nvidia_numbering_gap_maps_to_live_names(self) -> None:
         # Дыра: _1 и _3 без _2 → слоты 1 и 3, не 1 и 2.
