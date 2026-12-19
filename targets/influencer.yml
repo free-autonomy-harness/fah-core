@@ -1,10 +1,10 @@
 # Отдельный лист P4/P6: Telegram FAH-инфлюенсер (посты в канал от имени FAH).
-# Пользовательский проект (не fah-*): отдельный репозиторий
-# free-autonomy-harness/influencer. Лист не target
+# Пользовательский проект: отдельный репозиторий
+# free-autonomy-harness/influencer-fah (alias influencer). Лист не target
 # очереди задач сам по себе, но манифест валиден для verify, чтобы PR'ы
-# харнеса в influencer проходили fail-closed проверки.
+# харнеса в influencer-fah проходили fail-closed проверки.
 alias: influencer
-repo: free-autonomy-harness/influencer
+repo: free-autonomy-harness/influencer-fah
 branch: main
 founding_issue: 84
 auto_labels:
