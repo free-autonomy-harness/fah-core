@@ -245,8 +245,18 @@ def subq_key_names(env: Mapping[str, str] | None = None) -> list[str]:
     return [found[index] for index in sorted(found)]
 
 
+_FAH_CONFIG_CACHE: dict[str, Any] | None = None
+
+
 def _load_fah_config(path: Path | None = None) -> dict[str, Any]:
-    """fah.config.yml → dict; нет файла/битый YAML → {} (лимиты останутся из env)."""
+    """fah.config.yml → dict; нет файла/битый YAML → {} (лимиты останутся из env).
+
+    Кешируется на процесс (только для штатного пути): файл в репозитории не
+    меняется во время прогона, а лимит читается на каждый слот.
+    """
+    global _FAH_CONFIG_CACHE
+    if path is None and _FAH_CONFIG_CACHE is not None:
+        return _FAH_CONFIG_CACHE
     config_path = FAH_CONFIG_FILE if path is None else path
     try:
         import yaml
@@ -266,6 +276,8 @@ def _load_fah_config(path: Path | None = None) -> dict[str, Any]:
     if not isinstance(data, dict):
         log("fah.config.yml: корень не mapping — лимиты провайдеров только из env")
         return {}
+    if path is None:
+        _FAH_CONFIG_CACHE = data
     return data
 
 
@@ -417,8 +429,8 @@ def dispatch_slot_capacity(
     параллельный прогон на ключ (concurrency-группа work по key_slot,
     fah-work/.github/workflows/agent.yml:89), SubQ: 5 задач/ключ (значение
     живёт в fah.config.yml, не в коде) — слот уходит в work как key_slot и в
-    SubQ-режиме (work подставляет env-имя секрета SUBQ_API_KEY_<N>), поэтому
-    concurrency-группа work тоже per-slot и лимит на ключ реален.
+    SubQ-режиме; подстановка SUBQ_API_KEY_<N> по слоту на стороне work —
+    зависимость T117, до неё per-key occupancy обеспечивает core.
 
     Маршрут тот же, что в main (subq_route_active): при живом SubQ-ключе
     ёмкость считается только по SubQ-ключам. NVIDIA-слоты в этом режиме не
@@ -478,10 +490,15 @@ def dispatch_slot_capacity(
 def subq_key_for_slot(slot: int, env: Mapping[str, str] | None = None) -> str | None:
     """Имя SubQ-ключа для слота k с учётом лимита на ключ.
 
-    Слоты идут БЛОКАМИ по ``providers.subq.limit``: слоты 1..limit → ключ 1,
-    limit+1..2*limit → ключ 2, дальше по кругу. Поэтому каждый ключ получает
-    ровно свой лимит слотов и не больше. Слотов не больше суммы лимитов живых
-    ключей (ёмкость считает :func:`dispatch_slot_capacity`).
+    Ключи перечисляются по ЖИВЫМ именам (``SUBQ_API_KEY``,
+    ``SUBQ_API_KEY_2``, ...), поэтому «слот 1» = первый живой ключ (ordinal),
+    а не обязательно ``SUBQ_API_KEY``: при пустом ``SUBQ_API_KEY`` и живом
+    ``SUBQ_API_KEY_2`` слот 1 закреплён за ``SUBQ_API_KEY_2``.
+
+    Слоты идут БЛОКАМИ по ``providers.subq.limit``: слоты 1..limit → первый
+    живой ключ, limit+1..2*limit → второй, дальше по кругу. Поэтому каждый
+    ключ получает ровно свой лимит слотов и не больше. Слот вне
+    ``1..len(keys)*limit`` → None (fail-closed, как в work/key_slots.py).
 
     Если выбранный ключ отсутствует/пуст (env изменился между перечислением и
     выбором), возвращается None: fail-closed, без подмены чужим ключом.
@@ -491,7 +508,7 @@ def subq_key_for_slot(slot: int, env: Mapping[str, str] | None = None) -> str | 
     if not names or slot < 1:
         return None
     limit = provider_key_limit("subq", source)
-    if limit < 1:
+    if limit < 1 or slot > len(names) * limit:
         return None
     name = names[((slot - 1) // limit) % len(names)]
     if not (source.get(name) or "").strip():
@@ -3989,9 +4006,11 @@ def main() -> int:
         work_key_slot: str | None = None
         if subq:
             # SubQ: слот = токен параллелизма и адрес ключа (блоки по
-            # лимиту). key_slot уходит в work тем же механизмом, что у
-            # NVIDIA: work подставляет env-имя секрета SUBQ_API_KEY_<N> по
-            # слоту и держит concurrency-группу per-slot.
+            # лимиту). core передаёт key_slot в work тем же механизмом, что
+            # NVIDIA, но подстановка SUBQ_API_KEY_<N> на стороне work —
+            # зависимость T117: пока HARNESS_KEY_SLOTS в work = "1",
+            # agent.yml отбрасывает key_slot > коридора, поэтому per-key
+            # occupancy пока держится только на стороне core.
             slot = key_slot(number, slots)
             subq_key = subq_key_for_slot(slot)
             if not subq_key:
@@ -4297,9 +4316,12 @@ def main() -> int:
                         "verify_json": verify_payload(manifest),
                         # P5.1: слот ключа уходит в work всегда: NVIDIA-режим
                         # передаёт РЕАЛЬНЫЙ индекс NVIDIA_API_KEY_<N>
-                        # (nvidia_key_indices), SubQ-режим — номер слота, из
-                        # которого work выводит env-имя SUBQ_API_KEY_<N> и
-                        # concurrency-группу. Значения ключей не передаются.
+                        # (nvidia_key_indices), SubQ-режим — номер слота.
+                        # Work-side подстановка SUBQ_API_KEY_<N> по слоту —
+                        # зависимость T117; до неё work при
+                        # HARNESS_KEY_SLOTS="1" отбрасывает key_slot > 1 и
+                        # маршрут второго ключа не замкнут end-to-end.
+                        # Значения ключей не передаются.
                         **({"key_slot": work_key_slot} if work_key_slot is not None else {}),
                         # FreeLLMAPI opt-in: маркер `llm: freellmapi` в теле issue.
                         # Без маркера ключ не передаём — agent.yml оставляет прежний путь.

@@ -415,22 +415,38 @@ class KeyCapacityUnitTest(unittest.TestCase):
             "SUBQ_API_KEY_2": "k2",
             "HARNESS_KEY_LIMIT_SUBQ": "5",
         }
-        # Блоки по лимиту: 1..5 → ключ 1, 6..10 → ключ 2, 11 → снова ключ 1.
+        # Блоки по лимиту: 1..5 → ключ 1, 6..10 → ключ 2.
         self.assertEqual(
-            [dispatch.subq_key_for_slot(slot, env) for slot in range(1, 12)],
-            ["SUBQ_API_KEY"] * 5 + ["SUBQ_API_KEY_2"] * 5 + ["SUBQ_API_KEY"],
+            [dispatch.subq_key_for_slot(slot, env) for slot in range(1, 11)],
+            ["SUBQ_API_KEY"] * 5 + ["SUBQ_API_KEY_2"] * 5,
         )
+        # Слот вне 1..N*limit → fail-closed (как work/key_slots.py).
+        self.assertIsNone(dispatch.subq_key_for_slot(11, env))
         # Повторный вызов даёт тот же ключ для того же слота.
         self.assertEqual(dispatch.subq_key_for_slot(7, env), "SUBQ_API_KEY_2")
         self.assertEqual(dispatch.subq_key_for_slot(7, env), "SUBQ_API_KEY_2")
         # Один ключ: все слоты на него, без хардкода числа слотов.
         one = {"SUBQ_API_KEY": "k1", "HARNESS_KEY_LIMIT_SUBQ": "5"}
         self.assertEqual(
-            [dispatch.subq_key_for_slot(slot, one) for slot in (1, 2, 9)],
+            [dispatch.subq_key_for_slot(slot, one) for slot in (1, 2, 5)],
             ["SUBQ_API_KEY"] * 3,
         )
+        self.assertIsNone(dispatch.subq_key_for_slot(6, one))
         self.assertIsNone(dispatch.subq_key_for_slot(1, {}))
         self.assertIsNone(dispatch.subq_key_for_slot(0, env))
+
+    def test_first_slot_is_first_live_key_not_base_name(self) -> None:
+        # Пустой SUBQ_API_KEY + живой _2: «слот 1» = первый ЖИВОЙ ключ (ordinal),
+        # а не обязательно базовое имя.
+        env = {
+            "SUBQ_API_KEY": "",
+            "SUBQ_API_KEY_2": "k2",
+            "HARNESS_KEY_LIMIT_SUBQ": "5",
+        }
+        self.assertEqual(dispatch.subq_key_names(env), ["SUBQ_API_KEY_2"])
+        self.assertEqual(dispatch.subq_key_for_slot(1, env), "SUBQ_API_KEY_2")
+        self.assertEqual(dispatch.subq_key_for_slot(5, env), "SUBQ_API_KEY_2")
+        self.assertIsNone(dispatch.subq_key_for_slot(6, env))
 
     def test_key_values_never_leak(self) -> None:
         env = {"SUBQ_API_KEY": "secret-one", "SUBQ_API_KEY_2": "secret-two"}
@@ -461,7 +477,8 @@ class KeyCapacityUnitTest(unittest.TestCase):
         # Слот 6 выбрал бы SUBQ_API_KEY_2, но он пуст: None, не чужой ключ.
         self.assertIsNone(dispatch.subq_key_for_slot(6, env))
         self.assertEqual(dispatch.subq_key_for_slot(1, env), "SUBQ_API_KEY")
-        self.assertEqual(dispatch.subq_key_for_slot(11, env), "SUBQ_API_KEY")
+        # Слот вне ёмкости (2 ключа × лимит 5) → None.
+        self.assertIsNone(dispatch.subq_key_for_slot(11, env))
 
 
 class DispatchSlotsTest(unittest.TestCase):
