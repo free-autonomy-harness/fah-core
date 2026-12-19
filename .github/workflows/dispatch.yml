@@ -65,8 +65,11 @@ jobs:
       # 450 мин — резерв при потерянном notify; можно согласовать с work через variable.
       WATCHDOG_MINUTES: ${{ vars.WATCHDOG_MINUTES || '450' }}
       # Idle-watchdog: нет heartbeat в progress-комментарии дольше N мин →
-      # active снимается в harness:failed, не дожидаясь hard limit.
+      # проверяем живой work/agent run, и только мёртвый снимаем в harness:failed.
       HARNESS_ACTIVE_IDLE_MINUTES: ${{ vars.HARNESS_ACTIVE_IDLE_MINUTES || '90' }}
+      # Бюджет job'а work/agent (тот же timeout-minutes в fah-work agent.yml):
+      # живой job моложе этого бюджета watchdog не трогает.
+      HARNESS_AGENT_TIMEOUT_MINUTES: ${{ vars.HARNESS_AGENT_TIMEOUT_MINUTES || '360' }}
     steps:
       - uses: actions/checkout@v4
         with:

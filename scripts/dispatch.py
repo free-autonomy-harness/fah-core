@@ -123,6 +123,13 @@ DEFAULT_WATCHDOG_MINUTES = 450
 # вызовы без heartbeat (выбросы до 90 мин по CV108), поэтому default 90;
 # override — repo variable HARNESS_ACTIVE_IDLE_MINUTES.
 DEFAULT_ACTIVE_IDLE_MINUTES = 90
+# Бюджет job'а work/agent (timeout-minutes в fah-work agent.yml). Живой job
+# моложе этого бюджета не считается зависшим, даже когда heartbeat молчит:
+# штатные прогоны длятся 2–3 часа (прецеденты 2ч31–2ч41м; #304 помечен
+# failed на 167-й минуте при живом job). Override — HARNESS_AGENT_TIMEOUT_MINUTES.
+DEFAULT_AGENT_TIMEOUT_MINUTES = 360
+# Статусы Actions run'а, при которых он ещё не завершён.
+LIVE_RUN_STATUSES = frozenset({"queued", "in_progress", "waiting", "pending", "requested"})
 COMMENT_COMMANDS = {
     "/harness run": "harness:task",
     "/harness start": "harness:task",
@@ -1093,6 +1100,136 @@ def active_idle_limit_minutes() -> float:
     return value if value > 0 else float(DEFAULT_ACTIVE_IDLE_MINUTES)
 
 
+def agent_timeout_minutes() -> float:
+    """Бюджет job'а work/agent из HARNESS_AGENT_TIMEOUT_MINUTES (default 360)."""
+    raw = env("HARNESS_AGENT_TIMEOUT_MINUTES", str(DEFAULT_AGENT_TIMEOUT_MINUTES))
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        log(
+            f"watchdog: некорректный HARNESS_AGENT_TIMEOUT_MINUTES={raw!r}, "
+            f"использую {DEFAULT_AGENT_TIMEOUT_MINUTES}"
+        )
+        return float(DEFAULT_AGENT_TIMEOUT_MINUTES)
+    return value if value > 0 else float(DEFAULT_AGENT_TIMEOUT_MINUTES)
+
+
+def _minutes_since(ts: datetime | None) -> float | None:
+    if ts is None:
+        return None
+    return max(0.0, (datetime.now(timezone.utc) - ts).total_seconds() / 60.0)
+
+
+def _work_run_matches(run: dict, number: int) -> bool:
+    """Run work/agent для issue: run-name `agent <target> issue-<N>`."""
+    title = str(run.get("display_title") or run.get("name") or "")
+    return re.search(rf"(?:^|\s)issue-{number}(?:\s|$)", title) is not None
+
+
+def work_runs_for_issue(
+    api: GitHub, work_repo: str, number: int, since: datetime | None = None
+) -> list[dict] | None:
+    """Свежие work/agent run'ы issue, новые первыми; None — API недоступен."""
+    try:
+        data = api.get(f"/repos/{work_repo}/actions/runs?per_page=100")
+    except (GitHubError, HarnessError) as exc:
+        log(f"watchdog: cannot list runs in {work_repo}: {str(exc)[:160]}")
+        return None
+    runs = data.get("workflow_runs") if isinstance(data, dict) else None
+    matched: list[dict] = []
+    for run in runs or []:
+        if not isinstance(run, dict) or not _work_run_matches(run, number):
+            continue
+        created = _parse_ts(str(run.get("created_at") or ""))
+        # Run создаётся через секунды после run_started_at; запас на очередь.
+        if since is not None and created is not None and created < since - timedelta(minutes=5):
+            continue
+        matched.append(run)
+    matched.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
+    return matched
+
+
+def _run_jobs(api: GitHub, work_repo: str, run_id: int) -> list[dict] | None:
+    try:
+        data = api.get(f"/repos/{work_repo}/actions/runs/{run_id}/jobs?per_page=100")
+    except (GitHubError, HarnessError) as exc:
+        log(f"watchdog: cannot read jobs of run {run_id}: {str(exc)[:160]}")
+        return None
+    jobs = data.get("jobs") if isinstance(data, dict) else None
+    if not isinstance(jobs, list):
+        return None
+    return [item for item in jobs if isinstance(item, dict)]
+
+
+def live_work_run(
+    api: GitHub,
+    work_repo: str,
+    number: int,
+    *,
+    since: datetime | None,
+    idle_limit: float,
+    hard_limit: float,
+) -> tuple[bool | None, str]:
+    """Жив ли work/agent для issue по данным Actions API.
+
+    True  — run/job жив и укладывается в HARNESS_AGENT_TIMEOUT_MINUTES;
+    False — run завершён, отсутствует или истёк бюджет (можно fail-closed);
+    None  — статус не прочитать (API недоступен): сброс откладывается.
+    """
+    runs = work_runs_for_issue(api, work_repo, number, since)
+    if runs is None:
+        return None, f"список прогонов {work_repo} недоступен"
+    agent_limit = agent_timeout_minutes()
+    for run in runs:
+        run_id = int(run.get("id") or 0)
+        status = str(run.get("status") or "").lower()
+        if status not in LIVE_RUN_STATUSES:
+            continue
+        created_minutes = _minutes_since(_parse_ts(str(run.get("created_at") or "")))
+        if status == "in_progress":
+            jobs = _run_jobs(api, work_repo, run_id)
+            if jobs is None:
+                return None, f"статус job'ов run {run_id} недоступен"
+            live_jobs = [
+                item
+                for item in jobs
+                if str(item.get("status") or "").lower()
+                in {"in_progress", "queued", "waiting", "pending"}
+            ]
+            if not live_jobs:
+                # Между job'ами: свежесть run'а — единственный сигнал.
+                updated_minutes = _minutes_since(_parse_ts(str(run.get("updated_at") or "")))
+                if updated_minutes is not None and updated_minutes < idle_limit:
+                    return True, f"run {run_id} обновлён {updated_minutes:.0f} мин назад"
+                continue
+            for item in live_jobs:
+                job_status = str(item.get("status") or "").lower()
+                if job_status != "in_progress":
+                    # Job ждёт runner'а — это очередь, её ограничивает hard limit.
+                    if created_minutes is not None and created_minutes < hard_limit:
+                        return True, f"run {run_id} ждёт runner'а {created_minutes:.0f} мин"
+                    continue
+                started = (
+                    _parse_ts(str(item.get("started_at") or ""))
+                    or _parse_ts(str(run.get("run_started_at") or ""))
+                    or _parse_ts(str(run.get("created_at") or ""))
+                )
+                elapsed = _minutes_since(started)
+                if elapsed is None:
+                    return None, f"время старта job'а run {run_id} не прочитать"
+                if elapsed < agent_limit:
+                    return (
+                        True,
+                        f"job run {run_id} идёт {elapsed:.0f} мин < {agent_limit:.0f} мин",
+                    )
+            return False, f"job run {run_id} идёт дольше {agent_limit:.0f} мин"
+        # queued/waiting/...: job ещё не стартовал, очередь ограничена hard limit.
+        if created_minutes is not None and created_minutes < hard_limit:
+            return True, f"run {run_id} в очереди {created_minutes:.0f} мин"
+        return False, f"run {run_id} в очереди дольше {hard_limit:.0f} мин"
+    return False, "живого work/agent прогона нет"
+
+
 def seed_state(previous_state: dict[str, Any] | None) -> dict[str, Any]:
     """Состояние, которое dispatch гарантированно оставляет в issue.
 
@@ -1158,7 +1295,10 @@ def watchdog(api: GitHub, repo: str, active: list[dict]) -> bool:
     Два независимых порога:
       * idle — heartbeat в progress-комментарии (heartbeat_at) старше
         HARNESS_ACTIVE_IDLE_MINUTES (по умолчанию 90): прогон мёртв или висит
-        без прогресса, active снимается задолго до hard limit;
+        без прогресса, active снимается задолго до hard limit. Перед сбросом
+        проверяется живой work/agent run: пока job жив и не истёк
+        HARNESS_AGENT_TIMEOUT_MINUTES, issue остаётся active (долгий прогон —
+        норма, #304);
       * hard limit — run_started_at старше WATCHDOG_MINUTES (по умолчанию
         450): резерв на потерянный notify.
 
@@ -1168,6 +1308,7 @@ def watchdog(api: GitHub, repo: str, active: list[dict]) -> bool:
     # Должен быть позже принудительного завершения всей цепочки work + notify.
     limit = float(env("WATCHDOG_MINUTES", str(DEFAULT_WATCHDOG_MINUTES)))
     idle_limit = active_idle_limit_minutes()
+    work_repo = env("WORK_REPO") or f"{repo.split('/')[0]}/fah-work"
     bot = env("HARNESS_BOT_LOGIN") or "free-autonomy-harness-bot[bot]"
     reset = False
     for issue in active:
@@ -1196,10 +1337,31 @@ def watchdog(api: GitHub, repo: str, active: list[dict]) -> bool:
                 progress_detail = f"watchdog: {note}"
             elif idle_minutes >= idle_limit:
                 # Idle-сброс: heartbeat в progress-комментарии молчит дольше
-                # HARNESS_ACTIVE_IDLE_MINUTES (по умолчанию 90). Hard limit выше
-                # остаётся резервом для случая, когда heartbeat свежий, но
-                # прогон явно превысил все бюджеты маршрутов.
-                note = f"нет heartbeat {idle_minutes:.0f} мин, лимит {idle_limit:.0f} мин"
+                # HARNESS_ACTIVE_IDLE_MINUTES (по умолчанию 90). Прежде чем
+                # ставить failed, сверяемся с живым work/agent: молчащий
+                # heartbeat при работающем job'е — штатно долгий прогон (#304).
+                # Hard limit выше остаётся резервом для случая, когда job
+                # превысил собственный timeout.
+                alive, why = live_work_run(
+                    api,
+                    work_repo,
+                    number,
+                    since=_parse_ts(str(progress.get("run_started_at") or "")),
+                    idle_limit=idle_limit,
+                    hard_limit=limit,
+                )
+                if alive is True:
+                    log(f"watchdog: active #{number} kept: {why}")
+                    continue
+                if alive is None:
+                    # Не доказали смерть — не рубим живой прогон; hard limit
+                    # останется резервом.
+                    log(f"watchdog: active #{number} idle reset deferred: {why}")
+                    continue
+                note = (
+                    f"нет heartbeat {idle_minutes:.0f} мин, лимит {idle_limit:.0f} мин "
+                    f"({why})"
+                )
                 progress_detail = f"watchdog: {note} (idle)"
             else:
                 continue
