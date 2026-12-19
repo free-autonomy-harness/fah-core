@@ -1037,7 +1037,9 @@ def resume_publish(api: GitHub, core_repo: str, work_repo: str) -> int:
             continue
 
         # Последний live-guard непосредственно перед dispatch: give-up мог
-        # появиться во время поиска PR/state-run_id.
+        # появиться во время поиска PR/state-run_id. ref резолвится заранее,
+        # чтобы между проверкой и dispatch_workflow не было API-чтений.
+        ref = api.default_branch(core_repo)
         live = _live_labels(api, core_repo, number, "resume_publish dispatch")
         if live is None:
             log(f"issue #{number}: publish resume deferred because live labels unavailable")
@@ -1055,7 +1057,7 @@ def resume_publish(api: GitHub, core_repo: str, work_repo: str) -> int:
         api.dispatch_workflow(
             core_repo,
             "publish.yml",
-            api.default_branch(core_repo),
+            ref,
             {
                 "target": target,
                 "issue": number,
@@ -1081,6 +1083,7 @@ def resume_publish(api: GitHub, core_repo: str, work_repo: str) -> int:
             api,
             core_repo,
             number,
+            preserve_terminal=True,
             verify={"state": "running", "detail": f"publish повторён для run `{run_id}`"},
             done={"state": "running", "detail": "ожидаем core / publish"},
         )

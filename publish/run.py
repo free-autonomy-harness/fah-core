@@ -1053,9 +1053,6 @@ def record_approval(
     approval_paths: list[str],
     run_url: str | None,
 ) -> None:
-    if give_up_is_active(core, issue_repo, issue_number):
-        log(f"issue #{issue_number}: approval skipped because give-up is terminal")
-        return
     body = (
         "## Harness: нужен approve\n\n"
         f"PR: {pr.get('html_url')}\n\n"
@@ -1065,15 +1062,26 @@ def record_approval(
     )
     if run_url:
         body += f"\n\nRun: {run_url}"
-    upsert_progress(
+    # Единственная live-проверка стоит ДО progress-записи и меток: иначе
+    # терминальный done=give-up перезаписывался бы на approval/running, а
+    # отказ от меток приходил уже после порчи терминала. preserve_terminal
+    # закрывает остаточную гонку между проверкой и записью.
+    state = _give_up_live_state(core, issue_repo, issue_number)
+    if state is True:
+        log(f"issue #{issue_number}: approval skipped because give-up is terminal")
+        return
+    if state is None:
+        log(f"issue #{issue_number}: approval deferred because live labels unavailable")
+        return
+    if not upsert_progress(
         core,
         issue_repo,
         issue_number,
+        preserve_terminal=True,
         merge={"state": "running", "detail": "ждёт ручного approve/merge kernel PR"},
         done={"state": "running", "detail": "автономный pipeline остановлен до approve"},
-    )
-    if give_up_is_active(core, issue_repo, issue_number):
-        log(f"issue #{issue_number}: approval labels skipped because give-up is terminal")
+    ):
+        log(f"issue #{issue_number}: approval labels skipped because progress was not written")
         return
     try:
         core.add_labels(issue_repo, issue_number, ["harness:needs-approval"])
@@ -1359,8 +1367,14 @@ def dispatch_next_iteration(core: GitHub, repo: str, issue: int, iteration: int)
 
 
 def record_iteration_limit(core: GitHub, repo: str, issue: int, iteration: int, run_url: str | None) -> int:
-    if give_up_is_active(core, repo, issue):
+    # Live-проверка стоит ДО progress-записи: терминальный done=give-up не
+    # должен перезаписываться на failed, а метки блокируются уже после неё.
+    state = _give_up_live_state(core, repo, issue)
+    if state is True:
         log(f"issue #{issue}: iteration limit skipped because give-up is terminal")
+        return 1
+    if state is None:
+        log(f"issue #{issue}: iteration limit deferred because live labels unavailable")
         return 1
     body = (
         f"## Harness: запасной лимит продолжений\n\n"
@@ -1372,18 +1386,16 @@ def record_iteration_limit(core: GitHub, repo: str, issue: int, iteration: int, 
     )
     if run_url:
         body += f"\n\nRun: {run_url}"
-    upsert_progress(
+    # preserve_terminal: если give-up появился между live-проверкой и этой
+    # записью, failed не перезапишет done=give-up (см. upsert_progress).
+    if not upsert_progress(
         core,
         repo,
         issue,
+        preserve_terminal=True,
         done={"state": "failed", "detail": f"исчерпан запасной лимит {MAX_ITERATIONS} продолжений"},
-    )
-    state = _give_up_live_state(core, repo, issue)
-    if state is True:
-        log(f"issue #{issue}: iteration-limit labels skipped because give-up is terminal")
-        return 0
-    if state is None:
-        log(f"issue #{issue}: iteration-limit labels deferred because live labels unavailable")
+    ):
+        log(f"issue #{issue}: iteration-limit labels skipped because progress was not written")
         return 1
     try:
         core.add_labels(repo, issue, ["harness:blocked", "harness:failed"])
