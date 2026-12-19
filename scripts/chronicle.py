@@ -122,6 +122,12 @@ ALIAS_DRIFT = {
     "oauth-worker": "oauth-worker-tool",
 }
 
+# Служебные префиксы заголовка, которые НЕ являются alias'ами проектов.
+# `[smoke]` помечает live-smoke прогоны харнеса: issue живёт в fah-core и
+# target-репо не описывает. Без исключения префикс создавал фантомную
+# секцию «smoke» в хронике (issue #303, день 2026-12-16).
+NON_PROJECT_TITLE_ALIASES = frozenset({"smoke"})
+
 # Маркер машинного блока в файле дня: сайт собирается из фактов, а не из
 # разбора markdown (парсер markdown ломался бы на первой же правке формата).
 #
@@ -448,7 +454,9 @@ def _issue_group_alias(issue: dict[str, Any]) -> str:
         return alias
     match = re.match(r"\s*\[([a-z0-9_-]+)\]", str(issue.get("title") or ""), re.IGNORECASE)
     if match:
-        return match.group(1).lower()
+        prefix = match.group(1).lower()
+        if prefix not in NON_PROJECT_TITLE_ALIASES:
+            return prefix
     return TARGET_CORE_ALIAS
 
 

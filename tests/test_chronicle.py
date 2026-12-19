@@ -381,6 +381,22 @@ class GroupingByRepoTest(unittest.TestCase):
         # пустая секция `core` в файл дня не попадает
         self.assertNotIn("core", [group["alias"] for group in facts["repos"]])
 
+    def test_title_prefix_marker_is_not_a_project(self) -> None:
+        """`[smoke]` — маркер live-smoke, а не alias: фантомной секции быть не должно.
+
+        Issue #303 жил в fah-core без лейбла `target:*`; префикс заголовка
+        создавал в хронике отдельный «проект» smoke (день 2026-12-16).
+        """
+        gh = FakeGitHub(
+            issues=[make_issue(42, "[smoke] FreeLLMAPI runner live smoke for fah-work#28",
+                               ["harness:failed"], closed_at="2026-12-07T12:00:00Z",
+                               state="closed")],
+        )
+        facts = facts_for_day(gh)
+        self.assertNotIn("smoke", [group["alias"] for group in facts["repos"]])
+        # провал остаётся в секции харнеса (core), а не теряется
+        self.assertEqual([item["number"] for item in repo_of(facts, "core")["failures"]], [42])
+
 
 class MergeLifecycleTest(unittest.TestCase):
     """P4.6: в жизненном цикле задачи есть merge, а не только PR."""
