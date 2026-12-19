@@ -21,7 +21,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts import dispatch  # noqa: E402
-from scripts.common import GIVE_UP_LABEL, PROGRESS_MARKER  # noqa: E402
+from scripts.common import GIVE_UP_LABEL, PROGRESS_MARKER, GitHubError  # noqa: E402
 
 BOT = "free-autonomy-harness-bot[bot]"
 
@@ -48,14 +48,63 @@ def make_issue(number: int, updated_minutes_ago: float = 5.0) -> dict:
     }
 
 
-def make_api(comments_by_issue: dict[int, list[dict]]) -> mock.Mock:
+def make_api(
+    comments_by_issue: dict[int, list[dict]],
+    runs: list[dict] | None = None,
+    jobs: dict[int, list[dict]] | None = None,
+) -> mock.Mock:
     api = mock.Mock()
     api.issue_comments.side_effect = lambda repo, number: comments_by_issue.get(number, [])
     api.get_issue.side_effect = lambda repo, number: {
         "number": number,
         "labels": [{"name": "harness:active"}],
     }
+    jobs = jobs or {}
+
+    def fake_get(path: str, **kwargs):
+        if path.endswith("/actions/runs?per_page=100"):
+            return {"workflow_runs": runs or []}
+        marker = "/actions/runs/"
+        if marker in path and path.endswith("/jobs?per_page=100"):
+            run_id = int(path.split(marker, 1)[1].split("/", 1)[0])
+            return {"jobs": jobs.get(run_id, [])}
+        raise AssertionError(f"unexpected GET {path}")
+
+    api.get.side_effect = fake_get
     return api
+
+
+def work_run(
+    number: int,
+    *,
+    run_id: int = 500,
+    status: str = "in_progress",
+    conclusion: str | None = None,
+    created_minutes_ago: float = 167,
+    updated_minutes_ago: float = 130,
+) -> dict:
+    return {
+        "id": run_id,
+        "display_title": f"agent sandbox issue-{number}",
+        "status": status,
+        "conclusion": conclusion,
+        "created_at": iso(created_minutes_ago),
+        "run_started_at": iso(created_minutes_ago),
+        "updated_at": iso(updated_minutes_ago),
+    }
+
+
+def job(
+    *,
+    status: str = "in_progress",
+    name: str = "agent",
+    started_minutes_ago: float = 135,
+) -> dict:
+    return {
+        "name": name,
+        "status": status,
+        "started_at": iso(started_minutes_ago),
+    }
 
 
 def progress_comment(payload: dict) -> list[dict]:
@@ -71,6 +120,7 @@ class IdleWatchdogTest(unittest.TestCase):
         )
         self.env.start()
         os.environ.pop("HARNESS_ACTIVE_IDLE_MINUTES", None)
+        os.environ.pop("HARNESS_AGENT_TIMEOUT_MINUTES", None)
 
     def tearDown(self) -> None:
         self.env.stop()
@@ -241,6 +291,116 @@ class IdleWatchdogTest(unittest.TestCase):
             }
         )
         self.assertFalse(dispatch.watchdog(api, "o/r", [issue]))
+
+    def test_live_agent_job_suppresses_idle_reset(self) -> None:
+        # Живой кейс #304: heartbeat молчит 167 мин, но work/agent job
+        # in_progress 135 мин при бюджете 360 — прогон жив, failed ставить нельзя.
+        issue = make_issue(1, updated_minutes_ago=1)
+        api = make_api(
+            {
+                1: progress_comment(
+                    {
+                        "run_started_at": iso(167),
+                        "heartbeat_at": iso(167),
+                    }
+                )
+            },
+            runs=[work_run(1)],
+            jobs={500: [job(started_minutes_ago=135)]},
+        )
+        self.assertFalse(dispatch.watchdog(api, "o/r", [issue]))
+        api.remove_label.assert_not_called()
+        api.add_labels.assert_not_called()
+
+    def test_agent_job_past_budget_resets_active(self) -> None:
+        # Job ещё in_progress, но 400 мин > HARNESS_AGENT_TIMEOUT_MINUTES (360):
+        # бюджеты исчерпаны, fail-closed сброс сохраняется.
+        issue = make_issue(1, updated_minutes_ago=1)
+        api = make_api(
+            {
+                1: progress_comment(
+                    {
+                        "run_started_at": iso(420),
+                        "heartbeat_at": iso(400),
+                    }
+                )
+            },
+            runs=[work_run(1, created_minutes_ago=420, updated_minutes_ago=400)],
+            jobs={500: [job(started_minutes_ago=400)]},
+        )
+        self.assertTrue(dispatch.watchdog(api, "o/r", [issue]))
+        api.add_labels.assert_called_once_with("o/r", 1, ["harness:failed"])
+
+    def test_agent_timeout_from_env_is_used(self) -> None:
+        # Порог живого job'а берётся из HARNESS_AGENT_TIMEOUT_MINUTES, не из 90.
+        issue = make_issue(1, updated_minutes_ago=1)
+        api = make_api(
+            {
+                1: progress_comment(
+                    {
+                        "run_started_at": iso(200),
+                        "heartbeat_at": iso(200),
+                    }
+                )
+            },
+            runs=[work_run(1, created_minutes_ago=200, updated_minutes_ago=180)],
+            jobs={500: [job(started_minutes_ago=150)]},
+        )
+        with mock.patch.dict(os.environ, {"HARNESS_AGENT_TIMEOUT_MINUTES": "120"}):
+            self.assertTrue(dispatch.watchdog(api, "o/r", [issue]))
+        api.add_labels.assert_called_once_with("o/r", 1, ["harness:failed"])
+
+    def test_completed_cancelled_work_run_still_resets_active(self) -> None:
+        # Реально умерший прогон (cancelled) не спасает от idle-сброса.
+        issue = make_issue(1, updated_minutes_ago=1)
+        api = make_api(
+            {
+                1: progress_comment(
+                    {
+                        "run_started_at": iso(167),
+                        "heartbeat_at": iso(167),
+                    }
+                )
+            },
+            runs=[work_run(1, status="completed", conclusion="cancelled")],
+        )
+        self.assertTrue(dispatch.watchdog(api, "o/r", [issue]))
+        api.add_labels.assert_called_once_with("o/r", 1, ["harness:failed"])
+
+    def test_queued_work_run_suppresses_idle_reset(self) -> None:
+        # Run в очереди за слотом ещё не имеет job'а, но он жив: не сбрасываем.
+        issue = make_issue(1, updated_minutes_ago=1)
+        api = make_api(
+            {
+                1: progress_comment(
+                    {
+                        "run_started_at": iso(167),
+                        "heartbeat_at": iso(167),
+                    }
+                )
+            },
+            runs=[work_run(1, status="queued", created_minutes_ago=167)],
+        )
+        self.assertFalse(dispatch.watchdog(api, "o/r", [issue]))
+        api.add_labels.assert_not_called()
+
+    def test_unavailable_work_runs_api_defers_reset(self) -> None:
+        # Не смогли прочитать статус run'а — не доказываем смерть: ждём
+        # hard limit, а не ставим failed по одному старому heartbeat.
+        issue = make_issue(1, updated_minutes_ago=1)
+        api = make_api(
+            {
+                1: progress_comment(
+                    {
+                        "run_started_at": iso(167),
+                        "heartbeat_at": iso(167),
+                    }
+                )
+            }
+        )
+        api.get.side_effect = GitHubError(500, "boom", "https://api.github.com/x")
+        self.assertFalse(dispatch.watchdog(api, "o/r", [issue]))
+        api.add_labels.assert_not_called()
 
     def test_unparseable_timestamps_fall_back_to_updated_at(self) -> None:
         issue = make_issue(1, updated_minutes_ago=200)
