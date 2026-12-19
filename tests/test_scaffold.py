@@ -230,6 +230,49 @@ class RenderTest(unittest.TestCase):
         self.assertNotIn("does not use the Pages base path", text)
 
 
+class RenderPermissionsTest(unittest.TestCase):
+    """Least-privilege: workflow/build read-only, pages/id-token только в deploy."""
+
+    def _jobs(self, text: str) -> tuple[str, str]:
+        jobs = text.partition("jobs:")[2]
+        build, _, deploy = jobs.partition("  deploy:")
+        return build, deploy
+
+    def test_workflow_level_permissions_are_read_only(self) -> None:
+        text = render_workflow(commands=build_commands(PACKAGE))
+        header = text.partition("jobs:")[0]
+        self.assertIn("permissions:\n  contents: read\n", header)
+        self.assertNotIn("pages: write", header)
+        self.assertNotIn("id-token: write", header)
+
+    def test_build_job_is_read_only_and_has_no_pages_steps(self) -> None:
+        build, _ = self._jobs(render_workflow(commands=build_commands(PACKAGE)))
+        self.assertIn("    permissions:\n      contents: read\n", build)
+        self.assertNotIn("pages: write", build)
+        self.assertNotIn("id-token: write", build)
+        self.assertNotIn("actions/configure-pages@v5", build)
+
+    def test_deploy_job_owns_pages_permissions_and_environment(self) -> None:
+        _, deploy = self._jobs(render_workflow(commands=build_commands(PACKAGE)))
+        self.assertIn("    permissions:\n      pages: write\n      id-token: write\n", deploy)
+        self.assertIn("    environment:\n      name: github-pages", deploy)
+        self.assertIn("actions/configure-pages@v5", deploy)
+        self.assertIn("enablement: true", deploy)
+
+    def test_dispatch_guard_on_build_and_deploy(self) -> None:
+        text = render_workflow(commands=build_commands(PACKAGE))
+        guard = "if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'"
+        self.assertEqual(text.count(guard), 2)
+        build, deploy = self._jobs(text)
+        self.assertIn(guard, build)
+        self.assertIn(guard, deploy)
+
+    def test_dispatch_guard_follows_custom_branch(self) -> None:
+        text = render_workflow(commands=["npm ci"], branch="prod")
+        guard = "if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/prod'"
+        self.assertEqual(text.count(guard), 2)
+
+
 class PlanTest(unittest.TestCase):
     def test_create_when_missing(self) -> None:
         api = FakeAPI(files())

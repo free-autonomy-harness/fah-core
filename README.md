@@ -141,7 +141,8 @@ python scripts/check_config.py   # манифесты, guard rules, workflow в�
 ```
 
 Docs-check в core CI больше нет: документация и её `check_docs.py` живут
-в `fah-docs`, оригиналы в core удалены.
+в `fah-docs`. Эта часть сплита #282 удаляет локальный `scripts/check_docs.py`
+и его проводку в CI; оригиналы docs/ в core удаляются остальными частями сплита.
 
 Все четыре репо сразу: `./check_all.sh` из корня workspace. Числа тестов не
 зашиты в документацию — они растут с каждым регрессионным исправлением.

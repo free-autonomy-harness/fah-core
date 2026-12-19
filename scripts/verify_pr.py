@@ -65,6 +65,7 @@ from publish.pr import CONTEXT, EXTERNAL_CONTEXT, set_status  # noqa: E402
 from publish.run import verify_in_copy  # noqa: E402
 from scripts.common import (  # noqa: E402
     GitHub,
+    GitHubError,
     HarnessError,
     env,
     git,
@@ -190,6 +191,33 @@ def _pr_labels(pr: dict[str, Any]) -> list[str]:
         if name:
             labels.add(name)
     return sorted(labels)
+
+
+def _get_pull(api: Any, repo: str, pr_number: int) -> dict[str, Any]:
+    """PR этого репозитория с понятной ошибкой вместо голого 404-стека.
+
+    Номера PR уникальны только внутри репозитория: dispatch verify-pr для
+    PR #N ДРУГОГО репо раньше отдавал в лог сырой `GitHub API 404 .../pulls/N`
+    (живой инцидент). Явно говорим, что PR в `repo` не существует, и не
+    даём принять чужой номер за наш.
+    """
+    try:
+        pr = api.get_pull(repo, pr_number)
+    except GitHubError as exc:
+        if exc.status == 404:
+            raise HarnessError(
+                f"PR #{pr_number} does not exist in {repo} (GitHub API 404); "
+                "verify-pr only accepts PR numbers of this repository "
+                "(PR numbers are per-repository, not global)"
+            ) from exc
+        raise HarnessError(
+            f"cannot read PR #{pr_number} from {repo}: GitHub API {exc.status}"
+        ) from exc
+    if not isinstance(pr, dict) or not pr:
+        raise HarnessError(
+            f"PR #{pr_number} does not exist in {repo} (empty API payload)"
+        )
+    return pr
 
 
 def validate_pr(
@@ -597,7 +625,7 @@ def prepare_phase(
             f"expected {BASE_REF!r} or default branch {default_branch!r}"
         )
 
-    pr = api.get_pull(repo, pr_number) or {}
+    pr = _get_pull(api, repo, pr_number)
     info = validate_pr(
         pr, expected_repo=repo, expected_head_sha=pin, default_branch=default_branch
     )
@@ -754,6 +782,12 @@ def check_phase(
 def _validate_result(result: Any, plan: dict[str, Any]) -> dict[str, Any]:
     """Строгая схема advisory result: лишние/неизвестные поля — failure."""
     if not isinstance(result, dict) or not result:
+        if result is None:
+            raise HarnessError(
+                "verify-pr result is missing: artifact 'verify-pr-result' was "
+                "not produced (check job skipped or failed before upload) or "
+                "was not downloaded"
+            )
         raise HarnessError("verify-pr result is missing or malformed")
     extra = set(result) - RESULT_FIELDS
     missing = RESULT_FIELDS - set(result)
@@ -976,7 +1010,7 @@ def _report_phase_inner(
     try:
         default_branch = _default_branch(api, repo, clean["base_ref"])
         info = validate_pr(
-            api.get_pull(repo, pr_number) or {},
+            _get_pull(api, repo, pr_number),
             expected_repo=repo,
             expected_head_sha=pin,
             default_branch=default_branch,
@@ -1140,7 +1174,12 @@ def _cmd_check(args: argparse.Namespace) -> int:
 
 
 def _generic_failure_post(api: Any) -> None:
-    """Best-effort failure по inputs, когда plan недоступен/невалиден."""
+    """Best-effort failure по inputs, когда plan недоступен/невалиден.
+
+    Статус ставится только если PR реально существует в этом репозитории:
+    номер приходит из inputs и может принадлежать ДРУГОМУ репо (живой
+    инцидент с 404). Приписывать failure чужому pin в нашем репо нельзя.
+    """
     pin_raw = env("HEAD_SHA_PIN")
     pr_raw = env("PR_NUMBER")
     try:
@@ -1151,6 +1190,20 @@ def _generic_failure_post(api: Any) -> None:
         return
     if pr_number <= 0 or not REPO_RE.fullmatch(repo):
         return
+    try:
+        api.get_pull(repo, pr_number)
+    except GitHubError as exc:
+        if exc.status == 404:
+            print(
+                f"[verify-pr] PR #{pr_number} does not exist in {repo}: "
+                "no failure status posted",
+                file=sys.stderr,
+            )
+            return
+        # Прочие ошибки API не отменяют best-effort пост ниже.
+    except HarnessError:
+        # Сетевой/иной сбой чтения PR: пост ниже всё равно best-effort.
+        pass
     _post_failure_best_effort(api, repo, pin, "verify-pr failed", env("VERIFY_PR_RUN_URL"))
 
 
@@ -1163,7 +1216,13 @@ def _cmd_report(args: argparse.Namespace) -> int:
     try:
         plan = read_json(args.plan)
     except (OSError, ValueError) as exc:
-        print(f"error: cannot read plan: {exc}", file=sys.stderr)
+        print(
+            f"error: cannot read plan {args.plan}: {exc}; prepare did not "
+            "produce a plan (its job failed before writing outputs), so the "
+            "advisory result artifact 'verify-pr-result' cannot be validated "
+            "either",
+            file=sys.stderr,
+        )
         _generic_failure_post(api)
         return 1
     try:

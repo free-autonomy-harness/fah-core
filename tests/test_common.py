@@ -356,6 +356,36 @@ class CommonTest(unittest.TestCase):
         self.assertEqual(len(issues), 1)
         self.assertIn("<!-- ab-pair:pair12 -->", issues[0]["body"])
 
+    def test_list_issues_limit_all_walks_every_page(self) -> None:
+        """limit="all" обходит все страницы: гигиена не должна видеть только 100."""
+        from scripts.common import GitHub
+
+        api = GitHub(token="test")
+        pages = {
+            1: [
+                {"number": n, "title": f"i{n}", "created_at": "2026-12-01T00:00:00Z"}
+                for n in range(1, 101)
+            ],
+            2: [
+                {"number": 101, "title": "i101", "created_at": "2026-12-02T00:00:00Z"},
+            ],
+        }
+        requested: list[str] = []
+
+        def fake_get(path: str, **kwargs):
+            requested.append(path)
+            from urllib.parse import parse_qs, urlsplit
+
+            page = int(parse_qs(urlsplit(path).query)["page"][0])
+            return pages.get(page, [])
+
+        with mock.patch.object(api, "get", side_effect=fake_get), mock.patch.object(
+            api, "graphql", return_value={}
+        ):
+            issues = api.list_issues("o/r", limit="all")
+        self.assertEqual(len(issues), 101)
+        self.assertEqual(len(requested), 2)
+
     def test_list_issues_accepts_label_list(self) -> None:
         # daily.yml передавал сюда список; urlencode отдавал repr списка —
         # GitHub не находил такой метки и «Очередь»/backlog-promote молчали.
@@ -429,7 +459,7 @@ class CommonTest(unittest.TestCase):
     def test_load_target_canonicalizes_oauth_worker_alias(self) -> None:
         manifest = load_target("oauth-worker")
         self.assertEqual(manifest["alias"], "oauth-worker-tool")
-        self.assertEqual(manifest["repo"], "free-autonomy-harness/oauth-worker-tool")
+        self.assertEqual(manifest["repo"], "free-autonomy-harness/dev-oauth")
 
     def test_load_target_unknown_alias_still_fails(self) -> None:
         with self.assertRaises(HarnessError):

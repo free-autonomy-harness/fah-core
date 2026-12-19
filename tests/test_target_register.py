@@ -83,6 +83,14 @@ class TargetRegisterWorkflowTest(unittest.TestCase):
         self.assertIn('os.environ["MANAGE_REPO"], "kernel-merge"', self.text)
         self.assertIn("fah-verify,fah-manage-settings", self.text)
 
+    def test_kernel_merge_payload_does_not_finalize_origin_issue(self) -> None:
+        # #340: kernel-merge финализирует issue из payload (harness:done +
+        # close). Registration PR не выполняет задачу — issue туда не идёт.
+        self.assertNotIn('"issue": issue', self.text)
+        # Человеку issue всё ещё видна: PR body и комментарий регистрации.
+        self.assertIn("Related issue (создание репо)", self.text)
+        self.assertIn("gh issue comment", self.text)
+
     def test_pr_step_runs_only_when_manifest_changed(self) -> None:
         # BR-3: без diff нет PR-шага (и запроса ревью).
         self.assertIn("if: steps.manifest.outputs.changed == 'true'", self.text)

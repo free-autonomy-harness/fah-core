@@ -7,7 +7,10 @@ workflow_dispatch, обязательный confirm=run-ab до любых то�
 """
 from __future__ import annotations
 
+import os
 import re
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -163,6 +166,94 @@ class AbBatchWorkflowTest(unittest.TestCase):
         env = step["env"]
         self.assertEqual(env["APP_ID"], "${{ secrets.APP_ID }}")
         self.assertEqual(env["APP_PRIVATE_KEY"], "${{ secrets.APP_PRIVATE_KEY }}")
+
+    def test_probe_artifacts_dir_passed_to_batch(self) -> None:
+        # P-H2.6: артефакты прогонов сохраняются на диск для probe-гейта.
+        step = next(s for s in self.steps if s.get("name") == "Run ab-batch")
+        self.assertIn(
+            "--probe-artifacts-dir .harness-state/ab-probes", step["run"]
+        )
+
+    def _gate_step(self) -> dict:
+        matches = [s for s in self.steps if s.get("name") == "Probe budget gate"]
+        self.assertEqual(len(matches), 1)
+        return matches[0]
+
+    def test_probe_budget_gate_runs_leaf_script_after_batch(self) -> None:
+        names = [s.get("name") for s in self.steps]
+        gate = self._gate_step()
+        self.assertLess(names.index("Run ab-batch"), names.index(gate["name"]))
+        # Скрипт живёт в fah-shell (leaf), в core его нет.
+        self.assertIn("python fah-shell/scripts/probe_budget.py", gate["run"])
+        self.assertNotIn("python scripts/probe_budget.py", gate["run"])
+        self.assertIn("--artifacts .harness-state/ab-probes", gate["run"])
+        self.assertIn('--budget "$PROBE_BUDGET"', gate["run"])
+        self.assertIn("--report probe_budget.json", gate["run"])
+        # Бюджет — repo variable core через vars-контекст (без API-чтения).
+        self.assertEqual(gate["env"]["PROBE_BUDGET"], "${{ vars.HARNESS_PROBE_BUDGET }}")
+        # Гейт fail-closed: никакого continue-on-error/|| true.
+        self.assertNotIn("continue-on-error", gate)
+        self.assertNotIn("|| true", gate["run"])
+
+    def test_probe_budget_gate_propagates_exit_codes(self) -> None:
+        # Integration по wiring: шаг запускается настоящим bash, leaf-скрипт
+        # подменён стабом с контрактом probe_budget (0/1/2). Семантика бюджета
+        # проверяется тестами fah-shell/scripts/probe_budget.py.
+        script = self._gate_step()["run"]
+        stub = (
+            "import os, sys\n"
+            "budget = os.environ.get('PROBE_BUDGET', '')\n"
+            "if not budget.isdigit():\n"
+            "    sys.exit(2)\n"
+            "sys.exit(int(os.environ['STUB_EXIT']))\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            leaf = root / "fah-shell" / "scripts" / "probe_budget.py"
+            leaf.parent.mkdir(parents=True)
+            leaf.write_text(stub, encoding="utf-8")
+            for code in (0, 1, 2):
+                proc = subprocess.run(
+                    ["bash", "-e", "-o", "pipefail", "-c", script],
+                    cwd=root,
+                    env={**os.environ, "PROBE_BUDGET": "50", "STUB_EXIT": str(code)},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc.returncode, code, proc.stderr)
+            # Пустая переменная (не задана) доходит до скрипта и даёт exit 2.
+            proc = subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", script],
+                cwd=root,
+                env={**os.environ, "PROBE_BUDGET": "", "STUB_EXIT": "0"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+
+    def test_fah_shell_token_read_only_and_checkout(self) -> None:
+        token = next(s for s in self.steps if s.get("id") == "fah-shell-token")
+        self.assertEqual(token["uses"], "actions/create-github-app-token@v2")
+        self.assertEqual(token["with"]["repositories"], "fah-shell")
+        self.assertEqual(token["with"]["permission-contents"], "read")
+        checkout = next(
+            s for s in self.steps
+            if s.get("uses") == "actions/checkout@v4" and (s.get("with") or {}).get("repository")
+        )
+        self.assertEqual(checkout["with"]["repository"], "free-autonomy-harness/fah-shell")
+        self.assertEqual(checkout["with"]["ref"], "main")
+        self.assertEqual(checkout["with"]["path"], "fah-shell")
+        self.assertEqual(
+            checkout["with"]["token"], "${{ steps.fah-shell-token.outputs.token }}"
+        )
+        self.assertFalse(checkout["with"]["persist-credentials"])
+
+    def test_probe_budget_report_uploaded_and_summarized(self) -> None:
+        upload = next(s for s in self.steps if s.get("name") == "Upload report")
+        self.assertIn("probe_budget.json", upload["with"]["path"])
+        self.assertIn("probe_budget.md", upload["with"]["path"])
+        summary = next(s for s in self.steps if s.get("name") == "Step summary")
+        self.assertIn("probe_budget.md", summary["run"])
 
     def test_slot_wait_step_uses_app_token_for_lease(self) -> None:
         # `HARNESS_SLOT_LEASE` — repository variable: GITHUB_TOKEN получает 403
