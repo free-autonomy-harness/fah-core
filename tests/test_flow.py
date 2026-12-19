@@ -341,6 +341,7 @@ class FlowTest(unittest.TestCase):
         core.get_issue.return_value = {
             "number": 9,
             "title": "[sandbox] test",
+            "body": "",
             "labels": [{"name": "harness:active"}, {"name": "target:sandbox"}],
         }
         args = SimpleNamespace(
@@ -469,6 +470,7 @@ class FlowTest(unittest.TestCase):
         core.get_issue.return_value = {
             "number": 9,
             "title": "[sandbox] test",
+            "body": "",
             "labels": [{"name": "harness:continue"}, {"name": "target:sandbox"}],
         }
         pr = {"number": 10, "head": {"sha": "b" * 40}}

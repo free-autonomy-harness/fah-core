@@ -3599,25 +3599,47 @@ def publish(args: argparse.Namespace) -> int:
         # issue — отредактировано), пока шли verify/wait_for_checks.
         # Кэш checker'а сбрасываем, чтобы перечитать issue из API, а не
         # ранний снимок. PR при этом НЕ закрываем и ветку НЕ удаляем.
+        # Fail-closed: ошибка чтения issue или отсутствующее/не-строковое
+        # body — это ошибка, а НЕ повод проверять по старому телу: иначе
+        # добавленные перед merge Depends-on можно пропустить.
         dep_checker.clear_cache()
+        late_body: str | None = None
+        late_read_error = ""
         try:
             fresh_issue = core.get_issue(issue_repo, args.issue)
-            fresh_body = (
-                str(fresh_issue.get("body") or "")
-                if isinstance(fresh_issue, dict)
-                else str(issue.get("body") or "")
+        except Exception as exc:  # noqa: BLE001 - любая ошибка чтения = fail-closed
+            late_read_error = f"{type(exc).__name__}: {exc}"
+        else:
+            if isinstance(fresh_issue, dict):
+                raw_body = fresh_issue.get("body")
+                if isinstance(raw_body, str):
+                    late_body = raw_body
+                else:
+                    late_read_error = (
+                        "в issue отсутствует тело (body=None или не строка)"
+                    )
+            else:
+                late_read_error = (
+                    "неожиданный payload issue: "
+                    f"{type(fresh_issue).__name__}"
+                )
+        if late_body is None:
+            late_dep_status = DepStatus(
+                state="error",
+                errors=[
+                    f"не удалось перечитать issue #{args.issue}: {late_read_error}"
+                ],
             )
-        except (HarnessError, TypeError, AttributeError):
-            fresh_body = str(issue.get("body") or "")
-        late_dep_status = dep_checker.check(
-            issue_repo,
-            args.issue,
-            fresh_body,
-            tolerate_cross_repo_errors=True,
-        )
+        else:
+            late_dep_status = dep_checker.check(
+                issue_repo,
+                args.issue,
+                late_body,
+                tolerate_cross_repo_errors=True,
+            )
         if not late_dep_status.ok:
             log(
-                f"issue #{args.issue}: Depends-on не выполнены перед merge "
+                f"issue #{args.issue}: Depends-on gate перед merge не пройден "
                 f"({late_dep_status.detail()}) — park"
             )
             return park_for_dependencies(

@@ -184,6 +184,7 @@ class DirtyPrFlowTest(unittest.TestCase):
         core.get_issue.return_value = {
             "number": 66,
             "title": "[console] P6.4",
+            "body": "",
             "labels": [{"name": "harness:continue"}, {"name": "target:sandbox"}],
         }
         # Последовательность ответов get_pull: dirty → (после update) clean@new head.

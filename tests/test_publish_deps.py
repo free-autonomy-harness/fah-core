@@ -7,7 +7,9 @@
     task/continue/dry-run — открытое решение R1, поэтому здесь не
     закрепляется); progress upsert; ошибка API при парковке не роняет run.
   * ранний gate срабатывает сразу после чтения issue, до artifact/PR;
-  * поздний gate перечитывает тело/зависимости перед merge;
+  * поздний gate перечитывает тело/зависимости перед merge; ошибка
+    чтения issue или отсутствующее body на позднем gate -> park
+    (fail-closed), merge не вызывается;
   * cross-repo ошибка API на publish-пути терпима, same-repo — блокирует.
 
 R2 (dry-run при парковке) намеренно не закрепляется: решение владельца.
@@ -197,23 +199,19 @@ class PublishEarlyGateTest(unittest.TestCase):
 
 
 class PublishLateGateTest(unittest.TestCase):
-    """Зависимость изменилась между ранним и поздним gate -> park до merge."""
+    """Поздний gate перепроверяет зависимости перед merge (fail-closed)."""
 
-    def test_dependency_reopened_before_merge_parks(self) -> None:
+    def run_publish(self, get_issue, *, mark_before_late=None):
+        """Прогон publish с замоканным внешним контуром до позднего gate.
+
+        ``mark_before_late`` вызывается из мока ``collect_premerge_inputs``
+        (непосредственно перед поздним Depends-on gate). Возвращает
+        ``(core, merge, success, failure)``.
+        """
         core = mock.Mock()
         target = mock.Mock()
         verify = mock.Mock()
         target.get.return_value = {"status": "behind"}
-        dep_calls = {"n": 0}
-
-        def get_issue(repo: str, number: int):
-            if number == 9:
-                return root_issue()
-            dep_calls["n"] += 1
-            if dep_calls["n"] == 1:
-                return done_payload(5)  # ранний gate: зависимость выполнена
-            return issue_payload(5)  # поздний gate: снова открыта
-
         core.get_issue.side_effect = get_issue
         args = SimpleNamespace(
             artifact_dir="artifact", target="sandbox", issue=9, run_id="123"
@@ -223,6 +221,12 @@ class PublishLateGateTest(unittest.TestCase):
             "VERIFY_REPO": "o/verify",
             "VERIFY_TOKEN": "verify-token",
         }
+
+        def collect_premerge_inputs(*_args, **_kwargs):
+            if mark_before_late is not None:
+                mark_before_late()
+            return {"head_sha": "b" * 40}
+
         with ExitStack() as stack:
             stack.enter_context(mock.patch.dict(os.environ, env, clear=True))
             stack.enter_context(
@@ -316,7 +320,7 @@ class PublishLateGateTest(unittest.TestCase):
                 mock.patch.object(
                     publish_run,
                     "collect_premerge_inputs",
-                    return_value={"head_sha": "b" * 40},
+                    side_effect=collect_premerge_inputs,
                 )
             )
             stack.enter_context(
@@ -346,12 +350,74 @@ class PublishLateGateTest(unittest.TestCase):
                 mock.patch.object(publish_run, "record_failure", return_value=0)
             )
             self.assertEqual(publish_run.publish(args), 0)
+        return core, merge, success, failure
+
+    def test_dependency_reopened_before_merge_parks(self) -> None:
+        dep_calls = {"n": 0}
+
+        def get_issue(repo: str, number: int):
+            if number == 9:
+                return root_issue()
+            dep_calls["n"] += 1
+            if dep_calls["n"] == 1:
+                return done_payload(5)  # ранний gate: зависимость выполнена
+            return issue_payload(5)  # поздний gate: снова открыта
+
+        core, merge, success, failure = self.run_publish(get_issue)
         merge.assert_not_called()
         success.assert_not_called()
         failure.assert_not_called()
         self.assertEqual(dep_calls["n"], 2)  # кэш сброшен перед поздним gate
         core.add_labels.assert_any_call(CORE, 9, ["harness:publish"])
         core.close_issue.assert_not_called()
+
+    def test_get_issue_error_at_late_gate_parks_fail_closed(self) -> None:
+        phase = {"late": False}
+
+        def get_issue(repo: str, number: int):
+            if number == 9:
+                if phase["late"]:
+                    raise GitHubError(502, "boom", "url")
+                return root_issue()
+            return done_payload(5)
+
+        core, merge, success, failure = self.run_publish(
+            get_issue, mark_before_late=lambda: phase.__setitem__("late", True)
+        )
+        merge.assert_not_called()
+        success.assert_not_called()
+        failure.assert_not_called()
+        core.add_labels.assert_any_call(CORE, 9, ["harness:publish"])
+        body = core.comment.call_args.args[2]
+        self.assertIn("не удалось перечитать issue #9", body)
+        self.assertIn("GitHubError", body)
+
+    def test_missing_body_at_late_gate_parks_fail_closed(self) -> None:
+        for mutate in ("body_none", "body_missing", "body_not_str"):
+            with self.subTest(mutate=mutate):
+                phase = {"late": False}
+
+                def get_issue(repo: str, number: int):
+                    if number == 9:
+                        payload = root_issue()
+                        if phase["late"]:
+                            if mutate == "body_none":
+                                payload["body"] = None
+                            elif mutate == "body_missing":
+                                payload.pop("body", None)
+                            else:
+                                payload["body"] = {"text": "Depends-on: #5"}
+                        return payload
+                    return done_payload(5)
+
+                core, merge, success, failure = self.run_publish(
+                    get_issue,
+                    mark_before_late=lambda: phase.__setitem__("late", True),
+                )
+                merge.assert_not_called()
+                success.assert_not_called()
+                failure.assert_not_called()
+                core.add_labels.assert_any_call(CORE, 9, ["harness:publish"])
 
 
 if __name__ == "__main__":
