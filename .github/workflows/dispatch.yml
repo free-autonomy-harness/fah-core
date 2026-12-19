@@ -124,9 +124,10 @@ jobs:
           # ключ из fah.config.yml. Пусто/недоступен → явная деградация на
           # NVIDIA-коридор.
           SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
-          # Второй SubQ-ключ (резерв/5-я очередь): явное имя, без toJSON.
-          # Ёмкость = число живых ключей × лимит на ключ (декларативно:
-          # fah.config.yml / HARNESS_KEY_LIMIT_SUBQ), см. scripts/dispatch.py.
+          # Второй SubQ-ключ (Q5): явное имя, без toJSON. Ёмкость = число
+          # живых ключей × лимит на ключ (декларативно: fah.config.yml /
+          # HARNESS_KEY_LIMIT_SUBQ). Слот уходит в work как key_slot:
+          # work подставляет env-имя SUBQ_API_KEY_<N>, см. scripts/dispatch.py.
           SUBQ_API_KEY_2: ${{ secrets.SUBQ_API_KEY_2 }}
           # LLM-triage target/лейблов: ключ нужен и здесь, не только в work.
           # Org secret NVIDIA_API_KEY должен быть доступен fah-core
