@@ -31,7 +31,7 @@ import yaml
 
 import scripts.verify_pr as vp
 from guard.check import check as real_guard_check, load_rules
-from scripts.common import HarnessError
+from scripts.common import GitHubError, HarnessError
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "o/harness-core"
@@ -97,6 +97,7 @@ class FakeTargetAPI:
     def __init__(self) -> None:
         self.token = "fake-target-token"
         self.pr = make_pr()
+        self.get_pull_error: Exception | None = None
         self.default_branch_value = "main"
         self.statuses: list[tuple] = []  # (sha, context, state, description, target_url)
         self.latest: dict[tuple[str, str], dict] = {}
@@ -120,6 +121,8 @@ class FakeTargetAPI:
     # ------------------------------------------------------------------ reads
     def get_pull(self, repo: str, number: int) -> dict:
         assert "/" in repo and number == 123
+        if self.get_pull_error is not None:
+            raise self.get_pull_error
         return copy.deepcopy(self.pr)
 
     def get_repo(self, repo: str) -> dict:
@@ -459,6 +462,31 @@ class VerifyPrV3Test(unittest.TestCase):
                 self.assertEqual(self.api.statuses, [])
                 self.assertEqual([s for s in self.api.statuses if s[1] == "external/verify"], [])
                 self.assertEqual(self.verify_api.posts, [])
+
+    def test_prepare_foreign_pr_number_is_clear_error_and_posts_nothing(self) -> None:
+        # Живой инцидент: dispatch verify-pr с номером PR ДРУГОГО репо.
+        # Голый 404-стек не должен утекать; сообщение называет репо и номер.
+        self.api.get_pull_error = GitHubError(
+            404, '{"message":"Not Found"}', "https://api.github.com/repos/x/pulls/12"
+        )
+        with self.assertRaisesRegex(
+            HarnessError, r"PR #123 does not exist in o/harness-core \(GitHub API 404\)"
+        ) as ctx:
+            self._prepare_record()
+        self.assertIn("per-repository", str(ctx.exception))
+        self.assertEqual(self.api.statuses, [])
+        self.assertEqual(self.clone_calls, [])
+        self.assertEqual(self.guard_calls, [])
+        self.assertEqual(self.verify_api.posts, [])
+
+    def test_prepare_other_pull_api_error_is_wrapped(self) -> None:
+        self.api.get_pull_error = GitHubError(500, "boom", "https://api.github.com/repos/x/pulls/123")
+        with self.assertRaisesRegex(
+            HarnessError, r"cannot read PR #123 from o/harness-core: GitHub API 500"
+        ):
+            self._prepare_record()
+        self.assertEqual(self.api.statuses, [])
+        self.assertEqual(self.clone_calls, [])
 
     def test_prepare_trusted_bot_author_with_none_association_passes(self) -> None:
         self.api.pr = make_pr(association="NONE", user_login=BOT)
@@ -1075,6 +1103,37 @@ class VerifyPrV3Test(unittest.TestCase):
                     [(HEAD, "harness/verify", "failure", "verify-pr failed", RUN_URL)],
                 )
 
+    def test_cli_report_generic_failure_skips_status_for_foreign_pr(self) -> None:
+        # Plan пуст (prepare упал на чужом PR): generic failure не должен
+        # ставить статус на pin, который к нашему репо не относится.
+        with tempfile.TemporaryDirectory() as tmp:
+            plan_path = Path(tmp) / "plan.json"
+            result_path = Path(tmp) / "result.json"
+            plan_path.write_text("not json", encoding="utf-8")
+            env = {
+                "TARGET_TOKEN": "fake-target-token",
+                "PR_NUMBER": "123",
+                "HEAD_SHA_PIN": HEAD,
+                "VERIFY_PR_RUN_URL": RUN_URL,
+                "VERIFY_REPO": VERIFY_REPO,
+            }
+            self.api.get_pull_error = GitHubError(
+                404, '{"message":"Not Found"}', "https://api.github.com/repos/x/pulls/12"
+            )
+            stderr = io.StringIO()
+            with mock.patch.object(vp, "GitHub", return_value=self.api), \
+                    mock.patch.object(vp, "load_target", return_value=dict(MANIFEST)), \
+                    mock.patch.dict(os.environ, env), \
+                    contextlib.redirect_stderr(stderr):
+                rc = vp.main(
+                    ["report", "--plan", str(plan_path), "--result", str(result_path)]
+                )
+        self.assertEqual(rc, 1)
+        self.assertEqual(self._harness_statuses(), [])
+        self.assertIn("does not exist in o/harness-core", stderr.getvalue())
+        self.assertIn("no failure status posted", stderr.getvalue())
+        self.assertIn("prepare did not produce a plan", stderr.getvalue())
+
     def test_cli_report_success_and_missing_result_failure(self) -> None:
         plan, result, record = self._full_ok()
         with tempfile.TemporaryDirectory() as tmp:
@@ -1366,6 +1425,32 @@ class VerifyPrWorkflowTest(unittest.TestCase):
         self.assertIn("python scripts/verify_pr.py report", report["run"])
         # Порядок: download ДО report-шага.
         self.assertLess(steps.index(download), steps.index(report))
+
+    def test_report_skips_artifact_download_when_check_skipped_and_explains(self) -> None:
+        steps = self._steps("report")
+        download = next(
+            s for s in steps if s.get("uses") == "actions/download-artifact@v4"
+        )
+        self.assertEqual(download.get("if"), "${{ needs.check.result != 'skipped' }}")
+        explain = next(s for s in steps if s.get("name") == "Explain missing advisory result")
+        self.assertEqual(explain.get("if"), "${{ needs.check.result == 'skipped' }}")
+        self.assertIn("verify-pr-result", explain["run"])
+        self.assertIn("skipped", explain["run"])
+
+    def test_report_does_not_write_empty_plan(self) -> None:
+        write_plan = next(
+            s for s in self._steps("report")
+            if s.get("name") == "Write plan from prepare outputs"
+        )
+        self.assertIn('[ -z "$PLAN_JSON" ]', write_plan["run"])
+        self.assertIn("rm -f", write_plan["run"])
+
+    def test_check_artifact_is_required_not_silently_missing(self) -> None:
+        upload = next(
+            s for s in self._steps("check")
+            if s.get("uses") == "actions/upload-artifact@v4"
+        )
+        self.assertEqual(upload["with"]["if-no-files-found"], "error")
 
     def test_gitleaks_pinned_same_version_as_publish(self) -> None:
         pattern = re.compile(r"gitleaks/releases/download/(v[\d.]+)/gitleaks_([\d.]+)_linux_x64\.tar\.gz")
