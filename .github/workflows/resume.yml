@@ -23,6 +23,17 @@ jobs:
         with:
           persist-credentials: false
 
+      # T33: actor-гейт ручного/автоматического workflow_dispatch ДО
+      # App-токена. Re-run: github.actor остаётся ИСХОДНЫМ актором, поэтому
+      # гейт проверяет и github.triggering_actor (кто перезапустил).
+      - name: Actor gate
+        env:
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OPERATOR: ${{ vars.HARNESS_OPERATOR }}
+          BOT_ACTOR: ${{ vars.HARNESS_BOT_ACTOR || 'free-autonomy-harness-bot[bot]' }}
+        run: python3 scripts/actor_gate.py
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
