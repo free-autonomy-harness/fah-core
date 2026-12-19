@@ -281,8 +281,8 @@ class KeyCapacityUnitTest(unittest.TestCase):
         self.assertNotIn("деградация", out.getvalue())
 
     def test_both_subq_and_nvidia_live_capacity_is_subq_only(self) -> None:
-        # Meta-review #2: SubQ-режим не передаёт key_slot в work, NVIDIA-слоты
-        # не обслуживаются и не должны суммироваться с SubQ-лимитом.
+        # SubQ-режим обслуживает только SubQ-слоты: NVIDIA-слоты не
+        # суммируются с SubQ-лимитом.
         env = {
             "SUBQ_API_KEY": "test-subq",
             "NVIDIA_API_KEY": "test-nvidia",
@@ -434,6 +434,24 @@ class KeyCapacityUnitTest(unittest.TestCase):
         self.assertIsNone(dispatch.subq_key_for_slot(6, one))
         self.assertIsNone(dispatch.subq_key_for_slot(1, {}))
         self.assertIsNone(dispatch.subq_key_for_slot(0, env))
+
+    def test_configured_key_names_are_non_empty_only(self) -> None:
+        # Наличие имени в env (пустой секрет) не делает ключ настроенным.
+        env = {
+            "SUBQ_API_KEY": "",
+            "SUBQ_API_KEY_2": "k2",
+            "SUBQ_API_KEY_3": "   ",
+            "SUBQ_API_KEY_4": "k4",
+            "SUBQ_API_KEY_1": "garbage",
+        }
+        config = {"providers": {"subq": {"limit": 5}}}
+        self.assertEqual(
+            dispatch.subq_configured_key_names(env),
+            ["SUBQ_API_KEY_2", "SUBQ_API_KEY_4"],
+        )
+        self.assertEqual(
+            dispatch.dispatch_slot_capacity(env=env, config=config), 10
+        )
 
     def test_first_slot_is_first_live_key_not_base_name(self) -> None:
         # Пустой SUBQ_API_KEY + живой _2: «слот 1» = первый ЖИВОЙ ключ (ordinal),
@@ -876,6 +894,70 @@ class DispatchSlotsTest(unittest.TestCase):
         api.dispatch_workflow.assert_not_called()
         self.assertIn("SUBQ_API_KEY=6/5", out)
         self.assertIn("at limit 5", out)
+
+    def test_free_slots_counts_active_runs_not_unique_slots(self) -> None:
+        # 6 active на одном слоте занимают 6 единиц ёмкости из 10: стартуют
+        # только 4 новые задачи, итого active не больше capacity.
+        active = [
+            make_issue(n, ["harness:active", "target:sandbox"])
+            for n in (1, 11, 21, 31, 41, 51)
+        ]
+        pending = [
+            make_issue(n, ["harness:task", "target:sandbox"])
+            for n in (6, 7, 8, 9, 10)
+        ]
+        api = self._api({"harness:active": active, "harness:task": pending})
+        code, out = self._run_dispatch(
+            api, None, subq=True, extra_env={"SUBQ_API_KEY_2": "k2"}
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(api.dispatch_workflow.call_count, 4)
+        self.assertIn("capacity 10 - active 6", out)
+
+    def test_active_subq_key_slot_reads_persisted_slot(self) -> None:
+        def progress(key_slot: str) -> dict:
+            return {
+                "id": 1,
+                "user": {"login": "free-autonomy-harness-bot[bot]"},
+                "body": marked(
+                    PROGRESS_MARKER,
+                    {"dispatch": {"state": "done", "key_slot": key_slot}},
+                ),
+            }
+
+        api = self._api({}, {7: [progress("2")], 8: [progress("мусор")]})
+        self.assertEqual(dispatch.active_subq_key_slot(api, "o/r", 7, 10), 2)
+        # Старый прогон без записанного слота или мусор → None (fallback).
+        self.assertIsNone(dispatch.active_subq_key_slot(api, "o/r", 8, 10))
+        self.assertIsNone(dispatch.active_subq_key_slot(api, "o/r", 9, 10))
+        # Слот вне текущей ёмкости не принимаем.
+        self.assertIsNone(dispatch.active_subq_key_slot(api, "o/r", 7, 1))
+
+    def test_active_occupancy_uses_persisted_key_not_recomputed(self) -> None:
+        # Issue 7 при текущих 10 слотах пересчиталась бы в слот 7 (ключ 2),
+        # но стартовала со слотом 2 (ключ 1): occupancy обязан считать ключ 1.
+        comments = {
+            7: [
+                {
+                    "id": 1,
+                    "user": {"login": "free-autonomy-harness-bot[bot]"},
+                    "body": marked(
+                        PROGRESS_MARKER,
+                        {"dispatch": {"state": "done", "key_slot": "2"}},
+                    ),
+                }
+            ]
+        }
+        api = self._api(
+            {"harness:active": [make_issue(7, ["harness:active", "target:sandbox"])]},
+            comments,
+        )
+        code, out = self._run_dispatch(
+            api, None, subq=True, extra_env={"SUBQ_API_KEY_2": "k2"}
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("SUBQ_API_KEY=1/5", out)
+        self.assertNotIn("SUBQ_API_KEY_2=1/5", out)
 
     def test_active_subq_occupancy_blocks_full_key(self) -> None:
         # 5 active задач заняли весь ключ 1 (слоты 1..5): новые задачи этого

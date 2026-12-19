@@ -172,8 +172,9 @@ def key_slot(issue: int, slots: int) -> int:
     """Токен ёмкости для issue: issue % N, где 0 → N.
 
     Это номер токена 1..capacity, а не индекс ключа: реальный индекс
-    ``NVIDIA_API_KEY_<N>`` для токена даёт ``nvidia_key_indices`` (SubQ-режим
-    key_slot в work не передаёт).
+    ``NVIDIA_API_KEY_<N>`` для токена даёт ``nvidia_key_indices``. В
+    SubQ-режиме номер слота уходит в work тем же ``key_slot``; подстановка
+    ``SUBQ_API_KEY_<N>`` на стороне work — зависимость T117.
     """
     if slots < 1:
         return 1
@@ -225,13 +226,14 @@ def _subq_key_index(name: str) -> int | None:
     return index
 
 
-def subq_key_names(env: Mapping[str, str] | None = None) -> list[str]:
-    """Имена непустых SubQ-ключей по возрастанию индекса.
+def subq_configured_key_names(env: Mapping[str, str] | None = None) -> list[str]:
+    """Имена SubQ-ключей, реально настроенных (непустое значение), по индексу.
 
-    Источник ключа всегда динамический: ``SUBQ_API_KEY`` (1) и
-    ``SUBQ_API_KEY_<N>`` (2..16). Пустое значение = ключа нет; количество
-    ключей не хардкодится. Возвращаются только имена — значения ключей не
-    раскрываются ни в строках, ни в логах.
+    В GitHub Actions недоступный секрет приходит пустой строкой, поэтому
+    одного наличия имени в env недостаточно: настроенным считаем только
+    непустой ключ. Пустой список → явная деградация на NVIDIA-коридор с логом
+    причины (см. :func:`dispatch_slot_capacity`). Возвращаются только имена,
+    значения ключей не раскрываются.
     """
     source = os.environ if env is None else env
     found: dict[int, str] = {}
@@ -243,6 +245,11 @@ def subq_key_names(env: Mapping[str, str] | None = None) -> list[str]:
             continue
         found[index] = name
     return [found[index] for index in sorted(found)]
+
+
+def subq_key_names(env: Mapping[str, str] | None = None) -> list[str]:
+    """Совместимый алиас списка настроенных SubQ-ключей."""
+    return subq_configured_key_names(env)
 
 
 _FAH_CONFIG_CACHE: dict[str, Any] | None = None
@@ -446,7 +453,7 @@ def dispatch_slot_capacity(
     """
     source = os.environ if env is None else env
     nvidia_live = len(nvidia_key_names(source))
-    subq_live = len(subq_key_names(source))
+    subq_live = len(subq_configured_key_names(source))
     if not subq_live:
         # Живые ключи проверяются по непустому значению В МОМЕНТ выбора:
         # в GitHub Actions env-имя секрета есть всегда (пустая строка при
@@ -496,9 +503,9 @@ def subq_key_for_slot(slot: int, env: Mapping[str, str] | None = None) -> str | 
     ``SUBQ_API_KEY_2`` слот 1 закреплён за ``SUBQ_API_KEY_2``.
 
     Слоты идут БЛОКАМИ по ``providers.subq.limit``: слоты 1..limit → первый
-    живой ключ, limit+1..2*limit → второй, дальше по кругу. Поэтому каждый
-    ключ получает ровно свой лимит слотов и не больше. Слот вне
-    ``1..len(keys)*limit`` → None (fail-closed, как в work/key_slots.py).
+    живой ключ, limit+1..2*limit → второй, и так далее по живым ключам.
+    Поэтому каждый ключ получает ровно свой лимит слотов и не больше. Слот
+    вне ``1..len(keys)*limit`` → None (fail-closed, как в work/key_slots.py).
 
     Если выбранный ключ отсутствует/пуст (env изменился между перечислением и
     выбором), возвращается None: fail-closed, без подмены чужим ключом.
@@ -510,10 +517,36 @@ def subq_key_for_slot(slot: int, env: Mapping[str, str] | None = None) -> str | 
     limit = provider_key_limit("subq", source)
     if limit < 1 or slot > len(names) * limit:
         return None
-    name = names[((slot - 1) // limit) % len(names)]
+    name = names[(slot - 1) // limit]
     if not (source.get(name) or "").strip():
         return None
     return name
+
+
+def active_subq_key_slot(
+    api: GitHub, repo: str, issue: int, slots: int
+) -> int | None:
+    """Слот, с которым active-issue реально стартовала (progress), иначе None.
+
+    Пересчёт из текущей ёмкости неверен: после добавления SubQ-ключа issue
+    могла бы получить другой слот, чем фактически использовала, и занятость
+    соседнего ключа осталась бы недосчитанной. Progress хранит выданный
+    ``key_slot`` при dispatch; для старых прогонов без него остаётся текущий
+    mapping (задокументированный трейдофф).
+    """
+    try:
+        comments = api.issue_comments(repo, issue)
+    except (GitHubError, HarnessError):
+        return None
+    progress = load_progress(comments, DEFAULT_BOT_LOGIN)
+    raw = (progress.get("dispatch") or {}).get("key_slot")
+    try:
+        slot = int(raw)
+    except (TypeError, ValueError):
+        return None
+    if slot < 1 or slot > slots:
+        return None
+    return slot
 
 
 def log(message: str) -> None:
@@ -3776,7 +3809,7 @@ def main() -> int:
     subq = subq_route_active()
     if subq:
         # Только имена/количество: значения ключей не логируются.
-        subq_keys = subq_key_names()
+        subq_keys = subq_configured_key_names()
         log(f"subq route active: {len(subq_keys)} key(s) configured ({', '.join(subq_keys)})")
     # Closed issue с оставшимся harness:active всё ещё занимает слот.
     # Считаем его busy до явного снятия лейбла, иначе cleanup закрытой issue
@@ -3796,18 +3829,28 @@ def main() -> int:
     if subq:
         # Per-key occupancy (решение владельца 2026-12-19): слот принадлежит
         # конкретному ключу (блоки по лимиту), поэтому занятость считаем ПО
-        # КЛЮЧАМ, а не одним суммарным числом: active-прогон занимает слот
-        # своего ключа, и ни один ключ не должен получить больше своего лимита.
+        # КЛЮЧАМ, а не одним суммарным числом. Ключ active-прогона берём из
+        # progress (выданный при dispatch слот), а не пересчитываем из
+        # текущей ёмкости: после добавления ключа старый прогон иначе
+        # посчитался бы на чужом ключе. Для старых прогонов без записанного
+        # слота остаётся текущий mapping (трейдофф до их завершения).
         subq_limit = provider_key_limit("subq")
         occupied_by_key: dict[str, int] = {}
         used_slots: set[int] = set()
         for item in active:
-            active_slot = key_slot(int(item["number"]), slots)
+            active_number = int(item["number"])
+            active_slot = (
+                active_subq_key_slot(api, core_repo, active_number, slots)
+                or key_slot(active_number, slots)
+            )
             used_slots.add(active_slot)
             active_key = subq_key_for_slot(active_slot)
             if active_key:
                 occupied_by_key[active_key] = occupied_by_key.get(active_key, 0) + 1
-        free_slots = max(0, slots - len(used_slots))
+        # Свободно по фактическим active-прогонам (каждый = один слот), а не
+        # по числу уникальных слотов: два прогона на одном слоте всё равно
+        # занимают две единицы ёмкости.
+        free_slots = max(0, slots - len(active))
         log(
             "subq occupancy: "
             + ", ".join(
@@ -3824,7 +3867,7 @@ def main() -> int:
         if len(issues) > free_slots:
             log(
                 f"pending={len(issues)} > free={free_slots} "
-                f"(capacity {slots} - active {len(used_slots)}): стартуют только "
+                f"(capacity {slots} - active {len(active)}): стартуют только "
                 f"{free_slots}, остальные deferred (лимит на ключ священен)"
             )
     else:
@@ -4354,7 +4397,13 @@ def main() -> int:
             upsert_progress(
                 api, core_repo, number,
                 queued={"state": "done", "detail": f"dispatch выполнен: target `{target}`"},
-                dispatch={"state": "done", "detail": "work/agent dispatch'ован"},
+                # key_slot фиксируется на старте: occupancy active-прогонов
+                # читает его, а не пересчитывает из изменившейся ёмкости.
+                dispatch={
+                    "state": "done",
+                    "detail": "work/agent dispatch'ован",
+                    "key_slot": str(slot),
+                },
                 agent={"state": "running", "detail": "ожидаем запуск контейнера"},
             )
         except (GitHubError, HarnessError) as exc:
