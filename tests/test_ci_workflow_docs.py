@@ -1,12 +1,12 @@
 """Проводка docs-проверки в core/.github/workflows/ci.yml после C2.
 
-Документация переехала в fah-docs, оригиналы docs/ и локальный
-scripts/check_docs.py удалены. Shadow-шаг fah-docs из core CI убран:
+Документация переехала в fah-docs. Эта часть сплита #282 удаляет локальный
+scripts/check_docs.py и его проводку в CI (оригиналы docs/ в core удаляются
+остальными частями сплита). Shadow-шаг fah-docs из core CI убран:
 check_docs листа ждёт guides/CAPABILITIES.md и REQUIRED_GUIDES, которых
-в core-дереве после удаления оригиналов нет, поэтому shadow не мог
-быть зелёным. Локальный Docs check тоже убран вместе со скриптом;
-нового link-check в этой задаче не заводим. CI гоняет только
-Unit tests и Config check.
+в core-дереве нет, поэтому shadow не мог быть зелёным. Локальный Docs check
+тоже убран вместе со скриптом; нового link-check в этой задаче не заводим.
+CI гоняет только Unit tests и Config check.
 """
 from __future__ import annotations
 
@@ -49,7 +49,7 @@ class CiDocsWorkflowTest(unittest.TestCase):
             run = step.get("run") or ""
             self.assertNotIn("scripts/check_docs.py", run)
             self.assertNotIn("check_docs.py", run)
-        # Локальный скрипт удалён вместе с docs-оригиналами (C2).
+        # Локальный скрипт удалён в этой части сплита (C2).
         self.assertFalse((ROOT / "scripts" / "check_docs.py").exists())
 
     def test_unit_and_config_steps_present_in_order(self) -> None:
