@@ -29,6 +29,11 @@ from scripts.common import (  # noqa: E402
     write_json,
 )
 
+# Allowlist expression'ов ${{ secrets.* }} лежит в корне репозитория с кодом
+# guard'а (trusted main в verify, checkout fah-core в publish), а не в
+# сканируемом target-клоне: патч target'а не должен уметь менять конфиг скана.
+GITLEAKS_CONFIG = ROOT / ".gitleaks.toml"
+
 
 def load_rules(path: Path) -> dict[str, Any]:
     try:
@@ -203,11 +208,16 @@ def gitleaks(repo: Path, patch_path: Path | None = None) -> list[str]:
         lines = added_lines(patch_path)
     if not lines:
         return []
+    cmd = [
+        "gitleaks", "detect", "--pipe", "--redact", "--exit-code", "1",
+        "--no-banner", "--no-color", "-v",
+    ]
+    # Явный --config: allowlist expression'ов не зависит от cwd/окружения.
+    # Если файла нет (старый checkout), поведение прежнее — default rules.
+    if GITLEAKS_CONFIG.is_file():
+        cmd.extend(["--config", str(GITLEAKS_CONFIG)])
     proc = subprocess.run(
-        [
-            "gitleaks", "detect", "--pipe", "--redact", "--exit-code", "1",
-            "--no-banner", "--no-color", "-v",
-        ],
+        cmd,
         input="\n".join(lines) + "\n",
         text=True,
         capture_output=True,

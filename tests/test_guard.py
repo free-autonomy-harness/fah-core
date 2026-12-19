@@ -366,6 +366,48 @@ class GuardTest(unittest.TestCase):
         self.assertTrue(any("gitleaks" in v for v in report["violations"]))
         self.assertIn(FAKE_SECRET, stdin_path.read_text(encoding="utf-8"))
 
+    def test_gitleaks_passes_repo_config_to_binary(self) -> None:
+        # Allowlist expression'ов живёт в .gitleaks.toml корня репо с кодом
+        # guard'а и передаётся сканеру явно, без опоры на cwd.
+        config = ROOT / ".gitleaks.toml"
+        self.assertTrue(config.is_file())
+        bindir, _stdin_path, args_path = self._install_fake_gitleaks()
+        (self.repo / "README.md").write_text("hello\n", encoding="utf-8")
+        with self._run_with_fake_gitleaks(bindir):
+            report = self.run_guard(use_gitleaks=True)
+        self.assertTrue(report["ok"], report["violations"])
+        args = args_path.read_text(encoding="utf-8").split()
+        self.assertIn("--config", args)
+        self.assertEqual(args[args.index("--config") + 1], str(config))
+
+    def test_gitleaks_config_extends_defaults_and_scopes_allowlist(self) -> None:
+        # Конфиг не выключает правила: штатный набор расширяется, а
+        # allowlist сужен до expression-токена secrets.<IDENT>.
+        text = (ROOT / ".gitleaks.toml").read_text(encoding="utf-8")
+        self.assertIn("useDefault = true", text)
+        self.assertIn('regexTarget = "secret"', text)
+        self.assertIn(r"^secrets\.", text)
+        self.assertNotIn("[[rules]]", text)
+
+    @unittest.skipUnless(shutil.which("gitleaks"), "gitleaks binary is not installed")
+    def test_gitleaks_real_binary_expression_is_not_secret_but_key_is(self) -> None:
+        (self.repo / "README.md").write_text(
+            "NVIDIA_API_KEY: ${{ secrets.FAIN_NVIDIA_API_KEY || secrets.NVIDIA_API_KEY_2 }}\n",
+            encoding="utf-8",
+        )
+        report = self.run_guard(use_gitleaks=True)
+        self.assertTrue(report["ok"], report["violations"])
+
+        # Позитивный контроль: фиктивный, но настоящий по форме ключ
+        # по-прежнему детектится (правило не отключено allowlist'ом).
+        fake_key = "nvapi-" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"
+        (self.repo / "README.md").write_text(
+            f"NVIDIA_API_KEY: {fake_key}\n", encoding="utf-8"
+        )
+        report = self.run_guard(use_gitleaks=True)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("gitleaks" in v for v in report["violations"]))
+
     def test_gitleaks_added_binary_is_denied_not_text_scanned(self) -> None:
         # У бинаря нет текстовых added lines: в --pipe он не подаётся,
         # а добавление блокируется deny_binary (fail-closed).
