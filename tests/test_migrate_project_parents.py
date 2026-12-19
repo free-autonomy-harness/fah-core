@@ -5,6 +5,13 @@ apply ставит маркер `Родитель: owner/repo#N` в body, native
 (child id, не номер) и лейбл `harness:project` на родителе. A/B-пары и сам
 родитель пропускаются; повторный прогон — no-op; сбой одного issue
 (fail-soft) не прерывает миграцию.
+
+Маркер разбирается как точная строка `Родитель: owner/repo#N`, а не
+подстрокой `PARENT_MARK in body`. Точный маркер текущего родителя — no-op
+(есть native-связь) или relink (связь потеряна); маркер другого repo/issue,
+malformed-маркер или несколько маркеров — явный конфликт: dry-run показывает
+план без мутаций, apply пропускает issue с fail-soft ошибкой и продолжает
+остальные; POST/PATCH/label для конфликтного issue запрещены.
 """
 from __future__ import annotations
 
@@ -83,6 +90,74 @@ class DryRunTest(unittest.TestCase):
         actions = {row["number"]: row["action"] for row in report}
         self.assertEqual(actions[63], "would_attach")
         self.assertEqual(actions[64], "skipped_ab_pair")
+
+
+class ParseMarkerTest(unittest.TestCase):
+    """Точный разбор маркера `Родитель: owner/repo#N` (не подстрока)."""
+
+    def test_exact_marker_parsed(self) -> None:
+        body = f"Сделать фичу\n\n{PARENT_MARK}o/fah-core#25\n"
+        markers, malformed = mig.parse_parent_markers(body)
+        self.assertEqual(markers, [mig.ParentMarker("o/fah-core", 25)])
+        self.assertEqual(malformed, [])
+
+    def test_substring_mention_is_not_a_marker(self) -> None:
+        """`PARENT_MARK in body` внутри строки маркером не считается."""
+        markers, malformed = mig.parse_parent_markers(
+            "см. Родитель: o/fah-core#25 в тексте задачи"
+        )
+        self.assertEqual(markers, [])
+        self.assertEqual(malformed, [])
+
+    def test_malformed_lines_are_reported(self) -> None:
+        for line in (
+            "Родитель: fah-core#25",  # нет owner
+            "Родитель: o/fah-core#25 хвост",  # лишний текст
+            "Родитель: неизвестно",  # не ссылка
+            "Родитель: o/fah-core#abc",  # не номер
+            "Родитель: o/fah-core#",  # пустой номер
+        ):
+            with self.subTest(line=line):
+                markers, malformed = mig.parse_parent_markers(line)
+                self.assertEqual(markers, [])
+                self.assertEqual(len(malformed), 1)
+
+    def test_multiple_correct_markers_collected(self) -> None:
+        body = f"{PARENT_MARK}o/fah-core#25\n{PARENT_MARK}o/fah-core#48\n"
+        markers, malformed = mig.parse_parent_markers(body)
+        self.assertEqual(
+            markers, [mig.ParentMarker("o/fah-core", 25), mig.ParentMarker("o/fah-core", 48)]
+        )
+        self.assertEqual(malformed, [])
+
+
+class ShouldAttachMarkerTest(unittest.TestCase):
+    """Вердикт по маркеру: точный — skip, чужой/malformed/несколько — конфликт."""
+
+    def test_exact_marker_of_current_parent_is_skip(self) -> None:
+        it = issue(63, body=f"Сделать фичу\n\n{PARENT_MARK}o/fah-core#25\n")
+        self.assertEqual(mig.should_attach(it, "fain", 25, CORE_REPO), "skipped_marker")
+
+    def test_wrong_repo_is_conflict(self) -> None:
+        it = issue(63, body=f"{PARENT_MARK}o/other#25\n")
+        self.assertEqual(mig.should_attach(it, "fain", 25, CORE_REPO), "conflict_marker")
+
+    def test_wrong_issue_is_conflict(self) -> None:
+        it = issue(63, body=f"{PARENT_MARK}o/fah-core#48\n")
+        self.assertEqual(mig.should_attach(it, "fain", 25, CORE_REPO), "conflict_marker")
+
+    def test_malformed_marker_is_conflict(self) -> None:
+        it = issue(63, body="Родитель: какая-то произвольная строка\n")
+        self.assertEqual(mig.should_attach(it, "fain", 25, CORE_REPO), "conflict_marker")
+
+    def test_multiple_markers_are_conflict(self) -> None:
+        it = issue(63, body=f"{PARENT_MARK}o/fah-core#25\n{PARENT_MARK}o/fah-core#48\n")
+        self.assertEqual(mig.should_attach(it, "fain", 25, CORE_REPO), "conflict_marker")
+
+    def test_midline_mention_does_not_skip_or_conflict(self) -> None:
+        """Упоминание маркера внутри строки — не маркер: issue привязывается."""
+        it = issue(63, body="см. Родитель: o/fah-core#25 в тексте")
+        self.assertEqual(mig.should_attach(it, "fain", 25, CORE_REPO), "attach")
 
 
 class ApplyTest(unittest.TestCase):
@@ -190,6 +265,82 @@ class IdempotencyTest(unittest.TestCase):
             report = mig.migrate(api, sub, CORE_REPO, apply=False)
         self.assertEqual([row["action"] for row in report], ["would_relink"])
         sub.add_sub_issue.assert_not_called()
+
+
+class MarkerConflictTest(unittest.TestCase):
+    """Конфликтный маркер: явный план в dry-run, fail-soft skip в apply."""
+
+    CONFLICT_BODIES = {
+        "wrong_repo": f"{PARENT_MARK}o/other#25\n",
+        "wrong_issue": f"{PARENT_MARK}o/fah-core#48\n",
+        "malformed": "Родитель: что-то не то\n",
+        "multiple": f"{PARENT_MARK}o/fah-core#25\n{PARENT_MARK}o/fah-core#48\n",
+    }
+
+    def test_dry_run_conflicts_show_plan_without_mutations(self) -> None:
+        for name, body in self.CONFLICT_BODIES.items():
+            with self.subTest(name=name):
+                api = make_api([issue(63, body=body, id_=5063)])
+                sub = make_sub()
+                with mock.patch.object(mig, "project_parents", return_value={"fain": 25}):
+                    report = mig.migrate(api, sub, CORE_REPO, apply=False)
+                self.assertEqual(len(report), 1)
+                self.assertTrue(
+                    report[0]["action"].startswith("conflict_marker:"),
+                    report[0]["action"],
+                )
+                # Ни одной мутации для конфликтного issue.
+                sub.add_sub_issue.assert_not_called()
+                api.patch.assert_not_called()
+                api.add_labels.assert_not_called()
+                api.ensure_label.assert_not_called()
+
+    def test_apply_conflicts_fail_soft_without_mutations(self) -> None:
+        for name, body in self.CONFLICT_BODIES.items():
+            with self.subTest(name=name):
+                api = make_api([issue(63, body=body, id_=5063)])
+                sub = make_sub()
+                with mock.patch.object(mig, "project_parents", return_value={"fain": 25}):
+                    report = mig.migrate(api, sub, CORE_REPO, apply=True)
+                self.assertEqual(len(report), 1)
+                self.assertTrue(
+                    report[0]["action"].startswith("error: conflict:"),
+                    report[0]["action"],
+                )
+                # POST/PATCH/label для конфликта запрещены; чужой маркер
+                # не переписывается и не удаляется.
+                sub.add_sub_issue.assert_not_called()
+                api.patch.assert_not_called()
+                api.add_labels.assert_not_called()
+                api.ensure_label.assert_not_called()
+
+    def test_one_conflict_does_not_stop_migration(self) -> None:
+        api = make_api(
+            [
+                issue(63, body=self.CONFLICT_BODIES["wrong_repo"], id_=5063),
+                issue(64, id_=5064),
+            ]
+        )
+        sub = make_sub()
+        with mock.patch.object(mig, "project_parents", return_value={"fain": 25}):
+            report = mig.migrate(api, sub, CORE_REPO, apply=True)
+        actions = {row["number"]: row["action"] for row in report}
+        self.assertTrue(actions[63].startswith("error: conflict:"), actions[63])
+        self.assertEqual(actions[64], "attached")  # остальные продолжились
+        sub.add_sub_issue.assert_called_once_with(CORE_REPO, 25, 5064)
+
+    def test_exact_marker_with_native_link_is_noop(self) -> None:
+        """Точный маркер текущего родителя + native-связь — полный no-op."""
+        api = make_api(
+            [issue(63, body=f"Сделать фичу\n\n{PARENT_MARK}o/fah-core#25\n", id_=5063)]
+        )
+        sub = make_sub(children=[{"number": 63, "id": 5063}])
+        with mock.patch.object(mig, "project_parents", return_value={"fain": 25}):
+            report = mig.migrate(api, sub, CORE_REPO, apply=True)
+        self.assertEqual([row["action"] for row in report], ["skipped_marker"])
+        sub.add_sub_issue.assert_not_called()
+        api.patch.assert_not_called()
+        api.add_labels.assert_not_called()
 
 
 class FailSoftTest(unittest.TestCase):
