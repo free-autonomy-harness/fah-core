@@ -20,6 +20,7 @@ class PublishDeployGateTest(unittest.TestCase):
         core.get_issue.return_value = {
             "number": 9,
             "title": "[sandbox] test",
+            "body": "",
             "labels": [{"name": "harness:active"}, {"name": "target:sandbox"}],
         }
         core.issue_comments.return_value = []

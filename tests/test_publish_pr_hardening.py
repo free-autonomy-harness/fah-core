@@ -822,6 +822,7 @@ class PublishIntegrationTest(unittest.TestCase):
         core.get_issue.return_value = {
             "number": 66,
             "title": "[console] P6.4",
+            "body": "",
             "labels": [{"name": "harness:continue"}, {"name": "target:sandbox"}],
         }
         queue = list(pulls)
