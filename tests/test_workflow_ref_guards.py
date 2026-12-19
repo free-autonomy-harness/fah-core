@@ -5,11 +5,14 @@
 ``github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'``.
 
 Левая часть условия намеренно не ограничивает остальные события: schedule,
-workflow_run, issues, issue_comment, pull_request и push GitHub запускает с
-default branch (или с ref события), поэтому их поведение не меняется.
+workflow_run, issues и issue_comment запускаются с default branch, push — с
+ref'а запушенной ветки, а pull_request — с merge-ref'а ``refs/pull/N/merge``
+(не с default branch), поэтому их поведение не меняется.
 """
 from __future__ import annotations
 
+import re
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -19,6 +22,9 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 
 GUARD = "github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'"
+REF_MAIN = "github.ref == 'refs/heads/main'"
+DISPATCH_PIN = "github.event_name == 'workflow_dispatch'"
+EVENT_NAME = re.compile(r"github\.event_name\s*(==|!=)\s*'([^']+)'")
 
 # workflow -> job, на котором исполняются secrets/App-token.
 GUARDED = {
@@ -92,6 +98,38 @@ def normalized(expr: str) -> str:
     return " ".join(expr.split())
 
 
+def workflow_files(directory: Path = WORKFLOWS) -> list[Path]:
+    """Все workflow-файлы: GitHub принимает и *.yml, и *.yaml."""
+    return sorted([*directory.glob("*.yml"), *directory.glob("*.yaml")])
+
+
+def uses_secrets(job_doc: dict) -> bool:
+    text = yaml.safe_dump(job_doc, sort_keys=False)
+    return "create-github-app-token" in text or "secrets." in text
+
+
+def pinned_off_dispatch(expr: str) -> bool:
+    """if явно исключает dispatch или пинится к не-dispatch событию."""
+    for op, event in EVENT_NAME.findall(expr):
+        if op == "!=" and event == "workflow_dispatch":
+            return True
+        if op == "==" and event != "workflow_dispatch":
+            return True
+    return False
+
+
+def dispatch_pin_without_escape(expr: str) -> bool:
+    """Dispatch-пин в if безопасен только как конъюнкция с main-guard.
+
+    ``||`` вместе с пином может вернуть dispatch в обход main-guard
+    (``ref == main || event_name == 'workflow_dispatch'``), поэтому такой if
+    отбраковывается целиком, а не разбирается подстрочно.
+    """
+    if DISPATCH_PIN not in expr:
+        return True
+    return "||" not in expr and REF_MAIN in expr
+
+
 class WorkflowRefGuardTest(unittest.TestCase):
     def test_dispatch_only_workflows_have_exact_guard(self) -> None:
         for workflow, job in GUARDED.items():
@@ -105,10 +143,8 @@ class WorkflowRefGuardTest(unittest.TestCase):
     def test_guard_sits_on_job_that_uses_secrets_or_app_token(self) -> None:
         for workflow, job in GUARDED.items():
             with self.subTest(workflow=workflow, job=job):
-                job_doc = load(workflow)["jobs"][job]
-                text = yaml.safe_dump(job_doc, sort_keys=False)
                 self.assertTrue(
-                    "create-github-app-token" in text or "secrets." in text,
+                    uses_secrets(load(workflow)["jobs"][job]),
                     f"{workflow}:{job} не исполняет secrets/App-token",
                 )
 
@@ -116,6 +152,38 @@ class WorkflowRefGuardTest(unittest.TestCase):
         for workflow, expected in TRIGGERS.items():
             with self.subTest(workflow=workflow):
                 self.assertEqual(set(triggers(load(workflow))), expected)
+
+    def test_every_secret_job_in_dispatch_workflow_is_pinned(self) -> None:
+        """Инвариант по всем workflow, а не по GUARDED: новый workflow или
+        второй секрет-джоб в существующем тоже обязаны быть прикрыты."""
+        checked = 0
+        for path in workflow_files():
+            doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+            if not isinstance(doc, dict) or "workflow_dispatch" not in triggers(doc):
+                continue
+            for job, job_doc in (doc.get("jobs") or {}).items():
+                if not uses_secrets(job_doc):
+                    continue
+                checked += 1
+                expr = normalized(job_if(doc, job))
+                with self.subTest(workflow=path.name, job=job):
+                    self.assertTrue(
+                        (REF_MAIN in expr or pinned_off_dispatch(expr))
+                        and dispatch_pin_without_escape(expr),
+                        f"{path.name}:{job} исполняет secrets/App-token под "
+                        f"workflow_dispatch без ref-гарда main или event-pin'а: {expr!r}",
+                    )
+        self.assertGreater(checked, 0, "скан не нашёл ни одного секрет-джоба")
+
+    def test_workflow_files_scan_covers_yml_and_yaml(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a.yml").write_text("", encoding="utf-8")
+            (root / "b.yaml").write_text("", encoding="utf-8")
+            (root / "c.txt").write_text("", encoding="utf-8")
+            self.assertEqual(
+                [path.name for path in workflow_files(root)], ["a.yml", "b.yaml"]
+            )
 
     def test_dispatch_keeps_event_matrix_under_guard(self) -> None:
         actual = normalized(job_if(load("dispatch.yml"), "dispatch"))
