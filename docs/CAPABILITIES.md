@@ -11,7 +11,7 @@
 - Статусы: `OK` (реализовано и покрыто), `PARTIAL` (есть нюанс), `LOST` (было,
   сломано), `PLANNED`.
 
-Проверено: 2026-12-15 (независимый аудит, GitHub API + curl). Код: `fah-core`, `fah-work`, `fah-console`, `fah-shell`, `fah-docs`, `oauth-worker-tool`, `fain`, `fah-connection`, `fah-chronicle`, `fah-verify`, `fah-manage-settings` (переименования и принцип резолва имён — CV156/CV181).
+Проверено: 2026-12-15 (независимый аудит, GitHub API + curl). Код: `fah-core`, `fah-work`, `fah-console`, `fah-shell`, `fah-docs`, `dev-oauth`, `fain`, `fah-connection`, `fah-chronicle`, `fah-verify`, `fah-manage-settings` (переименования и принцип резолва имён — CV156/CV181).
 
 ## 1. Цикл и диспетчеризация
 

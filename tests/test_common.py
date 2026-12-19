@@ -459,7 +459,7 @@ class CommonTest(unittest.TestCase):
     def test_load_target_canonicalizes_oauth_worker_alias(self) -> None:
         manifest = load_target("oauth-worker")
         self.assertEqual(manifest["alias"], "oauth-worker-tool")
-        self.assertEqual(manifest["repo"], "free-autonomy-harness/oauth-worker-tool")
+        self.assertEqual(manifest["repo"], "free-autonomy-harness/dev-oauth")
 
     def test_load_target_unknown_alias_still_fails(self) -> None:
         with self.assertRaises(HarnessError):
