@@ -47,7 +47,9 @@ def all_done_progress() -> dict[str, Any]:
         "patch": {"state": "done"},
         "verify": {"state": "done"},
         "pr": {"state": "done"},
+        "external": {"state": "done"},
         "merge": {"state": "done"},
+        "deploy": {"state": "done"},
         "done": {"state": "done"},
     }
 
@@ -499,6 +501,128 @@ class ReviewFixesTest(unittest.TestCase):
             action = progress_check.sync_comment(api, "o/r", 7, [], bot=BOT)
         self.assertEqual(action, "clean")
         self.assertEqual(api.posted, [])
+
+
+class FinishedStageConsistencyTest(unittest.TestCase):
+    """#342: finished: true требует завершённых этапов конвейера."""
+
+    def collect(self, progress, state):
+        return progress_check.collect_issue_text(
+            render_progress(progress) if progress is not None else "",
+            state_comment(state),
+        )
+
+    def test_finished_true_with_pending_patch(self) -> None:
+        """finished=true при patch=pending — явная ошибка, не молчаливый success."""
+        text = self.collect(
+            {"agent": {"state": "done"}, "patch": {"state": "pending"}},
+            {"iteration": 2, "finished": True},
+        )
+        contradictions = progress_check.find_contradictions(text)
+        self.assertEqual(len(contradictions), 1)
+        self.assertIn("finished: true", contradictions[0])
+        self.assertIn("Патч и guard", contradictions[0])
+        self.assertIn("pending", contradictions[0])
+
+    def test_finished_true_with_running_verify(self) -> None:
+        """verify=running так же несовместим с finished=true, как pending."""
+        text = self.collect(
+            {"verify": {"state": "running"}},
+            {"iteration": 2, "finished": True},
+        )
+        contradictions = progress_check.find_contradictions(text)
+        self.assertEqual(len(contradictions), 1)
+        self.assertIn("Проверки target", contradictions[0])
+        self.assertIn("running", contradictions[0])
+
+    def test_finished_true_with_running_pr(self) -> None:
+        """running PR/merge считается незавершённым этапом правила 1."""
+        text = self.collect(
+            {"pr": {"state": "running"}},
+            {"iteration": 2, "finished": True},
+        )
+        contradictions = progress_check.find_contradictions(text)
+        self.assertEqual(len(contradictions), 1)
+        self.assertIn("Pull request", contradictions[0])
+        self.assertIn("running", contradictions[0])
+
+    def test_finished_true_with_unfinished_external(self) -> None:
+        """external в наборе обязательных: и pending, и running флагаются."""
+        for stage_state in ("pending", "running"):
+            with self.subTest(stage_state=stage_state):
+                text = self.collect(
+                    {"external": {"state": stage_state}},
+                    {"iteration": 2, "finished": True},
+                )
+                contradictions = progress_check.find_contradictions(text)
+                self.assertEqual(len(contradictions), 1)
+                self.assertIn("Внешняя проверка", contradictions[0])
+                self.assertIn(stage_state, contradictions[0])
+
+    def test_finished_true_with_multiple_unfinished_stages_lists_all(self) -> None:
+        """Несколько незавершённых этапов — одно сообщение с перечислением."""
+        text = self.collect(
+            {"patch": {"state": "pending"}, "verify": {"state": "running"}},
+            {"iteration": 2, "finished": True},
+        )
+        contradictions = progress_check.find_contradictions(text)
+        self.assertEqual(len(contradictions), 1)
+        self.assertIn("Патч и guard", contradictions[0])
+        self.assertIn("Проверки target", contradictions[0])
+        self.assertIn("этапы", contradictions[0])
+        self.assertIn("не завершены", contradictions[0])
+
+    def test_finished_true_with_failed_stage_reports_only_rule_3(self) -> None:
+        """failed-этап не дублируется правилом 5 (оно только pending/running)."""
+        text = self.collect(
+            {"patch": {"state": "failed"}},
+            {"iteration": 2, "finished": True},
+        )
+        contradictions = progress_check.find_contradictions(text)
+        self.assertEqual(len(contradictions), 1)
+        self.assertIn("failed", contradictions[0])
+        self.assertNotIn("не завершён", contradictions[0])
+
+    def test_finished_true_with_pending_patch_markdown_fallback(self) -> None:
+        """Fallback без JSON: markdown-строка patch=pending тоже ловится."""
+        body = (
+            "## Harness: что происходит\n"
+            "- ✅ **Агент и модель**: done\n"
+            "- ⏳ **Патч и guard**: pending\n"
+        )
+        text = progress_check.collect_issue_text(
+            body, state_comment({"iteration": 2, "finished": True})
+        )
+        contradictions = progress_check.find_contradictions(text)
+        self.assertEqual(len(contradictions), 1)
+        self.assertIn("Патч и guard", contradictions[0])
+
+    def test_finished_true_with_all_stages_done_is_silent(self) -> None:
+        """Валидный кейс: finished=true и все этапы завершены."""
+        text = self.collect(
+            all_done_progress(), {"iteration": 2, "finished": True}
+        )
+        self.assertEqual(progress_check.find_contradictions(text), [])
+
+    def test_finished_true_ignores_absent_stages(self) -> None:
+        """Не записанный в JSON этап не считается pending: не спамим."""
+        text = self.collect(
+            {"pr": {"state": "done"}, "merge": {"state": "done"}},
+            {"iteration": 2, "finished": True},
+        )
+        self.assertEqual(progress_check.find_contradictions(text), [])
+
+    def test_finished_false_with_all_stages_done_is_silent(self) -> None:
+        """Обратное направление намеренно не флагается: finished=false безопасно.
+
+        Проверка односторонняя: «ещё не finished» при завершённых этапах —
+        штатное переходное окно (state пишется раньше/позже progress), а не
+        противоречие; спамить issue за него нельзя.
+        """
+        text = self.collect(
+            all_done_progress(), {"iteration": 2, "finished": False}
+        )
+        self.assertEqual(progress_check.find_contradictions(text), [])
 
 
 if __name__ == "__main__":

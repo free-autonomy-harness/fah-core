@@ -12,13 +12,18 @@
 
 1. done-утверждение (лейбл ``harness:done``, ``"finished": true`` в state,
    строка «Завершено: да») при этапе «Pull request»/«Merge» в состоянии
-   ``pending``;
+   ``pending``/``running``;
 2. все этапы progress-блока ``done``/``skipped``/``give-up`` при лейбле
    ``harness:failed`` (``give-up`` — допустимое терминальное состояние:
    done-этап ``queued=done`` + ``done=give-up`` противоречит только failed);
 3. ``"finished": true`` в state при этапе в состоянии ``failed``;
 4. ``summary`` заявляет «всё готово», а ``next`` указывает следующий шаг
-   (правило оркестратора: «либо доделай, либо оставь finished: false»).
+   (правило оркестратора: «либо доделай, либо оставь finished: false»);
+5. ``"finished": true`` в state при этапе «Патч и guard»/«Проверки
+   target»/«Внешняя проверка» в состоянии ``pending``/``running`` (#342:
+   «задача завершена» при незавершённом конвейере — явная ошибка отчёта,
+   а не молчаливый success; ``pr``/``merge`` и ``failed`` уже ловят
+   правила 1 и 3).
 
 Текст для проверки собирает ``collect_issue_text``: тело progress-комментария
 (``<!-- harness-progress v1 -->``) + тело state-комментария
@@ -59,6 +64,24 @@ STAGE_LABEL_RU: dict[str, str] = {key: label for key, label in PROGRESS_STAGES}
 STAGE_LABEL_BY_RU: dict[str, str] = {label.lower(): key for key, label in PROGRESS_STAGES}
 
 _STAGE_STATES = {"pending", "running", "done", "failed", "skipped", "give-up"}
+
+# Незавершённые состояния этапа: finished: true при них невозможен.
+_UNFINISHED_STATES = {"pending", "running"}
+
+# Этапы конвейера, которые обязаны быть завершены при finished: true.
+# Набор намеренно ограничен этапами между агентом и merge:
+# - pr/merge проверяет правило 1 (done-утверждение при pending/running), а не
+#   это правило, иначе на одно противоречие было бы два сообщения;
+# - failed-этапы любого вида ловит правило 3;
+# - agent идёт до patch: незавершённый агент при finished обычно тянет за
+#   собой pending patch/verify и будет виден там;
+# - deploy/done относятся к публикации после merge и могут законно отставать
+#   от finished в state (живой smoke, внешний оператор), поэтому не флагаются.
+# external здесь — этап «Внешняя проверка» progress-конвейера (core
+# external/verify), а не «внешние требования» агента из CV166: откладывание
+# последних на оператора не отменяет незавершённый этап конвейера; если этап
+# неприменим, его помечают skipped, а не pending.
+_FINISHED_REQUIRED_STAGES = ("patch", "verify", "external")
 
 # done-утверждения в тексте комментария.
 DONE_LABEL = "harness:done"
@@ -255,7 +278,7 @@ def find_contradictions(text: str) -> list[str]:
     unfinished_stages = [
         key
         for key in ("pr", "merge")
-        if stages.get(key) == "pending"
+        if stages.get(key) in _UNFINISHED_STATES
         or (failed_counts and stages.get(key) == "failed")
     ]
     if done_sources and unfinished_stages:
@@ -285,6 +308,33 @@ def find_contradictions(text: str) -> list[str]:
         contradictions.append(
             "state утверждает `finished: true`, но этап " + names + " — failed"
         )
+
+    # #342: finished: true требует завершённых этапов конвейера. pr/merge
+    # ловит правило 1, failed-этапы — правило 3; патч, проверки target и
+    # внешняя проверка в pending/running раньше проходили молча, и отчёт
+    # «задача завершена» выглядел успехом при живом конвейере.
+    if _state_finished(state):
+        unfinished = [
+            key
+            for key in _FINISHED_REQUIRED_STAGES
+            if stages.get(key) in _UNFINISHED_STATES
+        ]
+        if unfinished:
+            names = ", ".join(
+                f"«{STAGE_LABEL_RU[key]}» ({stages[key]})" for key in unfinished
+            )
+            if len(unfinished) == 1:
+                contradictions.append(
+                    "state утверждает `finished: true`, но этап "
+                    + names
+                    + " не завершён"
+                )
+            else:
+                contradictions.append(
+                    "state утверждает `finished: true`, но этапы "
+                    + names
+                    + " не завершены"
+                )
 
     if isinstance(state, dict):
         summary = _norm(state.get("summary"))
