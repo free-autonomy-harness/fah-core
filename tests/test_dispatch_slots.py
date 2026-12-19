@@ -142,6 +142,58 @@ class KeyCapacityUnitTest(unittest.TestCase):
             dispatch.dispatch_slot_capacity(0, env=env, config=config), 2
         )
 
+    def test_nvidia_slot_indices_use_real_key_names(self) -> None:
+        # Meta-review #1: слот указывает на РЕАЛЬНОЕ env-имя живого ключа.
+        config = {"providers": {"nvidia": {"limit": 1}}}
+        # Разреженный индекс: жив только _16 (раньше слот 1 → несуществующий _1).
+        self.assertEqual(
+            dispatch.nvidia_key_indices(
+                {"NVIDIA_API_KEY_16": "k"}, config=config
+            ),
+            [16],
+        )
+        # Дыра в нумерации: _1 и _3 без _2.
+        self.assertEqual(
+            dispatch.nvidia_key_indices(
+                {"NVIDIA_API_KEY_1": "a", "NVIDIA_API_KEY_3": "c"}, config=config
+            ),
+            [1, 3],
+        )
+        # Базовое имя и _1 резолвятся в один секрет (work предпочитает _1) —
+        # без дедупликации один ключ получил бы двойную ёмкость.
+        self.assertEqual(
+            dispatch.nvidia_key_indices(
+                {"NVIDIA_API_KEY": "base", "NVIDIA_API_KEY_1": "one"}, config=config
+            ),
+            [1],
+        )
+        # Базовое имя без нумерованных — индекс 1 (work fallback на base).
+        self.assertEqual(
+            dispatch.nvidia_key_indices({"NVIDIA_API_KEY": "base"}, config=config),
+            [1],
+        )
+
+    def test_nvidia_slot_indices_repeat_each_key_by_limit(self) -> None:
+        # limit>1: каждый живой ключ получает ровно limit токенов, но слот
+        # всегда указывает на реальный индекс (не 1..capacity).
+        env = {"NVIDIA_API_KEY_2": "a", "NVIDIA_API_KEY_5": "b"}
+        config = {"providers": {"nvidia": {"limit": 2}}}
+        self.assertEqual(
+            dispatch.nvidia_key_indices(env, config=config), [2, 2, 5, 5]
+        )
+        self.assertEqual(
+            dispatch.dispatch_slot_capacity(0, env=env, config=config), 4
+        )
+
+    def test_nvidia_slot_indices_corridor_without_keys(self) -> None:
+        # Без живых ключей — прежний коридор: слот = номер 1..HARNESS_KEY_SLOTS.
+        self.assertEqual(
+            dispatch.nvidia_key_indices({}), [1]
+        )
+        self.assertEqual(
+            dispatch.nvidia_key_indices({"HARNESS_KEY_SLOTS": "3"}), [1, 2, 3]
+        )
+
     def test_without_keys_capacity_is_fixed_corridor(self) -> None:
         self.assertEqual(dispatch.dispatch_slot_capacity(10, env={}), 1)
         self.assertEqual(
@@ -184,6 +236,27 @@ class KeyCapacityUnitTest(unittest.TestCase):
             )
         self.assertEqual(capacity, 1)
         self.assertIn("деградация на NVIDIA", out.getvalue())
+
+    def test_degradation_does_not_depend_on_env_name_presence(self) -> None:
+        # Meta-review #3: в GitHub Actions имя SUBQ_API_KEY есть всегда
+        # (пустая строка при недоступном секрете), поэтому критерий — живые
+        # ключи в момент выбора, а не наличие имени в env.
+        out = io.StringIO()
+        with redirect_stdout(out):
+            dispatch.dispatch_slot_capacity(
+                0, env={"NVIDIA_API_KEY": "test-nvidia"}
+            )
+        self.assertIn("деградация на NVIDIA", out.getvalue())
+
+    def test_live_subq_key_does_not_log_degradation(self) -> None:
+        # Обратная сторона #3: при живом ключе лог деградации не постоянен.
+        out = io.StringIO()
+        with redirect_stdout(out):
+            capacity = dispatch.dispatch_slot_capacity(
+                0, env={"SUBQ_API_KEY": "test-subq"}
+            )
+        self.assertEqual(capacity, 5)
+        self.assertNotIn("деградация", out.getvalue())
 
     def test_both_subq_and_nvidia_live_capacity_is_subq_only(self) -> None:
         # Meta-review #2: SubQ-режим не передаёт key_slot в work, NVIDIA-слоты
@@ -300,6 +373,7 @@ class DispatchSlotsTest(unittest.TestCase):
         *,
         subq: bool = False,
         nvidia: bool = False,
+        extra_env: dict[str, str] | None = None,
     ):
         env = {"GITHUB_REPOSITORY": "o/r"}
         if slots is not None:
@@ -310,6 +384,7 @@ class DispatchSlotsTest(unittest.TestCase):
             env["SUBQ_API_KEY"] = "test-subq-key"
         if nvidia:
             env["NVIDIA_API_KEY"] = "test-nvidia-key"
+        env.update(extra_env or {})
         with ExitStack() as stack:
             stack.enter_context(mock.patch.dict(os.environ, env, clear=True))
             stack.enter_context(mock.patch.object(dispatch, "GitHub", return_value=api))
@@ -592,6 +667,64 @@ class DispatchSlotsTest(unittest.TestCase):
         self.assertEqual(code, 0)
         api.dispatch_workflow.assert_called_once()
         self.assertEqual(api.dispatch_workflow.call_args.args[3]["key_slot"], "1")
+
+    def test_sparse_nvidia_key_index_reaches_work(self) -> None:
+        # Жив только _16: work должен получить key_slot=16, а не 1.
+        api = self._api(
+            {"harness:task": [make_issue(1, ["harness:task", "target:sandbox"])]}
+        )
+        code, _ = self._run_dispatch(
+            api, "16", extra_env={"NVIDIA_API_KEY_16": "k16"}
+        )
+        self.assertEqual(code, 0)
+        api.dispatch_workflow.assert_called_once()
+        self.assertEqual(api.dispatch_workflow.call_args.args[3]["key_slot"], "16")
+
+    def test_nvidia_limit_two_maps_each_token_to_real_key(self) -> None:
+        # 2 ключа × limit 2 = 4 токена; слоты указывают на реальные _2/_5.
+        api = self._api(
+            {
+                "harness:task": [
+                    make_issue(n, ["harness:task", "target:sandbox"])
+                    for n in (1, 2, 3, 4)
+                ]
+            }
+        )
+        code, _ = self._run_dispatch(
+            api,
+            None,
+            extra_env={
+                "NVIDIA_API_KEY_2": "k2",
+                "NVIDIA_API_KEY_5": "k5",
+                "HARNESS_KEY_LIMIT_NVIDIA": "2",
+            },
+        )
+        self.assertEqual(code, 0)
+        keys = [
+            call.args[3]["key_slot"] for call in api.dispatch_workflow.call_args_list
+        ]
+        self.assertEqual(keys, ["2", "2", "5", "5"])
+
+    def test_nvidia_numbering_gap_maps_to_live_names(self) -> None:
+        # Дыра: _1 и _3 без _2 → слоты 1 и 3, не 1 и 2.
+        api = self._api(
+            {
+                "harness:task": [
+                    make_issue(n, ["harness:task", "target:sandbox"])
+                    for n in (1, 2)
+                ]
+            }
+        )
+        code, _ = self._run_dispatch(
+            api,
+            None,
+            extra_env={"NVIDIA_API_KEY_1": "a", "NVIDIA_API_KEY_3": "c"},
+        )
+        self.assertEqual(code, 0)
+        keys = [
+            call.args[3]["key_slot"] for call in api.dispatch_workflow.call_args_list
+        ]
+        self.assertEqual(keys, ["1", "3"])
 
     def test_subq_active_runs_do_not_starve_pending(self) -> None:
         # 1 active + 3 pending: SubQ-ключ с лимитом 5 задач, ёмкость включает

@@ -165,10 +165,11 @@ def key_slots_limit() -> int:
 
 
 def key_slot(issue: int, slots: int) -> int:
-    """Слот ключа для issue: issue % N, где 0 → N (как в work/scripts/key_slots.py).
+    """Токен ёмкости для issue: issue % N, где 0 → N.
 
-    Формула остаётся NVIDIA-mapping'ом: в SubQ-режиме она не используется для
-    выдачи ключа (см. dispatch_slot_capacity), поэтому её контракт не меняется.
+    Это номер токена 1..capacity, а не индекс ключа: реальный индекс
+    ``NVIDIA_API_KEY_<N>`` для токена даёт ``nvidia_key_indices`` (SubQ-режим
+    key_slot в work не передаёт).
     """
     if slots < 1:
         return 1
@@ -299,6 +300,49 @@ def nvidia_key_names(env: Mapping[str, str] | None = None) -> list[str]:
     return names
 
 
+def _nvidia_key_index(name: str) -> int:
+    """Индекс секрета для имени: NVIDIA_API_KEY → 1, NVIDIA_API_KEY_<N> → N.
+
+    Базовое имя work читает как ``secrets[NVIDIA_API_KEY_1] || NVIDIA_API_KEY``,
+    поэтому индекс 1 для него — тот же контракт, что и раньше.
+    """
+    if name == NVIDIA_API_KEY_ENV:
+        return 1
+    return int(name[len(NVIDIA_API_KEY_PREFIX):])
+
+
+def nvidia_key_indices(
+    env: Mapping[str, str] | None = None,
+    config: Mapping[str, Any] | None = None,
+) -> list[int]:
+    """Токен ёмкости NVIDIA-режима → РЕАЛЬНЫЙ индекс ``NVIDIA_API_KEY_<N>``.
+
+    Слот, который уходит в work, не должен указывать на несуществующий
+    секрет: индексы берутся из имён ЖИВЫХ ключей (а не из их количества),
+    поэтому разреженные индексы (жив только ``_16``) и дыры в нумерации
+    (_1 и _3 без _2) резолвятся в реальные env-имена. Каждый ключ повторяется
+    ``limit`` раз: limit задач на ключ, лимит декларативен.
+
+    Базовое ``NVIDIA_API_KEY`` и ``NVIDIA_API_KEY_1`` резолвятся в один и тот
+    же секрет (work предпочитает _1), поэтому индекс дедуплицируется: иначе
+    один ключ получил бы двойную ёмкость. Без живых NVIDIA-ключей остаётся
+    прежний коридор ``HARNESS_KEY_SLOTS``: слот = номер 1..N.
+    """
+    source = os.environ if env is None else env
+    names = nvidia_key_names(source)
+    if not names:
+        corridor = _slots_from_raw((source.get("HARNESS_KEY_SLOTS") or "1").strip())
+        return list(range(1, corridor + 1))
+    cfg = _load_fah_config() if config is None else config
+    limit = provider_key_limit("nvidia", source, cfg)
+    indices: list[int] = []
+    for name in names:
+        index = _nvidia_key_index(name)
+        if index not in indices:
+            indices.append(index)
+    return [index for index in indices for _ in range(limit)]
+
+
 def subq_key_names(env: Mapping[str, str] | None = None) -> list[str]:
     """Имена живых SubQ-ключей (#329: один ключ Q4; #332 добавит SUBQ_API_KEY_N)."""
     source = os.environ if env is None else env
@@ -310,16 +354,6 @@ def subq_key_names(env: Mapping[str, str] | None = None) -> list[str]:
 def subq_route_active(env: Mapping[str, str] | None = None) -> bool:
     """SubQ-маршрут активен: хотя бы один непустой SubQ-ключ (Q4/Q5)."""
     return bool(subq_key_names(env))
-
-
-def subq_configured_key_names(env: Mapping[str, str] | None = None) -> list[str]:
-    """Имена SubQ-ключей, ПРИСУТСТВУЮЩИХ в env, даже с пустым значением.
-
-    GitHub Actions подставляет пустую строку для недоступного секрета: так
-    отличаем «ключ настроен, но отказал/недоступен» от «ключа не было».
-    """
-    source = os.environ if env is None else env
-    return [name for name in (SUBQ_API_KEY_ENV,) if name in source]
 
 
 def dispatch_slot_capacity(
@@ -352,14 +386,15 @@ def dispatch_slot_capacity(
     source = os.environ if env is None else env
     nvidia_live = len(nvidia_key_names(source))
     subq_live = len(subq_key_names(source))
-    if subq_configured_key_names(source) and not subq_live:
-        # Явная деградация: SubQ-ключ настроен (env-имя есть), но пуст/отказал.
-        # Это переход на NVIDIA и тогда, когда NVIDIA-ключи живы: прежняя
-        # ветка логировала только полное отсутствие живых ключей.
+    if not subq_live:
+        # Живые ключи проверяются по непустому значению В МОМЕНТ выбора:
+        # в GitHub Actions env-имя секрета есть всегда (пустая строка при
+        # недоступном секрете), поэтому наличие имени ничего не доказывает.
+        # При живом SubQ-ключе лог не выводится вовсе.
         log(
-            "все SubQ-ключи пусты/недоступны → явная деградация на NVIDIA-коридор"
+            "живых SubQ-ключей нет → явная деградация на NVIDIA-коридор"
             if nvidia_live
-            else "все SubQ-ключи пусты/недоступны → явная деградация на HARNESS_KEY_SLOTS"
+            else "живых SubQ-ключей нет → явная деградация на HARNESS_KEY_SLOTS"
         )
     cfg = _load_fah_config() if config is None else config
     if subq_live:
@@ -374,10 +409,14 @@ def dispatch_slot_capacity(
         log(f"capacity: subq keys={subq_live} × limit={limit} = {capacity}{note}")
         return max(0, capacity)
     if nvidia_live:
-        limit = provider_key_limit("nvidia", source, cfg)
-        capacity = nvidia_live * limit
-        log(f"capacity: nvidia keys={nvidia_live} × limit={limit} = {capacity}")
-        return max(0, capacity)
+        # Ёмкость = длина mapping'а слот → реальный индекс ключа (см.
+        # nvidia_key_indices): capacity и mapping всегда согласованы.
+        indices = nvidia_key_indices(source, cfg)
+        capacity = len(indices)
+        unique = len(set(indices))
+        limit = capacity // unique if unique else 0
+        log(f"capacity: nvidia keys={unique} × limit={limit} = {capacity}")
+        return capacity
     return _slots_from_raw((source.get("HARNESS_KEY_SLOTS") or "1").strip())
 
 
@@ -3525,6 +3564,7 @@ def main() -> int:
     # больше free, стартует сколько помещается, остальное отложится.
     slots = dispatch_slot_capacity(len(issues), len(active))
     free_slots: set[int] | int
+    key_indices: list[int] = []
     if subq:
         # SubQ: key_slot не считается и в work не передаётся (см.
         # dispatch_slot_capacity). Ёмкость здесь — счётчик параллелизма:
@@ -3543,12 +3583,23 @@ def main() -> int:
                 f"{free_slots}, остальные deferred (лимит на ключ священен)"
             )
     else:
-        # P5.1: свободный слот = слот, который не занят active-прогоном.
-        # Два issue с одним слотом в одном прогоне не диспетчеризуем: вторая
+        # P5.1: свободный слот = токен, который не занят active-прогоном.
+        # Два issue с одним токеном в одном прогоне не диспетчеризуем: вторая
         # попала бы в ту же concurrency-группу GitHub, и pending-прогон был бы
         # молча отменён в пользу более нового.
         used_by_active = {key_slot(int(i["number"]), slots) for i in active}
         free_slots = set(range(1, slots + 1)) - used_by_active
+        # Токен → РЕАЛЬНЫЙ индекс NVIDIA_API_KEY_<N> живого ключа (не число
+        # ключей): разреженные индексы и limit>1 не дают work несуществующий
+        # секрет. Длина mapping'а обязана совпадать с ёмкостью; иначе
+        # fail-closed, а не dispatch наугад.
+        key_indices = nvidia_key_indices()
+        if len(key_indices) != slots:
+            log(
+                f"key mapping mismatch: capacity {slots} != indices "
+                f"{len(key_indices)} — fail-closed"
+            )
+            return 0
         if not free_slots:
             log(f"already {len(active)} active issue(s), slots busy: {sorted(used_by_active)} of {slots} — skip")
             return 0
@@ -3712,6 +3763,7 @@ def main() -> int:
         # Слот нужен только здесь — все проверки пройдены, issue точно
         # будет dispatch'нут. Слот занят active-прогоном или уже выдан
         # другому issue в этом прогоне — откладываем, следующий dispatch подхватит.
+        key_index: int | None = None
         if subq:
             # SubQ: слот — токен параллелизма, не индекс NVIDIA-ключа;
             # key_slot в work не передаём (см. dispatch_slot_capacity).
@@ -3724,6 +3776,15 @@ def main() -> int:
             if slot not in free_slots:
                 log(f"issue #{number}: slot {slot} busy, deferred to a later dispatch")
                 continue
+            if not 0 < slot <= len(key_indices):
+                # Fail-closed: токен без реального env-имени ключа не должен
+                # уходить в work (тот взял бы несуществующий секрет).
+                log(
+                    f"issue #{number}: slot {slot} не резолвится в живой "
+                    f"NVIDIA-ключ (indices={len(key_indices)}) — fail-closed"
+                )
+                continue
+            key_index = key_indices[slot - 1]
         target_repo = manifest["repo"]
         # Многошаговая задача продолжается с ветки предыдущего прогона,
         # чтобы патч накапливался. Первый прогон стартует с task-ветки.
@@ -4000,10 +4061,12 @@ def main() -> int:
                         # work/agent отклоняет патч, если проверки target не прошли,
                         # и пробует следующий маршрут до вызова publish.
                         "verify_json": verify_payload(manifest),
-                        # P5.1: слот ключа — work/agent берёт ключ NVIDIA_API_KEY_<slot>.
-                        # SubQ-режим: key_slot не передаём вовсе — единственный
-                        # SubQ-ключ обслуживает все задачи, NVIDIA-слоты не делятся.
-                        **({"key_slot": str(slot)} if not subq else {}),
+                        # P5.1: слот ключа — work/agent берёт
+                        # NVIDIA_API_KEY_<key_index>, где key_index резолвится
+                        # из ЖИВОГО env-имени (nvidia_key_indices), а не из
+                        # числа ключей. SubQ-режим: key_slot не передаём
+                        # вовсе — SubQ-ключ обслуживает все задачи.
+                        **({"key_slot": str(key_index)} if key_index is not None else {}),
                         # FreeLLMAPI opt-in: маркер `llm: freellmapi` в теле issue.
                         # Без маркера ключ не передаём — agent.yml оставляет прежний путь.
                         **({"llm": llm} if (llm := issue_llm(issue)) else {}),
@@ -4047,7 +4110,11 @@ def main() -> int:
             free_slots -= 1
         else:
             free_slots.discard(slot)
-        log(f"dispatched #{number} target={target} base={base_sha[:12]} slot={slot or 'subq'} -> {work_repo}")
+        log(
+            f"dispatched #{number} target={target} base={base_sha[:12]} "
+            f"slot={slot or 'subq'} "
+            f"key={key_index if key_index is not None else '-'} -> {work_repo}"
+        )
 
     if dispatched == 0:
         log("no runnable issues")
