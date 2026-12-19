@@ -122,6 +122,31 @@ class IdleWatchdogTest(unittest.TestCase):
         api.add_labels.assert_not_called()
         api.comment.assert_not_called()
 
+    def test_give_up_appearing_before_watchdog_reset_not_failed(self) -> None:
+        # Первый live-read ещё без give-up (active), второй — уже terminal:
+        # stale-reset не должен превращать give-up в harness:failed.
+        issue = make_issue(1, updated_minutes_ago=1)
+        api = make_api(
+            {
+                1: progress_comment(
+                    {
+                        "run_started_at": iso(150),
+                        "heartbeat_at": iso(120),
+                    }
+                )
+            }
+        )
+        api.get_issue.side_effect = [
+            {"number": 1, "labels": [{"name": "harness:active"}]},
+            {"number": 1, "labels": [{"name": GIVE_UP_LABEL}]},
+        ]
+
+        with mock.patch.object(dispatch, "release_slot_lease"):
+            self.assertTrue(dispatch.watchdog(api, "o/r", [issue]))
+        api.remove_label.assert_called_once_with("o/r", 1, "harness:active")
+        api.add_labels.assert_not_called()
+        api.comment.assert_not_called()
+
     def test_fresh_heartbeat_keeps_active(self) -> None:
         # Длинная итерация: старт 300 мин назад (ещё не hard limit), но
         # heartbeat свежий — трогать нельзя.

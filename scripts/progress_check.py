@@ -13,8 +13,9 @@
 1. done-утверждение (лейбл ``harness:done``, ``"finished": true`` в state,
    строка «Завершено: да») при этапе «Pull request»/«Merge» в состоянии
    ``pending``;
-2. все этапы progress-блока ``done``/``skipped`` при лейбле
-   ``harness:failed``;
+2. все этапы progress-блока ``done``/``skipped``/``give-up`` при лейбле
+   ``harness:failed`` (``give-up`` — допустимое терминальное состояние:
+   done-этап ``queued=done`` + ``done=give-up`` противоречит только failed);
 3. ``"finished": true`` в state при этапе в состоянии ``failed``;
 4. ``summary`` заявляет «всё готово», а ``next`` указывает следующий шаг
    (правило оркестратора: «либо доделай, либо оставь finished: false»).

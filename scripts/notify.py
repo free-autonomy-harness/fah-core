@@ -68,9 +68,18 @@ def main(argv: list[str] | None = None) -> int:
         api,
         args.repo,
         args.issue,
+        preserve_terminal=True,
         verify={"state": "running", "detail": f"notify запускает publish для run `{args.run_id}`"},
         done={"state": "running", "detail": "ожидаем core / publish"},
     )
+
+    # default branch резолвится ДО финального guard'а: между live-проверкой и
+    # dispatch_workflow не остаётся ни одной мутации или другого API-чтения.
+    try:
+        ref = api.default_branch(args.repo)
+    except HarnessError as exc:
+        print(f"cannot resolve default branch for publish: {exc}", file=sys.stderr)
+        return 1
 
     # Финальный live-guard стоит непосредственно перед dispatch_workflow.
     # После него terminal-защита publish-side всё равно проверяет issue повторно.
@@ -88,7 +97,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
-        ref = api.default_branch(args.repo)
         api.dispatch_workflow(
             args.repo,
             "publish.yml",
@@ -125,15 +133,29 @@ def main(argv: list[str] | None = None) -> int:
             api,
             args.repo,
             args.issue,
+            preserve_terminal=True,
             verify={"state": "failed", "detail": str(exc)[:160]},
             done={"state": "failed", "detail": "publish не удалось dispatch'ировать"},
         )
         print(f"cannot dispatch publish: {exc}", file=sys.stderr)
         return 1
+    # Publish dispatch уже отправлен (publish-side сам остановится на
+    # give-up), но финальный progress поверх terminal не записываем.
+    # Неопределённость live-read пропускает только cosmetic-запись.
+    try:
+        live = live_issue_labels(api, args.repo, args.issue)
+    except Exception as exc:  # noqa: BLE001 — dispatch состоялся, progress косметичен
+        print(f"cannot recheck give-up state after publish dispatch for #{args.issue}: {exc}")
+        print(f"dispatched publish for {args.target} #{args.issue} run {args.run_id}")
+        return 0
+    if GIVE_UP_LABEL in live:
+        print(f"publish skipped for #{args.issue}: {GIVE_UP_LABEL} is terminal")
+        return 0
     upsert_progress(
         api,
         args.repo,
         args.issue,
+        preserve_terminal=True,
         verify={"state": "running", "detail": "core / publish dispatch'ирован"},
     )
     print(f"dispatched publish for {args.target} #{args.issue} run {args.run_id}")

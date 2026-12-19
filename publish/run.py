@@ -224,6 +224,33 @@ def merge_pr_with_gate(
     return result
 
 
+def _give_up_live_state(
+    core: GitHub,
+    repo: str,
+    issue: int,
+    *,
+    labels: set[str] | None = None,
+) -> bool | None:
+    """Tri-state give-up: True — terminal, False — нет, None — unknown.
+
+    Unknown (ошибка live-read) отличается от позитивного give-up только там,
+    где от этого зависит exit code: штатный give-up — не красный run (0),
+    а неспособность проверить terminal — настоящая неопределённость (1).
+    Для запрета мутаций оба случая fail-closed (см. give_up_is_active).
+    """
+    if labels is not None:
+        return GIVE_UP_LABEL in labels
+    try:
+        live = live_issue_labels(core, repo, issue)
+    except Exception as exc:  # noqa: BLE001 — terminal guard обязан быть fail-closed
+        log(
+            f"issue #{issue}: cannot verify {GIVE_UP_LABEL} live labels "
+            f"({exc}); fail-closed"
+        )
+        return None
+    return GIVE_UP_LABEL in live
+
+
 def give_up_is_active(
     core: GitHub,
     repo: str,
@@ -238,17 +265,7 @@ def give_up_is_active(
     удался, merge/dispatch запрещаются — отсутствие доказательства не должно
     превращаться в разрешение на запись в main.
     """
-    if labels is not None:
-        return GIVE_UP_LABEL in labels
-    try:
-        live = live_issue_labels(core, repo, issue)
-    except Exception as exc:  # noqa: BLE001 — terminal guard обязан быть fail-closed
-        log(
-            f"issue #{issue}: cannot verify {GIVE_UP_LABEL} live labels "
-            f"({exc}); fail-closed"
-        )
-        return True
-    return GIVE_UP_LABEL in live
+    return _give_up_live_state(core, repo, issue, labels=labels) is not False
 
 
 def release_give_up_slot(core: GitHub, repo: str, issue: int) -> None:
@@ -666,6 +683,9 @@ def record_needs_labels(
     )
     if run_url:
         body += f"\nRun: {run_url}\n"
+    if give_up_is_active(core, issue_repo, issue_number):
+        log(f"issue #{issue_number}: needs-labels labels skipped because give-up is terminal")
+        return 0
     try:
         core.add_labels(issue_repo, issue_number, ["harness:needs-labels"])
         for label in ("harness:active", "harness:task", "harness:continue"):
@@ -911,6 +931,9 @@ def apply_dry_run_labels(core: GitHub, issue_repo: str, issue_number: int) -> No
     с `harness:failed` рядом с `harness:dry-run`, и очередь выглядела
     как «упавшие, ждут retry».
     """
+    if give_up_is_active(core, issue_repo, issue_number):
+        log(f"issue #{issue_number}: dry-run labels skipped because give-up is terminal")
+        return
     core.add_labels(issue_repo, issue_number, ["harness:dry-run"])
     core.remove_label(issue_repo, issue_number, "harness:active")
     core.remove_label(issue_repo, issue_number, "harness:failed")
@@ -993,6 +1016,12 @@ def record_success(
         if forced:
             summary += "- Premerge gate: **обойдён FORCE_MERGE**\n"
     body = "## Harness: готово\n\n" + summary + "\n"
+    # Вторая live-проверка непосредственно перед done/close: give-up мог
+    # появиться после merge, пока строился summary. Merge уже в main, но
+    # issue поверх terminal не закрываем и done не ставим.
+    if give_up_is_active(core, issue_repo, issue_number):
+        log(f"issue #{issue_number}: success labels skipped because give-up is terminal")
+        return
     try:
         core.add_labels(issue_repo, issue_number, ["harness:done"])
         for label in (
@@ -1028,9 +1057,6 @@ def record_approval(
     approval_paths: list[str],
     run_url: str | None,
 ) -> None:
-    if give_up_is_active(core, issue_repo, issue_number):
-        log(f"issue #{issue_number}: approval skipped because give-up is terminal")
-        return
     body = (
         "## Harness: нужен approve\n\n"
         f"PR: {pr.get('html_url')}\n\n"
@@ -1040,13 +1066,27 @@ def record_approval(
     )
     if run_url:
         body += f"\n\nRun: {run_url}"
-    upsert_progress(
+    # Единственная live-проверка стоит ДО progress-записи и меток: иначе
+    # терминальный done=give-up перезаписывался бы на approval/running, а
+    # отказ от меток приходил уже после порчи терминала. preserve_terminal
+    # закрывает остаточную гонку между проверкой и записью.
+    state = _give_up_live_state(core, issue_repo, issue_number)
+    if state is True:
+        log(f"issue #{issue_number}: approval skipped because give-up is terminal")
+        return
+    if state is None:
+        log(f"issue #{issue_number}: approval deferred because live labels unavailable")
+        return
+    if not upsert_progress(
         core,
         issue_repo,
         issue_number,
+        preserve_terminal=True,
         merge={"state": "running", "detail": "ждёт ручного approve/merge kernel PR"},
         done={"state": "running", "detail": "автономный pipeline остановлен до approve"},
-    )
+    ):
+        log(f"issue #{issue_number}: approval labels skipped because progress was not written")
+        return
     try:
         core.add_labels(issue_repo, issue_number, ["harness:needs-approval"])
         for label in ("harness:active", "harness:task", "harness:continue", "harness:dry-run", "harness:needs-labels"):
@@ -1239,6 +1279,9 @@ def dispatch_kernel_merge(
         )
     except Exception as exc:  # noqa: BLE001 — комментарий в PR не критичен
         log(f"cannot comment kernel merge dispatch on PR: {exc}")
+    if give_up_is_active(core, issue_repo, issue_number):
+        log(f"issue #{issue_number}: kernel progress skipped because give-up is terminal")
+        return True
     upsert_progress(
         core,
         issue_repo,
@@ -1266,6 +1309,9 @@ def post_state(
     Комментарий один и обновляется на месте: state, поставленный сразу после
     take_state(), не теряется при падении guard/verify и не дублируется.
     """
+    if give_up_is_active(core, repo, issue):
+        log(f"issue #{issue}: state skipped because give-up is terminal")
+        return
     try:
         posted_subagents = json.loads(os.environ.get("HARNESS_SUBAGENTS") or "{}")
     except json.JSONDecodeError:
@@ -1292,12 +1338,18 @@ def post_state(
         log(f"cannot post harness state: {exc}")
 
 
-def transition_to_continue(core: GitHub, repo: str, issue: int) -> None:
+def transition_to_continue(core: GitHub, repo: str, issue: int) -> bool:
     """Опубликовать continue, затем завершить cleanup старого active.
 
     Ранний issues:labeled увидит active и выйдет. Следующую итерацию запускает
     explicit dispatch_next_iteration после окончательных state/progress updates.
+
+    Возвращает False (без мутаций) при terminal give-up / unknown live-state:
+    continue поверх give-up вернул бы задачу в очередь.
     """
+    if give_up_is_active(core, repo, issue):
+        log(f"issue #{issue}: continue transition skipped because give-up is terminal")
+        return False
     core.add_labels(repo, issue, ["harness:continue"])
     for label in (
         "harness:active",
@@ -1307,6 +1359,7 @@ def transition_to_continue(core: GitHub, repo: str, issue: int) -> None:
         "harness:failed",
     ):
         core.remove_label(repo, issue, label)
+    return True
 
 
 def dispatch_next_iteration(core: GitHub, repo: str, issue: int, iteration: int) -> None:
@@ -1316,12 +1369,22 @@ def dispatch_next_iteration(core: GitHub, repo: str, issue: int, iteration: int)
     смены labels/state/progress закрывает также потерянное event и случай, когда
     continue уже был на issue и нового issues:labeled вообще не возникло.
     Cron остаётся резервом при сетевой ошибке самого wake-up.
+
+    Live-guard обязателен: wake-up после give-up не нужен даже при живом
+    continue (dispatch его пропустит, но progress/labels уже не трогаем).
+    Ошибка live-read — fail-closed: wake-up выполнит scheduled dispatch.
     """
+    if give_up_is_active(core, repo, issue):
+        log(f"issue #{issue}: next dispatch skipped because give-up is terminal")
+        return
     try:
         core.dispatch_workflow(repo, "dispatch.yml", core.default_branch(repo), {})
         log(f"iteration {iteration}: next dispatch requested for issue #{issue}")
     except HarnessError as exc:
         log(f"cannot request next dispatch for issue #{issue}: {exc}")
+        if give_up_is_active(core, repo, issue):
+            log(f"issue #{issue}: pending progress skipped because give-up is terminal")
+            return
         upsert_progress(
             core,
             repo,
@@ -1334,8 +1397,14 @@ def dispatch_next_iteration(core: GitHub, repo: str, issue: int, iteration: int)
 
 
 def record_iteration_limit(core: GitHub, repo: str, issue: int, iteration: int, run_url: str | None) -> int:
-    if give_up_is_active(core, repo, issue):
+    # Live-проверка стоит ДО progress-записи: терминальный done=give-up не
+    # должен перезаписываться на failed, а метки блокируются уже после неё.
+    state = _give_up_live_state(core, repo, issue)
+    if state is True:
         log(f"issue #{issue}: iteration limit skipped because give-up is terminal")
+        return 1
+    if state is None:
+        log(f"issue #{issue}: iteration limit deferred because live labels unavailable")
         return 1
     body = (
         f"## Harness: запасной лимит продолжений\n\n"
@@ -1347,12 +1416,17 @@ def record_iteration_limit(core: GitHub, repo: str, issue: int, iteration: int, 
     )
     if run_url:
         body += f"\n\nRun: {run_url}"
-    upsert_progress(
+    # preserve_terminal: если give-up появился между live-проверкой и этой
+    # записью, failed не перезапишет done=give-up (см. upsert_progress).
+    if not upsert_progress(
         core,
         repo,
         issue,
+        preserve_terminal=True,
         done={"state": "failed", "detail": f"исчерпан запасной лимит {MAX_ITERATIONS} продолжений"},
-    )
+    ):
+        log(f"issue #{issue}: iteration-limit labels skipped because progress was not written")
+        return 1
     try:
         core.add_labels(repo, issue, ["harness:blocked", "harness:failed"])
         # Лимит итераций —terminal: continue снимаем, иначе resume зациклится.
@@ -2368,6 +2442,11 @@ def publish(args: argparse.Namespace) -> int:
         f"issue #{args.issue} target={args.target} base={base_sha[:12]} "
         f"route={route}{' partial' if partial else ''}"
     )
+    # Live re-read после снимка на входе: give-up мог появиться, пока
+    # грузились meta/patch. Snapshot-проверка наверху не покрывает этот лаг.
+    if give_up_is_active(core, issue_repo, args.issue):
+        log(f"issue #{args.issue}: publish stopped before progress because give-up is terminal")
+        return 0
     upsert_progress(
         core, issue_repo, args.issue,
         verify={"state": "running", "detail": "guard + verify в чистом clone"},
@@ -2589,6 +2668,9 @@ def publish(args: argparse.Namespace) -> int:
                         "(final verify ok)"
                     )
                 elif state.get("pr"):
+                    if give_up_is_active(core, issue_repo, args.issue):
+                        log(f"issue #{args.issue}: failed labels skipped because give-up is terminal")
+                        return 0
                     core.add_labels(issue_repo, args.issue, ["harness:failed"])
                     for label in ("harness:active", "harness:continue", "harness:dry-run"):
                         core.remove_label(issue_repo, args.issue, label)
@@ -2656,6 +2738,9 @@ def publish(args: argparse.Namespace) -> int:
                         )
                         if coverage_block:
                             evidence += "\n" + coverage_block
+                        if give_up_is_active(core, issue_repo, args.issue):
+                            log(f"issue #{args.issue}: close-without-PR skipped because give-up is terminal")
+                            return 0
                         for label in (
                             "harness:active", "harness:continue", "harness:task",
                             "harness:dry-run", "harness:failed", "harness:needs-approval",
@@ -2726,6 +2811,9 @@ def publish(args: argparse.Namespace) -> int:
                     core, issue_repo, args.issue, state, iteration,
                     pr_url=state.get("pr"), head=head or None, run_id=str(args.run_id),
                 )
+                if give_up_is_active(core, issue_repo, args.issue):
+                    log(f"issue #{args.issue}: continue progress skipped because give-up is terminal")
+                    return 0
                 upsert_progress(
                     core, issue_repo, args.issue,
                     queued={"state": "running", "detail": f"итерация {iteration + 1} готова к запуску"},
@@ -2737,6 +2825,11 @@ def publish(args: argparse.Namespace) -> int:
                 log(f"iteration {iteration} produced no code changes, state saved")
                 return 0
 
+        # Guard перед созданием/обновлением PR: verify мог занять минуты,
+        # give-up за это время не должен получать новый PR от этого publish.
+        if give_up_is_active(core, issue_repo, args.issue):
+            log(f"issue #{args.issue}: PR creation skipped because give-up is terminal")
+            return 0
         if not reuse_pr_only:
             commit_all(target_dir, message)
             head = head_sha(target_dir)
@@ -2827,6 +2920,9 @@ def publish(args: argparse.Namespace) -> int:
                 raise HarnessError("verify failed on updated head:\n" + details)
         if pr.get("html_url"):
             os.environ["PR_URL"] = str(pr["html_url"])
+        if give_up_is_active(core, issue_repo, args.issue):
+            log(f"issue #{args.issue}: PR status skipped because give-up is terminal")
+            return 0
         set_status(target_api, target_repo, head, "success", "guard + verify passed", publish_url)
         upsert_progress(
             core, issue_repo, args.issue,
@@ -2997,6 +3093,9 @@ def publish(args: argparse.Namespace) -> int:
                 pr_url=pr.get("html_url"), head=head, run_id=str(args.run_id),
                 verify="partial — ждём следующую итерацию",
             )
+            if give_up_is_active(core, issue_repo, args.issue):
+                log(f"issue #{args.issue}: partial progress skipped because give-up is terminal")
+                return 0
             upsert_progress(
                 core, issue_repo, args.issue,
                 queued={"state": "running", "detail": f"итерация {iteration + 1} готова к запуску"},
@@ -3048,6 +3147,9 @@ def publish(args: argparse.Namespace) -> int:
                 core, issue_repo, args.issue, state, iteration,
                 pr_url=pr.get("html_url"), head=head, run_id=str(args.run_id),
             )
+            if give_up_is_active(core, issue_repo, args.issue):
+                log(f"issue #{args.issue}: continue progress skipped because give-up is terminal")
+                return 0
             upsert_progress(
                 core, issue_repo, args.issue,
                 queued={"state": "running", "detail": f"итерация {iteration + 1} готова к запуску"},
@@ -3076,6 +3178,9 @@ def publish(args: argparse.Namespace) -> int:
             return 0
         if dry_run:
             apply_dry_run_labels(core, issue_repo, args.issue)
+            if give_up_is_active(core, issue_repo, args.issue):
+                log(f"issue #{args.issue}: dry-run progress skipped because give-up is terminal")
+                return 0
             upsert_progress(
                 core, issue_repo, args.issue,
                 external={"state": "done", "detail": "диспатч внешней проверки"},

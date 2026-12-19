@@ -446,6 +446,7 @@ def upsert_progress(
     *,
     bump_heartbeat: bool = True,
     expected: dict[str, str] | None = None,
+    preserve_terminal: bool = False,
     **updates: dict[str, Any],
 ) -> bool:
     """Обновить один комментарий-статус в issue (не создавать новый каждый раз).
@@ -458,6 +459,13 @@ def upsert_progress(
     в свежем progress-блоке всё ещё ожидаемое состояние. Иначе запись
     пропускается (не воскрешаем ``running`` поверх уже завершённого этапа) и
     возвращается False.
+
+    ``preserve_terminal`` не даёт перезаписать терминальный ``done=give-up``:
+    если в свежем progress-блоке он уже стоит, а updates не подтверждают его
+    явно, запись пропускается. Это закрывает гонку «live-check сказал нет →
+    give_up_issue записал терминал → поздняя ветка пишет failed/running поверх».
+    Явная запись ``done.state=give-up`` (сам give_up_issue, его cleanup-note)
+    разрешена.
 
     Возвращает ``True`` при успешной записи и ``False`` при ошибке API.  Большинство
     вызывающих путей намеренно fail-soft и игнорирует результат, но терминальные
@@ -507,6 +515,15 @@ def upsert_progress(
             if moved:
                 print(
                     f"[progress] skip {repo}#{issue}: state moved on: {moved}",
+                    file=sys.stderr,
+                )
+                return False
+        if preserve_terminal:
+            current_done = str((progress.get("done") or {}).get("state") or "")
+            next_done = str((updates.get("done") or {}).get("state") or "")
+            if current_done == "give-up" and next_done != "give-up":
+                print(
+                    f"[progress] skip {repo}#{issue}: done=give-up is terminal",
                     file=sys.stderr,
                 )
                 return False

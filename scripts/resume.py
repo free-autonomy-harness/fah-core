@@ -165,6 +165,11 @@ def main() -> int:
         except (TypeError, ValueError):
             iteration = 0
         if iteration > MAX_ITERATIONS:
+            # Give-up мог появиться во время чтения state — поверх terminal
+            # лимит-комментарий/progress не записываем.
+            if _resume_blocked_by_give_up(api, repo, number, "before iteration limit"):
+                print(f"[resume] #{number}: give-up or unknown state, skip")
+                continue
             leave_blocked(api, repo, number, comments)
             print(f"[resume] #{number}: iteration limit, blocked")
             continue
