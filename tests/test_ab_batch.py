@@ -1281,6 +1281,100 @@ class RunModeActiveSlotTest(unittest.TestCase):
             self.assertEqual(entry["retrieved"]["conclusion"], "success")
 
 
+class ProbeArtifactsRetentionTest(unittest.TestCase):
+    """P-H2.6 wiring: артефакты прогонов сохраняются для probe_budget (fah-shell)."""
+
+    def test_collect_metrics_retains_artifact_when_probe_dir_given(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api = FakeGitHub()
+            api.artifacts[555] = fake_artifact(make_meta(), cost=0.25)
+            batch = ab_batch.Batch(api, make_config(tmp, pairs=[]))
+            probe_dir = Path(tmp) / "probes" / "pair11-retrieved"
+            metrics = batch.collect_metrics(555, probe_dir=probe_dir)
+            self.assertEqual(metrics["cost_usd"], 0.25)
+            self.assertEqual(metrics["lessons"], 2)
+            for name in ("meta.json", "memory.json", "usage-glm.json"):
+                self.assertTrue((probe_dir / name).exists(), name)
+
+    def test_collect_metrics_replaces_stale_probe_dir(self):
+        # Перезапуск режима не смешивает старый артефакт с новым.
+        with tempfile.TemporaryDirectory() as tmp:
+            api = FakeGitHub()
+            api.artifacts[556] = fake_artifact(make_meta())
+            batch = ab_batch.Batch(api, make_config(tmp, pairs=[]))
+            probe_dir = Path(tmp) / "probes" / "pair11-retrieved"
+            probe_dir.mkdir(parents=True)
+            (probe_dir / "stale.txt").write_text("old", encoding="utf-8")
+            batch.collect_metrics(556, probe_dir=probe_dir)
+            self.assertFalse((probe_dir / "stale.txt").exists())
+
+    def test_collect_metrics_without_probe_dir_is_ephemeral(self):
+        # Прежнее поведение: без --probe-artifacts-dir ничего не остаётся.
+        with tempfile.TemporaryDirectory() as tmp:
+            api = FakeGitHub()
+            api.artifacts[557] = fake_artifact(make_meta())
+            batch = ab_batch.Batch(api, make_config(tmp, pairs=[]))
+            before = set(Path(tmp).rglob("*"))
+            batch.collect_metrics(557)
+            self.assertEqual(set(Path(tmp).rglob("*")), before)
+
+    def test_build_config_maps_probe_artifacts_dir(self):
+        from argparse import Namespace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.yml"
+            path.write_text(
+                "target: fain\n"
+                "model_route: glm-5.3-flash-nvidia\n"
+                "issue_repo: o/fah-core\n"
+                "pairs:\n"
+                "  - {pair: pair11, baseline: 46, retrieved: 47}\n",
+                encoding="utf-8",
+            )
+            base = dict(
+                pairs=None, pairs_file=str(path), create_issues=False,
+                target=None, model_route=None, issue_repo=None, work_repo=None,
+                routes=None, dry_run=True, max_pairs=None, max_new_pairs=None,
+                report=str(Path(tmp) / "r.json"), poll_interval=0,
+                run_timeout=60, publish_timeout=60, preflight_timeout=60,
+                skip_preflight=False,
+            )
+            probes = Path(tmp) / "probes"
+            cfg = ab_batch.build_config(Namespace(**base, probe_artifacts_dir=probes))
+            self.assertEqual(cfg["probe_artifacts_dir"], str(probes))
+            # Namespace без флага (старые вызовы) и явный None — выключено.
+            self.assertIsNone(ab_batch.build_config(Namespace(**base))["probe_artifacts_dir"])
+            self.assertIsNone(
+                ab_batch.build_config(Namespace(**base, probe_artifacts_dir=None))[
+                    "probe_artifacts_dir"
+                ]
+            )
+
+    def test_run_mode_retains_probe_dir_per_pair_arm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api = FakeGitHub()
+            cfg = make_config(
+                tmp, pairs=[], probe_artifacts_dir=str(Path(tmp) / "probes")
+            )
+            batch = ab_batch.Batch(api, cfg)
+            batch.dispatch_and_wait = lambda *a, **k: {
+                "id": 1,
+                "conclusion": "success",
+                "created_at": "2026-12-12T10:00:00Z",
+                "updated_at": "2026-12-12T10:10:00Z",
+            }
+            seen = []
+
+            def collect(run_id, probe_dir=None):
+                seen.append(probe_dir)
+                return {"attempts": 1, "wall_s": 100.0, "cost_usd": 0.01, "lessons": 2}
+
+            batch.collect_metrics = collect
+            pair = {"pair": "pairX", "baseline": 1, "retrieved": 2, "target": "fain"}
+            batch.run_mode(pair, "retrieved", 2, "abc123def456", {})
+            self.assertEqual(seen, [Path(tmp) / "probes" / "pairX-retrieved"])
+
+
 class ArmFeaturesConfigTest(unittest.TestCase):
     """arm_features: закрытый реестр, профили, дефолты и fingerprint."""
 
