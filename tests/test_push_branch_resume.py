@@ -19,11 +19,13 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from publish import apply as publish_apply  # noqa: E402
 from publish.apply import (  # noqa: E402
     force_allowed,
     head_sha,
     push_branch,
     reconcile_with_remote,
+    remote_branch_sha,
 )
 from publish.pr import resolve_authoritative_head  # noqa: E402
 from scripts.common import HarnessError  # noqa: E402
@@ -107,8 +109,26 @@ class PushBranchResumeTest(unittest.TestCase):
     def test_force_allowed_only_for_harness_branches(self) -> None:
         self.assertTrue(force_allowed(BRANCH))
         self.assertTrue(force_allowed("harness/revert-abc"))
-        for name in ("main", "master", "develop", "trunk", "release", "", "features/x"):
+        for name in (
+            "main", "master", "develop", "trunk", "release", "", "features/x",
+            "harness/main", "harness/master", "harness/trunk",
+            "harness/develop", "harness/release", "harness/x/main",
+        ):
             self.assertFalse(force_allowed(name), name)
+
+    def test_force_allowed_case_insensitive(self) -> None:
+        """Сравнение сегментов пути — case-insensitive: MAIN/Release/MAIN тоже защищены."""
+        self.assertFalse(force_allowed("MAIN"))
+        self.assertFalse(force_allowed("Main"))
+        self.assertFalse(force_allowed("Release"))
+        self.assertFalse(force_allowed("RELEASE"))
+        self.assertFalse(force_allowed("harness/MAIN"))
+        self.assertFalse(force_allowed("harness/Main"))
+        self.assertFalse(force_allowed("HARNESS/main"))
+        self.assertFalse(force_allowed("Harness/Issue-175-Continue"))
+        # harness/* с не-защищённым именем в любом регистре — разрешено.
+        self.assertTrue(force_allowed("harness/issue-175-continue"))
+        self.assertTrue(force_allowed("harness/ISSUE-175-CONTINUE"))
 
     def test_plain_push_returns_head_sha(self) -> None:
         work = clone(self.origin, self.root / "a")
@@ -231,6 +251,104 @@ class PushBranchResumeTest(unittest.TestCase):
         self.assertEqual(self.remote_file(BRANCH, "a.txt"), "remote\n")
         self.assertEqual(self.remote_file(BRANCH, "b.txt"), "local\n")
         self.assertIn(remote_commit, self.remote_log_commits())
+
+
+    def test_remote_branch_sha_missing_ref_returns_empty(self) -> None:
+        work = clone(self.origin, self.root / "a")
+        self.assertEqual(remote_branch_sha(work, "harness/no-such-branch", ""), "")
+
+    def test_remote_branch_sha_ls_remote_error_raises(self) -> None:
+        """Сбой ls-remote (битый origin) — НЕ «ветки нет»: явная ошибка."""
+        work = clone(self.origin, self.root / "a")
+        git(work, "remote", "set-url", "origin", str(self.root / "no-such-repo.git"))
+        with self.assertRaises(HarnessError):
+            remote_branch_sha(work, BRANCH, "")
+
+    def test_remote_branch_sha_fetch_error_raises(self) -> None:
+        """ls-remote видит ref, fetch падает (check=True) — явная ошибка.
+
+        Битая ссылка в bare-origin: ls-remote её рекламирует, а fetch не
+        может получить объект. Ошибка обязана дойти до вызывающего, а не
+        превратиться в пустую строку «ветки нет».
+        """
+        # Сначала рабочий clone: некоторые git (CI) не клонируют origin с
+        # битой ссылкой, а для теста важен только сбой fetch.
+        work = clone(self.origin, self.root / "a")
+        broken = self.origin / "refs" / "heads" / BRANCH
+        broken.parent.mkdir(parents=True, exist_ok=True)
+        broken.write_text("1" * 40 + "\n", encoding="utf-8")
+        with self.assertRaises(HarnessError):
+            remote_branch_sha(work, BRANCH, "")
+
+    def test_remote_branch_sha_returns_fetched_sha_not_ls_remote(self) -> None:
+        """Гонка: ls-remote отдал устаревший SHA — возвращаем SHA из fetch."""
+        first = clone(self.origin, self.root / "first")
+        remote_commit = self.commit(first, {"README.md": "v1\n"}, "harness: step 1")
+        push_branch(first, BRANCH, "")
+
+        work = clone(self.origin, self.root / "a")
+        stale = "0" * 40
+        real_git = publish_apply.git
+
+        def stale_ls_remote(repo_dir, *args, **kwargs):
+            if args and args[0] == "ls-remote":
+                return subprocess.CompletedProcess(
+                    args, 0, f"{stale}\trefs/heads/{BRANCH}\n", ""
+                )
+            return real_git(repo_dir, *args, **kwargs)
+
+        with mock.patch.object(publish_apply, "git", side_effect=stale_ls_remote):
+            returned = remote_branch_sha(work, BRANCH, "")
+        self.assertEqual(returned, remote_commit)
+        self.assertNotEqual(returned, stale)
+
+    def test_push_retries_up_to_three_attempts(self) -> None:
+        """push падает twice, reconcile чинит историю — успех с 3-й попытки."""
+        work = clone(self.origin, self.root / "a")
+        sha = self.commit(work, {"README.md": "v1\n"}, "harness: change")
+        real_git = publish_apply.git
+        pushes = {"count": 0}
+
+        def flaky_git(repo_dir, *args, **kwargs):
+            if args and args[0] == "push":
+                pushes["count"] += 1
+                if pushes["count"] < 3:
+                    return subprocess.CompletedProcess(
+                        args, 1, "", "remote: non-fast-forward"
+                    )
+            return real_git(repo_dir, *args, **kwargs)
+
+        with mock.patch.object(publish_apply, "git", side_effect=flaky_git), \
+                mock.patch.object(
+                    publish_apply, "reconcile_with_remote", return_value=sha
+                ) as reconcile:
+            returned = push_branch(work, BRANCH, "")
+        self.assertEqual(returned, sha)
+        self.assertEqual(pushes["count"], 3)
+        self.assertEqual(reconcile.call_count, 2)
+
+    def test_push_gives_up_after_three_attempts(self) -> None:
+        work = clone(self.origin, self.root / "a")
+        self.commit(work, {"README.md": "v1\n"}, "harness: change")
+        pushes = {"count": 0}
+
+        def failing_git(repo_dir, *args, **kwargs):
+            if args and args[0] == "push":
+                pushes["count"] += 1
+                return subprocess.CompletedProcess(
+                    args, 1, "", "remote: non-fast-forward"
+                )
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with mock.patch.object(publish_apply, "git", side_effect=failing_git), \
+                mock.patch.object(
+                    publish_apply, "reconcile_with_remote", return_value="sha"
+                ) as reconcile:
+            with self.assertRaises(HarnessError) as ctx:
+                push_branch(work, BRANCH, "")
+        self.assertIn("git push failed", str(ctx.exception))
+        self.assertEqual(pushes["count"], 3)
+        self.assertEqual(reconcile.call_count, 2)
 
     def remote_log_commits(self, branch: str = BRANCH) -> list[str]:
         out = git(self.origin, "rev-list", f"refs/heads/{branch}").stdout

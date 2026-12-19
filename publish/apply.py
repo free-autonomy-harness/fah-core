@@ -97,24 +97,55 @@ def force_allowed(branch: str) -> bool:
     """Переписывать историю можно только у рабочих веток харнеса.
 
     `harness/issue-<n>-continue` пересоздаётся при каждом publish, поэтому
-    resume обязан уметь её обновить. Основные ветки (main/master/…) — нет:
-    случайный force туда потерял бы чужие merge.
+    resume обязан уметь её обновить. Основные ветки (main/master/…) — нет,
+    включая `harness/main` и прочие `harness/<protected>`: случайный force
+    туда потерял бы чужие merge.
+
+    Сравнение сегментов пути — case-insensitive: `MAIN`, `Main`, `Release`
+    и т. п. тоже защищены.
     """
     name = branch.strip()
-    if not name or name in PROTECTED_BRANCHES:
+    if not name:
+        return False
+    # Ни один сегмент пути не может быть защищённым именем: закрывает
+    # и `main`, и `harness/main` (а также `harness/x/release`).
+    # Регистр не важен: `MAIN`, `Release`, `Harness/MAIN` — тоже защищены.
+    if any(segment.lower() in PROTECTED_BRANCHES for segment in name.split("/")):
         return False
     return name.startswith("harness/")
 
 
 def remote_branch_sha(repo_dir: Path, branch: str, token: str) -> str:
-    """SHA удалённой ветки через fetch; пустая строка — ветки нет."""
+    """SHA удалённой ветки; пустая строка — ветки нет.
+
+    Существование ref проверяется через `git ls-remote`: вывод
+    машиночитаемый (SHA + ref) и не зависит от локализации git, в отличие
+    от парсинга stderr. Ошибка (сеть/auth/битый origin) — НЕ «ветки нет»:
+    бросаем HarnessError, чтобы resume не затирал удалённую работу из-за
+    сбоя сети. Пустая строка возвращается только при явном missing ref.
+
+    Возвращается SHA из фактического fetch (FETCH_HEAD), а не из
+    ls-remote: между этими командами ветка могла уйти вперёд, и
+    reconcile_with_remote обязан работать с объектом, который реально есть
+    локально. Fetch идёт с check=True: если ref исчез между ls-remote и
+    fetch, это явная ошибка, а не тихое «ветки нет».
+    """
     proc = git(
         repo_dir,
-        "fetch", "--no-tags", "origin", f"refs/heads/{branch}",
+        "ls-remote", "origin", f"refs/heads/{branch}",
         token=token, check=False, timeout=300,
     )
     if proc.returncode != 0:
+        raise HarnessError(
+            f"cannot ls-remote {branch!r} from origin: {(proc.stderr or '')[-4000:]}"
+        )
+    if not (proc.stdout or "").strip():
         return ""
+    git(
+        repo_dir,
+        "fetch", "--no-tags", "origin", f"refs/heads/{branch}",
+        token=token, check=True, timeout=300,
+    )
     return git(repo_dir, "rev-parse", "FETCH_HEAD").stdout.strip()
 
 
@@ -172,10 +203,14 @@ def reconcile_with_remote(repo_dir: Path, branch: str, token: str) -> str:
 def push_branch(repo_dir: Path, branch: str, token: str, *, force: bool = False) -> str:
     """Опубликовать HEAD в ветку, безопасно продолжая существующую continue-ветку.
 
-    `force=True` больше не означает `git push --force`: основной путь —
-    fetch + reconcile (см. ``reconcile_with_remote``), затем обычный push.
-    Force-переписывание защищённых веток запрещено. Возвращает фактический
-    HEAD (после resume он может стать удалённым коммитом).
+    `force=True` никогда не означает `git push --force`: force-push не
+    выполняется ни при каких условиях. `force` управляет только начальной
+    проверкой — при force=True ветка обязана быть harness/* (не
+    main/master/…). На retry-цикл force не влияет: для harness/* при
+    non-fast-forward идёт fetch + reconcile (см. ``reconcile_with_remote``)
+    и повторный обычный push, в том числе при force=False; суммарно до 3
+    попыток push. Возвращает фактический HEAD (после resume он может стать
+    удалённым коммитом).
     """
     if force and not force_allowed(branch):
         raise HarnessError(
@@ -184,12 +219,12 @@ def push_branch(repo_dir: Path, branch: str, token: str, *, force: bool = False)
         )
     ref = f"HEAD:refs/heads/{branch}"
     last_error = ""
-    for _attempt in range(2):
+    for _attempt in range(3):
         proc = git(repo_dir, "push", "origin", ref, token=token, check=False, timeout=300)
         if proc.returncode == 0:
             return head_sha(repo_dir)
         last_error = proc.stderr[-4000:]
-        if not force_allowed(branch):
+        if not force_allowed(branch) or _attempt == 2:
             break
         # Ветка ушла вперёд (повтор publish/прошлая попытка): совмещаем
         # истории и повторяем обычный push — без потери удалённых коммитов.
