@@ -8,14 +8,17 @@
     закрепляется); progress upsert; ошибка API при парковке не роняет run.
   * ранний gate срабатывает сразу после чтения issue, до artifact/PR;
   * поздний gate перечитывает тело/зависимости перед merge; ошибка
-    чтения issue или отсутствующее body на позднем gate -> park
-    (fail-closed), merge не вызывается;
+    чтения issue, отсутствующий ключ body или не-строковое body на
+    позднем gate -> park (fail-closed), merge не вызывается;
+  * body=None (пустое тело issue, как его отдаёт GitHub) — не ошибка
+    чтения: проверка идёт по пустому телу, park-петли нет;
   * cross-repo ошибка API на publish-пути терпима, same-repo — блокирует.
 
 R2 (dry-run при парковке) намеренно не закрепляется: решение владельца.
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import unittest
@@ -29,10 +32,21 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from publish import run as publish_run  # noqa: E402
-from scripts.common import GitHubError, HarnessError  # noqa: E402
+from scripts.common import PROGRESS_MARKER, GitHubError, HarnessError  # noqa: E402
 from scripts.deps import DONE_LABEL, DepRef, DepStatus  # noqa: E402
 
 CORE = "o/core"
+BOT = "free-autonomy-harness-bot[bot]"
+
+
+def progress_comment(payload: dict, comment_id: int = 5) -> dict:
+    return {
+        "id": comment_id,
+        "user": {"login": BOT},
+        "body": f"## Harness: что происходит\n\n{PROGRESS_MARKER}\n```json\n"
+        + json.dumps(payload)
+        + "\n```\n",
+    }
 
 
 def issue_payload(
@@ -109,6 +123,47 @@ class ParkForDependenciesTest(unittest.TestCase):
         self.assertIn("Depends-on не выполнены", kwargs["merge"]["detail"])
         self.assertEqual(kwargs["done"]["state"], "running")
         self.assertIn("harness:publish", kwargs["done"]["detail"])
+
+    def test_progress_write_preserves_terminal_give_up(self) -> None:
+        # Гонка: give-up успел записать done=give-up между live-проверкой
+        # вызывающего и парковкой. Park не перезаписывает терминал и не
+        # возвращает issue в очередь лейблом harness:publish.
+        self.core.issue_comments.return_value = [
+            progress_comment({"done": {"state": "give-up", "detail": "причина"}})
+        ]
+        with mock.patch.dict(os.environ, {"HARNESS_BOT_LOGIN": BOT}, clear=False):
+            result = publish_run.park_for_dependencies(
+                self.core, CORE, 9, self.status
+            )
+        self.assertEqual(result, 0)
+        self.core.update_comment.assert_not_called()
+        self.core.add_labels.assert_not_called()
+        self.core.comment.assert_not_called()
+
+    def test_progress_write_requests_terminal_preservation(self) -> None:
+        self.assertEqual(self.park(), 0)
+        self.assertTrue(self.progress_mock.call_args.kwargs.get("preserve_terminal"))
+
+    def test_not_parked_when_progress_was_not_written(self) -> None:
+        with mock.patch.object(publish_run, "upsert_progress", return_value=False):
+            result = publish_run.park_for_dependencies(
+                self.core, CORE, 9, self.status
+            )
+        self.assertEqual(result, 0)
+        self.core.add_labels.assert_not_called()
+        self.core.comment.assert_not_called()
+
+    def test_non_terminal_progress_still_parks(self) -> None:
+        self.core.issue_comments.return_value = [
+            progress_comment({"done": {"state": "running", "detail": "идёт"}})
+        ]
+        with mock.patch.dict(os.environ, {"HARNESS_BOT_LOGIN": BOT}, clear=False):
+            result = publish_run.park_for_dependencies(
+                self.core, CORE, 9, self.status
+            )
+        self.assertEqual(result, 0)
+        self.core.update_comment.assert_called_once()
+        self.core.add_labels.assert_called_once_with(CORE, 9, ["harness:publish"])
 
     def test_comment_mentions_dependencies_and_run_url(self) -> None:
         self.assertEqual(self.park(run_url="https://run.example/1"), 0)
@@ -392,8 +447,30 @@ class PublishLateGateTest(unittest.TestCase):
         self.assertIn("не удалось перечитать issue #9", body)
         self.assertIn("GitHubError", body)
 
-    def test_missing_body_at_late_gate_parks_fail_closed(self) -> None:
-        for mutate in ("body_none", "body_missing", "body_not_str"):
+    def test_null_body_at_late_gate_is_empty_body_not_error(self) -> None:
+        # GitHub отдаёт body=None для issue с пустым телом. Если считать это
+        # ошибкой чтения, park -> resume -> park зацикливает publish.
+        phase = {"late": False}
+
+        def get_issue(repo: str, number: int):
+            if number == 9:
+                payload = root_issue()
+                if phase["late"]:
+                    payload["body"] = None
+                return payload
+            return done_payload(5)
+
+        core, merge, success, failure = self.run_publish(
+            get_issue, mark_before_late=lambda: phase.__setitem__("late", True)
+        )
+        merge.assert_called_once()
+        success.assert_called_once()
+        failure.assert_not_called()
+        core.add_labels.assert_not_called()
+        core.close_issue.assert_not_called()
+
+    def test_unreadable_body_at_late_gate_parks_fail_closed(self) -> None:
+        for mutate in ("body_missing", "body_not_str"):
             with self.subTest(mutate=mutate):
                 phase = {"late": False}
 
@@ -401,9 +478,7 @@ class PublishLateGateTest(unittest.TestCase):
                     if number == 9:
                         payload = root_issue()
                         if phase["late"]:
-                            if mutate == "body_none":
-                                payload["body"] = None
-                            elif mutate == "body_missing":
+                            if mutate == "body_missing":
                                 payload.pop("body", None)
                             else:
                                 payload["body"] = {"text": "Depends-on: #5"}

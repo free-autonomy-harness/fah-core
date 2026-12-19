@@ -715,10 +715,15 @@ def park_for_dependencies(
     queue-маркера.
     """
     detail = dep_status_detail(status, limit=180)
-    upsert_progress(
+    # preserve_terminal: give-up мог появиться между live-проверкой
+    # вызывающего и этой записью. Парковка не должна ни перезаписать
+    # терминальный done=give-up, ни вернуть issue в очередь лейблом
+    # harness:publish (resume_publish воскресил бы задачу).
+    if not upsert_progress(
         core,
         issue_repo,
         issue_number,
+        preserve_terminal=True,
         merge={
             "state": "pending",
             "detail": truncate(f"Depends-on не выполнены: {detail}", 180),
@@ -727,7 +732,12 @@ def park_for_dependencies(
             "state": "running",
             "detail": "issue запаркован в harness:publish до выполнения Depends-on",
         },
-    )
+    ):
+        log(
+            f"issue #{issue_number}: dependency park skipped because progress "
+            "was not written (give-up is terminal or API error)"
+        )
+        return 0
     body = (
         "## Harness: ожидание зависимостей Depends-on\n\n"
         "Publish не завершён: не выполнены зависимости из тела issue.\n\n"
@@ -3599,9 +3609,12 @@ def publish(args: argparse.Namespace) -> int:
         # issue — отредактировано), пока шли verify/wait_for_checks.
         # Кэш checker'а сбрасываем, чтобы перечитать issue из API, а не
         # ранний снимок. PR при этом НЕ закрываем и ветку НЕ удаляем.
-        # Fail-closed: ошибка чтения issue или отсутствующее/не-строковое
-        # body — это ошибка, а НЕ повод проверять по старому телу: иначе
-        # добавленные перед merge Depends-on можно пропустить.
+        # Fail-closed: ошибка чтения issue, payload не словарь, отсутствующий
+        # ключ body или не-строковое body — это ошибка, а НЕ повод проверять по
+        # старому телу: иначе добавленные перед merge Depends-on можно
+        # пропустить. Исключение: body=None — легальное пустое тело issue
+        # (GitHub отдаёт null), а не ошибка чтения; трактовать None как ошибку
+        # нельзя: park->resume->park зациклил бы publish на пустом теле.
         dep_checker.clear_cache()
         late_body: str | None = None
         late_read_error = ""
@@ -3611,13 +3624,19 @@ def publish(args: argparse.Namespace) -> int:
             late_read_error = f"{type(exc).__name__}: {exc}"
         else:
             if isinstance(fresh_issue, dict):
-                raw_body = fresh_issue.get("body")
-                if isinstance(raw_body, str):
-                    late_body = raw_body
+                if "body" not in fresh_issue:
+                    late_read_error = "в issue отсутствует поле body"
                 else:
-                    late_read_error = (
-                        "в issue отсутствует тело (body=None или не строка)"
-                    )
+                    raw_body = fresh_issue.get("body")
+                    if raw_body is None:
+                        late_body = ""
+                    elif isinstance(raw_body, str):
+                        late_body = raw_body
+                    else:
+                        late_read_error = (
+                            "неожиданный тип body: "
+                            f"{type(raw_body).__name__}"
+                        )
             else:
                 late_read_error = (
                     "неожиданный payload issue: "
