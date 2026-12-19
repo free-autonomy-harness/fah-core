@@ -1599,11 +1599,96 @@ def live_issue_labels(api: Any, repo: str, issue: int) -> set[str]:
         raise HarnessError(f"invalid issue labels for {repo}#{issue}: {exc}") from exc
 
 
+def _manifest_file_data(path: Path) -> dict[str, Any]:
+    """Сырой YAML манифеста target'а (без defaults и полной валидации).
+
+    Отдельно от `load_target`, чтобы резолв имени (`fah-work` → `work`) не
+    рекурсировал в полную проверку манифеста, которую сам же и запускает.
+    """
+    try:
+        import yaml
+    except ImportError as exc:  # pragma: no cover
+        raise HarnessError("PyYAML is required (pip install -r requirements.txt)") from exc
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except yaml.YAMLError as exc:
+        raise HarnessError(f"target {path.stem}: invalid YAML: {exc}") from exc
+    if not isinstance(data, dict):
+        raise HarnessError(f"target {path.stem}: manifest must be a mapping")
+    return data
+
+
+def target_name_index() -> dict[str, str]:
+    """Все известные имена target'а (lowercase) → канонический alias.
+
+    Один проект живёт под несколькими именами: alias (`work`), имя файла
+    манифеста (`fah-docs`) и имя репозитория (`fah-work`). Лейбл `target:*`
+    ставит человек или старый dispatch, поэтому имя могло пережить
+    переименование (issue #323: `target:fah-work` при alias `work`).
+    Ошибка одного манифеста не прячет остальные: stem файла остаётся известным.
+    """
+    index: dict[str, str] = {}
+    for path in sorted(TARGETS_DIR.glob("*.yml")):
+        stem = path.stem.lower()
+        try:
+            data = _manifest_file_data(path)
+        except (HarnessError, OSError):
+            index.setdefault(stem, stem)
+            continue
+        alias = str(data.get("alias") or path.stem)
+        index.setdefault(stem, alias)
+        index.setdefault(alias.lower(), alias)
+        repo = str(data.get("repo") or "")
+        if "/" in repo:
+            index.setdefault(repo.split("/", 1)[1].lower(), alias)
+    return index
+
+
+def resolve_target_alias(alias: str) -> str:
+    """Имя target'а → канонический alias манифеста (идемпотентно).
+
+    Принимает legacy-alias (`connection`), alias, stem файла и repo-name
+    (`fah-work` → `work`). Неизвестное имя возвращается как есть: понятную
+    ошибку с подсказкой выдаёт `load_target`, когда манифеста правда нет.
+    """
+    name = canonical_target_alias(str(alias))
+    if not name:
+        return name
+    if (TARGETS_DIR / f"{name}.yml").exists():
+        return name
+    return target_name_index().get(name.lower(), name)
+
+
+def unknown_target_hint() -> str:
+    """Подсказка к ошибке unknown target: известные alias'ы и repo-имена."""
+    index = target_name_index()
+    aliases = sorted(set(index.values()))
+    repo_names = [
+        f"{name}→{alias}" for name, alias in sorted(index.items()) if name != alias
+    ]
+    hint = f"known targets: {', '.join(aliases)}" if aliases else "known targets: none"
+    if repo_names:
+        hint += f"; repo-имена тоже принимаются: {', '.join(repo_names)}"
+    return hint
+
+
 def target_alias(labels: Iterable[str]) -> str | None:
-    for label in labels:
-        if label.startswith("target:"):
-            return canonical_target_alias(label.split(":", 1)[1])
-    return None
+    """Target из `target:*`-лейблов: первый резолвящийся, иначе первый.
+
+    Несколько target-лейблов на issue (legacy + актуальный, issue #323) не
+    должны вести в неизвестный target, если рядом есть живой манифест.
+    """
+    candidates = [
+        resolve_target_alias(label.split(":", 1)[1])
+        for label in labels
+        if label.startswith("target:")
+    ]
+    if not candidates:
+        return None
+    for alias in candidates:
+        if (TARGETS_DIR / f"{alias}.yml").exists():
+            return alias
+    return candidates[0]
 
 
 def target_variable_name(alias: str) -> str:
@@ -1623,25 +1708,21 @@ def load_target(
     переменной: мост — временный, пока PR `target-register` не смержен.
     Невалидный JSON или пустая переменная — HarnessError.
     """
-    # Защитно: прямой вызов с legacy alias тоже резолвится в актуальный
-    # манифест (валидация — по уже канонизированному значению).
-    alias = canonical_target_alias(str(alias))
+    # Защитно: прямой вызов с legacy alias или repo-name тоже резолвится в
+    # актуальный манифест (валидация — по уже канонизированному значению).
+    alias = resolve_target_alias(str(alias))
     if not ALIAS_RE.fullmatch(alias):
         raise HarnessError(f"invalid target alias {alias!r}")
     path = TARGETS_DIR / f"{alias}.yml"
     if path.exists():
-        try:
-            import yaml
-        except ImportError as exc:  # pragma: no cover
-            raise HarnessError("PyYAML is required (pip install -r requirements.txt)") from exc
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        data = _manifest_file_data(path)
     elif bridge is not None:
         name = target_variable_name(alias)
         raw = bridge(name)
         if not raw:
             raise HarnessError(
                 f"unknown target {alias!r}: {path} not found and repo variable "
-                f"{name} is empty"
+                f"{name} is empty; {unknown_target_hint()}"
             )
         try:
             data = json.loads(raw)
@@ -1650,7 +1731,9 @@ def load_target(
                 f"target {alias}: invalid JSON in repo variable {name}: {exc}"
             ) from exc
     else:
-        raise HarnessError(f"unknown target {alias!r}: {path} not found")
+        raise HarnessError(
+            f"unknown target {alias!r}: {path} not found; {unknown_target_hint()}"
+        )
     if not isinstance(data, dict):
         raise HarnessError(f"target {alias}: manifest must be a mapping")
     # Манифест не должен отвечать за другой target: иначе чужой repo/branch
