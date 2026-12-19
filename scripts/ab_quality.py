@@ -11,6 +11,7 @@ leaf-живёт в fah-shell): чистые stdlib-хелперы без сет�
 """
 from __future__ import annotations
 
+import fnmatch
 import json
 import re
 from pathlib import Path
@@ -97,6 +98,25 @@ def first_present(sources: list[dict[str, Any]], *keys: str) -> Any:
             if key in source and source[key] is not None:
                 return source[key]
     return None
+
+
+def nested_sources(sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Источники + вложенные объекты ``pr``/``pull_request`` на их месте.
+
+    Факты PR (review, diffstat, verify…) producers пишут и рядом с объектом
+    PR, и внутри него; разворачивание одного уровня даёт хелперам единый
+    плоский список, не теряя приоритет исходных источников.
+    """
+    result: list[dict[str, Any]] = []
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        result.append(source)
+        for key in ("pr", "pull_request"):
+            nested = source.get(key)
+            if isinstance(nested, dict):
+                result.append(nested)
+    return result
 
 
 def bool_from_sources(sources: list[dict[str, Any]], *keys: str) -> bool | None:
@@ -271,9 +291,94 @@ def patch_stats_from_dir(run_dir: Path) -> tuple[int | None, list[str] | None]:
     return parse_patch_text(text)
 
 
+def diff_text_size(text: str) -> int | None:
+    """Размер unified diff (insertions+deletions); None — текст не похож на diff.
+
+    Пустая строка — известное 0 (пустой патч), а не отсутствие evidence.
+    Подсчёт идёт каноническим ``parse_patch_text``: контентные строки
+    ``++ ...``/``-- ...`` не принимаются за заголовки файлов.
+    """
+    if not text:
+        return 0
+    if not any(
+        line.startswith(("diff --git ", "@@", "--- ", "+++ "))
+        for line in text.splitlines()
+    ):
+        return None
+    return parse_patch_text(text)[0]
+
+
+def patch_size_value(value: Any) -> int | None:
+    """Размер патча из числа, diff-текста, списка фрагментов или diffstat-dict.
+
+    Dict: сначала ``total_lines``/``total``/``lines``/``patch_size``, иначе
+    ``additions``|``insertions`` + ``deletions`` (оба обязательны). Любой
+    нечитаемый фрагмент списка делает весь результат unknown (None), а не
+    частичной суммой.
+    """
+    numeric = int_or_none(value)
+    if numeric is not None:
+        return numeric
+    if isinstance(value, str):
+        return diff_text_size(value)
+    if isinstance(value, list):
+        total = 0
+        for item in value:
+            size = patch_size_value(item)
+            if size is None:
+                return None
+            total += size
+        return total
+    if not isinstance(value, dict):
+        return None
+    for key in ("total_lines", "total", "lines", "patch_size"):
+        if key in value:
+            return patch_size_value(value[key])
+    additions = deletions = None
+    for key in ("additions", "insertions"):
+        if key in value:
+            additions = int_or_none(value[key])
+            break
+    if "deletions" in value:
+        deletions = int_or_none(value["deletions"])
+    if additions is not None and deletions is not None:
+        return additions + deletions
+    return None
+
+
+def patch_size_from_sources(sources: list[dict[str, Any]]) -> int | None:
+    """Первый известный размер патча из источников.
+
+    Сначала явные ``patch_size``/``diffstat`` (число, diff, список или dict),
+    затем текст ``patch``/``diff``. None — ни одного читаемого доказательства.
+    """
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        for key in ("patch_size", "diffstat"):
+            if key in source:
+                size = patch_size_value(source[key])
+                if size is not None:
+                    return size
+        for key in ("patch", "diff"):
+            value = source.get(key)
+            if isinstance(value, str):
+                size = diff_text_size(value)
+                if size is not None:
+                    return size
+    return None
+
+
 def _check_ok(check: Any) -> bool:
-    """Producer-конвенция verify_pr: ok только явный True (passed — alias)."""
+    """Producer-конвенция verify_pr: ok только явный True (passed — alias).
+
+    Непустой ``error`` при ``ok=True`` тоже провал: проверка оставила ошибку
+    в артефакте, и считать её пройденной нельзя (#367).
+    """
     if not isinstance(check, dict):
+        return False
+    error = check.get("error")
+    if error is not None and str(error).strip():
         return False
     if "ok" in check:
         return check.get("ok") is True
@@ -420,7 +525,7 @@ def pr_from_sources(
                 match = _PR_URL_RE.search(url_text)
                 if match:
                     return int(match.group(1)), True
-        for key in ("pr_url", "pull_url", "url"):
+        for key in ("pr_url", "pull_url", "html_url", "url"):
             url_text = str_or_none(source.get(key))
             if url_text:
                 match = _PR_URL_RE.search(url_text)
@@ -466,13 +571,83 @@ def compute_valid_pr(
     return _and3(pr_exists, patch_component, status_component, review_passed)
 
 
+def scope_match(path: str, patterns: list[str]) -> bool:
+    """Путь в scope: точное имя, glob (fnmatch) или каталог с ``/`` на конце."""
+    for pattern in patterns:
+        if pattern.endswith("/"):
+            if path.startswith(pattern):
+                return True
+        elif fnmatch.fnmatchcase(path, pattern):
+            return True
+    return False
+
+
 def regression_from(patch_files: list[str] | None,
                     scope_files: list[str] | None) -> list[str] | None:
-    """Файлы патча вне scope; нужен и scope, и список файлов, иначе None."""
+    """Файлы патча вне scope; нужен и scope, и список файлов, иначе None.
+
+    Scope-элемент сравнивается с путём как точное имя, glob (``src/**``)
+    или каталог с ``/`` на конце (``tests/``).
+    """
     if patch_files is None or scope_files is None:
         return None
-    scope = set(scope_files)
-    return sorted({path for path in patch_files if path not in scope})
+    return sorted(
+        {path for path in patch_files if not scope_match(path, scope_files)}
+    )
+
+
+def scope_files_from_sources(sources: list[dict[str, Any]]) -> list[str] | None:
+    """Явный scope прогона; пустой scope = отсутствие правил (None).
+
+    Читается ``scope_files``/``allowed_files`` источника, затем
+    ``task_scope.files``/``allowed_files`` и ``issue.scope_files``/
+    ``allowed_files``. Пустой список чаще означает, что правила не извлекли,
+    а не запрет всех файлов: иначе любой патч считался бы регрессией.
+    """
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        found = list_from_sources([source], "scope_files", "allowed_files")
+        if found:
+            return found
+        for key in ("task_scope", "issue"):
+            nested = source.get(key)
+            if isinstance(nested, dict):
+                found = list_from_sources(
+                    [nested], "files", "allowed_files", "scope_files"
+                )
+                if found:
+                    return found
+    return None
+
+
+def retries_from_sources(sources: list[dict[str, Any]]) -> int | None:
+    """Явное число повторов задачи (``retries``/``retry_count``), иначе None."""
+    return int_from_sources(sources, "retries", "retry_count")
+
+
+def retry_reason_from_sources(sources: list[dict[str, Any]]) -> str | None:
+    """Причина повтора: явное ``retry_reason`` или последняя в ``attempts``.
+
+    При известном нуле повторов причина не выводится (None): поле в meta
+    может остаться от прошлой попытки. Из числа attempts причина не
+    угадывается.
+    """
+    if retries_from_sources(sources) == 0:
+        return None
+    reason = str_from_sources(sources, "retry_reason")
+    if reason is not None:
+        return reason
+    for source in sources:
+        attempts = source.get("attempts") if isinstance(source, dict) else None
+        if not isinstance(attempts, list):
+            continue
+        for attempt in reversed(attempts):
+            if isinstance(attempt, dict):
+                reason = str_or_none(attempt.get("retry_reason"))
+                if reason is not None:
+                    return reason
+    return None
 
 
 _ENTRY_KEYS = (
@@ -532,3 +707,48 @@ def load_dry_run_entries(artifact_dir: Path) -> dict[str, dict[str, Any]]:
                     entries[str(item["run"])] = item
         return entries
     return {}
+
+
+def extract_quality(
+    meta: dict[str, Any],
+    outcome: dict[str, Any] | None = None,
+    dry_run_pr: dict[str, Any] | None = None,
+    report: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Quality-поля одного прогона из записанных доказательств (#208/#367).
+
+    Приоритет источников: outcomes → dry-run PR → сохранённый ab_report →
+    meta; вложенные объекты ``pr``/``pull_request`` разворачиваются.
+    None означает отсутствие доказательства: поле не подменяется ложным
+    True/False/0. ``valid_pr`` — трёхзначное И существующего PR, непустого
+    патча, успешного статуса и прошедшего review.
+    """
+    sources = nested_sources(
+        [source for source in (outcome, dry_run_pr, report, meta)
+         if isinstance(source, dict)]
+    )
+    patch_size = patch_size_from_sources(sources)
+    patch_files = list_from_sources(sources, "patch_files", "files")
+    pr_number, pr_exists = pr_from_sources(sources)
+    status = meta.get("status")
+    if status is None:
+        status = first_present(sources, "status")
+    return {
+        "pr": pr_number,
+        "valid_pr": compute_valid_pr(
+            pr_exists=pr_exists,
+            patch_size=patch_size,
+            patch_files=patch_files,
+            status=status,
+            review_passed=review_passed_from_sources(sources),
+        ),
+        "verify_passed": verify_passed_from_sources(sources),
+        "merge_sha": str_from_sources(sources, "merge_sha", "merge_commit_sha"),
+        "retries": retries_from_sources(sources),
+        "retry_reason": retry_reason_from_sources(sources),
+        "regression_files": regression_from(
+            patch_files, scope_files_from_sources(sources)
+        ),
+        "patch_size": patch_size,
+        "patch_files": patch_files,
+    }

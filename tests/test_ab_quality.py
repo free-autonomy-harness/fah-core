@@ -402,6 +402,9 @@ class SourcesHelpersTest(unittest.TestCase):
             [{"pr_url": "https://github.com/o/r/pull/9"}]), (9, True))
         self.assertEqual(ab_quality.pr_from_sources(
             [{"url": "https://github.com/o/r/pull/10/files?x=1"}]), (10, True))
+        # html_url из GitHub API распознаётся так же, как url (#367).
+        self.assertEqual(ab_quality.pr_from_sources(
+            [{"html_url": "https://github.com/o/r/pull/11"}]), (11, True))
         self.assertEqual(ab_quality.pr_from_sources([{}]), (None, None))
 
     def test_list_from_sources_priority_and_known_empty(self) -> None:
@@ -443,6 +446,160 @@ class SourcesHelpersTest(unittest.TestCase):
             path.write_text("not json", encoding="utf-8")
             self.assertEqual(ab_quality.load_dry_run_entries(root), {})
 
+
+
+class Ported367QualityTest(unittest.TestCase):
+    """#367: quality-факты, которых не было в ab_quality (diffstat, glob-scope,
+    retry-хелперы, общий extract_quality)."""
+
+    def test_patch_size_from_sources_forms(self) -> None:
+        self.assertEqual(
+            ab_quality.patch_size_from_sources([{"patch_size": 7}]), 7)
+        self.assertEqual(
+            ab_quality.patch_size_from_sources(
+                [{"diffstat": {"additions": 10, "deletions": 2}}]), 12)
+        self.assertEqual(
+            ab_quality.patch_size_from_sources(
+                [{"diffstat": {"insertions": 3, "deletions": 1}}]), 4)
+        self.assertEqual(
+            ab_quality.patch_size_from_sources(
+                [{"diffstat": {"total_lines": 9}}]), 9)
+        self.assertEqual(
+            ab_quality.patch_size_from_sources([{"patch": PATCH_AB}]), 5)
+        self.assertEqual(
+            ab_quality.patch_size_from_sources(
+                [{"diffstat": [{"additions": 1, "deletions": 0}, PATCH_A]}]), 4)
+        # Первый читаемый источник побеждает; мусор пропускается.
+        self.assertEqual(
+            ab_quality.patch_size_from_sources(
+                [{"patch_size": None},
+                 {"diffstat": {"additions": 2, "deletions": 3}}]), 5)
+
+    def test_patch_size_from_sources_unknown_not_zero(self) -> None:
+        for sources in (
+            [{}],
+            [{"patch_size": "not a diff"}],
+            [{"diffstat": {"additions": 1}}],  # нет deletions
+            [{"diffstat": [{"additions": 1, "deletions": 0}, "garbage"]}],
+        ):
+            with self.subTest(sources=sources):
+                self.assertIsNone(ab_quality.patch_size_from_sources(sources))
+        # Пустой diff и нулевой diffstat — известный 0, не unknown.
+        self.assertEqual(
+            ab_quality.patch_size_from_sources([{"patch": ""}]), 0)
+        self.assertEqual(
+            ab_quality.patch_size_from_sources(
+                [{"diffstat": {"additions": 0, "deletions": 0}}]), 0)
+
+    def test_regression_from_glob_and_directory_scope(self) -> None:
+        files = ["src/z.py", "src/a.py", "README.md", "tests/test_x.py"]
+        self.assertEqual(
+            ab_quality.regression_from(files, ["src/**", "tests/"]),
+            ["README.md"])
+        # Точные имена и прежнее поведение не изменились.
+        self.assertEqual(
+            ab_quality.regression_from(["src/a.py", "src/b.py"], ["src/a.py"]),
+            ["src/b.py"])
+
+    def test_scope_files_from_sources_forms(self) -> None:
+        self.assertEqual(
+            ab_quality.scope_files_from_sources([{"scope_files": ["src/**"]}]),
+            ["src/**"])
+        self.assertEqual(
+            ab_quality.scope_files_from_sources(
+                [{"task_scope": {"files": ["docs/**"]}}]), ["docs/**"])
+        self.assertEqual(
+            ab_quality.scope_files_from_sources(
+                [{"issue": {"allowed_files": ["tests/**"]}}]), ["tests/**"])
+        # Пустой scope — отсутствие правил, а не запрет всего.
+        self.assertIsNone(
+            ab_quality.scope_files_from_sources([{"scope_files": []}]))
+        self.assertIsNone(ab_quality.scope_files_from_sources([{}]))
+
+    def test_verify_check_with_error_is_failure_even_if_ok(self) -> None:
+        meta = {"verify": [{"name": "unit", "ok": True, "error": "boom"}]}
+        self.assertIs(ab_quality.verify_passed_from_sources([meta]), False)
+        ok = {"verify": [{"name": "unit", "ok": True, "error": ""}]}
+        self.assertIs(ab_quality.verify_passed_from_sources([ok]), True)
+
+    def test_retries_and_reason_helpers(self) -> None:
+        self.assertEqual(
+            ab_quality.retries_from_sources([{"retry_count": 2}]), 2)
+        self.assertEqual(
+            ab_quality.retry_reason_from_sources(
+                [{"retries": 1, "retry_reason": "verify failed"}]),
+            "verify failed")
+        # Fallback на последнюю попытку, когда явного поля нет.
+        self.assertEqual(
+            ab_quality.retry_reason_from_sources(
+                [{"attempts": [{"retry_reason": "429"},
+                               {"retry_reason": "timeout"}]}]),
+            "timeout")
+        # Ноль повторов гасит устаревшую причину; attempts не догадка.
+        self.assertIsNone(ab_quality.retry_reason_from_sources(
+            [{"retries": 0, "retry_reason": "stale"}]))
+        self.assertIsNone(ab_quality.retry_reason_from_sources(
+            [{"attempts": [{}, {}]}]))
+        self.assertIsNone(ab_quality.retry_reason_from_sources([{}]))
+
+    def test_nested_pr_sources_are_flattened(self) -> None:
+        pr = {"review": "PASS", "diffstat": {"additions": 2, "deletions": 1}}
+        sources = ab_quality.nested_sources([{"pr": pr}, {"x": 1}])
+        self.assertEqual(sources, [{"pr": pr}, pr, {"x": 1}])
+
+    def test_extract_quality_composes_evidence(self) -> None:
+        quality = ab_quality.extract_quality(
+            {"status": "success"},
+            {"pr": 17, "review": "PASS",
+             "diffstat": {"additions": 10, "deletions": 2}},
+        )
+        self.assertEqual(quality["pr"], 17)
+        self.assertIs(quality["valid_pr"], True)
+        self.assertEqual(quality["patch_size"], 12)
+        self.assertIsNone(quality["verify_passed"])
+        self.assertIsNone(quality["merge_sha"])
+
+    def test_extract_quality_failure_dominates_and_missing_is_unknown(self) -> None:
+        good = {"pr": 17, "review": "PASS",
+                "diffstat": {"additions": 10, "deletions": 2}}
+        failures = {
+            "status": ({"status": "failed"}, good),
+            "review": ({"status": "success"}, {**good, "review": "FAIL"}),
+            "patch": ({"status": "success"},
+                      {**good, "diffstat": {"additions": 0, "deletions": 0}}),
+        }
+        for name, (meta, outcome) in failures.items():
+            with self.subTest(failure=name):
+                self.assertIs(
+                    ab_quality.extract_quality(meta, outcome)["valid_pr"], False)
+        unknowns = {
+            "pr": ({"status": "success"},
+                   {"review": "PASS",
+                    "diffstat": {"additions": 1, "deletions": 0}}),
+            "patch": ({"status": "success"}, {"pr": 1, "review": "PASS"}),
+            "status": ({}, good),
+            "review": ({"status": "success"},
+                       {"pr": 1, "diffstat": {"additions": 1, "deletions": 0}}),
+        }
+        for name, (meta, outcome) in unknowns.items():
+            with self.subTest(unknown=name):
+                self.assertIsNone(
+                    ab_quality.extract_quality(meta, outcome)["valid_pr"])
+
+    def test_extract_quality_sources_priority_and_scope(self) -> None:
+        meta = {
+            "status": "success",
+            "files": ["src/a.py", "README.md"],
+            "task_scope": {"files": ["src/**"]},
+            "merge_sha": "from-meta",
+        }
+        outcome = {"merge_sha": "from-outcome", "retries": 1,
+                   "retry_reason": "verify failed"}
+        quality = ab_quality.extract_quality(meta, outcome)
+        self.assertEqual(quality["merge_sha"], "from-outcome")
+        self.assertEqual(quality["retries"], 1)
+        self.assertEqual(quality["retry_reason"], "verify failed")
+        self.assertEqual(quality["regression_files"], ["README.md"])
 
 
 def arm(**overrides) -> dict:
