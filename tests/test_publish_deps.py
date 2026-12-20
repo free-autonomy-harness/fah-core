@@ -3,9 +3,11 @@
 Контракт:
   * ``park_for_dependencies`` не является failure: PR не закрывается,
     ветка не удаляется, счётчик ошибок не растёт; issue получает
-    ``harness:publish`` ДО снятия queue-лейблов (порядок снятия active/
-    task/continue/dry-run — открытое решение R1, поэтому здесь не
-    закрепляется); progress upsert; ошибка API при парковке не роняет run.
+    ``harness:publish`` ДО снятия queue-лейблов; R1=b (владелец
+    2026-12-20): ``harness:active`` снимается ПОСЛЕДНИМ; R2=a:
+    ``harness:dry-run`` сохраняется (resume восстанавливает dry-run-
+    парковку, см. tests/test_dispatch_deps.py); progress upsert; ошибка
+    API при парковке не роняет run.
   * ранний gate срабатывает сразу после чтения issue, до artifact/PR;
   * поздний gate перечитывает тело/зависимости перед merge; ошибка
     чтения issue, отсутствующий ключ body или не-строковое body на
@@ -13,8 +15,6 @@
   * body=None (пустое тело issue, как его отдаёт GitHub) — не ошибка
     чтения: проверка идёт по пустому телу, park-петли нет;
   * cross-repo ошибка API на publish-пути терпима, same-repo — блокирует.
-
-R2 (dry-run при парковке) намеренно не закрепляется: решение владельца.
 """
 from __future__ import annotations
 
@@ -109,12 +109,22 @@ class ParkForDependenciesTest(unittest.TestCase):
             ("remove", label)
         )
         self.assertEqual(self.park(), 0)
+        # R1=b: publish ставится первым, active снимается последним.
         self.assertEqual(events[0], ("add", "harness:publish"))
-        removed = {label for kind, label in events if kind == "remove"}
-        # R1 открыт: порядок снятия не фиксируем, но active/task/continue
-        # обязаны уйти, а publish остаться.
-        self.assertTrue({"harness:active", "harness:task", "harness:continue"} <= removed)
+        removed = [label for kind, label in events if kind == "remove"]
+        self.assertEqual(
+            set(removed), {"harness:task", "harness:continue", "harness:active"}
+        )
+        self.assertEqual(removed[-1], "harness:active")
         self.assertNotIn("harness:publish", removed)
+
+    def test_dry_run_label_is_preserved(self) -> None:
+        # R2=a: dry-run переживает парковку, resume восстановит его и не
+        # сделает forced merge.
+        self.assertEqual(self.park(), 0)
+        removed = [call.args[2] for call in self.core.remove_label.call_args_list]
+        self.assertNotIn("harness:dry-run", removed)
+        self.core.add_labels.assert_called_once_with(CORE, 9, ["harness:publish"])
 
     def test_progress_shows_parked_state(self) -> None:
         self.assertEqual(self.park(), 0)

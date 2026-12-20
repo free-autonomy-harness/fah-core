@@ -711,7 +711,8 @@ def park_for_dependencies(
     счётчик ошибок не растёт. Issue уходит в ``harness:publish`` —
     ``core / dispatch`` (resume_publish) повторит publish для открытого
     PR, когда зависимости выполнятся. Лейбл publish ставится ДО снятия
-    active/task/continue/dry-run, чтобы issue ни на миг не осталась без
+    queue-лейблов, а ``harness:active`` снимается ПОСЛЕДНИМ (R1=b,
+    владелец 2026-12-20), чтобы issue ни на миг не осталась без
     queue-маркера.
     """
     detail = dep_status_detail(status, limit=180)
@@ -750,12 +751,11 @@ def park_for_dependencies(
         body += f"\nRun: {run_url}\n"
     try:
         core.add_labels(issue_repo, issue_number, ["harness:publish"])
-        for label in (
-            "harness:active",
-            "harness:task",
-            "harness:continue",
-            "harness:dry-run",
-        ):
+        # R1=b (владелец 2026-12-20): active снимается последним, после
+        # task/continue. R2=a: harness:dry-run НЕ снимается — resume
+        # восстанавливает dry-run-парковку вместо forced merge (см.
+        # resume_publish в scripts/dispatch.py).
+        for label in ("harness:task", "harness:continue", "harness:active"):
             core.remove_label(issue_repo, issue_number, label)
         core.comment(issue_repo, issue_number, body)
     except HarnessError as exc:

@@ -6,7 +6,9 @@
     фейлится;
   * invalid -> терминальный ``fail_issue`` + комментарий; в resume-пути
     дополнительно снимается ``harness:publish`` (иначе цикл resume<->fail);
-  * dry-run issue скипается до deps-gate (лейблы не трогаются);
+  * dry-run issue скипается до deps-gate (лейблы не трогаются); при resume
+    dry-run восстанавливается (R2=a): forced merge не диспатчится,
+    publish-запрос снимается, queue-лейбл task возвращается;
   * успешная проверка не меняет обычный dispatch.
 """
 from __future__ import annotations
@@ -218,7 +220,33 @@ class ResumePublishDepsTest(unittest.TestCase):
         ]
         self.assertEqual(self.run_resume(), 1)
         self.api.dispatch_workflow.assert_called_once()
+        # Обычный resume (нет dry-run) по-прежнему форсирует merge.
+        self.assertEqual(
+            self.api.dispatch_workflow.call_args.args[3]["force_merge"], "true"
+        )
         self.api.remove_label.assert_any_call(CORE, 66, "harness:publish")
+
+    def test_dry_run_is_restored_and_not_forced(self) -> None:
+        # R2=a: park сохранил harness:dry-run; resume не имеет права
+        # обойти его force_merge'ом. Dry-run остаётся, task возвращается
+        # (dispatch пропустит его до снятия dry-run), publish снимается.
+        self.api.list_issues.return_value[0]["labels"] = [
+            {"name": "harness:publish"},
+            {"name": "harness:dry-run"},
+            {"name": "target:sandbox"},
+        ]
+        self.api.list_issues.return_value[0]["body"] = "Depends-on: #5"
+        self.deps[5] = done_payload(5)
+        self.assertEqual(self.run_resume(), 0)
+        self.api.dispatch_workflow.assert_not_called()
+        self.api.add_labels.assert_called_once_with(
+            CORE, 66, ["harness:dry-run", "harness:task"]
+        )
+        self.api.remove_label.assert_called_once_with(CORE, 66, "harness:publish")
+        self.assertEqual(
+            self.progress.call_args.kwargs["queued"],
+            {"state": "pending", "detail": dispatch.DRY_RUN_PENDING_DETAIL},
+        )
 
 
 class DispatchMainDepsTest(unittest.TestCase):
