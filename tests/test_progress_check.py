@@ -574,6 +574,40 @@ class AgentVsPipelineFinishedTest(unittest.TestCase):
             progress_check.pipeline_finished({"pr": "pending"})
         )
 
+    def test_legacy_markdown_without_state_does_not_claim_finished(self) -> None:
+        """Без state JSON правило 5 молчит: finished не на чем утверждать.
+
+        done-sources legacy-текста не потеряны: «Завершено: да» при pending PR
+        по-прежнему ловится правилом 1 (поведение base).
+        """
+        legacy_pending = (
+            "## Harness: что происходит\n"
+            "- ✅ **Агент и модель**: done\n"
+            "- ⏳ **Патч и guard**: pending\n"
+        )
+        text = progress_check.collect_issue_text(legacy_pending, "", [])
+        self.assertEqual(progress_check.find_contradictions(text), [])
+        legacy_done = (
+            "## Harness: что происходит\n"
+            "- ⏳ **Pull request**: pending\n"
+            "- Завершено: **да**\n"
+        )
+        text = progress_check.collect_issue_text(legacy_done, "", [])
+        contradictions = progress_check.find_contradictions(text)
+        self.assertEqual(len(contradictions), 1)
+        self.assertIn("Pull request", contradictions[0])
+
+    def test_done_label_with_finished_and_next_keeps_rule5(self) -> None:
+        """harness:done закрывает задачу независимо от next: правило 5 в силе."""
+        text = self.collect(
+            {"patch": {"state": "pending"}},
+            {"finished": True, "next": "merge PR"},
+            ["harness:done"],
+        )
+        contradictions = progress_check.find_contradictions(text)
+        self.assertEqual(len(contradictions), 1)
+        self.assertIn("Патч и guard", contradictions[0])
+
     def test_pipeline_finished_is_derived_from_stages_not_from_finished(self) -> None:
         """pipeline_finished смотрит только на этапы конвейера."""
         all_done = {key: item["state"] for key, item in all_done_progress().items()}

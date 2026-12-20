@@ -269,8 +269,9 @@ def _finished_claims_closure(
     живут там, пока ``finished`` уже true), это agent_finished: PR/verify/
     merge ведёт харнес, и pending-этапы конвейера не противоречат отчёту.
     Уже закрытый конвейер (``pipeline_finished``) заявлять нечего.
-    Без state JSON (legacy markdown-комментарий) разделить нельзя — считаем
-    заявкой, как раньше.
+    Без state JSON (legacy markdown-комментарий) заявки нет: ``finished``
+    утверждать не на чем. Прежнее поведение для done-sources там сохраняет
+    ``find_contradictions`` отдельно.
     """
     if not agent_finished(state):
         return False
@@ -335,12 +336,16 @@ def find_contradictions(text: str) -> list[str]:
     contradictions: list[str] = []
 
     # finished с непустым next = agent_finished, а не закрытие конвейера:
-    # внешние шаги (verify/merge) агент по контракту пишет в next. Legacy
-    # markdown без state JSON разделить не даёт — считаем заявкой.
-    pipeline_claim = (
-        _finished_claims_closure(state, stages) if state is not None else True
+    # внешние шаги (verify/merge) агент по контракту пишет в next.
+    finished_claim = _finished_claims_closure(state, stages)
+    # Legacy markdown без state JSON разделить не даёт: для done-sources
+    # сохраняем прежнее поведение (строка «Завершено: да»), но правило 5
+    # ниже без state не заявляет finished, которого нет.
+    done_sources = _done_sources(
+        stripped,
+        state,
+        pipeline_claim=finished_claim if state is not None else True,
     )
-    done_sources = _done_sources(stripped, state, pipeline_claim=pipeline_claim)
     # failed-этап так же несовместим с done-утверждением, как pending:
     # «задача закрыта» при упавшем PR/merge — противоречие. Если state сам
     # утверждает finished: true, failed-этап уже ловит правило 3 — не дублируем.
@@ -384,8 +389,13 @@ def find_contradictions(text: str) -> list[str]:
     # внешняя проверка в pending/running раньше проходили молча, и отчёт
     # «задача завершена» выглядел успехом при живом конвейере. finished с
     # непустым next сюда не входит: это agent_finished, конвейер ещё ведёт
-    # харнес (см. docstring правил 1 и 5).
-    if pipeline_claim:
+    # харнес (см. docstring правил 1 и 5). Лейбл harness:done закрывает
+    # задачу независимо от next (как в правиле 1), поэтому возвращает
+    # правило 5 в силу; без state finished не заявляется вовсе.
+    closure_claim = finished_claim or (
+        DONE_LABEL in norm and agent_finished(state)
+    )
+    if closure_claim:
         unfinished = [
             key
             for key in _FINISHED_REQUIRED_STAGES
