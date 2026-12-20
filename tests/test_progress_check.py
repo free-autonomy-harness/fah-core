@@ -236,8 +236,16 @@ class FindContradictionsTest(unittest.TestCase):
         self.assertEqual(progress_check.find_contradictions(broken), [])
 
     def test_contradiction_list_is_deterministic(self) -> None:
-        """Один и тот же текст даёт один и тот же список (для dedupe по телу)."""
-        progress = {"agent": {"state": "done"}, "pr": {"state": "pending"}}
+        """Один и тот же текст даёт один и тот же список (для dedupe по телу).
+
+        finished с непустым next = agent_finished, поэтому pending PR сам по
+        себе больше не противоречие; несколько правил даёт упавший этап.
+        """
+        progress = {
+            "agent": {"state": "done"},
+            "patch": {"state": "failed"},
+            "pr": {"state": "pending"},
+        }
         text = progress_check.collect_issue_text(
             render_progress(progress),
             state_comment({"finished": True, "summary": "все сделано", "next": "ждать"}),
@@ -501,6 +509,127 @@ class ReviewFixesTest(unittest.TestCase):
             action = progress_check.sync_comment(api, "o/r", 7, [], bot=BOT)
         self.assertEqual(action, "clean")
         self.assertEqual(api.posted, [])
+
+
+class AgentVsPipelineFinishedTest(unittest.TestCase):
+    """#322/P4.3: finished агента ≠ закрытие конвейера.
+
+    Контракт агента (fah-work prompt): внешние шаги (external verify,
+    meta-review, merge) не блокер ``finished`` — они живут в ``next``.
+    Валидатор не должен объявлять такой отчёт закрытым или противоречивым
+    из-за pending-этапов конвейера; упавший этап остаётся противоречием.
+    """
+
+    def collect(self, progress, state, labels=()):
+        return progress_check.collect_issue_text(
+            render_progress(progress) if progress is not None else "",
+            state_comment(state),
+            list(labels),
+        )
+
+    def test_finished_with_external_next_is_agent_finished_not_closure(self) -> None:
+        """#322: finished=true + pending PR/verify/merge + next про external.
+
+        Единственное противоречие — реально упавший guard (правило 3);
+        pending-этапы конвейера не выдаются за закрытую задачу.
+        """
+        progress = {
+            "agent": {"state": "done"},
+            "patch": {"state": "failed", "detail": "guard reject"},
+            "verify": {"state": "running"},
+            "pr": {"state": "pending"},
+            "external": {"state": "pending"},
+            "merge": {"state": "pending"},
+            "done": {"state": "failed"},
+        }
+        text = self.collect(
+            progress,
+            {
+                "iteration": 2,
+                "finished": True,
+                "summary": "код и доступные проверки готовы",
+                "next": "external verify + App meta-review + merge PR; live smoke",
+            },
+            ["harness:failed"],
+        )
+        contradictions = progress_check.find_contradictions(text)
+        self.assertEqual(len(contradictions), 1)
+        self.assertIn("Патч и guard", contradictions[0])
+        self.assertIn("failed", contradictions[0])
+        self.assertNotIn("объявлена закрытой", contradictions[0])
+        self.assertNotIn("не завершены", contradictions[0])
+
+    def test_finished_with_pending_pr_and_empty_next_stays_loud(self) -> None:
+        """Пустой next = заявка на закрытие: pending PR по-прежнему противоречие."""
+        text = self.collect(
+            {"pr": {"state": "pending"}},
+            {"iteration": 1, "finished": True},
+        )
+        contradictions = progress_check.find_contradictions(text)
+        self.assertEqual(len(contradictions), 1)
+        self.assertIn("Pull request", contradictions[0])
+        self.assertIn("pending", contradictions[0])
+        # Явно: конвейер не закрыт, «тихого» success нет.
+        self.assertFalse(
+            progress_check.pipeline_finished({"pr": "pending"})
+        )
+
+    def test_legacy_markdown_without_state_does_not_claim_finished(self) -> None:
+        """Без state JSON правило 5 молчит: finished не на чем утверждать.
+
+        done-sources legacy-текста не потеряны: «Завершено: да» при pending PR
+        по-прежнему ловится правилом 1 (поведение base).
+        """
+        legacy_pending = (
+            "## Harness: что происходит\n"
+            "- ✅ **Агент и модель**: done\n"
+            "- ⏳ **Патч и guard**: pending\n"
+        )
+        text = progress_check.collect_issue_text(legacy_pending, "", [])
+        self.assertEqual(progress_check.find_contradictions(text), [])
+        legacy_done = (
+            "## Harness: что происходит\n"
+            "- ⏳ **Pull request**: pending\n"
+            "- Завершено: **да**\n"
+        )
+        text = progress_check.collect_issue_text(legacy_done, "", [])
+        contradictions = progress_check.find_contradictions(text)
+        self.assertEqual(len(contradictions), 1)
+        self.assertIn("Pull request", contradictions[0])
+
+    def test_done_label_with_finished_and_next_keeps_rule5(self) -> None:
+        """harness:done закрывает задачу независимо от next: правило 5 в силе."""
+        text = self.collect(
+            {"patch": {"state": "pending"}},
+            {"finished": True, "next": "merge PR"},
+            ["harness:done"],
+        )
+        contradictions = progress_check.find_contradictions(text)
+        self.assertEqual(len(contradictions), 1)
+        self.assertIn("Патч и guard", contradictions[0])
+
+    def test_pipeline_finished_is_derived_from_stages_not_from_finished(self) -> None:
+        """pipeline_finished смотрит только на этапы конвейера."""
+        all_done = {key: item["state"] for key, item in all_done_progress().items()}
+        self.assertTrue(progress_check.pipeline_finished(all_done))
+        self.assertTrue(progress_check.pipeline_finished({"merge": "done"}))
+        for stages in (
+            {},
+            {"agent": "done"},
+            {"pr": "pending"},
+            {"external": "running"},
+            {"merge": "failed"},
+            {"done": "give-up"},
+        ):
+            with self.subTest(stages=stages):
+                self.assertFalse(progress_check.pipeline_finished(stages))
+
+    def test_agent_finished_accepts_string_true(self) -> None:
+        """finished строкой "true" остаётся agent_finished (P3-совместимость)."""
+        self.assertTrue(progress_check.agent_finished({"finished": "true"}))
+        self.assertTrue(progress_check.agent_finished({"finished": True}))
+        self.assertFalse(progress_check.agent_finished({"finished": "no"}))
+        self.assertFalse(progress_check.agent_finished(None))
 
 
 class FinishedStageConsistencyTest(unittest.TestCase):
