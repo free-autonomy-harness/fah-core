@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
 
 from scripts.ab_download_reports import download_reports
 from scripts.common import HarnessError
@@ -49,6 +53,19 @@ class AbDownloadReportsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             result = download_reports(api, "o/core", "ab-batch.yml", Path(tmp))
         self.assertEqual(result["reports"], 1)
+
+    def test_runs_as_direct_script(self) -> None:
+        # Workflow вызывает `python scripts/ab_download_reports.py`, поэтому
+        # `scripts.common` должен импортироваться и при прямом запуске файла
+        # (не только через `python -m unittest` с корнем репо в sys.path).
+        proc = subprocess.run(
+            [sys.executable, "scripts/ab_download_reports.py", "--help"],
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("--repo", proc.stdout)
 
 
 if __name__ == "__main__":
