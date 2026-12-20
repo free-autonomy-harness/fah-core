@@ -1,6 +1,18 @@
 name: core / selftest
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "full (полный набор) или fast (post-merge проверка main)"
+        required: false
+        type: choice
+        options: [full, fast]
+        default: full
+      ref:
+        description: "ref/SHA для checkout (пусто = ref запуска)"
+        required: false
+        type: string
+        default: ""
   schedule:
     - cron: "0 6 * * *"
 
@@ -8,7 +20,9 @@ permissions:
   contents: read
 
 jobs:
+  # Полный суточный (и ручной full) набор: медленно, зато всё.
   selftest:
+    if: inputs.mode != 'fast'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -38,3 +52,35 @@ jobs:
           git -C "$tmp/repo" add README.md
           git -C "$tmp/repo" diff --cached --binary > "$tmp/patch.diff"
           python guard/check.py --repo "$tmp/repo" --patch "$tmp/patch.diff" --target sandbox --no-gitleaks
+
+  # Быстрый детерминированный набор для post-merge проверки: его запускает
+  # kernel-merge сразу после merge и по результату решает revert/fail-closed.
+  # ref обязателен по смыслу (merge SHA), но пустое значение безопасно:
+  # после merge main и есть проверяемый SHA.
+  fast:
+    if: inputs.mode == 'fast'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.ref || github.sha }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Fast selftest (post-merge)
+        run: python scripts/selftest_fast.py --json selftest-fast.json
+
+      - name: Upload fast selftest report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selftest-fast-report
+          path: selftest-fast.json
+          if-no-files-found: warn
