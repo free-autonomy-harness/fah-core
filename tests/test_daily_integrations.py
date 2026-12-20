@@ -112,6 +112,18 @@ class EventIdentityTest(unittest.TestCase):
                     payload = daily.integration_payload("daily_digest", "t")
                 self.assertNotIn("run_id", payload)
 
+    def test_run_id_omitted_for_unicode_digits_without_raising(self) -> None:
+        """str.isdigit() пропускает "²" и юникод-цифры, int() на них падал.
+
+        Строгая ASCII-проверка: поле отсутствует, исключения нет.
+        """
+        for value in ("²", "١٢٣", "１２３", "٣"):
+            with self.subTest(value=value):
+                with mock.patch.dict(os.environ, {"GITHUB_RUN_ID": value}, clear=True):
+                    payload = daily.integration_payload("daily_digest", "t")
+                self.assertNotIn("run_id", payload)
+                self.assertTrue(payload["id"])
+
     def test_payload_matches_connection_schema(self) -> None:
         """Ключи — подмножество схемы #7; run_id положительный целый."""
         allowed = {"schema", "id", "run_id", "type", "title", "detail", "url", "source"}

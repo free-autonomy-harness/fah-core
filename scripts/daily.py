@@ -1384,11 +1384,17 @@ def _normalize_run_id(value: Any) -> str:
     положительное целое — JSON number или десятичную строку. Пустое,
     нечисловое, дробное и нулевое значение не шлём вовсе (поле
     отсутствует, а не пустая строка); ведущие нули срезаются.
+
+    Цифры — строго ASCII ``[0-9]``: ``str.isdigit()`` считает цифрами и
+    надстрочные/юникод-символы (``"²"``, ``"１２３"``), на которых
+    ``int()`` бросает ValueError, ломая fail-soft. ``int()`` здесь не
+    используется вовсе, поэтому мусор не может поднять исключение.
     """
     raw = str(value if value is not None else "").strip()
-    if not raw.isdigit() or int(raw) <= 0:
+    digits = raw.lstrip("0")
+    if not digits or not (digits.isascii() and digits.isdigit()):
         return ""
-    return str(int(raw))
+    return digits
 
 
 def integration_run_id(environ: Mapping[str, str] | None = None) -> str:
