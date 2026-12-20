@@ -19,9 +19,11 @@
 2. check (без write-токенов вообще; только read-only GH_TOKEN
    окружения workflow): clone exact head, `verify_in_copy` на нём —
    недоверенный код PR исполняется только здесь и только как advisory
-   evidence. Результат — строгая JSON-схема в artifact (per-check
-   name/ok, без логов и произвольных полей). Сам по себе этот
-   результат основанием для success НЕ является.
+   evidence. Результат — строгая JSON-схема в artifact: passing чек —
+   ровно name/ok; упавший — name/ok/timeout/detail, где detail это
+   редакченный и ограниченный по размеру хвост stdout/stderr (имена
+   упавших тестов, без значений секретов). Сам по себе этот результат
+   основанием для success НЕ является.
 3. report (отдельный job, свежий checkout main, токены только в
    trusted job; запускается при не-cancelled prepare): скачивает
    artifact, строго валидирует схему (неизвестные/лишние поля →
@@ -84,7 +86,7 @@ BASE_REF = "main"
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 PLAN_SCHEMA = "core.verify-pr.plan/v2"
-RESULT_SCHEMA = "core.verify-pr.result/v2"
+RESULT_SCHEMA = "core.verify-pr.result/v3"
 # Свежий external/verify=success обязан быть от нашего бота; GitHub
 # отдаёт логин App-бота с суффиксом [bot], допускаем и голое имя.
 EXTERNAL_CREATOR_ALLOWLIST = frozenset(
@@ -113,6 +115,16 @@ PLAN_FIELDS = frozenset(
 )
 RESULT_FIELDS = frozenset({"schema", "repo", "pr", "head_sha", "base_sha", "checks", "ok"})
 CHECK_FIELDS = frozenset({"name", "ok"})
+# Упавший чек несёт причину для разбора: явный timeout-флаг и
+# санитизированную сводку (redacted хвост вывода, жёсткий лимит).
+# Passing чек остаётся строго name/ok — никаких лишних полей.
+FAILED_CHECK_FIELDS = frozenset({"name", "ok", "timeout", "detail"})
+MAX_CHECK_DETAIL = 2000
+MAX_DETAIL_LINES = 25
+MAX_DETAIL_LINE = 300
+MAX_DETAIL_STDERR = 900
+MAX_DETAIL_STDOUT = 600
+MAX_FAILED_TEST_NAMES = 8
 
 
 class _FailurePosted(HarnessError):
@@ -692,22 +704,129 @@ def _empty_checks() -> list[dict[str, Any]]:
     return []
 
 
+# Имена упавших тестов из unittest-вывода: "FAIL: test_x (...)" / "ERROR: ...".
+_FAILED_TEST_RE = re.compile(r"^(?:FAIL|ERROR):\s+(\S+)", re.MULTILINE)
+# KEY=value / KEY: value для ключей-секретов: значение не публикуем даже
+# если его нет в окружении (belt-and-suspenders к redact_secrets).
+_SECRET_ASSIGN_RE = re.compile(
+    r"\b([A-Za-z0-9_.-]*"
+    r"(?:TOKEN|SECRET|PASSWORD|PASSWD|APIKEY|API_KEY|PRIVATE_KEY|ACCESS_KEY|CREDENTIALS?)"
+    r"[A-Za-z0-9_.-]*)"
+    r"\s*[:=]\s*(\"[^\"]*\"|'[^']*'|[^\s,;]+)",
+    re.IGNORECASE,
+)
+_BEARER_RE = re.compile(r"\b(Bearer)\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
+
+
+def _mask_key_values(text: str) -> str:
+    """Замаскировать значения секретных KEY=value и Bearer-токенов."""
+    masked = _SECRET_ASSIGN_RE.sub(lambda m: f"{m.group(1)}=***", text)
+    return _BEARER_RE.sub(lambda m: f"{m.group(1)} ***", masked)
+
+
+def _clean_text(text: Any) -> str:
+    """Redaction + нормализация управляющих символов; только str."""
+    if not isinstance(text, str) or not text:
+        return ""
+    clean = redact_secret_values(redact_secrets(text))
+    clean = _mask_key_values(clean)
+    clean = clean.replace("\r\n", "\n").replace("\r", "\n").replace("\0", "")
+    return "".join(ch for ch in clean if ch == "\n" or ch.isprintable() or ch == "\t")
+
+
+def _tail_excerpt(text: Any, *, limit: int) -> str:
+    """Последние строки вывода, redacted, с лимитами на строку и объём."""
+    clean = _clean_text(text)
+    if not clean:
+        return ""
+    lines = [line.rstrip()[:MAX_DETAIL_LINE] for line in clean.splitlines()]
+    joined = "\n".join(lines[-MAX_DETAIL_LINES:])
+    return joined[-limit:].strip() if limit > 0 else ""
+
+
+def _failed_test_names(*texts: Any) -> list[str]:
+    names: list[str] = []
+    for text in texts:
+        clean = _clean_text(text)
+        for match in _FAILED_TEST_RE.finditer(clean):
+            name = match.group(1)[:200]
+            if name and name not in names:
+                names.append(name)
+        if len(names) >= MAX_FAILED_TEST_NAMES:
+            break
+    return names[:MAX_FAILED_TEST_NAMES]
+
+
+def _bounded_detail(parts: list[str]) -> str:
+    """Собрать detail в порядке приоритета, не превышая MAX_CHECK_DETAIL."""
+    out: list[str] = []
+    used = 0
+    for part in parts:
+        if not part:
+            continue
+        sep = 1 if out else 0
+        remaining = MAX_CHECK_DETAIL - used - sep
+        if remaining <= 0:
+            break
+        out.append(part[:remaining])
+        used += min(len(part), remaining) + sep
+    return "\n".join(out)
+
+
+def _failure_detail(item: dict[str, Any], *, timed_out: bool) -> str:
+    """Санитизированная причина упавшего чека: тесты + хвосты stderr/stdout."""
+    names = _failed_test_names(item.get("stderr"), item.get("stdout"))
+    parts = ["failed tests: " + ", ".join(names)] if names else []
+    if timed_out:
+        parts.append("timeout: true")
+    stderr_tail = _tail_excerpt(item.get("stderr"), limit=MAX_DETAIL_STDERR)
+    if stderr_tail:
+        parts.append("stderr tail:\n" + stderr_tail)
+    stdout_tail = _tail_excerpt(item.get("stdout"), limit=MAX_DETAIL_STDOUT)
+    if stdout_tail:
+        parts.append("stdout tail:\n" + stdout_tail)
+    return _bounded_detail(parts) or "no failure output captured"
+
+
+def _check_name(value: Any) -> str:
+    """Имя чека для result: печатаемое, без переводов строк, <= 200."""
+    text = str(value or "?")
+    text = "".join(ch if ch.isprintable() else " " for ch in text).strip()
+    return (text or "?")[:200]
+
+
 def _sanitize_checks(report: Any) -> list[dict[str, Any]]:
-    """Только name/ok по чекам: command/stdout/stderr в result не попадают."""
+    """Строгая сводка чеков: passing — name/ok, failed — + timeout/detail.
+
+    command/stdout/stderr целиком в result не попадают: только
+    редакченный и ограниченный по размеру хвост вывода. Detail —
+    advisory-данные для разбора, report их никогда не использует
+    в решении о статусе.
+    """
     if not isinstance(report, dict):
         return []
     checks: list[dict[str, Any]] = []
     for item in report.get("checks") or []:
         if not isinstance(item, dict):
             # Битый элемент не выбрасываем молча: он обязан ронять aggregate.
-            checks.append({"name": "?", "ok": False})
+            checks.append({
+                "name": "?",
+                "ok": False,
+                "timeout": False,
+                "detail": "malformed check entry",
+            })
             continue
-        checks.append(
-            {
-                "name": str(item.get("name") or "?")[:200],
-                "ok": item.get("ok") is True,
-            }
-        )
+        name = _check_name(item.get("name"))
+        if item.get("ok") is True:
+            checks.append({"name": name, "ok": True})
+            continue
+        timed_out = item.get("timed_out") is True
+        checks.append({
+            "name": name,
+            "ok": False,
+            "timeout": timed_out,
+            "detail": _failure_detail(item, timed_out=timed_out),
+        })
     return checks
 
 
@@ -813,10 +932,12 @@ def _validate_result(result: Any, plan: dict[str, Any]) -> dict[str, Any]:
     for item in checks:
         if not isinstance(item, dict):
             raise HarnessError("verify-pr result check must be an object")
-        if set(item) != CHECK_FIELDS:
+        fields = set(item)
+        if fields not in (CHECK_FIELDS, FAILED_CHECK_FIELDS):
             raise HarnessError(
-                f"verify-pr result check fields are invalid: {sorted(item)!r}, "
-                f"expected {sorted(CHECK_FIELDS)!r}"
+                f"verify-pr result check fields are invalid: {sorted(fields)!r}, "
+                f"expected {sorted(CHECK_FIELDS)!r} for a passing check or "
+                f"{sorted(FAILED_CHECK_FIELDS)!r} for a failed one"
             )
         name = item.get("name")
         if (
@@ -831,6 +952,35 @@ def _validate_result(result: Any, plan: dict[str, Any]) -> dict[str, Any]:
         seen.add(name)
         if type(item.get("ok")) is not bool:
             raise HarnessError("verify-pr result check ok must be a boolean")
+        if fields == CHECK_FIELDS:
+            if item["ok"] is not True:
+                raise HarnessError(
+                    "verify-pr result check for a failed check must carry "
+                    "timeout/detail fields"
+                )
+            continue
+        # Failed check: явный timeout-флаг и bounded redacted detail.
+        # Detail — только advisory для разбора; гейты его не читают.
+        if item["ok"] is not False:
+            raise HarnessError(
+                "verify-pr result check timeout/detail are only allowed for a failed check"
+            )
+        if type(item.get("timeout")) is not bool:
+            raise HarnessError("verify-pr result check timeout must be a boolean")
+        detail = item.get("detail")
+        if (
+            not isinstance(detail, str)
+            or not detail
+            or len(detail) > MAX_CHECK_DETAIL
+        ):
+            raise HarnessError(
+                "verify-pr result check detail must be a non-empty string of at most "
+                f"{MAX_CHECK_DETAIL} chars"
+            )
+        if "\r" in detail or "\0" in detail:
+            raise HarnessError(
+                "verify-pr result check detail must not contain CR/NUL"
+            )
     if type(result.get("ok")) is not bool:
         raise HarnessError("verify-pr result ok must be a boolean")
     expected_ok = all(c["ok"] is True for c in checks)
