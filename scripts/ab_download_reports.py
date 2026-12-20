@@ -10,11 +10,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from scripts.common import GitHub, HarnessError
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.common import GitHub, HarnessError  # noqa: E402
 
 
 def list_workflow_runs(api: GitHub, repo: str, workflow: str, limit: int) -> list[dict[str, Any]]:
