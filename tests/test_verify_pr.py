@@ -626,17 +626,88 @@ class VerifyPrV3Test(unittest.TestCase):
     def test_check_verify_fail_and_no_checks_are_not_ok(self) -> None:
         self.verify_report = {
             "ok": False,
-            "checks": [{"name": "unit-tests", "ok": False, "exit_code": 1, "stdout": "SECRETLOGTOKEN"}],
+            "checks": [{
+                "name": "unit-tests", "ok": False, "exit_code": 1,
+                "stderr": "FAIL: test_alpha (tests.test_mod.Case.test_alpha)\nAssertionError: boom",
+            }],
         }
         result = self._check()
         self.assertFalse(result["ok"])
-        self.assertEqual(result["checks"], [{"name": "unit-tests", "ok": False}])
-        self.assertNotIn("SECRETLOGTOKEN", json.dumps(result))
+        check = result["checks"][0]
+        self.assertEqual(check["name"], "unit-tests")
+        self.assertFalse(check["ok"])
+        self.assertIs(check["timeout"], False)
+        self.assertIn("test_alpha", check["detail"])
+        self.assertIn("AssertionError", check["detail"])
+        self.assertEqual(set(check), vp.FAILED_CHECK_FIELDS)
 
         self.verify_report = {"ok": True, "checks": []}
         result = self._check()
         self.assertFalse(result["ok"])
         self.assertEqual(result["checks"], [])
+
+    def test_check_failure_artifact_carries_sanitized_reason_not_secrets(self) -> None:
+        env_secret = "env-secret-value-0123456789"
+        pattern_secret = "ghp_" + "A" * 30
+        self.verify_report = {
+            "ok": False,
+            "checks": [{
+                "name": "python:tests",
+                "ok": False,
+                "exit_code": 1,
+                "timed_out": False,
+                "stdout": "FAILED (failures=1)\n",
+                "stderr": (
+                    "\n".join(f"noise line {i}" for i in range(200))
+                    + "\nFAIL: test_alpha (tests.test_mod.Case.test_alpha)\n"
+                    + f"AssertionError: boom MY_TOKEN={env_secret} {pattern_secret}\n"
+                    + "Authorization: Bearer bearertokenvalue123\n"
+                ),
+            }],
+        }
+        with mock.patch.dict(os.environ, {"MY_TOKEN": env_secret}):
+            result = self._check()
+
+        check = result["checks"][0]
+        self.assertEqual(set(check), vp.FAILED_CHECK_FIELDS)
+        self.assertEqual(check["name"], "python:tests")
+        self.assertFalse(check["ok"])
+        self.assertIs(check["timeout"], False)
+        detail = check["detail"]
+        self.assertIn("failed tests: test_alpha", detail)
+        self.assertIn("AssertionError", detail)
+        self.assertNotIn(env_secret, detail)
+        self.assertNotIn(pattern_secret, detail)
+        self.assertNotIn("bearertokenvalue123", detail)
+        self.assertNotIn("noise line 0", detail)  # хвост, а не начало вывода
+        self.assertIn("noise line 199", detail)
+        self.assertLessEqual(len(detail), vp.MAX_CHECK_DETAIL)
+        dumped = json.dumps(result)
+        self.assertNotIn(env_secret, dumped)
+        self.assertNotIn(pattern_secret, dumped)
+
+    def test_check_timeout_is_explicit_flag(self) -> None:
+        self.verify_report = {
+            "ok": False,
+            "checks": [{
+                "name": "python:tests", "ok": False, "timed_out": True,
+                "error": "timeout after 300s", "stdout": "", "stderr": "",
+            }],
+        }
+        result = self._check()
+        check = result["checks"][0]
+        self.assertIs(check["timeout"], True)
+        self.assertIn("timeout: true", check["detail"])
+
+    def test_check_malformed_entry_is_failed_with_detail(self) -> None:
+        self.verify_report = {"ok": False, "checks": ["bogus", {"name": "x", "ok": False}]}
+        result = self._check()
+        first, second = result["checks"]
+        self.assertEqual(first["name"], "?")
+        self.assertFalse(first["ok"])
+        self.assertIn("malformed", first["detail"])
+        self.assertIs(second["timeout"], False)
+        self.assertEqual(second["detail"], "no failure output captured")
 
     def test_check_cloned_head_mismatch_is_not_ok(self) -> None:
         self.cloned_head = OTHER_SHA
@@ -789,6 +860,62 @@ class VerifyPrV3Test(unittest.TestCase):
                 )
                 self.assertNotIn("success", [s[2] for s in self._harness_statuses()])
                 self.assertEqual(self.verify_api.posts, [])
+
+    def test_report_failed_check_artifact_schema_is_strict(self) -> None:
+        plan, result, record = self._full_ok()
+        failed = copy.deepcopy(result)
+        failed["checks"][0] = {
+            "name": "unit-tests",
+            "ok": False,
+            "timeout": False,
+            "detail": "failed tests: test_alpha\nAssertionError: boom",
+        }
+        failed["ok"] = False
+
+        # Валидная схема упавшего чека проходит _validate_result, но
+        # advisory-гейт обязан отклонить её (detail гейтами не читается).
+        self.api.statuses.clear()
+        with self.assertRaisesRegex(HarnessError, "advisory check did not pass"):
+            self._report(plan, failed, record=record)
+        self.assertEqual(self._harness_statuses()[-1][2], "failure")
+
+        forged_variants = {}
+        passing_with_detail = copy.deepcopy(result)
+        passing_with_detail["checks"][0].update({"timeout": False, "detail": "x"})
+        forged_variants["passing check with failure fields"] = passing_with_detail
+        failed_without_detail = copy.deepcopy(failed)
+        del failed_without_detail["checks"][0]["detail"]
+        forged_variants["failed check without detail"] = failed_without_detail
+        failed_without_timeout = copy.deepcopy(failed)
+        del failed_without_timeout["checks"][0]["timeout"]
+        forged_variants["failed check without timeout"] = failed_without_timeout
+        timeout_not_bool = copy.deepcopy(failed)
+        timeout_not_bool["checks"][0]["timeout"] = 0
+        forged_variants["timeout not bool"] = timeout_not_bool
+        detail_too_long = copy.deepcopy(failed)
+        detail_too_long["checks"][0]["detail"] = "x" * (vp.MAX_CHECK_DETAIL + 1)
+        forged_variants["detail too long"] = detail_too_long
+        detail_not_str = copy.deepcopy(failed)
+        detail_not_str["checks"][0]["detail"] = ["x"]
+        forged_variants["detail not str"] = detail_not_str
+        detail_empty = copy.deepcopy(failed)
+        detail_empty["checks"][0]["detail"] = ""
+        forged_variants["detail empty"] = detail_empty
+        detail_cr = copy.deepcopy(failed)
+        detail_cr["checks"][0]["detail"] = "ok\rboom"
+        forged_variants["detail with CR"] = detail_cr
+
+        for name, forged in forged_variants.items():
+            with self.subTest(case=name):
+                self.api.statuses.clear()
+                self._seed_fresh_external(record)
+                with self.assertRaisesRegex(HarnessError, "result invalid"):
+                    self._report(plan, forged, record=record)
+                self.assertEqual(
+                    self._harness_statuses(),
+                    [(HEAD, "harness/verify", "failure", "check result invalid", RUN_URL)],
+                )
+                self.assertNotIn("success", [s[2] for s in self._harness_statuses()])
 
     def test_report_check_pass_without_fresh_external_fails(self) -> None:
         plan, result, record = self._full_ok()
@@ -950,7 +1077,10 @@ class VerifyPrV3Test(unittest.TestCase):
     def test_report_advisory_fail_fails(self) -> None:
         plan, _result_ok, record = self._full_ok()
         bad = copy.deepcopy(_result_ok)
-        bad["checks"][0]["ok"] = False
+        bad["checks"][0] = {
+            "name": "unit-tests", "ok": False, "timeout": False,
+            "detail": "failed tests: test_alpha",
+        }
         bad["ok"] = False
         self.api.statuses.clear()
         with self.assertRaisesRegex(HarnessError, "advisory check did not pass"):
