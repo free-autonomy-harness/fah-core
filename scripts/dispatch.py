@@ -3934,6 +3934,18 @@ def triage_issue(
 # Контракт события (владелец, 2026-12-20):
 #   event_type: review-fix
 #   client_payload: {repo, pr, head_sha, head_ref, base_sha, spec}
+# Принимаются ровно две формы client_payload:
+#   1) canonical -- контракт выше (ровно REVIEW_FIX_PAYLOAD_KEYS);
+#   2) merger-shape -- плоский review_fix_spec из #138: {version, kind,
+#      emitted, repo, pr, head_sha, head_ref, review_run_id,
+#      review_details_url, title, summary, points, signal_ordinal, cap,
+#      capped, instruction, action} (+ необязательный base_sha).
+# Merger-форма нормализуется в canonical ДО строгой валидации:
+#   base_sha = payload.base_sha, иначе head_sha PR (ничего не выдумываем);
+#   spec.title = первая непустая строка title, иначе summary;
+#   summary/points/instruction/capped/review_run_id/details_url -- из
+#   одноимённых merger-полей (review_details_url -> details_url).
+# Неизвестные поля не проходят ни в одной форме, строгость не ослабляется.
 # Ничего из payload не печатается целиком: логи несут только координаты PR и
 # причины отказа. Строки spec отклоняются как секретоподобные до любых логов
 # (SECRET_VALUE_RES + env-style имена + фактические значения env-секретов).
@@ -3975,6 +3987,34 @@ REVIEW_FIX_SPEC_KEYS = frozenset(
         "details_url",
     }
 )
+# Merger-форма fah-manage-settings#138 (build_review_fix_spec): плоский
+# review_fix_spec. Обязательные ключи -- ровно то, что merger кладёт в
+# emitted=true; base_sha merger пока не шлёт, но если пришлёт -- примем его
+# вместо head_sha. Любой другой ключ = отказ (контракт жёсткий с обеих сторон).
+REVIEW_FIX_MERGER_KEYS = frozenset(
+    {
+        "version",
+        "kind",
+        "emitted",
+        "repo",
+        "pr",
+        "head_sha",
+        "head_ref",
+        "review_run_id",
+        "review_details_url",
+        "title",
+        "summary",
+        "points",
+        "signal_ordinal",
+        "cap",
+        "capped",
+        "instruction",
+        "action",
+    }
+)
+REVIEW_FIX_MERGER_OPTIONAL_KEYS = frozenset({"base_sha"})
+REVIEW_FIX_MERGER_VERSION = 1
+REVIEW_FIX_MERGER_ACTIONS = frozenset({"spec-only", "cap-reached"})
 REVIEW_FIX_RUN_STATES = frozenset({"dispatching", "launched", "failed"})
 # Состояния, которые считаются запуском для дедупа и капа: failed не считается,
 # чтобы упавший dispatch можно было повторить новым событием.
@@ -4109,14 +4149,139 @@ def _review_fix_url(value: Any) -> str | None:
     return url
 
 
+def _review_fix_first_line(text: str) -> str:
+    """Первая непустая строка (title/summary merger'а) без хвоста."""
+    for line in text.splitlines():
+        line = line.strip()
+        if line:
+            return line
+    return ""
+
+
+def _review_fix_merger_shape(payload: dict[str, Any]) -> bool:
+    """Похоже ли на merger review_fix_spec (#138), а не на canonical payload.
+
+    Признак -- поля, которых нет в canonical: kind/cap/version. Точный набор
+    ключей проверяется отдельно; canonical-форма сюда не попадает, потому что
+    её ключи совпадают ровно с REVIEW_FIX_PAYLOAD_KEYS.
+    """
+    return "kind" in payload or "cap" in payload or "version" in payload
+
+
+def _review_fix_merger_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Merger review_fix_spec -> canonical payload (без ослабления проверок).
+
+    Значения не маскируются и не переписываются: canonical-валидация ниже
+    сама отклоняет секретоподобные строки, не эхуя их. Здесь только строгая
+    сверка набора ключей и перенос полей.
+    """
+    keys = set(payload)
+    allowed = REVIEW_FIX_MERGER_KEYS | REVIEW_FIX_MERGER_OPTIONAL_KEYS
+    if not REVIEW_FIX_MERGER_KEYS <= keys or not keys <= allowed:
+        raise ReviewFixPayloadError(
+            "merger payload keys mismatch: missing="
+            f"{sorted(REVIEW_FIX_MERGER_KEYS - keys)} "
+            f"unknown={sorted(keys - allowed)}"
+        )
+    if payload["emitted"] is not True:
+        raise ReviewFixPayloadError(
+            "emitted: merger review-fix spec не сформирована (ожидается true)"
+        )
+    kind = payload["kind"]
+    if not isinstance(kind, str) or not kind.startswith("review-fix"):
+        raise ReviewFixPayloadError("kind: ожидается review-fix*")
+    version = payload["version"]
+    if (
+        isinstance(version, bool)
+        or not isinstance(version, int)
+        or version != REVIEW_FIX_MERGER_VERSION
+    ):
+        raise ReviewFixPayloadError(
+            f"version: поддерживается только {REVIEW_FIX_MERGER_VERSION}"
+        )
+    cap = payload["cap"]
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0:
+        raise ReviewFixPayloadError("cap: ожидается положительный int")
+    ordinal = payload["signal_ordinal"]
+    if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal <= 0:
+        raise ReviewFixPayloadError("signal_ordinal: ожидается положительный int")
+    capped = payload["capped"]
+    if not isinstance(capped, bool):
+        raise ReviewFixPayloadError("capped: ожидается bool")
+    action = payload["action"]
+    if not isinstance(action, str) or action not in REVIEW_FIX_MERGER_ACTIONS:
+        raise ReviewFixPayloadError(
+            "action: ожидается spec-only или cap-reached"
+        )
+    if capped != (action == "cap-reached"):
+        raise ReviewFixPayloadError("action: не согласован с capped")
+    title = payload["title"]
+    summary = payload["summary"]
+    if not isinstance(title, str):
+        raise ReviewFixPayloadError("title: ожидается строка")
+    if not isinstance(summary, str):
+        raise ReviewFixPayloadError("summary: ожидается строка")
+    # base_sha merger не шлёт: честный источник -- head_sha самого PR
+    # (агент стартует ровно с текущего коммита ветки). Ничего не выдумываем:
+    # если нет ни base_sha, ни head_sha -- явный fail-closed.
+    base_sha = payload.get("base_sha")
+    if base_sha is None or base_sha == "":
+        base_sha = payload.get("head_sha")
+    if base_sha is None or base_sha == "":
+        raise ReviewFixPayloadError(
+            "base_sha: нет ни base_sha, ни head_sha -- fail-closed, не выдумываем"
+        )
+    return {
+        "repo": payload["repo"],
+        "pr": payload["pr"],
+        "head_sha": payload["head_sha"],
+        "head_ref": payload["head_ref"],
+        "base_sha": base_sha,
+        "spec": {
+            "title": _review_fix_first_line(title)
+            or _review_fix_first_line(summary),
+            "summary": summary,
+            "points": payload["points"],
+            "instruction": payload["instruction"],
+            "capped": capped,
+            "review_run_id": payload["review_run_id"],
+            "details_url": payload["review_details_url"] or None,
+        },
+    }
+
+
+def normalize_review_fix_payload(payload: Any) -> Any:
+    """Привести известную merger-форму к canonical ДО строгой валидации.
+
+    Canonical payload возвращается как есть (его проверяет
+    validate_review_fix_payload). Не-dict и незнакомые формы тоже как есть:
+    отказ сформулирует canonical-валидация.
+    """
+    if not isinstance(payload, dict):
+        return payload
+    if any(not isinstance(key, str) for key in payload):
+        # JSON-объект всегда со строковыми ключами; иначе sorted() на
+        # смешанных типах упал бы TypeError вместо честного отказа.
+        raise ReviewFixPayloadError("payload keys: ожидаются строки")
+    if set(payload) == REVIEW_FIX_PAYLOAD_KEYS:
+        return payload
+    if _review_fix_merger_shape(payload):
+        return _review_fix_merger_payload(payload)
+    return payload
+
+
 def validate_review_fix_payload(payload: Any) -> dict[str, Any]:
     """Строгая валидация client_payload review-fix.
 
-    Возвращает нормализованный словарь; любое отклонение — ReviewFixPayloadError
-    с именем поля (значения не эхуются: они могут быть живыми секретами).
+    Merger-форма #138 нормализуется в canonical до проверки; canonical и
+    merger-shape -- единственные принимаемые формы, ровно с известными
+    ключами. Возвращает нормализованный словарь; любое отклонение --
+    ReviewFixPayloadError с именем поля (значения не эхуются: они могут быть
+    живыми секретами).
     """
     if not isinstance(payload, dict):
         raise ReviewFixPayloadError("payload: ожидается объект")
+    payload = normalize_review_fix_payload(payload)
     keys = set(payload)
     if keys != REVIEW_FIX_PAYLOAD_KEYS:
         raise ReviewFixPayloadError(

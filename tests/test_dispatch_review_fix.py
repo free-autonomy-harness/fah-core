@@ -58,6 +58,33 @@ def with_spec(**changes) -> dict:
     return data
 
 
+def merger_payload(**changes) -> dict:
+    """Точная форма review_fix_spec из fah-manage-settings#138."""
+    data = {
+        "version": 1,
+        "kind": "review-fix-spec",
+        "emitted": True,
+        "repo": REPO,
+        "pr": 42,
+        "head_sha": HEAD,
+        "head_ref": "feat/review-fix",
+        "review_run_id": 12345,
+        "review_details_url": (
+            "https://github.com/free-autonomy-harness/fah-verify/actions/runs/1"
+        ),
+        "title": "meta-review: reject",
+        "summary": "Verdict: reject\n\n- Поправить guard\n- Добавить тест",
+        "points": ["- Поправить guard", "- Добавить тест"],
+        "signal_ordinal": 1,
+        "cap": 2,
+        "capped": False,
+        "instruction": "Тот же SHA не повторять: дай новый head.",
+        "action": "spec-only",
+    }
+    data.update(changes)
+    return data
+
+
 def ledger_comment(runs: list[dict], *, bot: str = BOT, comment_id: int = 7) -> dict:
     body = (
         "ledger\n\n"
@@ -100,6 +127,11 @@ class ValidateReviewFixPayloadTest(unittest.TestCase):
         for payload in (None, [], "x", 1):
             with self.assertRaises(dispatch.ReviewFixPayloadError):
                 self.validate(payload)  # type: ignore[arg-type]
+
+    def test_non_string_keys_rejected(self) -> None:
+        with self.assertRaises(dispatch.ReviewFixPayloadError) as ctx:
+            self.validate({1: "x", "repo": REPO})  # type: ignore[dict-item]
+        self.assertIn("payload keys", str(ctx.exception))
 
     def test_unknown_and_missing_payload_keys(self) -> None:
         extra = valid_payload()
@@ -258,6 +290,165 @@ class ValidateReviewFixPayloadTest(unittest.TestCase):
             with_spec(points=["x" * (dispatch.REVIEW_FIX_POINT_LIMIT + 1)]),
             "spec.points[0]",
         )
+
+
+class MergerShapeReviewFixTest(unittest.TestCase):
+    """Merger review_fix_spec (#138) нормализуется в canonical без ослабления."""
+
+    def setUp(self) -> None:
+        self.api = mock.Mock()
+        self.api.get_variable.return_value = None
+        self.api.issue_comments.return_value = []
+        self.api.comment.return_value = {"id": 99}
+        self.api.default_branch.return_value = "main"
+        self.logs: list[str] = []
+        patcher = mock.patch.dict(os.environ, {"HARNESS_BOT_LOGIN": BOT})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        log_patcher = mock.patch.object(dispatch, "log", side_effect=self.logs.append)
+        log_patcher.start()
+        self.addCleanup(log_patcher.stop)
+
+    def validate(self, payload: dict) -> dict:
+        return dispatch.validate_review_fix_payload(payload)
+
+    def assert_rejected(self, payload, field: str) -> str:
+        with self.assertRaises(dispatch.ReviewFixPayloadError) as ctx:
+            self.validate(payload)
+        self.assertIn(field, str(ctx.exception))
+        return str(ctx.exception)
+
+    def handle(self, payload) -> int:
+        return dispatch.handle_review_fix(self.api, "o/r", "o/fah-work", payload)
+
+    def test_merger_shape_maps_to_canonical(self) -> None:
+        merger = merger_payload()
+        request = self.validate(merger)
+        self.assertEqual(
+            set(request), {"repo", "pr", "head_sha", "head_ref", "base_sha", "spec"}
+        )
+        self.assertEqual(request["repo"], REPO)
+        self.assertEqual(request["pr"], 42)
+        self.assertEqual(request["head_sha"], HEAD)
+        self.assertEqual(request["head_ref"], "feat/review-fix")
+        # base_sha merger не шлёт -> честный head_sha PR, не выдумка.
+        self.assertEqual(request["base_sha"], HEAD)
+        self.assertEqual(request["spec"]["title"], "meta-review: reject")
+        self.assertEqual(request["spec"]["summary"], merger["summary"])
+        self.assertEqual(request["spec"]["points"], merger["points"])
+        self.assertEqual(request["spec"]["instruction"], merger["instruction"])
+        self.assertFalse(request["spec"]["capped"])
+        self.assertEqual(request["spec"]["review_run_id"], 12345)
+        self.assertEqual(
+            request["spec"]["details_url"], merger["review_details_url"]
+        )
+
+    def test_explicit_base_sha_wins(self) -> None:
+        request = self.validate(merger_payload(base_sha=BASE))
+        self.assertEqual(request["base_sha"], BASE)
+
+    def test_title_falls_back_to_first_summary_line(self) -> None:
+        merger = merger_payload(title="", summary="Первая строка\nвторая")
+        self.assertEqual(self.validate(merger)["spec"]["title"], "Первая строка")
+
+    def test_missing_base_and_head_fails_closed(self) -> None:
+        merger = merger_payload(head_sha=None)
+        message = self.assert_rejected(merger, "base_sha")
+        self.assertNotIn(HEAD, message)
+
+    def test_empty_details_url_becomes_null(self) -> None:
+        request = self.validate(merger_payload(review_details_url=""))
+        self.assertIsNone(request["spec"]["details_url"])
+
+    def test_garbage_merger_shape_rejected(self) -> None:
+        cases = [
+            ("emitted", {"emitted": False}),
+            ("kind", {"kind": "canonical"}),
+            ("version", {"version": 2}),
+            ("cap", {"cap": 0}),
+            ("signal_ordinal", {"signal_ordinal": 0}),
+            ("capped", {"capped": "false"}),
+            ("action", {"action": "weird"}),
+            ("action", {"action": ["spec-only"]}),
+            ("title", {"title": 1}),
+            ("summary", {"summary": None}),
+        ]
+        for field, changes in cases:
+            with self.subTest(field=field, changes=changes):
+                self.assert_rejected(merger_payload(**changes), field)
+
+    def test_version_and_cap_reject_bool(self) -> None:
+        self.assert_rejected(merger_payload(version=True), "version")
+        self.assert_rejected(merger_payload(version=1.0), "version")
+        self.assert_rejected(merger_payload(cap=True), "cap")
+        self.assert_rejected(merger_payload(signal_ordinal=True), "signal_ordinal")
+
+    def test_action_must_agree_with_capped(self) -> None:
+        self.assert_rejected(
+            merger_payload(capped=True, action="spec-only"), "action"
+        )
+        self.assert_rejected(
+            merger_payload(capped=False, action="cap-reached"), "action"
+        )
+
+    def test_unknown_and_missing_merger_keys_rejected(self) -> None:
+        self.assert_rejected(merger_payload(extra=1), "merger payload keys")
+        missing = merger_payload()
+        missing.pop("points")
+        self.assert_rejected(missing, "merger payload keys")
+        # canonical-ключ не может подмешаться в merger-форму.
+        self.assert_rejected(
+            merger_payload(spec=valid_payload()["spec"]), "merger payload keys"
+        )
+
+    def test_merger_values_still_pass_canonical_strictness(self) -> None:
+        self.assert_rejected(merger_payload(repo="no-slash"), "repo")
+        self.assert_rejected(merger_payload(pr=True), "pr")
+        self.assert_rejected(merger_payload(head_sha="A" * 40), "head_sha")
+        self.assert_rejected(merger_payload(head_ref="a..b"), "head_ref")
+        self.assert_rejected(merger_payload(points=[""]), "spec.points[0]")
+
+    def test_merger_secret_like_string_rejected_without_echo(self) -> None:
+        secret = "ghp_" + "A" * 30
+        message = self.assert_rejected(
+            merger_payload(summary=f"найдено {secret}"), "spec.summary"
+        )
+        self.assertNotIn(secret, message)
+        self.assertNotIn(secret[-10:], message)
+        self.assertNotIn(secret, "\n".join(self.logs))
+
+    def test_canonical_shape_passes_through_unchanged(self) -> None:
+        canonical = valid_payload()
+        self.assertIs(
+            dispatch.normalize_review_fix_payload(canonical), canonical
+        )
+
+    def test_capped_merger_spec_does_not_launch(self) -> None:
+        self.assertEqual(
+            self.handle(merger_payload(capped=True, action="cap-reached")), 0
+        )
+        self.api.issue_comments.assert_not_called()
+        self.api.dispatch_workflow.assert_not_called()
+        self.assertIn("capped=true", "\n".join(self.logs))
+
+    def test_merger_shape_launches_with_normalized_inputs(self) -> None:
+        with mock.patch.object(dispatch, "review_fix_agent_gaps", return_value=[]):
+            self.assertEqual(self.handle(merger_payload()), 0)
+        self.api.dispatch_workflow.assert_called_once()
+        _, _, _, inputs = self.api.dispatch_workflow.call_args[0]
+        self.assertEqual(inputs["target_repo"], REPO)
+        self.assertEqual(inputs["base_sha"], HEAD)
+        self.assertEqual(inputs["pr"], "42")
+        self.assertEqual(inputs["head_ref"], "feat/review-fix")
+        spec = json.loads(inputs["spec"])
+        self.assertEqual(spec["title"], "meta-review: reject")
+        self.assertEqual(spec["points"][0], "- Поправить guard")
+
+    def test_merger_rejection_does_not_leak(self) -> None:
+        secret = "nvapi-" + "z" * 30
+        self.assertEqual(self.handle(merger_payload(title=secret)), 1)
+        self.api.dispatch_workflow.assert_not_called()
+        self.assertNotIn(secret, "\n".join(self.logs))
 
 
 class ReviewFixLedgerTest(unittest.TestCase):
