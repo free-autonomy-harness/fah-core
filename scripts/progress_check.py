@@ -343,6 +343,38 @@ def _claims_all_done(summary: str) -> bool:
     return False
 
 
+# next, который описывает шаги конвейера (merge/verify/checks/deploy), а не
+# оставшуюся работу агента: по #377 finished с таким next — agent_finished,
+# конвейер ещё ведёт харнес. Такой next не противоречит summary «всё готово».
+_PIPELINE_NEXT_RE = re.compile(
+    r"(?:"
+    r"готов[аоы]?\s+к\s+(?:merge|мерж\w*)|"
+    r"ready\s+(?:to|for)\s+merge|"
+    r"(?:merge|мерж\w*)\s*(?:pr\b|пул\w*|pull|#\d+)|"
+    r"(?:merge|мерж\w*)\s*$|"
+    r"(?:pr|pull request)\s*#?\d*[^\n]{0,20}?(?:merge|мерж\w*)|"
+    r"(?:запустить|дождаться|проверить|ждать)\s+(?:внешн\w*\s+)?"
+    r"(?:проверк\w*|checks?|чек\w*|meta-?review|ревью|review)|"
+    r"внешн\w*\s+(?:проверк\w*|verify)|"
+    r"(?:депло\w*|deploy\w*)"
+    r")",
+    re.IGNORECASE,
+)
+# Явная работа агента в next отменяет скидку на шаг конвейера: «merge после
+# фикса теста» — это не только merge.
+_NEXT_WORK_RE = re.compile(
+    r"(?:фикс|чинить|починить|исправить|поправить|доделать|доработать|"
+    r"написать|дописать|переделать|довести|тест|код\b)",
+    re.IGNORECASE,
+)
+
+
+def _next_is_pipeline_step(next_value: str) -> bool:
+    """next описывает шаг конвейера, а не оставшуюся работу агента (#377)."""
+    text = _norm(next_value)
+    return bool(_PIPELINE_NEXT_RE.search(text)) and not _NEXT_WORK_RE.search(text)
+
+
 @dataclass(frozen=True)
 class _Finding:
     """Одно противоречие и набор правил, которыми оно объясняется."""
@@ -492,7 +524,14 @@ def _find(text: str) -> list[_Finding]:
     if isinstance(state, dict):
         summary = _norm(state.get("summary"))
         next_value = _norm(state.get("next"))
-        if _claims_all_done(summary) and next_value not in NEXT_NOOP:
+        # «Всё готово» + next про merge/verify/деплой не противоречие: по #377
+        # next держит шаги конвейера, которые ведёт харнес (agent_finished).
+        # Противоречие остаётся, если next обещает ещё работу агента.
+        if (
+            _claims_all_done(summary)
+            and next_value not in NEXT_NOOP
+            and not _next_is_pipeline_step(next_value)
+        ):
             findings.append(
                 _Finding(
                     frozenset({"summary-vs-next"}),

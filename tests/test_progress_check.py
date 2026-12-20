@@ -198,6 +198,40 @@ class FindContradictionsTest(unittest.TestCase):
                 f"next={next_value!r} не должен считаться незавершённым шагом",
             )
 
+    def test_summary_vse_gotovo_with_pipeline_next_is_silent(self) -> None:
+        """next про merge/verify/деплой ведёт харнес: по #377 это agent_finished."""
+        for next_value in (
+            "Merge PR #386",
+            "мержить",
+            "готово к merge",
+            "ready to merge",
+            "запустить внешнюю проверку",
+            "дождаться checks",
+            "live-проверка на проде после деплоя",
+        ):
+            text = progress_check.collect_issue_text(
+                "",
+                state_comment({"finished": True, "summary": "всё готово", "next": next_value}),
+                [],
+            )
+            self.assertEqual(
+                progress_check.find_contradictions(text),
+                [],
+                f"next={next_value!r} описывает шаг конвейера, не работу агента",
+            )
+
+    def test_summary_vse_gotovo_with_merge_after_fix_still_flags(self) -> None:
+        """Явная работа агента в next отменяет скидку на шаг конвейера."""
+        for next_value in ("merge после фикса теста", "Merge PR, потом чинить flaky"):
+            text = progress_check.collect_issue_text(
+                "",
+                state_comment({"summary": "всё готово", "next": next_value}),
+                [],
+            )
+            contradictions = progress_check.find_contradictions(text)
+            self.assertEqual(len(contradictions), 1, f"next={next_value!r}")
+            self.assertIn("next", contradictions[0])
+
     def test_markdown_only_without_json(self) -> None:
         """Старые комментарии без JSON-блока тоже проверяются (markdown-фолбэк)."""
         body = (
@@ -809,6 +843,27 @@ class MergeBlockerTest(unittest.TestCase):
         blockers = progress_check.find_merge_blockers(text)
         self.assertEqual(len(blockers), 1)
         self.assertIn("harness:failed", blockers[0])
+
+    def test_all_done_stages_with_failed_label_blocks(self):
+        """Все этапы терминальны, но висит harness:failed: merge запрещён."""
+        progress = {
+            "patch": {"state": "done"},
+            "pr": {"state": "done"},
+            "external": {"state": "skipped"},
+            "merge": {"state": "done"},
+        }
+        text = self.collect(progress, {"finished": False}, ["harness:failed"])
+        blockers = progress_check.find_merge_blockers(text)
+        self.assertEqual(len(blockers), 1)
+        self.assertIn("все этапы progress-блока завершены", blockers[0])
+
+    def test_summary_done_with_merge_next_is_not_blocker(self):
+        """«Всё готово» + next «Merge PR»: agent_finished, не блокер (#377)."""
+        text = self.collect(
+            {"pr": {"state": "done"}, "merge": {"state": "pending"}},
+            {"finished": True, "summary": "Всё готово", "next": "Merge PR #386"},
+        )
+        self.assertEqual(progress_check.find_merge_blockers(text), [])
 
     def test_impossible_subagent_counters_block(self):
         text = self.collect(
