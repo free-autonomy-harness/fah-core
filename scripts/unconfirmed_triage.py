@@ -69,8 +69,9 @@ CONFIRMED_LABEL = "confirmed"
 DROPPED_LABEL = "harness:unconfirmed-dropped"
 # "Обычные labels" подтверждённого issue: очередь штатного implement-цикла.
 NORMAL_LABELS = ("harness:task",)
-# Причина закрытия для drop (GitHub state_reason).
-DROP_CLOSE_REASON = "not planned"
+# Причина закрытия для drop: значение GitHub REST state_reason
+# (в UI GitHub оно отображается как "Not planned").
+DROP_CLOSE_REASON = "not_planned"
 
 TRIAGE_ACTIONS = ("confirm", "drop", "keep", "escalate", "noop")
 OWNER_CLASS = "owner"
@@ -151,7 +152,7 @@ def _closed(issue_state: Mapping[str, Any]) -> bool:
 
 
 def _error_class(issue_state: Mapping[str, Any]) -> str:
-    raw = issue_state.get("error_class", issue_state.get("class"))
+    raw = issue_state.get("error_class") or issue_state.get("class")
     return str(raw or "").strip().lower()
 
 
@@ -219,14 +220,22 @@ def label_transition(current_labels: Any, action: Any) -> tuple[list[str], list[
 
 
 def _mask(value: Any, secrets: Any = (), limit: int = EVIDENCE_LIMIT) -> str:
-    """Недоверенный текст: маскировать секреты и обрезать без исключений."""
+    """Недоверенный текст: маскировать секреты и обрезать без исключений.
+
+    Маскирование best-effort, а не гарантия: покрываются значения env с
+    секретными именами, известные паттерны токенов и явные значения из
+    ``secrets`` (список или одна строка). Неизвестный секрет без паттерна
+    здесь не распознать -- поэтому evidence и не должен содержать секретов.
+    """
     if value is None:
         return ""
     text = str(value).replace("\x00", "")
     text = redact_secrets(text)
     text = redact_secret_values(text)
     extra: list[str] = []
-    if isinstance(secrets, Iterable) and not isinstance(secrets, (str, bytes)):
+    if isinstance(secrets, str):
+        extra = [secrets] if secrets else []
+    elif isinstance(secrets, Iterable) and not isinstance(secrets, bytes):
         extra = [str(item) for item in secrets if item]
     if extra:
         text = redact(text, extra)

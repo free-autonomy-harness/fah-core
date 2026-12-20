@@ -92,6 +92,10 @@ class DecideTriageTest(unittest.TestCase):
             "escalate",
         )
 
+    def test_owner_class_falls_back_when_error_class_empty(self) -> None:
+        state = issue("unconfirmed", error_class="", **{"class": "owner"})
+        self.assertEqual(ut.decide_triage(state, verify(True, True)), "escalate")
+
     def test_noop_without_unconfirmed(self) -> None:
         self.assertEqual(ut.decide_triage(issue("harness:task"), verify(True, True)), "noop")
 
@@ -148,6 +152,11 @@ class DecideTriageTest(unittest.TestCase):
 
 
 class LabelTransitionTest(unittest.TestCase):
+    def test_drop_close_reason_is_github_rest_value(self) -> None:
+        # GitHub REST state_reason: "completed" | "not_planned" | "reopened";
+        # UI показывает "Not planned", API принимает только not_planned.
+        self.assertEqual(ut.DROP_CLOSE_REASON, "not_planned")
+
     def test_confirm_adds_confirmed_and_normal_removes_unconfirmed(self) -> None:
         self.assertEqual(
             ut.label_transition(["unconfirmed", "target:core"], "confirm"),
@@ -264,6 +273,14 @@ class BuildTriageCommentTest(unittest.TestCase):
             verify(True, False, evidence="value abcdefgh123", secrets=["abcdefgh123"]),
         )
         self.assertNotIn("abcdefgh123", comment)
+
+    def test_masks_secrets_given_as_single_string(self) -> None:
+        comment = ut.build_triage_comment(
+            "escalate",
+            verify(True, False, evidence="value abcdefgh123", secrets="abcdefgh123"),
+        )
+        self.assertNotIn("abcdefgh123", comment)
+        self.assertIn("***", comment)
 
     def test_garbage_action_and_verification_safe(self) -> None:
         for action, verification in ((None, None), ("bogus", {}), (42, "garbage")):
