@@ -63,6 +63,7 @@ from scripts.slot_lease import (  # noqa: E402
 )
 from scripts import subissues  # noqa: E402
 from scripts import target_register  # noqa: E402
+from scripts.deps import DependencyChecker, DepStatus, dep_status_detail  # noqa: E402
 from scripts.target_register import new_target_manifest  # noqa: E402
 
 
@@ -1029,6 +1030,63 @@ def fail_issue(api: GitHub, repo: str, number: int, reason: str, *, stage: str =
     )
 
 
+def dependency_status(
+    api: GitHub,
+    repo: str,
+    number: int,
+    issue: dict[str, Any],
+    checker: DependencyChecker | None = None,
+) -> DepStatus:
+    """Статус Depends-on из тела issue (тело — только из снимка очереди)."""
+    body = str((issue or {}).get("body") or "")
+    return (checker or DependencyChecker(api)).check(repo, number, body)
+
+
+def handle_dependency_status(
+    api: GitHub,
+    repo: str,
+    number: int,
+    status: DepStatus,
+    *,
+    remove_publish_label: bool = False,
+) -> bool:
+    """Применить gate-исход; True — вызывающий код должен пропустить issue.
+
+    pending/error → defer: ``queued.pending`` с деталями, queue-лейблы
+    (task/continue, а в resume — и harness:publish) сохраняются, задача
+    не фейлится. invalid → ``fail_issue`` + комментарий; в resume-пути
+    дополнительно снимается ``harness:publish``, иначе задача зациклилась
+    бы между resume и fail.
+    """
+    if status.ok:
+        return False
+    detail = dep_status_detail(status)
+    if status.state == "invalid":
+        if remove_publish_label:
+            api.remove_label(repo, number, "harness:publish")
+        fail_issue(api, repo, number, f"Depends-on invalid: {detail}")
+        api.comment(
+            repo,
+            number,
+            "## Harness: некорректные зависимости Depends-on\n\n"
+            f"```\n{truncate(detail, 1000)}\n```\n\n"
+            "Исправьте строки `Depends-on:` в теле issue "
+            "(формат: `Depends-on: #294, #296` или `Depends-on: owner/repo#30`; "
+            "зависимости/циклы/self-dependency недопустимы), затем верните "
+            "`harness:task`.",
+        )
+        log(f"issue #{number}: Depends-on invalid ({detail[:160]}) — failed")
+        return True
+    upsert_progress(
+        api,
+        repo,
+        number,
+        queued={"state": "pending", "detail": f"Depends-on: {detail}"},
+    )
+    log(f"issue #{number}: Depends-on {status.state} ({detail[:160]}) — deferred")
+    return True
+
+
 def age_minutes(issue: dict) -> float:
     raw = str(issue.get("updated_at") or "")
     if not raw:
@@ -1506,8 +1564,15 @@ def _state_run_id(api: GitHub, repo: str, number: int) -> str:
 
 
 def resume_publish(api: GitHub, core_repo: str, work_repo: str) -> int:
-    """По лейблу harness:publish повторить publish для уже созданного PR."""
+    """По лейблу harness:publish повторить publish для уже созданного PR.
+
+    Dry-run issue не мержится: ``harness:dry-run``, сохранённый парковкой
+    (R2=a), восстанавливается вместе с queue-лейблом task, publish-запрос
+    снимается; задача возвращается в обычную dry-run-очередь до снятия
+    лейбла оператором (или ``core / resume``).
+    """
     resumed = 0
+    dep_checker = DependencyChecker(api)
     for issue in api.list_issues(core_repo, labels="harness:publish"):
         number = int(issue["number"])
         # list_issues — stale snapshot.  Повтор publish способен прийти по
@@ -1531,6 +1596,40 @@ def resume_publish(api: GitHub, core_repo: str, work_repo: str) -> int:
         if not author_allowed(association, (issue.get("user") or {}).get("login", "")):
             api.remove_label(core_repo, number, "harness:publish")
             api.comment(core_repo, number, "Publish отклонён: автор не доверен.")
+            continue
+        # R2=a (владелец 2026-12-20): harness:dry-run сохраняется park'ом и не
+        # обходится forced merge'ом resume. Восстанавливаем штатную dry-run-
+        # парковку: dry-run гарантированно на месте (идемпотентно), queue-лейбл
+        # task возвращается (dispatch пропускает dry-run до его снятия), а
+        # publish-запрос снимается. Снятие dry-run оператором (или core /
+        # resume) снова вернёт задачу в обычную очередь publish.
+        if DRY_RUN_LABEL in live:
+            try:
+                api.add_labels(
+                    core_repo, number, [DRY_RUN_LABEL, "harness:task"]
+                )
+                api.remove_label(core_repo, number, "harness:publish")
+            except Exception as exc:  # noqa: BLE001 — restore fail-soft
+                log(f"issue #{number}: cannot restore dry-run park ({exc})")
+                continue
+            upsert_progress(
+                api,
+                core_repo,
+                number,
+                preserve_terminal=True,
+                queued={"state": "pending", "detail": DRY_RUN_PENDING_DETAIL},
+            )
+            log(
+                f"issue #{number}: dry-run preserved; publish resume skipped "
+                "until harness:dry-run is released"
+            )
+            continue
+        # Depends-on gate: pending/error оставляет harness:publish на месте
+        # (следующий dispatch повторит проверку), invalid — fail_issue.
+        status = dependency_status(api, core_repo, number, issue, dep_checker)
+        if handle_dependency_status(
+            api, core_repo, number, status, remove_publish_label=True
+        ):
             continue
         target = target_alias(live)
         if not target:
@@ -4057,6 +4156,7 @@ def main() -> int:
     # Holder identifies this dispatch process. The lease issue changes when
     # one run fills several key slots; a foreign holder is still blocked.
     dispatch_holder = new_holder("dispatch")
+    dep_checker = DependencyChecker(api)
     for issue in issues:
         number = int(issue["number"])
         if watchdog_reset:
@@ -4111,6 +4211,12 @@ def main() -> int:
         # task+failed беззвучно отбрасывались (такую пару ставил и exception path).
         labels = acknowledge_manual_retry(api, core_repo, number, labels)
         if "harness:failed" in labels:
+            continue
+        # Depends-on gate: после failed-skip и до target-логики. Pending и
+        # ошибки API откладывают задачу (task/continue сохраняются),
+        # invalid — терминальный fail_issue с комментарием.
+        dep_status = dependency_status(api, core_repo, number, issue, dep_checker)
+        if handle_dependency_status(api, core_repo, number, dep_status):
             continue
         target = target_alias(labels)
         if not target:

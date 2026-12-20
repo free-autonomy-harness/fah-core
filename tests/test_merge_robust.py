@@ -1128,6 +1128,7 @@ class KeepPrOnConflictTest(unittest.TestCase):
         core.get_issue.return_value = {
             "number": 9,
             "title": "[fain] task",
+            "body": "",
             "labels": [{"name": "harness:task"}, {"name": "target:fain"}],
         }
         pr = pull(7, "a" * 40, "clean")

@@ -52,6 +52,9 @@ KEEP_LABELS = {
     "harness-diary",
     "harness:keep",
     "harness:task",
+    # Запаркованный publish ждёт Depends-on: закрывать его за давностью
+    # нельзя — resume_publish повторит publish, когда зависимости выполнены.
+    "harness:publish",
     # Терминальный give-up (safe exit #200): cleanup не закрывает, снимает
     # только оператор.
     GIVE_UP_LABEL,

@@ -96,6 +96,7 @@ from scripts.done_when_coverage import (  # noqa: E402
     parse_done_when,
     render_coverage,
 )
+from scripts.deps import DependencyChecker, DepStatus, dep_status_detail  # noqa: E402
 from scripts.failures import (  # noqa: E402
     BLOCK_AFTER,
     GLOBAL_PAUSE_AFTER,
@@ -693,6 +694,72 @@ def record_needs_labels(
         core.comment(issue_repo, issue_number, body)
     except HarnessError as exc:
         log(f"cannot update issue: {exc}")
+    return 0
+
+
+def park_for_dependencies(
+    core: GitHub,
+    issue_repo: str,
+    issue_number: int,
+    status: DepStatus,
+    *,
+    run_url: str | None = None,
+) -> int:
+    """Неудовлетворённые Depends-on: работа сохранена, issue запаркован.
+
+    Это НЕ ``record_failure``: PR не закрывается, ветка не удаляется,
+    счётчик ошибок не растёт. Issue уходит в ``harness:publish`` —
+    ``core / dispatch`` (resume_publish) повторит publish для открытого
+    PR, когда зависимости выполнятся. Лейбл publish ставится ДО снятия
+    queue-лейблов, а ``harness:active`` снимается ПОСЛЕДНИМ (R1=b,
+    владелец 2026-12-20), чтобы issue ни на миг не осталась без
+    queue-маркера.
+    """
+    detail = dep_status_detail(status, limit=180)
+    # preserve_terminal: give-up мог появиться между live-проверкой
+    # вызывающего и этой записью. Парковка не должна ни перезаписать
+    # терминальный done=give-up, ни вернуть issue в очередь лейблом
+    # harness:publish (resume_publish воскресил бы задачу).
+    if not upsert_progress(
+        core,
+        issue_repo,
+        issue_number,
+        preserve_terminal=True,
+        merge={
+            "state": "pending",
+            "detail": truncate(f"Depends-on не выполнены: {detail}", 180),
+        },
+        done={
+            "state": "running",
+            "detail": "issue запаркован в harness:publish до выполнения Depends-on",
+        },
+    ):
+        log(
+            f"issue #{issue_number}: dependency park skipped because progress "
+            "was not written (give-up is terminal or API error)"
+        )
+        return 0
+    body = (
+        "## Harness: ожидание зависимостей Depends-on\n\n"
+        "Publish не завершён: не выполнены зависимости из тела issue.\n\n"
+        f"```\n{redact_secrets(truncate(detail, 1000))}\n```\n\n"
+        "PR не закрыт, ветка не удалена. Issue переведён в `harness:publish`: "
+        "когда зависимости будут закрыты с лейблом `harness:done`, "
+        "`core / dispatch` (resume publish) повторит publish для открытого PR.\n"
+    )
+    if run_url:
+        body += f"\nRun: {run_url}\n"
+    try:
+        core.add_labels(issue_repo, issue_number, ["harness:publish"])
+        # R1=b (владелец 2026-12-20): active снимается последним, после
+        # task/continue. R2=a: harness:dry-run НЕ снимается — resume
+        # восстанавливает dry-run-парковку вместо forced merge (см.
+        # resume_publish в scripts/dispatch.py).
+        for label in ("harness:task", "harness:continue", "harness:active"):
+            core.remove_label(issue_repo, issue_number, label)
+        core.comment(issue_repo, issue_number, body)
+    except HarnessError as exc:
+        log(f"cannot park issue for dependencies: {exc}")
     return 0
 
 
@@ -2412,6 +2479,23 @@ def publish(args: argparse.Namespace) -> int:
         log(f"auto-granted labels по телу задачи: {', '.join(granted)}")
     title = str(issue.get("title") or f"issue {args.issue}")
 
+    # Ранний Depends-on gate (сразу после чтения issue): неудовлетворённая
+    # зависимость паркует issue в harness:publish до любых clone/PR/merge
+    # действий. Кросс-репо ошибки API здесь не блокируют (publish-токен
+    # может не видеть чужой репозиторий) — pending там блокирует как обычно.
+    dep_checker = DependencyChecker(core)
+    dep_status = dep_checker.check(
+        issue_repo,
+        args.issue,
+        str(issue.get("body") or ""),
+        tolerate_cross_repo_errors=True,
+    )
+    if not dep_status.ok:
+        log(f"issue #{args.issue}: Depends-on не выполнены ({dep_status.detail()}) — park")
+        return park_for_dependencies(
+            core, issue_repo, args.issue, dep_status, run_url=publish_url
+        )
+
     artifact_dir = Path(args.artifact_dir).resolve()
     try:
         # download-artifact намеренно continue-on-error: отсутствующий meta.json
@@ -3521,6 +3605,66 @@ def publish(args: argparse.Namespace) -> int:
             changed_files_complete=gate_files_complete,
             immune_paths=list(manifest.get("immune_paths") or ()),
         )
+        # Поздний Depends-on gate: зависимость могла измениться (или тело
+        # issue — отредактировано), пока шли verify/wait_for_checks.
+        # Кэш checker'а сбрасываем, чтобы перечитать issue из API, а не
+        # ранний снимок. PR при этом НЕ закрываем и ветку НЕ удаляем.
+        # Fail-closed: ошибка чтения issue, payload не словарь, отсутствующий
+        # ключ body или не-строковое body — это ошибка, а НЕ повод проверять по
+        # старому телу: иначе добавленные перед merge Depends-on можно
+        # пропустить. Исключение: body=None — легальное пустое тело issue
+        # (GitHub отдаёт null), а не ошибка чтения; трактовать None как ошибку
+        # нельзя: park->resume->park зациклил бы publish на пустом теле.
+        dep_checker.clear_cache()
+        late_body: str | None = None
+        late_read_error = ""
+        try:
+            fresh_issue = core.get_issue(issue_repo, args.issue)
+        except Exception as exc:  # noqa: BLE001 - любая ошибка чтения = fail-closed
+            late_read_error = f"{type(exc).__name__}: {exc}"
+        else:
+            if isinstance(fresh_issue, dict):
+                if "body" not in fresh_issue:
+                    late_read_error = "в issue отсутствует поле body"
+                else:
+                    raw_body = fresh_issue.get("body")
+                    if raw_body is None:
+                        late_body = ""
+                    elif isinstance(raw_body, str):
+                        late_body = raw_body
+                    else:
+                        late_read_error = (
+                            "неожиданный тип body: "
+                            f"{type(raw_body).__name__}"
+                        )
+            else:
+                late_read_error = (
+                    "неожиданный payload issue: "
+                    f"{type(fresh_issue).__name__}"
+                )
+        if late_body is None:
+            late_dep_status = DepStatus(
+                state="error",
+                errors=[
+                    f"не удалось перечитать issue #{args.issue}: {late_read_error}"
+                ],
+            )
+        else:
+            late_dep_status = dep_checker.check(
+                issue_repo,
+                args.issue,
+                late_body,
+                tolerate_cross_repo_errors=True,
+            )
+        if not late_dep_status.ok:
+            log(
+                f"issue #{args.issue}: Depends-on gate перед merge не пройден "
+                f"({late_dep_status.detail()}) — park"
+            )
+            return park_for_dependencies(
+                core, issue_repo, args.issue, late_dep_status, run_url=publish_url
+            )
+
         # Финальный live-guard непосредственно перед merge-вызовом: между
         # guard'ом после wait_for_checks и записью в main лежат сбор
         # gate_files/gate_inputs и возможный долгий recheck внутри

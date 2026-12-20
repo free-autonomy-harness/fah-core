@@ -493,6 +493,7 @@ class PublishHeadSyncFlowTest(unittest.TestCase):
         core.get_issue.return_value = {
             "number": 66,
             "title": "[fain] stage A",
+            "body": "",
             "labels": [{"name": "harness:continue"}, {"name": "target:fain"}],
         }
         args = SimpleNamespace(
