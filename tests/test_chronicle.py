@@ -642,6 +642,34 @@ class AliasDriftTest(unittest.TestCase):
         self.assertEqual([item["number"] for item in group["failures"]], [53])
         self.assertEqual(group["repo"], "o/fah-connection")
 
+    def test_legacy_connection_paths_without_label_land_in_integrations(self) -> None:
+        """Регрессия chronicle-маппинга: legacy `connection` без target-лейбла.
+
+        `common.target_alias` канонизирует только лейбл `target:connection`,
+        поэтому здесь проверяются собственные пути хроники: префикс
+        заголовка `[connection]` и поле «Проект» вердикта test-user. Без
+        `ALIAS_DRIFT` в chronicle.py оба создают фантомную секцию
+        `connection` с пустым repo.
+        """
+        verdict = VERDICT_BODY.replace("- Проект: sandbox", "- Проект: connection")
+        facts = self._facts(
+            [make_issue(54, "[connection] Модульная шина", ["harness:failed"],
+                        closed_at="2026-12-07T11:00:00Z", state="closed")],
+            comments={15: [{
+                "body": verdict,
+                "created_at": "2026-12-07T09:00:00Z",
+                "html_url": "https://github.com/o/core/issues/15#c1",
+            }]},
+        )
+        aliases = [group["alias"] for group in facts["repos"]]
+        self.assertNotIn("connection", aliases)
+        group = repo_of(facts, "integrations")
+        self.assertEqual([item["number"] for item in group["failures"]], [54])
+        self.assertEqual(
+            [item["project"] for item in group["verdicts"]], ["connection"]
+        )
+        self.assertEqual(group["repo"], "o/fah-connection")
+
     def test_legacy_title_prefix_is_canonicalized(self) -> None:
         facts = self._facts([
             make_issue(52, "[oauth-worker] Задача", ["harness:done"],
