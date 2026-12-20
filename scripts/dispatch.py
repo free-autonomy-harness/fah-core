@@ -70,6 +70,22 @@ from scripts import subissues  # noqa: E402
 from scripts import target_register  # noqa: E402
 from scripts.deps import DependencyChecker, DepStatus, dep_status_detail  # noqa: E402
 from scripts.target_register import new_target_manifest  # noqa: E402
+# merge-failure (U3): сигнал merger'а планируется теми же чистыми функциями,
+# что и U1/U4 unconfirmed-issue. Импорт не тянет сеть: модули чистые.
+from scripts.unconfirmed_issue import (  # noqa: E402
+    DEFAULT_CAP as UNCONFIRMED_CAP,
+    ERROR_CLASSES as UNCONFIRMED_ERROR_CLASSES,
+    MARKER_CLOSE as UNCONFIRMED_MARKER_CLOSE,
+    MARKER_OPEN as UNCONFIRMED_MARKER_OPEN,
+    MARKER_RE as UNCONFIRMED_MARKER_RE,
+    UNCONFIRMED_LABEL,
+    build_issue_body as build_unconfirmed_issue_body,
+    build_issue_title as build_unconfirmed_issue_title,
+    plan_unconfirmed_action,
+)
+from scripts.unconfirmed_triage import (  # noqa: E402
+    build_triage_comment as build_unconfirmed_triage_comment,
+)
 
 
 ALLOWED_TASK_AUTHORS = frozenset({"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"})
@@ -4517,6 +4533,367 @@ def handle_review_fix(
     return 0
 
 
+# ---------------------------------------------------------------------------
+# merge-failure: repository_dispatch от merger'а (fah-manage-settings#142).
+#
+# Сбой merge-контура (не content reject) приходит сигналом фиксированной схемы:
+#   event_type: merge-failure
+#   client_payload: {
+#     kind: "merge-failure-signal", version: 1,
+#     repo: "owner/name", pr: int>0, head_sha: 40 lowercase hex,
+#     run_id: int>=0, details_url: "" | http(s) URL,
+#     error_class: retryable|infra|content|owner,
+#     reason_masked: str, checked: [str, ...],
+#   }
+# Core строго валидирует payload (ровно известные ключи, типы и формы; сами
+# значения не эхуются), читает открытые unconfirmed issue (read-only) и
+# планирует действие через unconfirmed_issue.plan_unconfirmed_action:
+#   * create -> POST issue с маркером дедупа, masked телом и лейблом unconfirmed;
+#   * noop/retry -> issue не создаётся;
+#   * escalate -> комментарий в уже существующий unconfirmed issue того же PR,
+#     если он есть, иначе только лог (новый issue для owner не создаётся).
+# Дедуп -- по маркеру (PR, exact head, класс), cap -- 3 открытых unconfirmed.
+# reason_masked уже masked merger'ом; core повторно проверяет, что в нём нет
+# незамаскированных секретов, и только из него строит заголовок/тело issue.
+# ---------------------------------------------------------------------------
+
+MERGE_FAILURE_EVENT = "merge-failure"
+MERGE_FAILURE_KIND = "merge-failure-signal"
+MERGE_FAILURE_VERSION = 1
+MERGE_FAILURE_KEYS = frozenset(
+    {
+        "kind",
+        "version",
+        "repo",
+        "pr",
+        "head_sha",
+        "run_id",
+        "details_url",
+        "error_class",
+        "reason_masked",
+        "checked",
+    }
+)
+MERGE_FAILURE_REASON_LIMIT = 3000
+MERGE_FAILURE_CHECKED_LIMIT = 20
+MERGE_FAILURE_CHECKED_ITEM_LIMIT = 200
+MERGE_FAILURE_URL_LIMIT = 2000
+MERGE_FAILURE_LABEL_COLOR = "d93f0b"
+MERGE_FAILURE_LABEL_DESCRIPTION = "merge/infra сбой: triage до подтверждения"
+
+
+class MergeFailurePayloadError(HarnessError):
+    """Невалидный merge-failure signal: явный отказ без эха значений."""
+
+
+def _merge_failure_text(
+    value: Any, field: str, *, limit: int, required: bool = True
+) -> str:
+    """Свободный текст сигнала: форма, лимит и проверка маскирования.
+
+    Значение никогда не цитируется в ошибке: reason/checked приходят из
+    логов merger'а и могут содержать секрет. Уже masked текст обязан быть
+    идемпотентным под redaction core: иначе это не masked-текст, а дыра.
+    """
+    if not isinstance(value, str):
+        raise MergeFailurePayloadError(f"{field}: ожидается строка")
+    text = value.strip()
+    if required and not text:
+        raise MergeFailurePayloadError(f"{field}: пустая строка")
+    if len(text) > limit:
+        raise MergeFailurePayloadError(f"{field}: длина больше лимита {limit}")
+    if any(ord(ch) < 32 and ch not in "\n\t" for ch in text):
+        raise MergeFailurePayloadError(f"{field}: управляющие символы")
+    if (
+        contains_secret_value(text)
+        or redact_secret_values(text) != text
+        or redact_secrets(text) != text
+    ):
+        raise MergeFailurePayloadError(
+            f"{field}: незамаскированный секрет -- сигнал отклонён"
+        )
+    return text
+
+
+def _merge_failure_repo(value: Any) -> str:
+    try:
+        return _review_fix_repo(value)
+    except ReviewFixPayloadError as exc:
+        raise MergeFailurePayloadError(str(exc)) from None
+
+
+def _merge_failure_pr(value: Any) -> int:
+    try:
+        return _review_fix_pr(value)
+    except ReviewFixPayloadError as exc:
+        raise MergeFailurePayloadError(str(exc)) from None
+
+
+def _merge_failure_sha(value: Any) -> str:
+    try:
+        return _review_fix_sha(value, "head_sha")
+    except ReviewFixPayloadError as exc:
+        raise MergeFailurePayloadError(str(exc)) from None
+
+
+def _merge_failure_run_id(value: Any) -> int:
+    """run_id merger'а: int >= 0 (0 = вне Actions, id неизвестен)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise MergeFailurePayloadError("run_id: ожидается неотрицательный int")
+    return value
+
+
+def _merge_failure_url(value: Any) -> str:
+    """details_url: пустая строка или http(s) URL без пробелов и секретов."""
+    if not isinstance(value, str):
+        raise MergeFailurePayloadError("details_url: ожидается строка")
+    url = value.strip()
+    if not url:
+        return ""
+    if (
+        len(url) > MERGE_FAILURE_URL_LIMIT
+        or not url.startswith(("https://", "http://"))
+        or any(ch.isspace() or ord(ch) < 32 for ch in url)
+    ):
+        raise MergeFailurePayloadError("details_url: ожидается http(s) URL")
+    if (
+        contains_secret_value(url)
+        or redact_secret_values(url) != url
+        or redact_secrets(url) != url
+    ):
+        raise MergeFailurePayloadError("details_url: незамаскированный секрет")
+    return url
+
+
+def _merge_failure_checked(value: Any) -> list[str]:
+    """checked: список уже пройденных этапов (строки, стабильные метки)."""
+    if not isinstance(value, list):
+        raise MergeFailurePayloadError("checked: ожидается список")
+    if len(value) > MERGE_FAILURE_CHECKED_LIMIT:
+        raise MergeFailurePayloadError(
+            f"checked: больше лимита {MERGE_FAILURE_CHECKED_LIMIT}"
+        )
+    return [
+        _merge_failure_text(
+            item, f"checked[{index}]", limit=MERGE_FAILURE_CHECKED_ITEM_LIMIT
+        )
+        for index, item in enumerate(value)
+    ]
+
+
+def validate_merge_failure_payload(payload: Any) -> dict[str, Any]:
+    """Строгая валидация client_payload merge-failure.
+
+    Ровно известные ключи, никаких неизвестных полей; значения проверяются
+    по типам и формам и не попадают в текст ошибки. Возвращает нормализованный
+    словарь; любое отклонение -- MergeFailurePayloadError.
+    """
+    if not isinstance(payload, dict):
+        raise MergeFailurePayloadError("payload: ожидается объект")
+    if any(not isinstance(key, str) for key in payload):
+        raise MergeFailurePayloadError("payload keys: ожидаются строки")
+    keys = set(payload)
+    if keys != MERGE_FAILURE_KEYS:
+        raise MergeFailurePayloadError(
+            "payload keys mismatch: missing="
+            f"{sorted(MERGE_FAILURE_KEYS - keys)} "
+            f"unknown={sorted(keys - MERGE_FAILURE_KEYS)}"
+        )
+    if payload["kind"] != MERGE_FAILURE_KIND:
+        raise MergeFailurePayloadError(
+            f"kind: ожидается {MERGE_FAILURE_KIND}"
+        )
+    version = payload["version"]
+    if (
+        isinstance(version, bool)
+        or not isinstance(version, int)
+        or version != MERGE_FAILURE_VERSION
+    ):
+        raise MergeFailurePayloadError(
+            f"version: поддерживается только {MERGE_FAILURE_VERSION}"
+        )
+    error_class = payload["error_class"]
+    if (
+        not isinstance(error_class, str)
+        or error_class.strip().lower() not in UNCONFIRMED_ERROR_CLASSES
+    ):
+        raise MergeFailurePayloadError(
+            "error_class: ожидается один из "
+            f"{list(UNCONFIRMED_ERROR_CLASSES)}"
+        )
+    return {
+        "kind": MERGE_FAILURE_KIND,
+        "version": MERGE_FAILURE_VERSION,
+        "repo": _merge_failure_repo(payload["repo"]),
+        "pr": _merge_failure_pr(payload["pr"]),
+        "head_sha": _merge_failure_sha(payload["head_sha"]),
+        "run_id": _merge_failure_run_id(payload["run_id"]),
+        "details_url": _merge_failure_url(payload["details_url"]),
+        "error_class": error_class.strip().lower(),
+        "reason_masked": _merge_failure_text(
+            payload["reason_masked"], "reason_masked", limit=MERGE_FAILURE_REASON_LIMIT
+        ),
+        "checked": _merge_failure_checked(payload["checked"]),
+    }
+
+
+def _merge_failure_first_line(text: str) -> str:
+    for line in str(text).splitlines():
+        if line.strip():
+            return line.strip()
+    return ""
+
+
+def merge_failure_plan_signal(signal: Mapping[str, Any]) -> dict[str, Any]:
+    """Валидированный сигнал -> форма, которую понимает unconfirmed_issue.
+
+    repo и номер PR в сигнале лежат отдельно, а маркер дедупа обязан включать
+    repo: поэтому pr приводится к канону ``owner/repo#N``. reason_masked
+    становится summary и первой строкой title; run_id/details_url/checked
+    проходят как есть.
+    """
+    data = dict(signal)
+    data["pr"] = f"{signal['repo']}#{signal['pr']}"
+    data["check_summary"] = signal["reason_masked"]
+    data["check_title"] = _merge_failure_first_line(signal["reason_masked"])
+    return data
+
+
+def _merge_failure_markers(issue: Any) -> set[str]:
+    if not isinstance(issue, Mapping):
+        return set()
+    body = str(issue.get("body") or "")
+    return {
+        f"{UNCONFIRMED_MARKER_OPEN}{inner}{UNCONFIRMED_MARKER_CLOSE}"
+        for inner in UNCONFIRMED_MARKER_RE.findall(body)
+    }
+
+
+def _merge_failure_escalation_issue(
+    existing: list[dict[str, Any]], marker: str, repo: str, pr: int
+) -> dict[str, Any] | None:
+    """Issue для escalate: exact-маркер, иначе любой unconfirmed issue этого PR."""
+    exact: dict[str, Any] | None = None
+    same_pr: dict[str, Any] | None = None
+    prefix = f"{UNCONFIRMED_MARKER_OPEN}{repo}#{pr}:"
+    for issue in existing:
+        markers = _merge_failure_markers(issue)
+        if exact is None and marker in markers:
+            exact = issue
+        if same_pr is None and any(item.startswith(prefix) for item in markers):
+            same_pr = issue
+    return exact or same_pr
+
+
+def _merge_failure_create_issue(
+    api: GitHub, core_repo: str, plan_signal: Mapping[str, Any], action: Any
+) -> int:
+    """Создать unconfirmed issue; успех подтверждается только ответом API."""
+    title = build_unconfirmed_issue_title(plan_signal)
+    body = build_unconfirmed_issue_body(plan_signal, action.marker)
+    try:
+        api.ensure_label(
+            core_repo,
+            UNCONFIRMED_LABEL,
+            MERGE_FAILURE_LABEL_COLOR,
+            MERGE_FAILURE_LABEL_DESCRIPTION,
+        )
+        created = api.create_issue(
+            core_repo, title, body, labels=[UNCONFIRMED_LABEL]
+        )
+    except HarnessError as exc:
+        status = getattr(exc, "status", None)
+        if status in (403, 404):
+            log(
+                f"merge-failure: создание issue отклонено (HTTP {status}): "
+                "у токена нет issues:write -- issue НЕ создан"
+            )
+        else:
+            reason = redact_secret_values(str(exc))[:160]
+            log(f"merge-failure: создание issue упало: {reason}")
+        return 1
+    number = created.get("number") if isinstance(created, dict) else None
+    log(
+        f"merge-failure: unconfirmed issue создан #{number} "
+        f"class={action.error_class}"
+    )
+    return 0
+
+
+def handle_merge_failure(api: GitHub, core_repo: str, payload: Any) -> int:
+    """Принять merge-failure signal: валидация -> план -> create/escalate/noop.
+
+    Возвращает код выхода: 0 -- обработано (в т.ч. noop/retry/escalate без
+    issue), 1 -- отклонено или мутация невозможна/упала. Успех никогда не
+    имитируется: issue считается созданным только по ответу GitHub API.
+    """
+    try:
+        signal = validate_merge_failure_payload(payload)
+    except MergeFailurePayloadError as exc:
+        log(f"merge-failure: payload отклонён: {exc}")
+        return 1
+    repo, pr, error_class = signal["repo"], signal["pr"], signal["error_class"]
+    # Координаты PR -- не секрет; reason/checked/details не логируются вовсе.
+    log(f"merge-failure: {repo}#{pr} class={error_class}")
+    try:
+        existing = api.list_issues(
+            core_repo, labels=UNCONFIRMED_LABEL, state="open", limit="all"
+        )
+    except HarnessError as exc:
+        reason = redact_secret_values(str(exc))[:160]
+        log(
+            f"merge-failure: открытые unconfirmed issue не прочитаны ({reason}) "
+            "-- fail-closed, без мутаций"
+        )
+        return 1
+    plan_signal = merge_failure_plan_signal(signal)
+    actions = plan_unconfirmed_action(plan_signal, existing, cap=UNCONFIRMED_CAP)
+    action = actions[0] if actions else None
+    if action is None:
+        log("merge-failure: планировщик не вернул решение -- issue не создаётся")
+        return 1
+    if action.action == "create":
+        return _merge_failure_create_issue(api, core_repo, plan_signal, action)
+    if action.action == "escalate":
+        issue = _merge_failure_escalation_issue(existing, action.marker, repo, pr)
+        if issue is None:
+            log(
+                "merge-failure: escalate -- unconfirmed issue для этого PR нет, "
+                "причина остаётся только в логе"
+            )
+            return 0
+        number = issue.get("number")
+        if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
+            log(
+                "merge-failure: escalate -- у найденного issue нет номера, "
+                "причина остаётся только в логе"
+            )
+            return 0
+        try:
+            api.comment(
+                core_repo,
+                number,
+                build_unconfirmed_triage_comment(
+                    "escalate", {"evidence": signal["reason_masked"]}
+                ),
+            )
+        except HarnessError as exc:
+            status = getattr(exc, "status", None)
+            log(
+                f"merge-failure: комментарий-эскалация в #{number} не записан "
+                f"(HTTP {status or 'error'})"
+            )
+            return 1
+        log(f"merge-failure: escalate -- комментарий добавлен в #{number}")
+        return 0
+    # noop / retry: issue не создаётся; reason планировщика фиксированный.
+    log(
+        f"merge-failure: действие {action.action} ({action.reason}) -- "
+        "issue не создаётся"
+    )
+    return 0
+
+
 def main() -> int:
     core_repo = env("GITHUB_REPOSITORY", required=True)
     owner = core_repo.split("/", 1)[0]
@@ -4556,10 +4933,12 @@ def main() -> int:
             # ниже: иначе лишние get_issue/add_labels/upsert_progress на прогон.
             skip_comment_id = event_comment_id(event)
 
-    # review-fix: repository_dispatch от merger'а (fah-manage-settings#138).
-    # Событие одноразовое, payload читаем сразу, а обрабатываем после проверки
-    # паузы ниже. Другие типы repository_dispatch идут обычным путём.
+    # review-fix / merge-failure: repository_dispatch от merger'а
+    # (fah-manage-settings#138/#142). Событие одноразовое, payload читаем
+    # сразу, а обрабатываем после проверки паузы ниже. Другие типы
+    # repository_dispatch идут обычным путём.
     review_fix_payload: Any = None
+    merge_failure_payload: Any = None
     if env("GITHUB_EVENT_NAME") == "repository_dispatch":
         event_path = env("GITHUB_EVENT_PATH", required=True)
         try:
@@ -4567,10 +4946,12 @@ def main() -> int:
         except (OSError, ValueError) as exc:
             log(f"repository_dispatch event не прочитан ({exc})")
             return 1
-        if isinstance(repo_event, dict) and (
-            str(repo_event.get("action") or "") == REVIEW_FIX_EVENT
-        ):
-            review_fix_payload = repo_event.get("client_payload")
+        if isinstance(repo_event, dict):
+            repo_event_type = str(repo_event.get("action") or "")
+            if repo_event_type == REVIEW_FIX_EVENT:
+                review_fix_payload = repo_event.get("client_payload")
+            elif repo_event_type == MERGE_FAILURE_EVENT:
+                merge_failure_payload = repo_event.get("client_payload")
 
     # Вариант A (инцидент #48): на ЛЮБОМ событии дособираем `/harness …`-
     # команды, потерянные отменённым или упавшим issue_comment-прогоном.
@@ -4592,6 +4973,12 @@ def main() -> int:
             log("review-fix: HARNESS_PAUSED=true, запуск пропущен")
             return 0
         return handle_review_fix(api, core_repo, work_repo, review_fix_payload)
+    if merge_failure_payload is not None:
+        # merge-failure тоже одноразовое событие: не трогаем очередь issue.
+        if paused:
+            log("merge-failure: HARNESS_PAUSED=true, обработка пропущена")
+            return 0
+        return handle_merge_failure(api, core_repo, merge_failure_payload)
     # promote идёт ДО раннего return по паузе, но сам уважает паузу: на
     # HARNESS_PAUSED лейблы саб-ишью не двигаем (флаг передаётся явно).
     promote_subissues(api, core_repo, paused=paused)

@@ -30,14 +30,18 @@ on:
     types: [opened, labeled, closed]
   issue_comment:
     types: [created]
-  # review-fix: repository_dispatch от merger'а (fah-manage-settings#138) с
-  # masked review-fix-spec. PR-review failure лечится без issue: payload
-  # валидирует/дедупит/капит scripts/dispatch.py (handle_review_fix).
+  # review-fix / merge-failure: repository_dispatch от merger'а
+  # (fah-manage-settings#138/#142). PR-review failure лечится без issue
+  # (handle_review_fix); merge-failure signal строго валидируется и планирует
+  # unconfirmed issue (handle_merge_failure) -- дедуп по маркеру, cap 3.
   repository_dispatch:
-    types: [review-fix]
+    types: [review-fix, merge-failure]
 
 permissions:
   contents: read
+  # merge-failure создаёт unconfirmed issue и комментарий-эскалацию. Право
+  # точечное: остальные сценарии dispatch по-прежнему только читают.
+  issues: write
 
 concurrency:
   group: core-dispatch
