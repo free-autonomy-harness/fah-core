@@ -173,10 +173,17 @@ def _questions(criteria: list[str]) -> list[dict[str, Any]]:
 
 
 def _probability(value: Any) -> float | None:
-    """Вероятность 0..1; bool, строки, NaN/inf и выход за диапазон → None."""
+    """Вероятность 0..1; bool, строки, NaN/inf и выход за диапазон → None.
+
+    Конверсия в float может бросить OverflowError на огромном int
+    (например, 10**400): это мусорный ответ, а не сбой, поэтому → None.
+    """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    number = float(value)
+    try:
+        number = float(value)
+    except (OverflowError, ValueError, TypeError):
+        return None
     if not math.isfinite(number) or not 0.0 <= number <= 1.0:
         return None
     return number
@@ -228,27 +235,34 @@ def _decision(route: str) -> dict[str, Any] | None:
 def _decision_from_answers(
     answers: Any, criteria: list[str]
 ) -> dict[str, Any] | None:
-    """Проверить ответ route и применить пороги; любой мусор → None."""
-    if not isinstance(answers, Mapping):
+    """Проверить ответ route и применить пороги; любой мусор → None.
+
+    Fail-soft граница разбора: исключение внутри (чужой Mapping, огромное
+    число, ошибка helper'а) не уходит вызывающему, а даёт None.
+    """
+    try:
+        if not isinstance(answers, Mapping):
+            return None
+        answer = answers.get(_ROUTE_QUESTION)
+        probabilities = _route_probabilities(answer, criteria)
+        if probabilities is None:
+            return None
+        confidence = _probability(answer.get("confidence"))
+        if confidence is None or confidence < SNAP_TRIAGE_MIN_CONFIDENCE:
+            return None
+        best = _best_option(probabilities)
+        if best is None:
+            return None
+        ranked = sorted(probabilities.values(), reverse=True)
+        top = probabilities[best]
+        second = ranked[1] if len(ranked) > 1 else 0.0
+        if top < SNAP_TRIAGE_MIN_PROBABILITY:
+            return None
+        if top - second < SNAP_TRIAGE_MIN_MARGIN:
+            return None
+        return _decision(best)
+    except Exception:  # noqa: BLE001 - ошибка разбора ответа не уходит наружу
         return None
-    answer = answers.get(_ROUTE_QUESTION)
-    probabilities = _route_probabilities(answer, criteria)
-    if probabilities is None:
-        return None
-    confidence = _probability(answer.get("confidence"))
-    if confidence is None or confidence < SNAP_TRIAGE_MIN_CONFIDENCE:
-        return None
-    best = _best_option(probabilities)
-    if best is None:
-        return None
-    ranked = sorted(probabilities.values(), reverse=True)
-    top = probabilities[best]
-    second = ranked[1] if len(ranked) > 1 else 0.0
-    if top < SNAP_TRIAGE_MIN_PROBABILITY:
-        return None
-    if top - second < SNAP_TRIAGE_MIN_MARGIN:
-        return None
-    return _decision(best)
 
 
 def _call_decide(
@@ -314,4 +328,7 @@ def snap_triage(
         _record_failure()
         return None
     _record_success()
-    return _decision_from_answers(answers, criteria)
+    try:
+        return _decision_from_answers(answers, criteria)
+    except Exception:  # noqa: BLE001 - контракт fail-soft: разбор → None
+        return None

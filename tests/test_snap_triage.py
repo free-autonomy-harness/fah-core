@@ -278,6 +278,36 @@ class SnapTriageTest(unittest.TestCase):
         decision, _ = self.triage(RuntimeError("Snap down"))
         self.assertIsNone(decision)
 
+    def test_huge_int_probability_is_none(self) -> None:
+        # 10**400 не влезает в float: OverflowError не должен уходить наружу.
+        huge = 10**400
+        self.assertIsNone(snap_triage._probability(huge))
+        decision, _ = self.triage(
+            answer({**full("target:core"), "target:core": huge})
+        )
+        self.assertIsNone(decision)
+        payload = answer(full("target:core"))
+        payload["route"]["confidence"] = huge
+        decision, _ = self.triage(payload)
+        self.assertIsNone(decision)
+
+    def test_decision_parse_exception_is_none(self) -> None:
+        # Любая ошибка разбора ответа Snap → None, а не исключение.
+        payload = answer(full("target:core"))
+        with mock.patch.object(
+            snap_triage, "_best_option", side_effect=RuntimeError("boom")
+        ):
+            self.assertIsNone(
+                snap_triage._decision_from_answers(payload, CRITERIA)
+            )
+        with mock.patch.object(
+            snap_triage,
+            "_decision_from_answers",
+            side_effect=RuntimeError("boom"),
+        ):
+            decision, _ = self.triage(payload)
+        self.assertIsNone(decision)
+
     def test_garbage_answers_are_none(self) -> None:
         full_probs = full("target:core")
         cases = {
