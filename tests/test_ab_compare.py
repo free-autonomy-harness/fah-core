@@ -23,8 +23,9 @@ def arm(
     wall_s: float | None = 100.0,
     cost_usd: float | None = 0.01,
     lessons: int | None = 0,
+    **overrides: object,
 ) -> dict:
-    return {
+    data = {
         "status": status,
         "pr": pr,
         "attempts": attempts,
@@ -32,6 +33,8 @@ def arm(
         "cost_usd": cost_usd,
         "lessons": lessons,
     }
+    data.update(overrides)
+    return data
 
 
 def pair(name: str, baseline, retrieved, status: str = "done") -> dict:
@@ -270,6 +273,119 @@ class CompareTest(unittest.TestCase):
         with redirect_stdout(buf), redirect_stderr(io.StringIO()):
             code = ab_compare.main([str(self.root / "nope")])
         self.assertEqual(code, 2)
+
+    # ---- quality-метрики core-копии (#208) ------------------------------
+    # Эти сценарии раньше жили в tests/test_ab_quality.py::CompareQualityTest,
+    # но проверяют scripts/ab_compare.py, поэтому их место здесь, рядом с
+    # остальными тестами core-копии (без зависимости от leaf-репозитория).
+    def test_quality_rates_only_known_outcomes(self) -> None:
+        pairs = [
+            pair("p1", arm(valid_pr=True, verify_passed=True),
+                 arm(valid_pr=False, verify_passed=None)),
+            pair("p2", arm(valid_pr=None, verify_passed=None),
+                 arm(valid_pr=True, verify_passed=True)),
+            pair("p3", arm(valid_pr=True, verify_passed=False),
+                 arm(valid_pr=None, verify_passed=False)),
+        ]
+        result = self.compare_one(report(pairs), min_pairs=3)
+        baseline, retrieved = result["baseline"], result["retrieved"]
+        # valid_pr: None не попадает в знаменатель.
+        self.assertEqual(baseline["valid_pr_known"], 2)
+        self.assertEqual(baseline["valid_pr_count"], 2)
+        self.assertEqual(baseline["valid_pr_rate"], 1.0)
+        self.assertEqual(retrieved["valid_pr_known"], 2)
+        self.assertEqual(retrieved["valid_pr_count"], 1)
+        self.assertEqual(retrieved["valid_pr_rate"], 0.5)
+        # verify_passed: None не считается провалом.
+        self.assertEqual(baseline["verify_passed_known"], 2)
+        self.assertEqual(baseline["verify_pass_rate"], 0.5)
+        self.assertEqual(retrieved["verify_passed_known"], 2)
+        self.assertEqual(retrieved["verify_pass_rate"], 0.5)
+        self.assertEqual(result["delta"]["valid_pr_rate"], -0.5)
+        self.assertEqual(result["delta"]["verify_pass_rate"], 0.0)
+        # Качество не меняет прежний вердикт.
+        self.assertEqual(result["winner"], "tie")
+
+    def test_quality_merge_rate_counts_sha_and_flag(self) -> None:
+        pairs = [
+            pair("p1", arm(merged=True), arm(merged=False)),
+            pair("p2", arm(merge_sha="abc123"), arm(merge_commit_sha="def456")),
+            pair("p3", arm(merged=None, merge_sha="   "), arm()),
+        ]
+        result = self.compare_one(report(pairs), min_pairs=3)
+        baseline, retrieved = result["baseline"], result["retrieved"]
+        self.assertEqual(baseline["merge_known"], 2)
+        self.assertEqual(baseline["merge_count"], 2)
+        self.assertEqual(baseline["merge_rate"], 1.0)
+        self.assertEqual(retrieved["merge_known"], 2)
+        self.assertEqual(retrieved["merge_count"], 1)
+        self.assertEqual(retrieved["merge_rate"], 0.5)
+        self.assertEqual(result["delta"]["merge_rate"], -0.5)
+
+    def test_quality_sizes_retries_regressions(self) -> None:
+        pairs = [
+            pair("p1",
+                 arm(patch_size=10, retries=1, regression_files=["a.py", "b.py"]),
+                 arm(patch_size=30, retries=None, regression_files=[])),
+            pair("p2",
+                 arm(patch_size=20, retries=2, regression_files=[]),
+                 arm(patch_size="unknown", retries=0, regression_files=["c.py"])),
+        ]
+        result = self.compare_one(report(pairs), min_pairs=2)
+        baseline, retrieved = result["baseline"], result["retrieved"]
+        self.assertEqual(baseline["patch_size_avg"], 15.0)
+        self.assertEqual(baseline["patch_size_count"], 2)
+        self.assertEqual(retrieved["patch_size_avg"], 30.0)
+        self.assertEqual(retrieved["patch_size_count"], 1)
+        self.assertEqual(baseline["retries_sum"], 3)
+        self.assertEqual(baseline["retries_known"], 2)
+        self.assertEqual(retrieved["retries_sum"], 0)  # 0 — известное значение
+        self.assertEqual(retrieved["retries_known"], 1)
+        self.assertEqual(baseline["regression_files_total"], 2)
+        self.assertEqual(baseline["regression_files_known"], 2)
+        self.assertEqual(retrieved["regression_files_total"], 1)
+        self.assertEqual(retrieved["regression_files_known"], 2)
+        self.assertEqual(result["delta"]["patch_size_avg"], 15.0)
+        self.assertEqual(result["delta"]["retries_sum"], -3)
+        self.assertEqual(result["delta"]["regression_files_total"], -1)
+
+    def test_quality_cost_unknown_not_zero(self) -> None:
+        pairs = [
+            pair("p1", arm(cost_usd="unknown"), arm(cost_usd=0.02)),
+            pair("p2", arm(cost_usd="unknown"), arm(cost_usd="unknown")),
+        ]
+        result = self.compare_one(report(pairs), min_pairs=2)
+        baseline, retrieved = result["baseline"], result["retrieved"]
+        self.assertIsNone(baseline["cost_usd_sum"])
+        self.assertEqual(baseline["cost_usd_count"], 0)
+        self.assertEqual(retrieved["cost_usd_sum"], 0.02)
+        self.assertEqual(retrieved["cost_usd_count"], 1)
+        self.assertIsNone(result["delta"]["cost_usd_sum"])
+
+    def test_quality_markdown_columns(self) -> None:
+        pairs = [
+            pair("p1",
+                 arm(valid_pr=True, verify_passed=True, merge_sha="abc",
+                     patch_size=10, retries=1, regression_files=["a.py"]),
+                 arm(valid_pr=False, verify_passed=None, merged=False,
+                     patch_size=20, retries=None, regression_files=[])),
+        ]
+        result = self.compare_one(report(pairs), min_pairs=1)
+        markdown = ab_compare.format_md(result)
+        for label in ("valid PR rate", "verify pass rate", "merge rate",
+                      "patch size avg", "retries sum", "regression files total"):
+            self.assertIn(label, markdown)
+
+    def test_old_report_without_quality_fields(self) -> None:
+        result = self.compare_one(report([pair("p1", arm(), arm())]))
+        quality_fields = ("valid_pr_rate", "verify_pass_rate", "merge_rate",
+                          "patch_size_avg", "retries_sum", "regression_files_total")
+        for field in quality_fields:
+            self.assertIsNone(result["baseline"][field], field)
+            self.assertIsNone(result["delta"][field], field)
+        markdown = ab_compare.format_md(result)
+        self.assertIn("valid PR rate", markdown)
+        self.assertIn("n/a", markdown)
 
 
 if __name__ == "__main__":

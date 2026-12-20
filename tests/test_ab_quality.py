@@ -603,13 +603,10 @@ class Ported367QualityTest(unittest.TestCase):
 
 
 # CompareQualityTest + helper arm() (quality rates, old report without
-# quality fields) не дублируются здесь: эквивалентный блок живёт в листе
-# fah-shell, tests/test_ab_quality.py::CompareQualityTest на
-# fah-shell@c6dd6f0c2aac25528c69d3743af52e060ec7fb95 (normalized diff блока
-# пуст; различаются только хвостовые пустые строки). Core-копия
-# scripts/ab_compare.py остаётся до T113 (DISPATCH_AB_REMOVAL §0: нет
-# evidence-run и канала core-ab-removal), поэтому этот файл больше её не
-# импортирует.
+# quality fields) не дублируются здесь: core-копия scripts/ab_compare.py
+# покрыта в tests/test_ab_compare.py (CompareTest.test_quality_*). Core-копия
+# остаётся до T113 (DISPATCH_AB_REMOVAL §0: нет evidence-run и канала
+# core-ab-removal), поэтому этот файл больше её не импортирует.
 
 
 if __name__ == "__main__":
