@@ -56,11 +56,16 @@ class MergeProgressBlockersTest(unittest.TestCase):
         )
 
     def test_api_error_is_not_swallowed(self):
-        """«Не смогли проверить» не равно «противоречий нет» (fail-closed)."""
+        """«Не смогли проверить» не равно «противоречий нет» (fail-closed).
+
+        Ошибка чтения оборачивается в ProgressContradictionError: publish
+        сохранит PR и ветку (keep_pr), а не удалит накопленную работу.
+        """
         api = mock.Mock()
         api.issue_comments.side_effect = HarnessError("network down")
-        with self.assertRaises(HarnessError):
+        with self.assertRaises(publish_run.ProgressContradictionError) as caught:
             publish_run.merge_progress_blockers(api, "o/core", 9)
+        self.assertIn("network down", str(caught.exception))
 
     def test_malformed_comments_response_is_fail_closed(self):
         """Не-список вместо комментариев блокирует merge, а не считается чистотой."""
@@ -73,7 +78,7 @@ class MergeProgressBlockersTest(unittest.TestCase):
 class PublishMergeGateTest(unittest.TestCase):
     """Сквозная проверка: блокер останавливает publish до merge_pr."""
 
-    def run_publish(self, *, blockers):
+    def run_publish(self, *, comments=None, comments_error=None, labels=None):
         core = mock.Mock()
         target = mock.Mock()
         core.get_issue.return_value = {
@@ -82,9 +87,14 @@ class PublishMergeGateTest(unittest.TestCase):
             # Поздний Depends-on gate (T45) перечитывает тело issue: пустое
             # тело = зависимостей нет, а не ошибка API.
             "body": "",
-            "labels": [{"name": "harness:active"}, {"name": "target:sandbox"}],
+            "labels": [
+                {"name": name}
+                for name in (labels or ["harness:active", "target:sandbox"])
+            ],
         }
-        core.issue_comments.return_value = []
+        core.issue_comments.return_value = comments if comments is not None else []
+        if comments_error is not None:
+            core.issue_comments.side_effect = comments_error
         core.get_variable.return_value = "0"
         args = SimpleNamespace(
             artifact_dir="artifact", target="sandbox", issue=9, run_id="123"
@@ -238,9 +248,6 @@ class PublishMergeGateTest(unittest.TestCase):
             )
             stack.enter_context(mock.patch.object(publish_run, "post_state"))
             stack.enter_context(mock.patch.object(publish_run, "upsert_progress"))
-            stack.enter_context(
-                mock.patch.object(publish_run, "merge_progress_blockers", return_value=blockers)
-            )
             success = stack.enter_context(
                 mock.patch.object(publish_run, "record_success")
             )
@@ -252,10 +259,23 @@ class PublishMergeGateTest(unittest.TestCase):
             result=result, merge_pr=merge_pr, success=success, failure=failure
         )
 
+    def contradictory_comments(self):
+        return [
+            bot_comment(render_progress({"merge": {"state": "failed"}}), 1),
+            bot_comment(state_comment({"iteration": 2, "finished": True}), 2),
+        ]
+
+    def clean_comments(self):
+        return [
+            bot_comment(
+                render_progress({"pr": {"state": "done"}, "merge": {"state": "pending"}}),
+                1,
+            ),
+            bot_comment(state_comment({"iteration": 2, "finished": True}), 2),
+        ]
+
     def test_contradiction_blocks_merge_and_keeps_pr(self):
-        out = self.run_publish(
-            blockers=["state утверждает `finished: true`, но этап «Merge» — failed"]
-        )
+        out = self.run_publish(comments=self.contradictory_comments())
         self.assertEqual(out.result, 1)
         out.merge_pr.assert_not_called()
         out.success.assert_not_called()
@@ -267,10 +287,30 @@ class PublishMergeGateTest(unittest.TestCase):
         self.assertTrue(out.failure.call_args.kwargs.get("keep_pr"))
 
     def test_clean_progress_reaches_merge(self):
-        out = self.run_publish(blockers=[])
+        out = self.run_publish(comments=self.clean_comments())
         self.assertEqual(out.result, 0)
         out.merge_pr.assert_called_once()
         out.failure.assert_not_called()
+
+    def test_api_error_before_merge_keeps_pr(self):
+        """Ошибка чтения комментариев: merge не идёт, но PR и ветка сохраняются."""
+        out = self.run_publish(comments_error=HarnessError("network down"))
+        self.assertEqual(out.result, 1)
+        out.merge_pr.assert_not_called()
+        out.failure.assert_called_once()
+        self.assertIn("network down", out.failure.call_args.args[3])
+        self.assertTrue(out.failure.call_args.kwargs.get("keep_pr"))
+
+    def test_failed_label_from_issue_blocks_merge(self):
+        """Лейблы issue доходят до гейта: harness:failed + finished: true = блокер."""
+        out = self.run_publish(
+            comments=[bot_comment(state_comment({"iteration": 2, "finished": True}), 1)],
+            labels=["harness:active", "target:sandbox", "harness:failed"],
+        )
+        self.assertEqual(out.result, 1)
+        out.merge_pr.assert_not_called()
+        self.assertIn("harness:failed", out.failure.call_args.args[3])
+        self.assertTrue(out.failure.call_args.kwargs.get("keep_pr"))
 
 
 if __name__ == "__main__":

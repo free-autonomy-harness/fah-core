@@ -380,11 +380,18 @@ def merge_progress_blockers(
     ``harness:failed``, «всё готово» с непустым next, невозможные счётчики.
     Pending/running pr/external/merge не блокируют: их ведёт текущий publish.
 
-    Ошибка чтения комментариев пробрасывается: «не смогли проверить» не
-    равно «противоречий нет».
+    Ошибка чтения комментариев тоже блокирует merge (fail-closed): «не смогли
+    проверить» не равно «противоречий нет». Она оборачивается в
+    ``ProgressContradictionError``, поэтому PR и ветка сохраняются (keep_pr):
+    чинится инфраструктура, а не накопленная работа агента.
     """
     bot = env("HARNESS_BOT_LOGIN") or DEFAULT_BOT_LOGIN
-    comments = core.issue_comments(issue_repo, issue_number)
+    try:
+        comments = core.issue_comments(issue_repo, issue_number)
+    except HarnessError as exc:
+        raise ProgressContradictionError(
+            f"cannot validate progress/state before merge: {exc}"
+        ) from exc
     if not isinstance(comments, list):
         # Ответ не той формы — это не доказательство чистоты отчёта.
         # Fail-closed, но с сохранением PR: чинится инфраструктура, а не
