@@ -5,8 +5,9 @@
     ветка, лимиты spec, секретоподобные строки отклоняются без эха значения);
   * capped -> запуск не выполняется;
   * дедуп по head_sha и cap 2 запуска на PR (ledger в комментарии PR);
-  * честный отказ вместо имитации успеха, пока fah-work agent.yml требует
-    issue-контекст (точный список недостающих input'ов);
+  * запуск -- repository_dispatch type review-fix в fah-work с canonical
+    client_payload ({repo, pr, head_sha, head_ref, base_sha, spec}, work#80);
+  * нет прав на fah-work -> явный отказ без имитации успеха;
   * значения из env/payload никогда не попадают в лог.
 """
 from __future__ import annotations
@@ -24,7 +25,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts import dispatch  # noqa: E402
-from scripts.common import GitHubError, HarnessError  # noqa: E402
+from scripts.common import GitHubError  # noqa: E402
 
 BOT = "free-autonomy-harness-bot[bot]"
 REPO = "free-autonomy-harness/fah-work"
@@ -430,26 +431,29 @@ class MergerShapeReviewFixTest(unittest.TestCase):
             self.handle(merger_payload(capped=True, action="cap-reached")), 0
         )
         self.api.issue_comments.assert_not_called()
-        self.api.dispatch_workflow.assert_not_called()
+        self.api.post.assert_not_called()
         self.assertIn("capped=true", "\n".join(self.logs))
 
-    def test_merger_shape_launches_with_normalized_inputs(self) -> None:
-        with mock.patch.object(dispatch, "review_fix_agent_gaps", return_value=[]):
-            self.assertEqual(self.handle(merger_payload()), 0)
-        self.api.dispatch_workflow.assert_called_once()
-        _, _, _, inputs = self.api.dispatch_workflow.call_args[0]
-        self.assertEqual(inputs["target_repo"], REPO)
-        self.assertEqual(inputs["base_sha"], HEAD)
-        self.assertEqual(inputs["pr"], "42")
-        self.assertEqual(inputs["head_ref"], "feat/review-fix")
-        spec = json.loads(inputs["spec"])
-        self.assertEqual(spec["title"], "meta-review: reject")
-        self.assertEqual(spec["points"][0], "- Поправить guard")
+    def test_merger_shape_dispatches_normalized_payload(self) -> None:
+        self.assertEqual(self.handle(merger_payload()), 0)
+        self.api.post.assert_called_once()
+        path, event = self.api.post.call_args[0]
+        self.assertEqual(path, "/repos/o/fah-work/dispatches")
+        self.assertEqual(event["event_type"], "review-fix")
+        payload = event["client_payload"]
+        self.assertEqual(payload["repo"], REPO)
+        self.assertEqual(payload["pr"], 42)
+        self.assertEqual(payload["head_sha"], HEAD)
+        self.assertEqual(payload["head_ref"], "feat/review-fix")
+        # base_sha merger не шлёт -> честный head_sha PR, не выдумка.
+        self.assertEqual(payload["base_sha"], HEAD)
+        self.assertEqual(payload["spec"]["title"], "meta-review: reject")
+        self.assertEqual(payload["spec"]["points"][0], "- Поправить guard")
 
     def test_merger_rejection_does_not_leak(self) -> None:
         secret = "nv" + "api-" + "z" * 30
         self.assertEqual(self.handle(merger_payload(title=secret)), 1)
-        self.api.dispatch_workflow.assert_not_called()
+        self.api.post.assert_not_called()
         self.assertNotIn(secret, "\n".join(self.logs))
 
 
@@ -511,7 +515,6 @@ class HandleReviewFixTest(unittest.TestCase):
         self.api.get_variable.return_value = None
         self.api.issue_comments.return_value = []
         self.api.comment.return_value = {"id": 99}
-        self.api.default_branch.return_value = "main"
         self.logs: list[str] = []
         patcher = mock.patch.dict(os.environ, {"HARNESS_BOT_LOGIN": BOT})
         patcher.start()
@@ -523,25 +526,28 @@ class HandleReviewFixTest(unittest.TestCase):
     def handle(self, payload) -> int:
         return dispatch.handle_review_fix(self.api, "o/r", "o/fah-work", payload)
 
-    def test_refuses_without_issue_context_and_reports_exact_gaps(self) -> None:
-        code = self.handle(valid_payload())
-        self.assertEqual(code, 1)
-        self.api.dispatch_workflow.assert_not_called()
-        text = "\n".join(self.logs)
-        # Точный отчёт, чего agent.yml не умеет для issue-less review-fix.
-        self.assertIn("issue: agent.yml требует", text)
-        self.assertIn("issue_repo: agent.yml требует", text)
-        self.assertIn("pr: agent.yml не объявляет", text)
-        self.assertIn("head_ref: agent.yml не объявляет", text)
-        self.assertIn("spec: agent.yml не объявляет", text)
-        self.assertIn("mode:", text)
-        self.assertIn("успех не имитируется", text)
-        self.assertIn("задача сформирована", text)
+    def dispatched_event(self) -> tuple[str, dict]:
+        self.api.post.assert_called_once()
+        return self.api.post.call_args[0]
+
+    def test_dispatches_repository_event_with_contract_payload(self) -> None:
+        self.assertEqual(self.handle(valid_payload()), 0)
+        path, event = self.dispatched_event()
+        self.assertEqual(path, "/repos/o/fah-work/dispatches")
+        self.assertEqual(event["event_type"], "review-fix")
+        self.assertEqual(
+            event["client_payload"],
+            dispatch.validate_review_fix_payload(valid_payload()),
+        )
+        self.assertEqual(
+            set(event["client_payload"]),
+            {"repo", "pr", "head_sha", "head_ref", "base_sha", "spec"},
+        )
 
     def test_capped_spec_does_not_launch(self) -> None:
         self.assertEqual(self.handle(with_spec(capped=True)), 0)
         self.api.issue_comments.assert_not_called()
-        self.api.dispatch_workflow.assert_not_called()
+        self.api.post.assert_not_called()
         self.assertIn("capped=true", "\n".join(self.logs))
 
     def test_duplicate_head_sha_does_not_launch(self) -> None:
@@ -549,7 +555,7 @@ class HandleReviewFixTest(unittest.TestCase):
             ledger_comment([{"head_sha": HEAD, "state": "launched"}])
         ]
         self.assertEqual(self.handle(valid_payload()), 0)
-        self.api.dispatch_workflow.assert_not_called()
+        self.api.post.assert_not_called()
         self.assertIn("дедуп", "\n".join(self.logs))
 
     def test_cap_two_runs_per_pr(self) -> None:
@@ -562,53 +568,82 @@ class HandleReviewFixTest(unittest.TestCase):
             )
         ]
         self.assertEqual(self.handle(valid_payload()), 0)
-        self.api.dispatch_workflow.assert_not_called()
+        self.api.post.assert_not_called()
         self.assertIn("cap 2", "\n".join(self.logs))
 
     def test_unknown_repo_refused(self) -> None:
         data = valid_payload()
         data["repo"] = "nobody/unknown-repo"
         self.assertEqual(self.handle(data), 1)
-        self.api.dispatch_workflow.assert_not_called()
+        self.api.post.assert_not_called()
 
     def test_invalid_payload_refused(self) -> None:
         data = valid_payload()
         data["head_sha"] = "not-a-sha"
         self.assertEqual(self.handle(data), 1)
         self.api.issue_comments.assert_not_called()
-        self.api.dispatch_workflow.assert_not_called()
+        self.api.post.assert_not_called()
 
     def test_ledger_read_failure_fails_closed(self) -> None:
         self.api.issue_comments.side_effect = GitHubError(500, "boom", "u")
         self.assertEqual(self.handle(valid_payload()), 1)
-        self.api.dispatch_workflow.assert_not_called()
+        self.api.post.assert_not_called()
 
-    def test_launch_when_agent_contract_is_ready(self) -> None:
-        with mock.patch.object(dispatch, "review_fix_agent_gaps", return_value=[]):
-            self.assertEqual(self.handle(valid_payload()), 0)
-        self.api.dispatch_workflow.assert_called_once()
-        repo, workflow, ref, inputs = self.api.dispatch_workflow.call_args[0]
-        self.assertEqual((repo, workflow, ref), ("o/fah-work", "agent.yml", "main"))
-        self.assertEqual(inputs["target"], "work")
-        self.assertEqual(inputs["target_repo"], REPO)
-        self.assertEqual(inputs["base_sha"], HEAD)
-        self.assertEqual(inputs["pr"], "42")
-        self.assertEqual(inputs["head_ref"], "feat/review-fix")
-        self.assertIn("Поправить guard", json.loads(inputs["spec"])["points"][0])
-        self.assertIn("key_slot", inputs)
-        # Ledger: создан (dispatching) и обновлён до launched.
+    def test_ledger_write_failure_prevents_dispatch(self) -> None:
+        self.api.comment.side_effect = GitHubError(500, "boom", "u")
+        self.assertEqual(self.handle(valid_payload()), 1)
+        self.api.post.assert_not_called()
+
+    def test_success_writes_ledger_dispatching_then_launched(self) -> None:
+        self.assertEqual(self.handle(valid_payload()), 0)
+        # Ledger: создан (dispatching) и обновлён до launched после dispatch.
         self.api.comment.assert_called_once()
         self.assertIn('"state": "dispatching"', self.api.comment.call_args[0][2])
         self.api.update_comment.assert_called_once()
         self.assertIn('"state": "launched"', self.api.update_comment.call_args[0][2])
+        self.assertIn("dispatched", "\n".join(self.logs))
 
-    def test_launch_failure_is_recorded_and_not_success(self) -> None:
-        self.api.dispatch_workflow.side_effect = HarnessError("boom")
-        with mock.patch.object(dispatch, "review_fix_agent_gaps", return_value=[]):
-            self.assertEqual(self.handle(valid_payload()), 1)
+    def test_forbidden_dispatch_is_explicit_failure(self) -> None:
+        self.api.post.side_effect = GitHubError(
+            403, "Resource not accessible by integration", "https://api.github.com/x"
+        )
+        self.assertEqual(self.handle(valid_payload()), 1)
         self.api.update_comment.assert_called_once()
         self.assertIn('"state": "failed"', self.api.update_comment.call_args[0][2])
-        self.assertIn("упал", "\n".join(self.logs))
+        text = "\n".join(self.logs)
+        self.assertIn("403", text)
+        self.assertIn("нет прав", text)
+        self.assertNotIn("dispatched", text)
+
+    def test_no_issue_mutations(self) -> None:
+        self.assertEqual(self.handle(valid_payload()), 0)
+        for method in (
+            "patch",
+            "put",
+            "delete",
+            "add_labels",
+            "set_labels",
+            "remove_label",
+            "ensure_label",
+            "create_issue",
+        ):
+            getattr(self.api, method).assert_not_called()
+        # Единственная запись в core-репо -- ledger-комментарий PR с маркером;
+        # event review-fix уходит только в fah-work.
+        self.api.comment.assert_called_once()
+        self.assertIn(dispatch.REVIEW_FIX_MARKER, self.api.comment.call_args[0][2])
+        self.assertEqual(
+            self.api.post.call_args[0][0], "/repos/o/fah-work/dispatches"
+        )
+
+    def test_payload_values_are_not_logged(self) -> None:
+        payload = valid_payload()
+        payload["spec"]["summary"] = "уникальная-сводка-9f8e"
+        payload["spec"]["instruction"] = "уникальная-инструкция-7c6d"
+        self.assertEqual(self.handle(payload), 0)
+        text = "\n".join(self.logs)
+        self.assertNotIn("уникальная-сводка-9f8e", text)
+        self.assertNotIn("уникальная-инструкция-7c6d", text)
 
 
 class RepositoryDispatchWiringTest(unittest.TestCase):

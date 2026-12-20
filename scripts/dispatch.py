@@ -4020,28 +4020,10 @@ REVIEW_FIX_RUN_STATES = frozenset({"dispatching", "launched", "failed"})
 # чтобы упавший dispatch можно было повторить новым событием.
 REVIEW_FIX_COUNTED_STATES = frozenset({"dispatching", "launched"})
 
-# Зеркало контракта fah-work/.github/workflows/agent.yml на 2026-12-20.
-# Обновляется тем же PR, что меняет контракт agent.yml: review-fix может
-# использовать только объявленные input'ы.
-AGENT_YML_REQUIRED_INPUTS = (
-    "target",
-    "issue",
-    "base_sha",
-    "issue_repo",
-    "target_repo",
-)
-AGENT_YML_OPTIONAL_INPUTS = (
-    "verify_json",
-    "memory_mode",
-    "en_prompt_ru_response",
-    "key_slot",
-    "complexity_grading",
-    "subagent_max_parallel",
-    "llm",
-)
-# Что review-fix обязан передать агенту, кроме маппинга repo/base_sha/target:
-# номер PR, ветку PR и саму masked-спеку.
-REVIEW_FIX_AGENT_INPUTS = ("pr", "head_ref", "spec")
+# Куда уходит принятый review-fix: fah-work/.github/workflows/review-fix.yml
+# (repository_dispatch type review-fix, контракт work#80). client_payload --
+# ровно canonical request ({repo, pr, head_sha, head_ref, base_sha, spec});
+# значения не логируются.
 
 
 class ReviewFixPayloadError(HarnessError):
@@ -4343,38 +4325,8 @@ def validate_review_fix_payload(payload: Any) -> dict[str, Any]:
     }
 
 
-def build_review_fix_task(request: dict[str, Any]) -> str:
-    """Задача для агента из masked review-fix-spec (без issue-контекста)."""
-    spec = request["spec"]
-    lines = [
-        f"Review-fix для PR {request['repo']}#{request['pr']}.",
-        f"Ветка PR: {request['head_ref']}; head: {request['head_sha']}; "
-        f"base: {request['base_sha']}.",
-        "",
-        f"Заголовок ревью: {spec['title']}",
-    ]
-    if spec["summary"]:
-        lines += ["", f"Сводка: {spec['summary']}"]
-    if spec["points"]:
-        lines += ["", "Пункты:"]
-        lines += [f"- {point}" for point in spec["points"]]
-    lines += ["", f"Инструкция: {spec['instruction']}"]
-    if spec["review_run_id"] is not None:
-        lines.append(f"Review run id: {spec['review_run_id']}")
-    if spec["details_url"]:
-        lines.append(f"Детали ревью: {spec['details_url']}")
-    lines += [
-        "",
-        "Правила: работай только на ветке PR; не создавай issue; "
-        "не меняй файлы вне задачи.",
-    ]
-    return "\n".join(lines)
-
-
-def review_fix_target(
-    api: GitHub, core_repo: str, repo: str
-) -> tuple[str, dict[str, Any]]:
-    """owner/name PR-репозитория -> (target alias, manifest). Fail-closed."""
+def review_fix_target(api: GitHub, core_repo: str, repo: str) -> str:
+    """owner/name PR-репозитория -> target alias. Fail-closed."""
     name = repo.split("/", 1)[1].lower()
     alias = target_name_index().get(name)
     if not alias:
@@ -4388,7 +4340,7 @@ def review_fix_target(
         raise ReviewFixPayloadError(f"repo: {repo} не совпадает с target {alias}")
     if manifest.get("enabled") is False:
         raise ReviewFixPayloadError(f"target {alias} архивирован (enabled: false)")
-    return alias, manifest
+    return alias
 
 
 def review_fix_ledger(
@@ -4467,63 +4419,15 @@ def write_review_fix_ledger(
     return comment_id
 
 
-def review_fix_agent_gaps(*, target: str) -> list[str]:
-    """Точный отчёт, чего agent.yml не умеет для issue-less review-fix.
-
-    Пустой список = можно dispatch'ить. Сейчас всегда непустой: agent.yml
-    требует issue и строит промпт/ветку вокруг него (fetch_issue.py,
-    run_agent.sh), а pr/head_ref/spec у него нет вовсе.
-    """
-    gaps: list[str] = []
-    if not target:
-        gaps.append("target: repo не резолвится в target alias")
-    for name in ("issue", "issue_repo"):
-        if name in AGENT_YML_REQUIRED_INPUTS:
-            gaps.append(
-                f"{name}: agent.yml требует (required: true), "
-                "у review-fix нет issue-контекста"
-            )
-    known = AGENT_YML_REQUIRED_INPUTS + AGENT_YML_OPTIONAL_INPUTS
-    for name in REVIEW_FIX_AGENT_INPUTS:
-        if name not in known:
-            gaps.append(f"{name}: agent.yml не объявляет такой input")
-    gaps.append(
-        "mode: у agent.yml нет review-fix-режима "
-        "(fetch_issue.py читает issue, run_agent.sh нумерует ветку по issue)"
-    )
-    return gaps
-
-
-def review_fix_agent_inputs(
-    request: dict[str, Any], *, manifest: dict[str, Any], target: str
-) -> dict[str, str]:
-    """Input'ы agent.yml для review-fix (используются, только если gaps пуст)."""
-    slots = key_slots_limit()
-    slot = key_slot(request["pr"], slots)
-    inputs: dict[str, str] = {
-        "target": target,
-        "target_repo": request["repo"],
-        # PR head как base: агент стартует ровно с текущего коммита ветки.
-        "base_sha": request["head_sha"],
-        "pr": str(request["pr"]),
-        "head_ref": request["head_ref"],
-        "spec": json.dumps(request["spec"], ensure_ascii=False),
-        "verify_json": verify_payload(manifest),
-    }
-    if slot:
-        inputs["key_slot"] = str(slot)
-    return inputs
-
-
 def handle_review_fix(
     api: GitHub, core_repo: str, work_repo: str, payload: Any
 ) -> int:
-    """Принять review-fix: валидация -> дедуп/кап -> задача -> запуск.
+    """Принять review-fix: валидация -> дедуп/кап -> repository_dispatch в fah-work.
 
-    Возвращает код выхода: 0 — обработано (в т.ч. дедуп/кап/capped), 1 —
-    отклонено или запуск невозможен/упал. Успех никогда не имитируется: если
-    agent.yml не умеет issue-less режим, dispatch не выполняется, а причина
-    отказа логируется точным списком.
+    Возвращает код выхода: 0 -- обработано (в т.ч. дедуп/кап/capped), 1 --
+    отклонено или dispatch невозможен/упал. Успех никогда не имитируется:
+    событие review-fix подтверждается только успешным ответом GitHub API, а
+    отсутствие прав на fah-work (403/404) логируется явной причиной.
     """
     try:
         request = validate_review_fix_payload(payload)
@@ -4539,10 +4443,8 @@ def handle_review_fix(
     if spec["capped"]:
         log("review-fix: spec.capped=true -- ревью обрезано, запуск не выполняется")
         return 0
-    task = build_review_fix_task(request)
-    log(f"review-fix: задача сформирована ({len(task)} символов)")
     try:
-        target, manifest = review_fix_target(api, core_repo, repo)
+        target = review_fix_target(api, core_repo, repo)
     except (ReviewFixPayloadError, HarnessError) as exc:
         log(f"review-fix: маршрутизация отклонена: {exc}")
         return 1
@@ -4566,17 +4468,6 @@ def handle_review_fix(
             "исчерпан -- запуск не выполняется"
         )
         return 0
-    gaps = review_fix_agent_gaps(target=target)
-    if gaps:
-        log("review-fix: запуск агента через fah-work agent.yml невозможен, причина отказа:")
-        for gap in gaps:
-            log(f"  - {gap}")
-        log(
-            "review-fix: dispatch НЕ выполнен (успех не имитируется); "
-            "нужен review-fix-режим на стороне fah-work"
-        )
-        return 1
-    inputs = review_fix_agent_inputs(request, manifest=manifest, target=target)
     ledger["runs"].append(
         {"head_sha": head, "state": "dispatching", "at": utcnow()}
     )
@@ -4587,8 +4478,9 @@ def handle_review_fix(
         log(f"review-fix: ledger не записан ({reason}) -- запуск отменён")
         return 1
     try:
-        api.dispatch_workflow(
-            work_repo, "agent.yml", api.default_branch(work_repo), inputs
+        api.post(
+            f"/repos/{work_repo}/dispatches",
+            {"event_type": REVIEW_FIX_EVENT, "client_payload": request},
         )
     except HarnessError as exc:
         ledger["runs"][-1]["state"] = "failed"
@@ -4598,8 +4490,16 @@ def handle_review_fix(
             # Ledger не обновлён: запись dispatching не считается запуском
             # для капа только если состояние failed; лог объясняет риск.
             log("review-fix: ledger не обновлён после сбоя dispatch")
-        reason = redact_secret_values(str(exc))[:160]
-        log(f"review-fix: dispatch fah-work/agent.yml упал: {reason}")
+        status = getattr(exc, "status", None)
+        if status in (403, 404):
+            log(
+                f"review-fix: repository_dispatch в {work_repo} отклонён "
+                f"(HTTP {status}): у токена нет прав на репозиторий -- "
+                "запуск НЕ выполнен"
+            )
+        else:
+            reason = redact_secret_values(str(exc))[:160]
+            log(f"review-fix: repository_dispatch в {work_repo} упал: {reason}")
         return 1
     ledger["runs"][-1]["state"] = "launched"
     try:
@@ -4612,7 +4512,7 @@ def handle_review_fix(
         )
     log(
         f"review-fix: dispatched {repo}#{pr} head={head[:12]} "
-        f"target={target} -> {work_repo}/agent.yml"
+        f"target={target} -> {work_repo} event={REVIEW_FIX_EVENT}"
     )
     return 0
 
