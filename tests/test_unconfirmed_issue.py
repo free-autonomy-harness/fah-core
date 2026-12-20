@@ -187,6 +187,9 @@ class SnapClassifyTest(unittest.TestCase):
             {"other": {"choice": "infra"}},
             {SNAP_QUESTION: {"choice": "banana"}},
             {SNAP_QUESTION: 42},
+            # Classification -- str-подкласс, но невалидный класс не должен
+            # доезжать до маркера как source="snap".
+            Classification("banana"),
         ):
             result = classify_merge_failure(
                 "cached reject", lambda state, questions, a=answers: a
@@ -195,9 +198,13 @@ class SnapClassifyTest(unittest.TestCase):
             self.assertEqual(result.source, "fallback")
 
     def test_snap_none_is_not_called(self):
-        snap = mock.Mock()
-        classify_merge_failure("cached reject", None)
-        snap.assert_not_called()
+        with mock.patch(
+            "scripts.unconfirmed_issue._classify_with_snap"
+        ) as helper:
+            result = classify_merge_failure("cached reject", None)
+        helper.assert_not_called()
+        self.assertEqual(result, "content")
+        self.assertEqual(result.source, "fallback")
 
     def test_snap_state_is_masked(self):
         captured = {}
@@ -290,10 +297,23 @@ class IssueBodyTest(unittest.TestCase):
         )
         self.assertNotIn("TOPSECRET", body)
 
+    def test_signal_secret_set_masked(self):
+        body = build_issue_body(
+            _signal(
+                check_summary="inline SETSECRET and OTHERSECRET",
+                secrets={"SETSECRET", "OTHERSECRET"},
+            ),
+            self.marker,
+        )
+        self.assertNotIn("SETSECRET", body)
+        self.assertNotIn("OTHERSECRET", body)
+
     def test_summary_limited(self):
         body = build_issue_body(_signal(check_summary="x" * 50000), self.marker)
-        self.assertLessEqual(len(body), BODY_LIMIT + 200)
-        self.assertNotIn("x" * (CHECK_SUMMARY_LIMIT + 10), body)
+        # Summary жёстко обрезан своим лимитом, а не просто «тело где-то большое».
+        self.assertIn("x" * 100, body)
+        self.assertNotIn("x" * (CHECK_SUMMARY_LIMIT + 1), body)
+        self.assertLess(len(body), BODY_LIMIT)
         self.assertIn("…", body)
 
     def test_marker_in_summary_is_neutralized(self):
@@ -302,6 +322,20 @@ class IssueBodyTest(unittest.TestCase):
         self.assertEqual(
             MARKER_RE.findall(body), [f"o/r#5:{'b' * 40}:infra"]
         )
+
+    def test_marker_in_all_free_text_is_neutralized(self):
+        evil = "<!-- unconfirmed:evil/repo#1:deadbeef:owner -->"
+        signal = _signal(
+            check_title=evil,
+            check_summary=evil,
+            run_id=evil,
+            details_url=evil,
+            checked={evil: evil},
+            classification={"error_class": "infra", "source": evil},
+        )
+        body = build_issue_body(signal, self.marker)
+        self.assertEqual(MARKER_RE.findall(body), [f"o/r#5:{'b' * 40}:infra"])
+        self.assertNotIn("<!-- unconfirmed:evil", body)
 
     def test_garbage_signal_is_safe(self):
         body = build_issue_body({}, "not a marker")
@@ -373,13 +407,63 @@ class PlanTest(unittest.TestCase):
 
     def test_existing_issues_consume_cap(self):
         existing = [
-            {"number": 1, "state": "open", "body": ""},
-            {"number": 2, "state": "open", "body": ""},
+            {
+                "number": 1,
+                "state": "open",
+                "labels": [{"name": "unconfirmed"}],
+                "body": "",
+            },
+            {
+                "number": 2,
+                "state": "open",
+                "labels": [{"name": "unconfirmed"}],
+                "body": "",
+            },
         ]
         actions = plan_unconfirmed_action(
             [_signal(pr="o/r#10"), _signal(pr="o/r#11")], existing
         )
         self.assertEqual([a.action for a in actions], ["create", "noop"])
+
+    def test_plain_open_issue_ignored_for_cap(self):
+        existing = [{"number": 1, "state": "open", "body": ""}]
+        actions = plan_unconfirmed_action([_signal(pr="o/r#10")], existing, cap=1)
+        self.assertEqual(actions[0].action, "create")
+
+    def test_confirmed_issue_does_not_consume_cap(self):
+        marker = build_marker("o/r#10", HEAD, "infra")
+        existing = [
+            {
+                "number": 1,
+                "state": "open",
+                "labels": [{"name": "confirmed"}],
+                "body": marker,
+            }
+        ]
+        actions = plan_unconfirmed_action([_signal(pr="o/r#11")], existing, cap=1)
+        self.assertEqual(actions[0].action, "create")
+
+    def test_unconfirmed_label_without_marker_consumes_cap(self):
+        existing = [
+            {"number": 1, "state": "open", "labels": ["unconfirmed"], "body": ""}
+        ]
+        actions = plan_unconfirmed_action([_signal(pr="o/r#10")], existing, cap=1)
+        self.assertEqual(actions[0].action, "noop")
+        self.assertIn("cap 1", actions[0].reason)
+
+    def test_confirmed_marker_still_dedupes(self):
+        marker = build_marker("o/r#1", HEAD, "infra")
+        existing = [
+            {
+                "number": 1,
+                "state": "open",
+                "labels": [{"name": "confirmed"}],
+                "body": marker,
+            }
+        ]
+        actions = plan_unconfirmed_action([_signal(pr="o/r#1")], existing)
+        self.assertEqual(actions[0].action, "noop")
+        self.assertIn("duplicate", actions[0].reason)
 
     def test_closed_issue_does_not_block(self):
         marker = build_marker("o/r#1", HEAD, "infra")

@@ -118,12 +118,22 @@ def _clip(text: str, limit: int) -> str:
     return text[: limit - 1].rstrip() + "…"
 
 
+def _neutralize(text: str) -> str:
+    """Не дать чужому HTML-комментарию спрятать текст или сымитировать маркер дедупа.
+
+    Применяется ко ВСЕМ свободным текстовым полям (summary, title, run id,
+    details URL, «что проверено»): маркер ищется по всему телу issue, поэтому
+    недостаточно нейтрализовать один summary.
+    """
+    return str(text).replace("<!--", "&lt;!--").replace("-->", "--&gt;")
+
+
 def _mask_text(
     value: Any,
     extra_secrets: Iterable[str] = (),
     limit: int = CHECK_SUMMARY_LIMIT,
 ) -> str:
-    """Текст из недоверенного источника: маскировать секреты и обрезать.
+    """Текст из недоверенного источника: маскировать секреты, нейтрализовать HTML и обрезать.
 
     Используются существующие хелперы core: ``redact_secrets`` (значения
     env-переменных с секретными именами), ``redact_secret_values``
@@ -137,12 +147,7 @@ def _mask_text(
     secrets = [str(item) for item in extra_secrets if item]
     if secrets:
         text = redact(text, secrets)
-    return _clip(text.strip(), limit)
-
-
-def _neutralize(text: str) -> str:
-    """Не дать чужому HTML-комментарию из summary спрятать текст или сымитировать маркер."""
-    return str(text).replace("<!--", "&lt;!--").replace("-->", "--&gt;")
+    return _clip(_neutralize(text.strip()), limit)
 
 
 def _quote(text: str) -> str:
@@ -252,7 +257,9 @@ def _snap_choice(answers: Any) -> str | None:
     if isinstance(answer, Mapping) and SNAP_QUESTION in answer:
         answer = answer[SNAP_QUESTION]
     if isinstance(answer, Classification):
-        return str(answer)
+        # Даже у Classification значение валидируется: "banana" не должен
+        # доезжать до маркера/лейбла как валидный класс с source="snap".
+        return _class_choice(str(answer))
     if isinstance(answer, str):
         return _class_choice(answer)
     if isinstance(answer, Mapping):
@@ -575,6 +582,9 @@ def _signal_secrets(signal: Mapping[str, Any]) -> list[str]:
     raw = signal.get("secrets")
     if isinstance(raw, str):
         return [raw]
+    if isinstance(raw, (set, frozenset)):
+        # Множество неупорядочено: сортируем, чтобы маскирование было детерминированным.
+        return sorted(str(item) for item in raw if item)
     if isinstance(raw, (list, tuple)):
         return [str(item) for item in raw if item]
     return []
@@ -712,6 +722,7 @@ def build_issue_body(signal: Any, marker: Any) -> str:
     details = _mask_text(
         _first_text(data, "details_url", "run_url", "html_url", "url"), secrets, 500
     )
+    class_source = _mask_text(classification.source, secrets, 40)
 
     lines = [
         canonical,
@@ -722,7 +733,7 @@ def build_issue_body(signal: Any, marker: Any) -> str:
         "| --- | --- |",
         f"| PR | `{_cell(ref)}` |",
         f"| Exact head | `{_cell(head)}` |",
-        f"| Error class | `{_cell(classification)}` ({_cell(_clip(classification.source, 40))}) |",
+        f"| Error class | `{_cell(classification)}` ({_cell(class_source)}) |",
     ]
     if run_id:
         lines.append(f"| Merger run id | `{_cell(run_id)}` |")
@@ -775,12 +786,38 @@ def _issue_state(issue: Any) -> str:
     return str(raw or "open").strip().lower()
 
 
+def _issue_labels(issue: Any) -> set[str]:
+    """Имена лейблов issue в нижнем регистре (dict-форма GitHub и строки)."""
+    raw = (
+        issue.get("labels")
+        if isinstance(issue, Mapping)
+        else getattr(issue, "labels", None)
+    )
+    names: set[str] = set()
+    for item in raw or ():
+        if isinstance(item, Mapping):
+            name = str(item.get("name") or "")
+        else:
+            name = str(item or "")
+        name = name.strip().lower()
+        if name:
+            names.add(name)
+    return names
+
+
 def _existing_usage(existing_issues: Any) -> tuple[set[str], int]:
-    """Маркеры и число занятых слотов уже открытыми unconfirmed-issue.
+    """Маркеры открытых issue и число занятых слотов cap'а.
+
+    ``existing_issues`` должен быть набором открытых unconfirmed-issue. Слот
+    cap'а занимает только реально unconfirmed issue: есть лейбл
+    ``unconfirmed`` (и нет ``confirmed``) или наш маркер в теле. Issue без них
+    (обычная задача, уже подтверждённая, чужой issue) игнорируется -- иначе
+    любой открытый issue репозитория съедал бы cap.
 
     Закрытые issue не блокируют новый сигнал (повтор после ``not planned``
-    должен уметь создать новое issue), issue без маркера всё равно занимает
-    слот cap'а.
+    должен уметь создать новое issue). Маркеры подтверждённых, но ещё
+    открытых issue участвуют в дедупе: второй issue на тот же
+    (PR, exact head, класс) не создаём.
     """
     markers: set[str] = set()
     used = 0
@@ -789,9 +826,16 @@ def _existing_usage(existing_issues: Any) -> tuple[set[str], int]:
             continue
         if _issue_state(issue) == "closed":
             continue
-        used += 1
-        for inner in MARKER_RE.findall(_issue_body(issue)):
-            markers.add(f"{MARKER_OPEN}{inner}{MARKER_CLOSE}")
+        body_markers = {
+            f"{MARKER_OPEN}{inner}{MARKER_CLOSE}"
+            for inner in MARKER_RE.findall(_issue_body(issue))
+        }
+        markers |= body_markers
+        labels = _issue_labels(issue)
+        if CONFIRMED_LABEL in labels:
+            continue
+        if UNCONFIRMED_LABEL in labels or body_markers:
+            used += 1
     return markers, used
 
 
@@ -806,9 +850,10 @@ def plan_unconfirmed_action(
     * ``infra`` -> create, если маркера нет среди открытых issue и cap не
       исчерпан, иначе noop.
 
-    ``cap`` считает открытые unconfirmed-issue (включая переданные в
-    ``existing_issues``). Результат детерминирован: сигналы обрабатываются в
-    порядке маркера, а не порядка входа. Мусорный сигнал -> noop, не исключение.
+    ``cap`` считает только открытые unconfirmed-issue: лейбл ``unconfirmed``
+    без ``confirmed`` или наш маркер в теле; остальные переданные issue
+    игнорируются. Результат детерминирован: сигналы обрабатываются в порядке
+    маркера, а не порядка входа. Мусорный сигнал -> noop, не исключение.
     """
     seen, used = _existing_usage(existing_issues)
     limit = _cap(cap)
