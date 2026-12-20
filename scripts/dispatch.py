@@ -35,15 +35,20 @@ from scripts.common import (  # noqa: E402
     PROJECT_LABEL,
     TARGETS_DIR,
     auto_grant_labels,
+    contains_secret_value,
     env,
+    extract_marked_json,
     issue_labels,
+    latest_marked_comment,
     live_issue_labels,
     load_progress,
     load_target,
     parse_state_comment,
     previous_run_snapshot,
     redact_secret_values,
+    redact_secrets,
     target_alias,
+    target_name_index,
     target_variable_name,
     truthy,
     truncate,
@@ -3921,6 +3926,532 @@ def triage_issue(
     return None
 
 
+# ---------------------------------------------------------------------------
+# review-fix: repository_dispatch от merger'а (fah-manage-settings#138).
+#
+# PR-review failure лечится БЕЗ issue: merger присылает masked review-fix-spec,
+# core строго валидирует payload, дедупит запуски по head_sha и капит их на PR.
+# Контракт события (владелец, 2026-12-20):
+#   event_type: review-fix
+#   client_payload: {repo, pr, head_sha, head_ref, base_sha, spec}
+# Ничего из payload не печатается целиком: логи несут только координаты PR и
+# причины отказа. Строки spec отклоняются как секретоподобные до любых логов
+# (SECRET_VALUE_RES + env-style имена + фактические значения env-секретов).
+# ---------------------------------------------------------------------------
+
+REVIEW_FIX_EVENT = "review-fix"
+REVIEW_FIX_MARKER = "<!-- harness-review-fix v1 -->"
+# Не более двух запусков на PR: третий review-fix по тому же PR не стартует.
+REVIEW_FIX_MAX_RUNS = 2
+REVIEW_FIX_SUMMARY_LIMIT = 2000
+REVIEW_FIX_POINTS_LIMIT = 20
+REVIEW_FIX_POINT_LIMIT = 1000
+REVIEW_FIX_TITLE_LIMIT = 500
+REVIEW_FIX_INSTRUCTION_LIMIT = 8000
+REVIEW_FIX_URL_LIMIT = 2000
+REVIEW_FIX_SHA_RE = re.compile(r"[0-9a-f]{40}")
+REVIEW_FIX_REPO_RE = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*"
+)
+# env-style ИМЕНА секретов (SUBQ_API_KEY, APP_PRIVATE_KEY, github_token) и
+# формы key=value. Одиночное слово «token» не отклоняется: это не имя секрета.
+REVIEW_FIX_SECRET_NAME_RE = re.compile(
+    r"(?i)(?<![a-z0-9])(?:[a-z0-9]+[_-])+(?:key|token|secret|password|passwd)"
+    r"(?![a-z0-9])"
+    r"|\b(?:key|token|secret|password|passwd)\s*[:=]\s*\S{6,}"
+)
+REVIEW_FIX_BEARER_RE = re.compile(r"(?i)\bbearer\s+\S+")
+REVIEW_FIX_PAYLOAD_KEYS = frozenset(
+    {"repo", "pr", "head_sha", "head_ref", "base_sha", "spec"}
+)
+REVIEW_FIX_SPEC_KEYS = frozenset(
+    {
+        "title",
+        "summary",
+        "points",
+        "instruction",
+        "capped",
+        "review_run_id",
+        "details_url",
+    }
+)
+REVIEW_FIX_RUN_STATES = frozenset({"dispatching", "launched", "failed"})
+# Состояния, которые считаются запуском для дедупа и капа: failed не считается,
+# чтобы упавший dispatch можно было повторить новым событием.
+REVIEW_FIX_COUNTED_STATES = frozenset({"dispatching", "launched"})
+
+# Зеркало контракта fah-work/.github/workflows/agent.yml на 2026-12-20.
+# Обновляется тем же PR, что меняет контракт agent.yml: review-fix может
+# использовать только объявленные input'ы.
+AGENT_YML_REQUIRED_INPUTS = (
+    "target",
+    "issue",
+    "base_sha",
+    "issue_repo",
+    "target_repo",
+)
+AGENT_YML_OPTIONAL_INPUTS = (
+    "verify_json",
+    "memory_mode",
+    "en_prompt_ru_response",
+    "key_slot",
+    "complexity_grading",
+    "subagent_max_parallel",
+    "llm",
+)
+# Что review-fix обязан передать агенту, кроме маппинга repo/base_sha/target:
+# номер PR, ветку PR и саму masked-спеку.
+REVIEW_FIX_AGENT_INPUTS = ("pr", "head_ref", "spec")
+
+
+class ReviewFixPayloadError(HarnessError):
+    """Невалидный review-fix payload/ledger: явный отказ без эха значений."""
+
+
+def _review_fix_reject_secret(field: str, text: str) -> None:
+    """Отклонить секретоподобную строку ДО логов; само значение не цитируется."""
+    if (
+        contains_secret_value(text)
+        or redact_secrets(text) != text
+        or REVIEW_FIX_SECRET_NAME_RE.search(text)
+        or REVIEW_FIX_BEARER_RE.search(text)
+    ):
+        raise ReviewFixPayloadError(f"{field}: секретоподобная строка отклонена")
+
+
+def _review_fix_text(
+    value: Any, field: str, *, limit: int, required: bool = True
+) -> str:
+    if not isinstance(value, str):
+        raise ReviewFixPayloadError(f"{field}: ожидается строка")
+    text = value.strip()
+    if required and not text:
+        raise ReviewFixPayloadError(f"{field}: пустая строка")
+    if len(text) > limit:
+        raise ReviewFixPayloadError(f"{field}: длина {len(text)} больше лимита {limit}")
+    if any(ord(ch) < 32 and ch not in "\n\t" for ch in text):
+        raise ReviewFixPayloadError(f"{field}: управляющие символы")
+    _review_fix_reject_secret(field, text)
+    return text
+
+
+def _review_fix_repo(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ReviewFixPayloadError("repo: ожидается строка")
+    repo = value.strip()
+    if not REVIEW_FIX_REPO_RE.fullmatch(repo) or repo.count("/") != 1:
+        raise ReviewFixPayloadError("repo: ожидается owner/name")
+    owner, name = repo.split("/", 1)
+    if (
+        ".." in repo
+        or owner.endswith(("-", "."))
+        or name in {".", ".."}
+        or name.endswith(".git")
+    ):
+        raise ReviewFixPayloadError("repo: недопустимое имя owner/name")
+    return repo
+
+
+def _review_fix_pr(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ReviewFixPayloadError("pr: ожидается положительный int")
+    return value
+
+
+def _review_fix_sha(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not REVIEW_FIX_SHA_RE.fullmatch(value):
+        raise ReviewFixPayloadError(f"{field}: ожидается ровно 40 lowercase hex")
+    return value
+
+
+def _review_fix_ref(value: Any) -> str:
+    """Безопасная branch-форма по правилам git check-ref-format (без shell)."""
+    if not isinstance(value, str):
+        raise ReviewFixPayloadError("head_ref: ожидается строка")
+    ref = value.strip()
+    if not ref or len(ref) > 255 or ref == "@":
+        raise ReviewFixPayloadError("head_ref: пустая/слишком длинная ветка")
+    if any(ord(ch) < 32 or ch == "\x7f" or ch in " ~^:?*[\\" for ch in ref):
+        raise ReviewFixPayloadError("head_ref: недопустимые символы")
+    if ".." in ref or "@{" in ref or "//" in ref:
+        raise ReviewFixPayloadError("head_ref: недопустимая последовательность")
+    if ref.startswith(("/", "-", ".")) or ref.endswith(("/", ".")):
+        raise ReviewFixPayloadError("head_ref: недопустимые края")
+    for part in ref.split("/"):
+        if not part or part.startswith(".") or part.endswith((".", ".lock")):
+            raise ReviewFixPayloadError("head_ref: недопустимый компонент")
+    return ref
+
+
+def _review_fix_run_id(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ReviewFixPayloadError("spec.review_run_id: ожидается null или положительный int")
+    return value
+
+
+def _review_fix_url(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ReviewFixPayloadError("spec.details_url: ожидается null или строка")
+    url = value.strip()
+    if not url:
+        return None
+    if (
+        len(url) > REVIEW_FIX_URL_LIMIT
+        or not url.startswith(("https://", "http://"))
+        or any(ch.isspace() or ord(ch) < 32 for ch in url)
+    ):
+        raise ReviewFixPayloadError("spec.details_url: ожидается http(s) URL")
+    _review_fix_reject_secret("spec.details_url", url)
+    return url
+
+
+def validate_review_fix_payload(payload: Any) -> dict[str, Any]:
+    """Строгая валидация client_payload review-fix.
+
+    Возвращает нормализованный словарь; любое отклонение — ReviewFixPayloadError
+    с именем поля (значения не эхуются: они могут быть живыми секретами).
+    """
+    if not isinstance(payload, dict):
+        raise ReviewFixPayloadError("payload: ожидается объект")
+    keys = set(payload)
+    if keys != REVIEW_FIX_PAYLOAD_KEYS:
+        raise ReviewFixPayloadError(
+            "payload keys mismatch: missing="
+            f"{sorted(REVIEW_FIX_PAYLOAD_KEYS - keys)} "
+            f"unknown={sorted(keys - REVIEW_FIX_PAYLOAD_KEYS)}"
+        )
+    spec = payload["spec"]
+    if not isinstance(spec, dict):
+        raise ReviewFixPayloadError("spec: ожидается объект")
+    spec_keys = set(spec)
+    if spec_keys != REVIEW_FIX_SPEC_KEYS:
+        raise ReviewFixPayloadError(
+            "spec keys mismatch: missing="
+            f"{sorted(REVIEW_FIX_SPEC_KEYS - spec_keys)} "
+            f"unknown={sorted(spec_keys - REVIEW_FIX_SPEC_KEYS)}"
+        )
+    points = spec["points"]
+    if not isinstance(points, list):
+        raise ReviewFixPayloadError("spec.points: ожидается список")
+    if len(points) > REVIEW_FIX_POINTS_LIMIT:
+        raise ReviewFixPayloadError(
+            f"spec.points: {len(points)} больше лимита {REVIEW_FIX_POINTS_LIMIT}"
+        )
+    capped = spec["capped"]
+    if not isinstance(capped, bool):
+        raise ReviewFixPayloadError("spec.capped: ожидается bool")
+    return {
+        "repo": _review_fix_repo(payload["repo"]),
+        "pr": _review_fix_pr(payload["pr"]),
+        "head_sha": _review_fix_sha(payload["head_sha"], "head_sha"),
+        "head_ref": _review_fix_ref(payload["head_ref"]),
+        "base_sha": _review_fix_sha(payload["base_sha"], "base_sha"),
+        "spec": {
+            "title": _review_fix_text(
+                spec["title"], "spec.title", limit=REVIEW_FIX_TITLE_LIMIT
+            ),
+            "summary": _review_fix_text(
+                spec["summary"],
+                "spec.summary",
+                limit=REVIEW_FIX_SUMMARY_LIMIT,
+                required=False,
+            ),
+            "points": [
+                _review_fix_text(
+                    point, f"spec.points[{index}]", limit=REVIEW_FIX_POINT_LIMIT
+                )
+                for index, point in enumerate(points)
+            ],
+            "instruction": _review_fix_text(
+                spec["instruction"],
+                "spec.instruction",
+                limit=REVIEW_FIX_INSTRUCTION_LIMIT,
+            ),
+            "capped": capped,
+            "review_run_id": _review_fix_run_id(spec["review_run_id"]),
+            "details_url": _review_fix_url(spec["details_url"]),
+        },
+    }
+
+
+def build_review_fix_task(request: dict[str, Any]) -> str:
+    """Задача для агента из masked review-fix-spec (без issue-контекста)."""
+    spec = request["spec"]
+    lines = [
+        f"Review-fix для PR {request['repo']}#{request['pr']}.",
+        f"Ветка PR: {request['head_ref']}; head: {request['head_sha']}; "
+        f"base: {request['base_sha']}.",
+        "",
+        f"Заголовок ревью: {spec['title']}",
+    ]
+    if spec["summary"]:
+        lines += ["", f"Сводка: {spec['summary']}"]
+    if spec["points"]:
+        lines += ["", "Пункты:"]
+        lines += [f"- {point}" for point in spec["points"]]
+    lines += ["", f"Инструкция: {spec['instruction']}"]
+    if spec["review_run_id"] is not None:
+        lines.append(f"Review run id: {spec['review_run_id']}")
+    if spec["details_url"]:
+        lines.append(f"Детали ревью: {spec['details_url']}")
+    lines += [
+        "",
+        "Правила: работай только на ветке PR; не создавай issue; "
+        "не меняй файлы вне задачи.",
+    ]
+    return "\n".join(lines)
+
+
+def review_fix_target(
+    api: GitHub, core_repo: str, repo: str
+) -> tuple[str, dict[str, Any]]:
+    """owner/name PR-репозитория -> (target alias, manifest). Fail-closed."""
+    name = repo.split("/", 1)[1].lower()
+    alias = target_name_index().get(name)
+    if not alias:
+        raise ReviewFixPayloadError(
+            f"repo: {repo} не относится ни к одному известному target"
+        )
+    manifest = load_target(
+        alias, bridge=lambda variable: api.get_variable(core_repo, variable)
+    )
+    if str(manifest.get("repo") or "").lower() != repo.lower():
+        raise ReviewFixPayloadError(f"repo: {repo} не совпадает с target {alias}")
+    if manifest.get("enabled") is False:
+        raise ReviewFixPayloadError(f"target {alias} архивирован (enabled: false)")
+    return alias, manifest
+
+
+def review_fix_ledger(
+    comments: list[dict[str, Any]], bot_login: str = ""
+) -> dict[str, Any]:
+    """Разобрать ledger review-fix из комментариев PR (append-only runs)."""
+    comment = latest_marked_comment(comments, REVIEW_FIX_MARKER, bot_login)
+    if comment is None:
+        return {"runs": []}
+    data = extract_marked_json(str(comment.get("body") or ""), REVIEW_FIX_MARKER)
+    if not isinstance(data, dict) or not isinstance(data.get("runs"), list):
+        raise ReviewFixPayloadError("ledger: битый маркер review-fix в PR-комментарии")
+    runs: list[dict[str, str]] = []
+    for item in data["runs"]:
+        if not isinstance(item, dict):
+            raise ReviewFixPayloadError("ledger: запись run не объект")
+        sha = item.get("head_sha")
+        state = item.get("state")
+        if not isinstance(sha, str) or not REVIEW_FIX_SHA_RE.fullmatch(sha):
+            raise ReviewFixPayloadError("ledger: head_sha записи не 40 hex")
+        if state not in REVIEW_FIX_RUN_STATES:
+            raise ReviewFixPayloadError("ledger: неизвестное состояние run")
+        runs.append(
+            {"head_sha": sha, "state": str(state), "at": str(item.get("at") or "")[:32]}
+        )
+    return {"runs": runs}
+
+
+def review_fix_decision(
+    ledger: dict[str, Any], head_sha: str, *, max_runs: int = REVIEW_FIX_MAX_RUNS
+) -> str:
+    """launch | duplicate (тот же SHA) | capped (лимит запусков на PR)."""
+    counted = [
+        run
+        for run in ledger.get("runs") or []
+        if run.get("state") in REVIEW_FIX_COUNTED_STATES
+    ]
+    if any(run.get("head_sha") == head_sha for run in counted):
+        return "duplicate"
+    if len(counted) >= max_runs:
+        return "capped"
+    return "launch"
+
+
+def review_fix_comment_body(ledger: dict[str, Any]) -> str:
+    return (
+        "Review-fix ledger (core/dispatch): один запуск на head SHA, "
+        f"не больше {REVIEW_FIX_MAX_RUNS} запусков на PR.\n\n"
+        f"{REVIEW_FIX_MARKER}\n```json\n"
+        f"{json.dumps(ledger, ensure_ascii=False, sort_keys=True, indent=2)}\n"
+        "```\n"
+    )
+
+
+def read_review_fix_ledger(
+    api: GitHub, repo: str, pr: int, bot_login: str
+) -> tuple[dict[str, Any], int | None]:
+    comments = api.issue_comments(repo, pr)
+    ledger = review_fix_ledger(comments, bot_login)
+    comment = latest_marked_comment(comments, REVIEW_FIX_MARKER, bot_login)
+    return ledger, (int(comment["id"]) if comment else None)
+
+
+def write_review_fix_ledger(
+    api: GitHub,
+    repo: str,
+    pr: int,
+    ledger: dict[str, Any],
+    comment_id: int | None,
+) -> int:
+    body = review_fix_comment_body(ledger)
+    if comment_id is None:
+        created = api.comment(repo, pr, body)
+        return int(created["id"])
+    api.update_comment(repo, comment_id, body)
+    return comment_id
+
+
+def review_fix_agent_gaps(*, target: str) -> list[str]:
+    """Точный отчёт, чего agent.yml не умеет для issue-less review-fix.
+
+    Пустой список = можно dispatch'ить. Сейчас всегда непустой: agent.yml
+    требует issue и строит промпт/ветку вокруг него (fetch_issue.py,
+    run_agent.sh), а pr/head_ref/spec у него нет вовсе.
+    """
+    gaps: list[str] = []
+    if not target:
+        gaps.append("target: repo не резолвится в target alias")
+    for name in ("issue", "issue_repo"):
+        if name in AGENT_YML_REQUIRED_INPUTS:
+            gaps.append(
+                f"{name}: agent.yml требует (required: true), "
+                "у review-fix нет issue-контекста"
+            )
+    known = AGENT_YML_REQUIRED_INPUTS + AGENT_YML_OPTIONAL_INPUTS
+    for name in REVIEW_FIX_AGENT_INPUTS:
+        if name not in known:
+            gaps.append(f"{name}: agent.yml не объявляет такой input")
+    gaps.append(
+        "mode: у agent.yml нет review-fix-режима "
+        "(fetch_issue.py читает issue, run_agent.sh нумерует ветку по issue)"
+    )
+    return gaps
+
+
+def review_fix_agent_inputs(
+    request: dict[str, Any], *, manifest: dict[str, Any], target: str
+) -> dict[str, str]:
+    """Input'ы agent.yml для review-fix (используются, только если gaps пуст)."""
+    slots = key_slots_limit()
+    slot = key_slot(request["pr"], slots)
+    inputs: dict[str, str] = {
+        "target": target,
+        "target_repo": request["repo"],
+        # PR head как base: агент стартует ровно с текущего коммита ветки.
+        "base_sha": request["head_sha"],
+        "pr": str(request["pr"]),
+        "head_ref": request["head_ref"],
+        "spec": json.dumps(request["spec"], ensure_ascii=False),
+        "verify_json": verify_payload(manifest),
+    }
+    if slot:
+        inputs["key_slot"] = str(slot)
+    return inputs
+
+
+def handle_review_fix(
+    api: GitHub, core_repo: str, work_repo: str, payload: Any
+) -> int:
+    """Принять review-fix: валидация -> дедуп/кап -> задача -> запуск.
+
+    Возвращает код выхода: 0 — обработано (в т.ч. дедуп/кап/capped), 1 —
+    отклонено или запуск невозможен/упал. Успех никогда не имитируется: если
+    agent.yml не умеет issue-less режим, dispatch не выполняется, а причина
+    отказа логируется точным списком.
+    """
+    try:
+        request = validate_review_fix_payload(payload)
+    except ReviewFixPayloadError as exc:
+        log(f"review-fix: payload отклонён: {exc}")
+        return 1
+    repo, pr, head = request["repo"], request["pr"], request["head_sha"]
+    spec = request["spec"]
+    log(
+        f"review-fix: {repo}#{pr} head={head[:12]} ref={request['head_ref']} "
+        f"points={len(spec['points'])} capped={spec['capped']}"
+    )
+    if spec["capped"]:
+        log("review-fix: spec.capped=true -- ревью обрезано, запуск не выполняется")
+        return 0
+    task = build_review_fix_task(request)
+    log(f"review-fix: задача сформирована ({len(task)} символов)")
+    try:
+        target, manifest = review_fix_target(api, core_repo, repo)
+    except (ReviewFixPayloadError, HarnessError) as exc:
+        log(f"review-fix: маршрутизация отклонена: {exc}")
+        return 1
+    bot_login = env("HARNESS_BOT_LOGIN") or "free-autonomy-harness-bot[bot]"
+    try:
+        ledger, comment_id = read_review_fix_ledger(api, repo, pr, bot_login)
+    except HarnessError as exc:
+        reason = redact_secret_values(str(exc))[:160]
+        log(f"review-fix: ledger не прочитан ({reason}) -- fail-closed, без запуска")
+        return 1
+    decision = review_fix_decision(ledger, head)
+    if decision == "duplicate":
+        log(
+            f"review-fix: head {head[:12]} уже запускался для {repo}#{pr} -- "
+            "дедуп, повторный запуск запрещён"
+        )
+        return 0
+    if decision == "capped":
+        log(
+            f"review-fix: cap {REVIEW_FIX_MAX_RUNS} запусков на {repo}#{pr} "
+            "исчерпан -- запуск не выполняется"
+        )
+        return 0
+    gaps = review_fix_agent_gaps(target=target)
+    if gaps:
+        log("review-fix: запуск агента через fah-work agent.yml невозможен, причина отказа:")
+        for gap in gaps:
+            log(f"  - {gap}")
+        log(
+            "review-fix: dispatch НЕ выполнен (успех не имитируется); "
+            "нужен review-fix-режим на стороне fah-work"
+        )
+        return 1
+    inputs = review_fix_agent_inputs(request, manifest=manifest, target=target)
+    ledger["runs"].append(
+        {"head_sha": head, "state": "dispatching", "at": utcnow()}
+    )
+    try:
+        comment_id = write_review_fix_ledger(api, repo, pr, ledger, comment_id)
+    except HarnessError as exc:
+        reason = redact_secret_values(str(exc))[:160]
+        log(f"review-fix: ledger не записан ({reason}) -- запуск отменён")
+        return 1
+    try:
+        api.dispatch_workflow(
+            work_repo, "agent.yml", api.default_branch(work_repo), inputs
+        )
+    except HarnessError as exc:
+        ledger["runs"][-1]["state"] = "failed"
+        try:
+            write_review_fix_ledger(api, repo, pr, ledger, comment_id)
+        except HarnessError:
+            # Ledger не обновлён: запись dispatching не считается запуском
+            # для капа только если состояние failed; лог объясняет риск.
+            log("review-fix: ledger не обновлён после сбоя dispatch")
+        reason = redact_secret_values(str(exc))[:160]
+        log(f"review-fix: dispatch fah-work/agent.yml упал: {reason}")
+        return 1
+    ledger["runs"][-1]["state"] = "launched"
+    try:
+        write_review_fix_ledger(api, repo, pr, ledger, comment_id)
+    except HarnessError as exc:
+        reason = redact_secret_values(str(exc))[:160]
+        log(
+            "review-fix: dispatch выполнен, но ledger не обновлён "
+            f"({reason}) -- следующий event может перезапустить тот же SHA"
+        )
+    log(
+        f"review-fix: dispatched {repo}#{pr} head={head[:12]} "
+        f"target={target} -> {work_repo}/agent.yml"
+    )
+    return 0
+
+
 def main() -> int:
     core_repo = env("GITHUB_REPOSITORY", required=True)
     owner = core_repo.split("/", 1)[0]
@@ -3960,6 +4491,22 @@ def main() -> int:
             # ниже: иначе лишние get_issue/add_labels/upsert_progress на прогон.
             skip_comment_id = event_comment_id(event)
 
+    # review-fix: repository_dispatch от merger'а (fah-manage-settings#138).
+    # Событие одноразовое, payload читаем сразу, а обрабатываем после проверки
+    # паузы ниже. Другие типы repository_dispatch идут обычным путём.
+    review_fix_payload: Any = None
+    if env("GITHUB_EVENT_NAME") == "repository_dispatch":
+        event_path = env("GITHUB_EVENT_PATH", required=True)
+        try:
+            repo_event = json.loads(Path(event_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            log(f"repository_dispatch event не прочитан ({exc})")
+            return 1
+        if isinstance(repo_event, dict) and (
+            str(repo_event.get("action") or "") == REVIEW_FIX_EVENT
+        ):
+            review_fix_payload = repo_event.get("client_payload")
+
     # Вариант A (инцидент #48): на ЛЮБОМ событии дособираем `/harness …`-
     # команды, потерянные отменённым или упавшим issue_comment-прогоном.
     # Скан — страховка: его сбой не должен ломать основной проход очереди.
@@ -3973,6 +4520,13 @@ def main() -> int:
         log(f"comment rescue: пропущен ({str(exc)[:160]})")
 
     paused = truthy(api.get_variable(core_repo, "HARNESS_PAUSED"))
+    if review_fix_payload is not None:
+        # review-fix не связан с очередью issue: обрабатываем событие и
+        # выходим, не трогая лейблы/слоты очереди.
+        if paused:
+            log("review-fix: HARNESS_PAUSED=true, запуск пропущен")
+            return 0
+        return handle_review_fix(api, core_repo, work_repo, review_fix_payload)
     # promote идёт ДО раннего return по паузе, но сам уважает паузу: на
     # HARNESS_PAUSED лейблы саб-ишью не двигаем (флаг передаётся явно).
     promote_subissues(api, core_repo, paused=paused)

@@ -30,6 +30,11 @@ on:
     types: [opened, labeled, closed]
   issue_comment:
     types: [created]
+  # review-fix: repository_dispatch от merger'а (fah-manage-settings#138) с
+  # masked review-fix-spec. PR-review failure лечится без issue: payload
+  # валидирует/дедупит/капит scripts/dispatch.py (handle_review_fix).
+  repository_dispatch:
+    types: [review-fix]
 
 permissions:
   contents: read
