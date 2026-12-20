@@ -77,6 +77,7 @@ from scripts.common import (  # noqa: E402
     env,
     git,
     issue_labels,
+    label_color,
     live_issue_labels,
     load_progress,
     load_target,
@@ -1588,6 +1589,28 @@ GIVE_UP_CLEANUP_LABELS = (
 )
 
 
+# Описание канонического terminal-лейбла (как в bootstrap_labels); цвет
+# берётся из единого реестра label_color.
+GIVE_UP_LABEL_DESCRIPTION = "Терминальная остановка; снимает оператор"
+
+# Канонические env-имена репозиториев give-up-пути. Первое имя в кортеже
+# основное, остальные — совместимые алиасы: publish.yml задаёт WORK_REPO, а
+# dispatch выставляет WORK_RUN_REPO в рантайме; HARNESS_MANAGE_REPO — канон
+# конфига, MANAGE_REPO остаётся у publish-шага. Все чтения идут через
+# _repo_env, чтобы три места одного пути не расходились в приоритете.
+WORK_REPO_ENVS = ("WORK_RUN_REPO", "WORK_REPO")
+MANAGE_REPO_ENVS = ("HARNESS_MANAGE_REPO", "MANAGE_REPO")
+
+
+def _repo_env(names: tuple[str, ...]) -> str:
+    """Первое непустое значение env из канонического списка имён."""
+    for name in names:
+        value = env(name).strip()
+        if value:
+            return value
+    return ""
+
+
 def _rollback_give_up_label(core: GitHub, repo: str, issue: int) -> None:
     """Убрать невалидный terminal, если обязательное объяснение не записалось."""
     try:
@@ -1644,7 +1667,7 @@ def _self_run_refs(repo: str) -> set[tuple[str, int]]:
     refs: set[tuple[str, int]] = set()
     pairs = (
         (env("GITHUB_REPOSITORY"), env("GITHUB_RUN_ID")),
-        (env("WORK_RUN_REPO"), env("WORK_RUN_ID")),
+        (_repo_env(WORK_REPO_ENVS), env("WORK_RUN_ID")),
         (repo, env("PUBLISH_RUN_ID")),
     )
     for run_repo, run_id_text in pairs:
@@ -1683,19 +1706,18 @@ def build_give_up_cancel_clients(
     ``WORK_CANCEL_TOKEN`` (отдельный шаг, actions: write только на
     work-репо) для ``WORK_RUN_REPO``/``WORK_REPO`` и ``MANAGE_TOKEN``
     (actions: write только на manage-репо) для ``HARNESS_MANAGE_REPO``/
-    ``MANAGE_REPO``/``<owner>/fah-manage-settings``.  Пустой токен клиент
-    не создаёт: ``GitHub("")`` молча подхватил бы ``GH_TOKEN`` из env и
+    ``MANAGE_REPO``/``<owner>/fah-manage-settings``.  Имена репозиториев
+    резолвятся через _repo_env (единый приоритет с discovery).  Пустой токен
+    клиент не создаёт: ``GitHub("")`` молча подхватил бы ``GH_TOKEN`` из env и
     специализированный клиент превратился бы в основной.
     """
     clients: dict[str, GitHub] = {}
     work_token = env("WORK_CANCEL_TOKEN").strip()
-    work_repo = env("WORK_RUN_REPO").strip() or env("WORK_REPO").strip()
+    work_repo = _repo_env(WORK_REPO_ENVS)
     if work_token and work_repo:
         clients[work_repo] = GitHub(work_token)
     manage_token = env("MANAGE_TOKEN").strip()
-    manage_repo = (
-        env("HARNESS_MANAGE_REPO").strip() or env("MANAGE_REPO").strip()
-    )
+    manage_repo = _repo_env(MANAGE_REPO_ENVS)
     if not manage_repo:
         owner_repo = target_repo or issue_repo
         if "/" in owner_repo:
@@ -1779,7 +1801,7 @@ def _discover_issue_run_candidates(
                 add_candidate(match.group(1), run_id, is_trusted=True)
         marker = progress.get("repo_create")
         if isinstance(marker, dict):
-            manage_repo = env("HARNESS_MANAGE_REPO")
+            manage_repo = _repo_env(MANAGE_REPO_ENVS)
             if not manage_repo and "/" in repo:
                 manage_repo = f"{repo.split('/', 1)[0]}/fah-manage-settings"
             add_candidate(
@@ -1800,13 +1822,13 @@ def _discover_issue_run_candidates(
         run_id = _run_id_int((parsed or {}).get("run_id"))
         if run_id is None:
             continue
-        run_repo = url_repo_by_id.get(run_id) or env("WORK_RUN_REPO") or repo
+        run_repo = url_repo_by_id.get(run_id) or _repo_env(WORK_REPO_ENVS) or repo
         # Доверен только если repo взят из progress-URL того же id; угаданный
         # repo дополнительно подтвердится метаданными run'а при отмене.
         add_candidate(run_repo, run_id, is_trusted=run_id in url_repo_by_id)
 
     note_repo(repo)
-    work_repo = env("WORK_RUN_REPO")
+    work_repo = _repo_env(WORK_REPO_ENVS)
     if work_repo:
         note_repo(work_repo)
     for run_repo in list_repos:
@@ -1961,6 +1983,10 @@ def give_up_issue(
     ``cancel_clients`` (slice 3) — специализированные клиенты только под
     list/get/cancel runs в своих репозиториях; основной ``core`` ими не
     расширяется, а без записи для репозитория действует прежний fallback.
+
+    Возвращает 0, когда terminal подтверждён (успех или идемпотентный no-op),
+    и 1 при отказе: live-read недоступен, лейбл/причина/progress не записались.
+    Ошибки отмены runs terminal не откатывают и код не меняют.
     """
     reason_text = str(reason or "").strip()
     if not reason_text:
@@ -1985,7 +2011,7 @@ def give_up_issue(
     if GIVE_UP_LABEL in live:
         log(f"issue #{issue}: harness:give-up already set; idempotent no-op")
         _cleanup_give_up_issue(core, repo, issue)
-        return 1
+        return 0
 
     body = (
         "## Harness: give-up\n\n"
@@ -2000,7 +2026,15 @@ def give_up_issue(
 
     try:
         # Terminal-лейбл ставится первым: он немедленно блокирует dispatch,
-        # publish и retry, пока причина/progress записываются.
+        # publish и retry, пока причина/progress записываются. ensure_label
+        # создаёт его с каноническим цветом/описанием на чистом репозитории:
+        # add_labels сам гарантирует только имя (дефолтный серый лейбл).
+        core.ensure_label(
+            repo,
+            GIVE_UP_LABEL,
+            label_color(GIVE_UP_LABEL),
+            GIVE_UP_LABEL_DESCRIPTION,
+        )
         core.add_labels(repo, issue, [GIVE_UP_LABEL])
     except Exception as exc:  # noqa: BLE001 — без terminal safe exit не состоялся
         log(f"cannot set give-up label on issue #{issue}: {exc}")
@@ -2062,7 +2096,7 @@ def give_up_issue(
             log(f"issue #{issue}: cancel note was not persisted")
 
     _cleanup_give_up_issue(core, repo, issue)
-    return 1
+    return 0
 
 
 def record_stagnation(

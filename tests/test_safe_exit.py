@@ -255,7 +255,7 @@ class GiveUpIssueTest(unittest.TestCase):
                 "внешний шаг невозможен без решения оператора",
             )
 
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 0)
         core.add_labels.assert_called_once_with("o/core", 9, [GIVE_UP_LABEL])
         for label in ("harness:active", "harness:task", "harness:continue"):
             core.remove_label.assert_any_call("o/core", 9, label)
@@ -269,11 +269,78 @@ class GiveUpIssueTest(unittest.TestCase):
             {"state": "done", "detail": GIVE_UP_DETAIL},
         )
 
+    def test_exit_contract_success_zero_failure_one(self) -> None:
+        # Нит ревью #298: успешный give-up и идемпотентный no-op — не ошибка
+        # пайплайна, они возвращают 0; откат транзакции остаётся 1.
+        core = _core_no_give_up()
+        with (
+            mock.patch.object(publish_run, "upsert_progress", return_value=True),
+            mock.patch.object(publish_run, "release_slot_lease"),
+        ):
+            self.assertEqual(publish_run.give_up_issue(core, "o/core", 9, "ok"), 0)
+
+        already = mock.Mock()
+        already.get_issue.return_value = {
+            "number": 9,
+            "labels": [{"name": GIVE_UP_LABEL}],
+        }
+        with (
+            mock.patch.object(publish_run, "upsert_progress"),
+            mock.patch.object(publish_run, "release_slot_lease"),
+        ):
+            self.assertEqual(publish_run.give_up_issue(already, "o/core", 9, "noop"), 0)
+
+        failing = _core_no_give_up()
+        failing.comment.side_effect = HarnessError("comment boom")
+        with (
+            mock.patch.object(publish_run, "upsert_progress"),
+            mock.patch.object(publish_run, "release_slot_lease"),
+        ):
+            self.assertEqual(publish_run.give_up_issue(failing, "o/core", 9, "fail"), 1)
+
+    def test_canonical_give_up_label_is_ensured_before_add(self) -> None:
+        core = _core_no_give_up()
+
+        with (
+            mock.patch.object(publish_run, "upsert_progress", return_value=True),
+            mock.patch.object(publish_run, "release_slot_lease"),
+        ):
+            code = publish_run.give_up_issue(core, "o/core", 9, "причина")
+
+        self.assertEqual(code, 0)
+        core.ensure_label.assert_called_once_with(
+            "o/core",
+            GIVE_UP_LABEL,
+            "B60205",
+            publish_run.GIVE_UP_LABEL_DESCRIPTION,
+        )
+        mutations = [
+            call[0]
+            for call in core.method_calls
+            if call[0] in {"ensure_label", "add_labels"}
+        ]
+        self.assertEqual(mutations, ["ensure_label", "add_labels"])
+
+    def test_ensure_label_failure_aborts_before_add_labels(self) -> None:
+        core = _core_no_give_up()
+        core.ensure_label.side_effect = HarnessError("labels endpoint down")
+
+        with (
+            mock.patch.object(publish_run, "upsert_progress") as progress,
+            mock.patch.object(publish_run, "release_slot_lease") as release,
+        ):
+            code = publish_run.give_up_issue(core, "o/core", 9, "причина")
+
+        self.assertEqual(code, 1)
+        core.add_labels.assert_not_called()
+        progress.assert_not_called()
+        release.assert_called_once_with(core, "o/core", 9)
+
     def test_record_stagnation_uses_give_up(self) -> None:
         core = mock.Mock()
 
         with mock.patch.object(
-            publish_run, "give_up_issue", return_value=1
+            publish_run, "give_up_issue", return_value=0
         ) as give_up:
             code = publish_run.record_stagnation(
                 core,
@@ -285,7 +352,7 @@ class GiveUpIssueTest(unittest.TestCase):
                 None,
             )
 
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 0)
         give_up.assert_called_once()
         args = give_up.call_args.args
         self.assertEqual(args[:3], (core, "o/core", 9))
@@ -299,14 +366,14 @@ class GiveUpIssueTest(unittest.TestCase):
         clients = {"o/work": mock.Mock(), "o/fah-manage-settings": mock.Mock()}
 
         with mock.patch.object(
-            publish_run, "give_up_issue", return_value=1
+            publish_run, "give_up_issue", return_value=0
         ) as give_up:
             code = publish_run.record_stagnation(
                 core, "o/core", 9, 6, 2, "live-проверка", None,
                 cancel_clients=clients,
             )
 
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 0)
         self.assertIs(give_up.call_args.args[0], core)
         self.assertIs(give_up.call_args.kwargs["cancel_clients"], clients)
 
@@ -370,7 +437,7 @@ class GiveUpTransactionTest(unittest.TestCase):
         ):
             code = publish_run.give_up_issue(core, "o/core", 9, "нужна ручная проверка")
 
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 0)
         removed = {call.args[2] for call in core.remove_label.call_args_list}
         self.assertTrue(
             {
@@ -399,7 +466,7 @@ class GiveUpTransactionTest(unittest.TestCase):
         ):
             code = publish_run.give_up_issue(core, "o/core", 9, "ошибка инфраструктуры")
 
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 0)
         release.assert_called_once_with(core, "o/core", 9)
 
     def test_second_call_is_idempotent_no_second_comment_or_progress(self) -> None:
@@ -415,7 +482,7 @@ class GiveUpTransactionTest(unittest.TestCase):
         ):
             code = publish_run.give_up_issue(core, "o/core", 9, "повторная причина")
 
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 0)
         core.add_labels.assert_not_called()
         core.comment.assert_not_called()
         progress.assert_not_called()
@@ -544,7 +611,7 @@ class GiveUpCancelLiveRunsTest(unittest.TestCase):
         core = self._core()
         code, progress = self._give_up(core)
 
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 0)
         core.add_labels.assert_called_once_with("o/core", 9, [GIVE_UP_LABEL])
         core.comment.assert_called_once()
         # Активные и связанные с issue: state run 555 (work), repo_create run
@@ -570,7 +637,7 @@ class GiveUpCancelLiveRunsTest(unittest.TestCase):
         core.cancel_workflow_run.side_effect = HarnessError("cancel boom")
         code, progress = self._give_up(core)
 
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 0)
         self.assertEqual(
             self._cancelled(core),
             {("o/work", 555), ("o/fah-manage-settings", 700), ("o/core", 777)},
@@ -593,7 +660,7 @@ class GiveUpCancelLiveRunsTest(unittest.TestCase):
             mock.patch.object(publish_run, "release_slot_lease"),
         ):
             self.assertEqual(
-                publish_run.give_up_issue(core, "o/core", 9, "стоп"), 1
+                publish_run.give_up_issue(core, "o/core", 9, "стоп"), 0
             )
             core.cancel_workflow_run.reset_mock()
             comments_after_first = core.comment.call_count
@@ -603,7 +670,7 @@ class GiveUpCancelLiveRunsTest(unittest.TestCase):
                 "labels": [{"name": GIVE_UP_LABEL}],
             }
             self.assertEqual(
-                publish_run.give_up_issue(core, "o/core", 9, "повтор"), 1
+                publish_run.give_up_issue(core, "o/core", 9, "повтор"), 0
             )
 
         core.cancel_workflow_run.assert_not_called()
@@ -643,7 +710,7 @@ class GiveUpCancelLiveRunsTest(unittest.TestCase):
         ):
             code = publish_run.give_up_issue(core, "o/core", 9, "стоп")
 
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 0)
         self.assertEqual(self._cancelled(core), {("o/work", 888)})
 
     def test_state_only_unconfirmed_run_not_cancelled(self) -> None:
@@ -665,7 +732,7 @@ class GiveUpCancelLiveRunsTest(unittest.TestCase):
         )
         code, _progress = self._give_up(core)
 
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 0)
         core.cancel_workflow_run.assert_not_called()
         core.add_labels.assert_called_once_with("o/core", 9, [GIVE_UP_LABEL])
         core.comment.assert_called_once()
@@ -680,7 +747,7 @@ class GiveUpCancelLiveRunsTest(unittest.TestCase):
         ):
             code = publish_run.give_up_issue(core, "o/core", 9, "стоп")
 
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 0)
         self.assertNotIn(("o/core", 901), self._cancelled(core))
         self.assertIn(("o/work", 555), self._cancelled(core))
 
@@ -748,7 +815,7 @@ class GiveUpCancelClientsTest(unittest.TestCase):
         core, work, manage, clients = self._clients()
         code, progress = self._give_up(core, clients)
 
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 0)
         self.assertEqual(self._cancelled(work), {("o/work", 555)})
         self.assertEqual(self._cancelled(manage), {("o/fah-manage-settings", 700)})
         self.assertEqual(self._cancelled(core), {("o/core", 777)})
@@ -782,7 +849,7 @@ class GiveUpCancelClientsTest(unittest.TestCase):
         )
         code, progress = self._give_up(core, clients)
 
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 0)
         # Отмена запрошена именно work-клиентом; остальные кандидаты
         # (manage/core) от ошибки соседа не пострадали.
         self.assertEqual(self._cancelled(work), {("o/work", 555)})
@@ -825,7 +892,7 @@ class GiveUpCancelClientsTest(unittest.TestCase):
                 cancel_clients={"o/work": work},
             )
 
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 0)
         work.cancel_workflow_run.assert_not_called()
         core.cancel_workflow_run.assert_not_called()
         core.add_labels.assert_called_once_with("o/core", 9, [GIVE_UP_LABEL])
@@ -890,6 +957,94 @@ class BuildGiveUpCancelClientsTest(unittest.TestCase):
                 publish_run.build_give_up_cancel_clients("o/core", "o/target")
             )
         github_cls.assert_not_called()
+
+
+class GiveUpRepoEnvNamesTest(unittest.TestCase):
+    """Единая нормализация env-имён репозиториев give-up-пути.
+
+    До неё discovery читал только ``WORK_RUN_REPO``/``HARNESS_MANAGE_REPO``,
+    а сборка cancel-клиентов и self-refs — по-разному; publish.yml при этом
+    задаёт ``WORK_REPO``/``MANAGE_REPO``. Тесты фиксируют один приоритет:
+    основное имя первым, legacy-алиас вторым.
+    """
+
+    def test_canonical_repo_env_precedence(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {
+                "WORK_RUN_REPO": "o/run",
+                "WORK_REPO": "o/work",
+                "HARNESS_MANAGE_REPO": "o/manage",
+                "MANAGE_REPO": "o/legacy",
+            },
+            clear=True,
+        ):
+            self.assertEqual(
+                publish_run._repo_env(publish_run.WORK_REPO_ENVS), "o/run"
+            )
+            self.assertEqual(
+                publish_run._repo_env(publish_run.MANAGE_REPO_ENVS), "o/manage"
+            )
+
+    def test_state_run_repo_uses_work_repo_alias(self) -> None:
+        core = mock.Mock()
+        core.get_issue.return_value = {"number": 9, "labels": []}
+        core.issue_comments.return_value = [_state_comment(888)]
+        core.list_workflow_runs.side_effect = lambda repo, **kwargs: (
+            [
+                {
+                    "id": 888,
+                    "status": "in_progress",
+                    "head_branch": "main",
+                    "name": "work / agent",
+                    "path": ".github/workflows/agent.yml",
+                }
+            ]
+            if repo == "o/work"
+            else []
+        )
+
+        with (
+            mock.patch.dict(os.environ, {"WORK_REPO": "o/work"}, clear=True),
+            mock.patch.object(publish_run, "upsert_progress", return_value=True),
+            mock.patch.object(publish_run, "release_slot_lease"),
+        ):
+            code = publish_run.give_up_issue(core, "o/core", 9, "стоп")
+
+        self.assertEqual(code, 0)
+        core.cancel_workflow_run.assert_called_once_with("o/work", 888)
+
+    def test_repo_create_marker_uses_manage_repo_alias(self) -> None:
+        core = mock.Mock()
+        core.get_issue.return_value = {"number": 9, "labels": []}
+        core.issue_comments.return_value = [
+            {
+                "id": 2,
+                "user": {"login": BOT_LOGIN},
+                "body": render_progress(
+                    {"repo_create": {"state": "pending", "run_id": 700}}
+                ),
+            }
+        ]
+        core.list_workflow_runs.side_effect = lambda repo, **kwargs: (
+            [{"id": 700, "status": "queued"}]
+            if repo == "o/fah-manage-settings"
+            else []
+        )
+
+        with (
+            mock.patch.dict(
+                os.environ, {"MANAGE_REPO": "o/fah-manage-settings"}, clear=True
+            ),
+            mock.patch.object(publish_run, "upsert_progress", return_value=True),
+            mock.patch.object(publish_run, "release_slot_lease"),
+        ):
+            code = publish_run.give_up_issue(core, "o/core", 9, "стоп")
+
+        self.assertEqual(code, 0)
+        core.cancel_workflow_run.assert_called_once_with(
+            "o/fah-manage-settings", 700
+        )
 
 
 class TerminalFailureTest(unittest.TestCase):
