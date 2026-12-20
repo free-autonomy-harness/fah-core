@@ -8,6 +8,7 @@ token-step, core-token не расширяется на внешний репо)
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -64,6 +65,80 @@ class CredentialsTest(unittest.TestCase):
         self.assertEqual(repo, "")
 
 
+class EventIdentityTest(unittest.TestCase):
+    """T64: harness-event несёт стабильный id и run_id из GITHUB_RUN_ID."""
+
+    def test_id_is_stable_for_the_same_event(self) -> None:
+        first = daily.integration_payload("daily_digest", "t", "d", "u", run_id="123")
+        second = daily.integration_payload("daily_digest", "t", "d", "u", run_id="123")
+        self.assertEqual(first, second)
+        self.assertTrue(first["id"])
+
+    def test_id_depends_only_on_run_type_url(self) -> None:
+        """Контракт: тот же run+type+url -> тот же id (title/detail не влияют)."""
+        first = daily.integration_payload("daily_digest", "t1", "d1", "u", run_id="5")
+        second = daily.integration_payload("daily_digest", "t2", "d2", "u", run_id="5")
+        self.assertEqual(first["id"], second["id"])
+
+    def test_id_is_unique_for_different_events(self) -> None:
+        base = daily.integration_payload("daily_digest", "t", "d", "u", run_id="123")
+        variants = [
+            daily.integration_payload("daily_digest", "t", "d", "other", run_id="123"),
+            daily.integration_payload("other_event", "t", "d", "u", run_id="123"),
+            daily.integration_payload("daily_digest", "t", "d", "u", run_id="124"),
+            daily.integration_payload("daily_digest", "t", "d", "u"),
+        ]
+        ids = {base["id"], *(item["id"] for item in variants)}
+        self.assertEqual(len(ids), len(variants) + 1)
+
+    def test_run_id_comes_from_github_run_id(self) -> None:
+        with mock.patch.dict(os.environ, {"GITHUB_RUN_ID": "987654"}, clear=True):
+            payload = daily.integration_payload("daily_digest", "t")
+        self.assertEqual(payload["run_id"], "987654")
+        self.assertEqual(
+            payload["id"], daily.integration_event_id("daily_digest", "", "987654")
+        )
+
+    def test_run_id_normalized_to_canonical_decimal(self) -> None:
+        with mock.patch.dict(os.environ, {"GITHUB_RUN_ID": "000123"}, clear=True):
+            payload = daily.integration_payload("daily_digest", "t")
+        self.assertEqual(payload["run_id"], "123")
+
+    def test_run_id_omitted_when_empty_or_invalid(self) -> None:
+        """Пустую строку схема не допускает: поле просто отсутствует."""
+        for value in ("", "   ", "abc", "0", "-5", "12.5", "1e6"):
+            with self.subTest(value=value):
+                with mock.patch.dict(os.environ, {"GITHUB_RUN_ID": value}, clear=True):
+                    payload = daily.integration_payload("daily_digest", "t")
+                self.assertNotIn("run_id", payload)
+
+    def test_payload_matches_connection_schema(self) -> None:
+        """Ключи — подмножество схемы #7; run_id положительный целый."""
+        allowed = {"schema", "id", "run_id", "type", "title", "detail", "url", "source"}
+        with mock.patch.dict(os.environ, {"GITHUB_RUN_ID": "42"}, clear=True):
+            payload = daily.integration_payload("daily_digest", "Дайджест", "d", "")
+        self.assertLessEqual(set(payload), allowed)
+        self.assertTrue(payload["type"])
+        self.assertTrue(payload["title"])
+        self.assertRegex(payload["run_id"], r"^[1-9][0-9]*$")
+
+    def test_no_secret_values_in_payload(self) -> None:
+        env = {
+            "INTEGRATIONS_GH_TOKEN": "super-secret-token",
+            "INTEGRATIONS_REPO": "o/i",
+            "GITHUB_RUN_ID": "777",
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            payload = daily.integration_payload(
+                "daily_digest", "t", "d", "https://example.com/x"
+            )
+        dumped = json.dumps(payload, ensure_ascii=False)
+        self.assertNotIn("super-secret-token", dumped)
+        # id только хеширует входы и не выдаёт их открытым текстом.
+        self.assertNotIn("daily_digest", payload["id"])
+        self.assertNotIn("example.com", payload["id"])
+
+
 class KickIntegrationsTest(unittest.TestCase):
     def test_dispatch_uses_dedicated_token_repo_and_payload(self) -> None:
         calls: list[tuple[str, str, dict]] = []
@@ -86,10 +161,14 @@ class KickIntegrationsTest(unittest.TestCase):
         repo, token, payload = calls[0]
         self.assertEqual((repo, token), ("o/fah-connection", "int-tok"))
         self.assertEqual(payload["event_type"], "harness-event")
+        client = payload["client_payload"]
         self.assertEqual(
-            payload["client_payload"],
+            {key: client[key] for key in ("type", "title", "detail", "url")},
             {"type": "daily_digest", "title": "Дайджест", "detail": "d", "url": "u"},
         )
+        # id детерминирован по (run, type, url); GITHUB_RUN_ID в env нет.
+        self.assertEqual(client["id"], daily.integration_event_id("daily_digest", "u", ""))
+        self.assertNotIn("run_id", client)
 
     def test_skip_without_token_or_repo(self) -> None:
         for env in (

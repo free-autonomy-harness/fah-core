@@ -43,6 +43,7 @@ CLI::
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -53,7 +54,7 @@ import urllib.request
 import zipfile
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 # Стоимость считается тем же кодом, что и везде в харнесе (usage.aggregate:
 # estimated_cost/estimated_cost_usd, unknown ≠ 0). Прямой запуск
@@ -1376,14 +1377,81 @@ def integrations_credentials() -> tuple[str, str]:
     return token, repo
 
 
+def _normalize_run_id(value: Any) -> str:
+    """Канонический run_id (положительное целое) или "".
+
+    Схема шины (fah-connection#7) допускает run_id только как
+    положительное целое — JSON number или десятичную строку. Пустое,
+    нечисловое, дробное и нулевое значение не шлём вовсе (поле
+    отсутствует, а не пустая строка); ведущие нули срезаются.
+    """
+    raw = str(value if value is not None else "").strip()
+    if not raw.isdigit() or int(raw) <= 0:
+        return ""
+    return str(int(raw))
+
+
+def integration_run_id(environ: Mapping[str, str] | None = None) -> str:
+    """``run_id`` продюсера из ``GITHUB_RUN_ID`` (или "" вне Actions)."""
+    env = os.environ if environ is None else environ
+    return _normalize_run_id(env.get("GITHUB_RUN_ID", ""))
+
+
+def integration_event_id(event_type: str, url: str = "", run_id: str = "") -> str:
+    """Детерминированный id события: sha256 от (run_id, type, url).
+
+    Один и тот же прогон+тип+url всегда даёт тот же id (повторный
+    dispatch дедуплицируется шиной по id), другое событие — другой id.
+    Входные строки только хешируются, поэтому секреты в id не попадают.
+    """
+    canonical = json.dumps(
+        {"run_id": str(run_id), "type": str(event_type), "url": str(url)},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def integration_payload(
+    event_type: str,
+    title: str,
+    detail: str = "",
+    url: str = "",
+    *,
+    run_id: str | None = None,
+) -> dict[str, Any]:
+    """``client_payload`` harness-event: прежние поля + стабильные id/run_id.
+
+    Поля ровно по схеме fah-connection#7: ``type``/``title``/``detail``/
+    ``url`` как раньше, детерминированный ``id`` и ``run_id`` из
+    ``GITHUB_RUN_ID`` (только если он валиден). ``run_id=None`` читает
+    окружение; явное значение нужно тестам и вызывающим.
+    """
+    run = integration_run_id() if run_id is None else _normalize_run_id(run_id)
+    payload: dict[str, Any] = {
+        "id": integration_event_id(event_type, url=url, run_id=run),
+        "type": event_type,
+        "title": title,
+        "detail": detail,
+        "url": url,
+    }
+    if run:
+        payload["run_id"] = run
+    return payload
+
+
 def kick_integrations(event_type: str, title: str, detail: str = "", url: str = "") -> None:
     """P4.2: событие в fah-connection (Telegram и др.), fail-soft.
 
-    repository_dispatch типа `harness-event` с payload {type,title,detail,url}.
-    Токен — отдельный INTEGRATIONS_GH_TOKEN (см. integrations_credentials):
-    основной GH_TOKEN имеет scope только на core. 403/404 (токен без scope,
-    репо нет), сетевые ошибки и пустой INTEGRATIONS_REPO гасятся: ошибка —
-    только в лог, дневной цикл не ломается.
+    repository_dispatch типа `harness-event` с payload
+    {id,type,title,detail,url[,run_id]}: id детерминирован по run+type+url,
+    run_id берётся из GITHUB_RUN_ID и шлётся только когда это положительное
+    целое (пустую строку схема шины не допускает). Токен — отдельный
+    INTEGRATIONS_GH_TOKEN (см. integrations_credentials): основной GH_TOKEN
+    имеет scope только на core. 403/404 (токен без scope, репо нет), сетевые
+    ошибки и пустой INTEGRATIONS_REPO гасятся: ошибка — только в лог,
+    дневной цикл не ломается (exit code не меняется).
     """
     token, repo = integrations_credentials()
     if not token or not repo:
@@ -1391,7 +1459,7 @@ def kick_integrations(event_type: str, title: str, detail: str = "", url: str = 
         return
     payload = {
         "event_type": INTEGRATIONS_EVENT_TYPE,
-        "client_payload": {"type": event_type, "title": title, "detail": detail, "url": url},
+        "client_payload": integration_payload(event_type, title, detail, url),
     }
     try:
         GitHub(token=token).dispatch_event(repo, payload)
