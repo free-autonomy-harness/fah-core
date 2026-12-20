@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 import traceback
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +66,7 @@ from publish.pr import (  # noqa: E402
 )
 from publish.prepare import load_meta, load_patch, validate_meta  # noqa: E402
 from publish.revert import revert_merge  # noqa: E402
+from scripts import progress_check  # noqa: E402
 from scripts.common import (  # noqa: E402
     DEFAULT_BOT_LOGIN,
     GIVE_UP_DETAIL,
@@ -123,6 +124,16 @@ from verify.run import verify  # noqa: E402
 
 FAILURE_VAR = "HARNESS_FAILURES"
 PAUSE_VAR = "HARNESS_PAUSED"
+
+
+class ProgressContradictionError(HarnessError):
+    """Отчёт state/progress противоречит себе: merge запрещён (fail-closed).
+
+    PR и ветка не закрываются: код может быть в порядке, чинить нужно
+    отчёт и решение оператора, а не выбрасывать накопленную работу.
+    """
+
+
 FORCED_MERGE_NOTE = (
     "Внимание: исходный merge выполнен с FORCE_MERGE — premerge gate был обойдён "
     "(свидетельства были неполными, см. merge commit)."
@@ -352,6 +363,37 @@ def state_finished(state: dict[str, Any] | None) -> bool:
     premerge gate-ом.
     """
     return bool(state and truthy(str(state.get("finished"))))
+
+
+def merge_progress_blockers(
+    core: GitHub,
+    issue_repo: str,
+    issue_number: int,
+    labels: Iterable[str] = (),
+) -> list[str]:
+    """Противоречия progress/state, при которых merge запрещён (D4).
+
+    ``progress_check`` и раньше публиковал противоречия комментарием из
+    health, но merge шёл дальше. Здесь те же живые комментарии issue
+    проверяются жёстким набором правил (``find_merge_blockers``):
+    failed-этап при done-утверждении, ``finished: true`` вместе с
+    ``harness:failed``, «всё готово» с непустым next, невозможные счётчики.
+    Pending/running pr/external/merge не блокируют: их ведёт текущий publish.
+
+    Ошибка чтения комментариев пробрасывается: «не смогли проверить» не
+    равно «противоречий нет».
+    """
+    bot = env("HARNESS_BOT_LOGIN") or DEFAULT_BOT_LOGIN
+    comments = core.issue_comments(issue_repo, issue_number)
+    if not isinstance(comments, list):
+        # Ответ не той формы — это не доказательство чистоты отчёта.
+        # Fail-closed, но с сохранением PR: чинится инфраструктура, а не
+        # накопленная работа агента.
+        raise ProgressContradictionError(
+            "cannot validate progress/state before merge: issue comments "
+            f"response is {type(comments).__name__}, not a list"
+        )
+    return progress_check.scan_merge_blockers(comments, labels, bot=bot)
 
 
 def record_failure(
@@ -3313,6 +3355,18 @@ def publish(args: argparse.Namespace) -> int:
             )
             return 0
 
+        # D4: противоречивый отчёт не даёт разрешения на merge. Валидатор
+        # progress_check раньше только комментировал такие отчёты из health;
+        # здесь и kernel-dispatch, и прямой merge блокируются до записи в
+        # main. Pending/running pr/external/merge не считаются блокерами
+        # (их ведёт этот самый publish), failed и ложные утверждения — да.
+        blockers = merge_progress_blockers(core, issue_repo, args.issue, labels)
+        if blockers:
+            raise ProgressContradictionError(
+                "progress/state противоречат друг другу, merge запрещён: "
+                + "; ".join(blockers)
+            )
+
         if guard_report.get("requires_approval"):
             # Trusted kernel-merge — отдельный путь записи в main, поэтому
             # terminal проверяется непосредственно перед его dispatch.
@@ -3904,7 +3958,7 @@ def publish(args: argparse.Namespace) -> int:
                 iteration=iteration,
                 run_id=str(args.run_id),
             )
-        keep_pr = isinstance(exc, MergeConflictError)
+        keep_pr = isinstance(exc, (MergeConflictError, ProgressContradictionError))
         if keep_pr and getattr(exc, "head", ""):
             head = exc.head
         return record_failure(

@@ -274,6 +274,9 @@ class PublishLateGateTest(unittest.TestCase):
         ``(core, merge, success, failure)``.
         """
         core = mock.Mock()
+        # D4 progress-gate читает bot-комментарии issue до позднего gate:
+        # пустой список = отчёта нет, а Mock вместо списка был бы fail-closed.
+        core.issue_comments.return_value = []
         target = mock.Mock()
         verify = mock.Mock()
         target.get.return_value = {"status": "behind"}

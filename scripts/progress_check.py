@@ -44,11 +44,21 @@ done-утверждением, а закрытие конвейера счита
 Публикация — ``sync_comment``: один комментарий с маркером на issue.
 Повторные прогоны health (каждые 10 минут) не спамят: тело желаемого
 комментария сравнивается дословно, PATCH только при изменениях.
+
+Валидатор двухуровневый. Health использует ``find_contradictions`` как
+fail-soft-отчёт. Publish перед merge/kernel-dispatch вызывает
+``find_merge_blockers``: подмножество противоречий, которые нельзя
+объяснить текущей работой publish (failed-этап при done-утверждении,
+``finished: true`` вместе с ``harness:failed``, «всё готово» с непустым
+``next``, невозможные счётчики), блокирует merge. Pending/running этапов
+pr/external/merge в merge-контексте не блокируют: их прямо сейчас ведёт
+сам publish, а этап patch в progress вообще не переводится в done.
 """
 from __future__ import annotations
 
 import re
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -96,6 +106,23 @@ _FINISHED_REQUIRED_STAGES = ("patch", "verify", "external")
 # Этапы конвейера после агента: их ведёт харнес (PR, external verify,
 # merge, deploy, итог). finished агента их не закрывает — см. pipeline_finished.
 _PIPELINE_STAGES = ("pr", "external", "merge", "deploy", "done")
+
+# Правила, которые блокируют merge (``find_merge_blockers``), а не только
+# комментируются health'ом. Набор намеренно узкий: в момент merge publish
+# сам ведёт pr/external/merge, а этап patch в progress не переводится в
+# done, поэтому pending/running-правила дали бы ложный блок на каждом
+# штатном merge. Блокируют только утверждения, которые нельзя объяснить
+# текущей работой: уже случившийся failed при done-утверждении,
+# невозможные счётчики, «всё готово» с непустым next и finished вместе с
+# harness:failed.
+MERGE_BLOCKING_RULES = frozenset({
+    "done-vs-failed-stage",
+    "all-done-vs-failed-label",
+    "finished-vs-failed-stage",
+    "summary-vs-next",
+    "finished-vs-failed-label",
+    "impossible-counters",
+})
 
 # done-утверждения в тексте комментария.
 DONE_LABEL = "harness:done"
@@ -316,11 +343,23 @@ def _claims_all_done(summary: str) -> bool:
     return False
 
 
-def find_contradictions(text: str) -> list[str]:
-    """Список противоречий в тексте (progress + state + labels); [] — чисто.
+@dataclass(frozen=True)
+class _Finding:
+    """Одно противоречие и набор правил, которыми оно объясняется."""
 
-    Чистая функция: никакого API, никакого I/O — тестируется на строках.
-    """
+    rules: frozenset[str]
+    message: str
+
+
+def _nonneg_int(value: Any) -> int | None:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number >= 0 else None
+
+
+def _find(text: str) -> list[_Finding]:
     raw = str(text or "")
     if not raw.strip():
         return []
@@ -333,7 +372,7 @@ def find_contradictions(text: str) -> list[str]:
     norm = _norm(stripped)
     stages = _stage_states(stripped, progress)
 
-    contradictions: list[str] = []
+    findings: list[_Finding] = []
 
     # finished с непустым next = agent_finished, а не закрытие конвейера:
     # внешние шаги (verify/merge) агент по контракту пишет в next.
@@ -360,9 +399,19 @@ def find_contradictions(text: str) -> list[str]:
         names = " / ".join(
             f"«{STAGE_LABEL_RU[key]}» ({stages[key]})" for key in unfinished_stages
         )
-        contradictions.append(
-            "задача объявлена закрытой (" + ", ".join(done_sources)
-            + f"), но этап {names}"
+        # pending/running штатны, пока publish сам ведёт PR/merge; failed —
+        # уже случившийся сбой, его merge-гейт не пропускает.
+        rules = (
+            {"done-vs-failed-stage"}
+            if any(stages[key] == "failed" for key in unfinished_stages)
+            else {"done-vs-unfinished-stage"}
+        )
+        findings.append(
+            _Finding(
+                frozenset(rules),
+                "задача объявлена закрытой (" + ", ".join(done_sources)
+                + f"), но этап {names}",
+            )
         )
 
     failed_stages = sorted(key for key, st in stages.items() if st == "failed")
@@ -373,15 +422,21 @@ def find_contradictions(text: str) -> list[str]:
         st in {"done", "skipped", "give-up"} for st in stages.values()
     )
     if failed_claim and "done" in stages.values() and all_stages_finished:
-        contradictions.append(
-            f"все этапы progress-блока завершены (done/skipped/give-up), "
-            f"но задача помечена `{FAILED_LABEL}`"
+        findings.append(
+            _Finding(
+                frozenset({"all-done-vs-failed-label"}),
+                f"все этапы progress-блока завершены (done/skipped/give-up), "
+                f"но задача помечена `{FAILED_LABEL}`",
+            )
         )
 
     if agent_finished(state) and failed_stages:
         names = ", ".join(f"«{STAGE_LABEL_RU[key]}»" for key in failed_stages)
-        contradictions.append(
-            "state утверждает `finished: true`, но этап " + names + " — failed"
+        findings.append(
+            _Finding(
+                frozenset({"finished-vs-failed-stage"}),
+                "state утверждает `finished: true`, но этап " + names + " — failed",
+            )
         )
 
     # #342: заявка на закрытие конвейера требует завершённых этапов. pr/merge
@@ -406,30 +461,92 @@ def find_contradictions(text: str) -> list[str]:
                 f"«{STAGE_LABEL_RU[key]}» ({stages[key]})" for key in unfinished
             )
             if len(unfinished) == 1:
-                contradictions.append(
+                message = (
                     "state утверждает `finished: true`, но этап "
                     + names
                     + " не завершён"
                 )
             else:
-                contradictions.append(
+                message = (
                     "state утверждает `finished: true`, но этапы "
                     + names
                     + " не завершены"
                 )
+            findings.append(
+                _Finding(frozenset({"finished-vs-unfinished-stage"}), message)
+            )
+
+    # finished вместе с harness:failed — прямое противоречие независимо от
+    # этапов: задача не может быть одновременно завершённой и помеченной
+    # провалившейся (правило 2 требует ещё и все этапы терминальными).
+    # failed-этап при finished уже ловит правило 3 выше — не дублируем.
+    if agent_finished(state) and failed_claim and not failed_stages:
+        findings.append(
+            _Finding(
+                frozenset({"finished-vs-failed-label"}),
+                f"state утверждает `finished: true`, "
+                f"но задача помечена `{FAILED_LABEL}`",
+            )
+        )
 
     if isinstance(state, dict):
         summary = _norm(state.get("summary"))
         next_value = _norm(state.get("next"))
         if _claims_all_done(summary) and next_value not in NEXT_NOOP:
-            contradictions.append(
-                "summary заявляет «всё готово», но next указывает следующий шаг: "
-                + f"«{str(state.get('next')).strip()[:120]}»"
+            findings.append(
+                _Finding(
+                    frozenset({"summary-vs-next"}),
+                    "summary заявляет «всё готово», но next указывает следующий шаг: "
+                    + f"«{str(state.get('next')).strip()[:120]}»",
+                )
             )
+        # Счётчики, которые не могут быть правдой одновременно: неудачных
+        # сабагентов больше, чем всех вызовов. Это невозможное число, а не
+        # стилистика отчёта.
+        subagents = state.get("subagents")
+        if isinstance(subagents, dict):
+            calls = _nonneg_int(subagents.get("calls"))
+            failed = _nonneg_int(subagents.get("failed"))
+            if calls is not None and failed is not None and failed > calls:
+                findings.append(
+                    _Finding(
+                        frozenset({"impossible-counters"}),
+                        "счётчики сабагентов не сходятся: "
+                        f"failed={failed} > calls={calls}",
+                    )
+                )
+    return findings
 
+
+def _messages(findings: Iterable[_Finding]) -> list[str]:
     # Порядок детерминированный и без дублей: тело комментария-отчёта
     # сравнивается дословно, поэтому нестабильный список ломал бы dedupe.
-    return sorted(dict.fromkeys(contradictions))
+    return sorted(dict.fromkeys(finding.message for finding in findings))
+
+
+def find_contradictions(text: str) -> list[str]:
+    """Список противоречий в тексте (progress + state + labels); [] — чисто.
+
+    Чистая функция: никакого API, никакого I/O — тестируется на строках.
+    Это fail-soft-набор для health: сюда входят и противоречия, которые в
+    момент merge объясняются текущей работой publish (см.
+    ``find_merge_blockers``).
+    """
+    return _messages(_find(text))
+
+
+def find_merge_blockers(text: str) -> list[str]:
+    """Противоречия, при которых merge/kernel-dispatch запрещён (D4).
+
+    Подмножество ``find_contradictions`` с явным порогом: только то, что
+    нельзя списать на этапы, которые publish ведёт прямо сейчас
+    (``MERGE_BLOCKING_RULES``). Чистая функция; пустой текст или старый
+    формат без маркеров даёт [] — отсутствие отчёта не выдумывает
+    противоречий, а merge и так отдельно требует ``finished: true``.
+    """
+    return _messages(
+        finding for finding in _find(text) if finding.rules & MERGE_BLOCKING_RULES
+    )
 
 
 def collect_issue_text(
@@ -450,6 +567,21 @@ def collect_issue_text(
     return "\n\n".join(part for part in parts if part.strip())
 
 
+def _issue_text(
+    comments: list[dict[str, Any]],
+    labels: Iterable[str],
+    bot: str,
+) -> str:
+    """Текст последних bot-блоков progress/state + лейблы (без новых GET)."""
+    progress = latest_marked_comment(comments, PROGRESS_MARKER, bot)
+    state = latest_marked_comment(comments, STATE_MARKER, bot)
+    return collect_issue_text(
+        str((progress or {}).get("body") or ""),
+        str((state or {}).get("body") or ""),
+        labels,
+    )
+
+
 def scan_issue(
     comments: list[dict[str, Any]],
     labels: Iterable[str] = (),
@@ -457,14 +589,22 @@ def scan_issue(
     bot: str = "",
 ) -> list[str]:
     """Противоречия по готовому списку комментариев issue (без новых GET)."""
-    progress = latest_marked_comment(comments, PROGRESS_MARKER, bot)
-    state = latest_marked_comment(comments, STATE_MARKER, bot)
-    text = collect_issue_text(
-        str((progress or {}).get("body") or ""),
-        str((state or {}).get("body") or ""),
-        labels,
-    )
-    return find_contradictions(text)
+    return find_contradictions(_issue_text(comments, labels, bot))
+
+
+def scan_merge_blockers(
+    comments: list[dict[str, Any]],
+    labels: Iterable[str] = (),
+    *,
+    bot: str = "",
+) -> list[str]:
+    """Противоречия-блокеры merge по комментариям issue (без новых GET).
+
+    Тот же вход, что у ``scan_issue``, но выход урезан до
+    ``find_merge_blockers``: publish не должен останавливаться на
+    pending/running этапах, которые ведёт сам.
+    """
+    return find_merge_blockers(_issue_text(comments, labels, bot))
 
 
 def render_check_comment(contradictions: Iterable[str] = ()) -> str:

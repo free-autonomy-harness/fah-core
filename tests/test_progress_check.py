@@ -754,5 +754,121 @@ class FinishedStageConsistencyTest(unittest.TestCase):
         self.assertEqual(progress_check.find_contradictions(text), [])
 
 
+class MergeBlockerTest(unittest.TestCase):
+    """D4: подмножество противоречий блокирует merge, остальное остаётся advisory."""
+
+    def collect(self, progress, state, labels=()):
+        return progress_check.collect_issue_text(
+            render_progress(progress) if progress is not None else "",
+            state_comment(state) if state is not None else "",
+            list(labels),
+        )
+
+    def test_failed_stage_with_finished_blocks(self):
+        """finished=true при merge=failed: это блокер merge, а не заметка."""
+        text = self.collect(
+            {"pr": {"state": "done"}, "merge": {"state": "failed"}},
+            {"iteration": 3, "finished": True},
+        )
+        blockers = progress_check.find_merge_blockers(text)
+        self.assertEqual(len(blockers), 1)
+        self.assertIn("finished: true", blockers[0])
+        self.assertIn("Merge", blockers[0])
+        self.assertIn("failed", blockers[0])
+
+    def test_owned_pending_stages_are_advisory_only(self):
+        """Штатный финал: merge=pending и external=running ведёт сам publish."""
+        progress = {
+            "patch": {"state": "pending"},
+            "pr": {"state": "done"},
+            "external": {"state": "running"},
+            "merge": {"state": "pending"},
+        }
+        text = self.collect(progress, {"iteration": 2, "finished": True})
+        self.assertEqual(progress_check.find_merge_blockers(text), [])
+        # Advisory-отчёт эти строки по-прежнему видит: не блокируем, но не молчим.
+        self.assertTrue(progress_check.find_contradictions(text))
+
+    def test_patch_pending_is_advisory_not_blocker(self):
+        """patch в progress не переводится в done, поэтому не блокер."""
+        text = self.collect({"patch": {"state": "pending"}}, {"finished": True})
+        self.assertEqual(len(progress_check.find_contradictions(text)), 1)
+        self.assertEqual(progress_check.find_merge_blockers(text), [])
+
+    def test_summary_done_with_next_blocks(self):
+        text = self.collect(
+            None,
+            {"finished": False, "summary": "всё готово", "next": "чинить flaky-тест"},
+        )
+        blockers = progress_check.find_merge_blockers(text)
+        self.assertEqual(len(blockers), 1)
+        self.assertIn("next", blockers[0])
+
+    def test_finished_with_failed_label_blocks(self):
+        text = self.collect({}, {"finished": True}, ["harness:failed"])
+        blockers = progress_check.find_merge_blockers(text)
+        self.assertEqual(len(blockers), 1)
+        self.assertIn("harness:failed", blockers[0])
+
+    def test_impossible_subagent_counters_block(self):
+        text = self.collect(
+            {},
+            {"finished": True, "subagents": {"calls": 1, "failed": 2}},
+        )
+        blockers = progress_check.find_merge_blockers(text)
+        self.assertEqual(len(blockers), 1)
+        self.assertIn("failed=2", blockers[0])
+        self.assertIn("calls=1", blockers[0])
+
+    def test_empty_and_legacy_text_does_not_block(self):
+        """Пустой/битый/старый текст не выдумывает блокеров (и не падает)."""
+        broken = PROGRESS_MARKER + "\n```json\n{not json\n```\n"
+        for text in ("", "   ", "labels: harness:active", broken):
+            self.assertEqual(progress_check.find_merge_blockers(text), [])
+
+    def test_old_markdown_format_is_checked(self):
+        """Старый формат без JSON-маркеров тоже блокируется при противоречии."""
+        body = (
+            "## Harness: состояние итерации\n"
+            "- Завершено: **да ✅**\n\n"
+            "## Harness: что происходит\n"
+            "- ❌ **Merge**: failed\n"
+        )
+        self.assertTrue(progress_check.find_merge_blockers(body))
+
+    def test_blockers_are_subset_of_advisory_contradictions(self):
+        samples = [
+            self.collect({"merge": {"state": "failed"}}, {"finished": True}),
+            self.collect({"pr": {"state": "pending"}}, {"finished": True}),
+            self.collect({}, {"finished": True, "summary": "всё готово", "next": "x"}),
+            self.collect({}, {"finished": True, "subagents": {"calls": 0, "failed": 1}}),
+            self.collect({"external": {"state": "running"}}, {"finished": True}),
+        ]
+        for text in samples:
+            with self.subTest(text=text[:80]):
+                self.assertLessEqual(
+                    set(progress_check.find_merge_blockers(text)),
+                    set(progress_check.find_contradictions(text)),
+                )
+
+    def test_scan_merge_blockers_reads_only_bot_comments(self):
+        contradictory = (
+            render_progress({"merge": {"state": "failed"}})
+            + "\n"
+            + state_comment({"finished": True})
+        )
+        self.assertEqual(
+            progress_check.scan_merge_blockers(
+                [human_comment(contradictory)], [], bot=BOT
+            ),
+            [],
+        )
+        self.assertTrue(
+            progress_check.scan_merge_blockers(
+                [bot_comment(contradictory)], [], bot=BOT
+            )
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
