@@ -10,20 +10,30 @@
 
 Правила (пары утверждений, которые не могут быть верны одновременно):
 
-1. done-утверждение (лейбл ``harness:done``, ``"finished": true`` в state,
-   строка «Завершено: да») при этапе «Pull request»/«Merge» в состоянии
-   ``pending``/``running``;
+1. заявка на закрытие конвейера (лейбл ``harness:done``; ``"finished": true``
+   в state или строка «Завершено: да» без оставшихся шагов в ``next``) при
+   этапе «Pull request»/«Merge» в состоянии ``pending``/``running``;
 2. все этапы progress-блока ``done``/``skipped``/``give-up`` при лейбле
    ``harness:failed`` (``give-up`` — допустимое терминальное состояние:
    done-этап ``queued=done`` + ``done=give-up`` противоречит только failed);
 3. ``"finished": true`` в state при этапе в состоянии ``failed``;
 4. ``summary`` заявляет «всё готово», а ``next`` указывает следующий шаг
    (правило оркестратора: «либо доделай, либо оставь finished: false»);
-5. ``"finished": true`` в state при этапе «Патч и guard»/«Проверки
+5. заявка на закрытие конвейера при этапе «Патч и guard»/«Проверки
    target»/«Внешняя проверка» в состоянии ``pending``/``running`` (#342:
    «задача завершена» при незавершённом конвейере — явная ошибка отчёта,
    а не молчаливый success; ``pr``/``merge`` и ``failed`` уже ловят
    правила 1 и 3).
+
+``"finished": true`` сам по себе не означает закрытия конвейера. По
+контракту агента (fah-work prompt: внешние шаги — не блокер ``finished``)
+он означает «агент закончил свой turn», а PR/verify/merge/deploy ведёт
+харнес уже после агента; оставшиеся шаги агент обязан перечислить в
+``next``. Поэтому при непустом ``next`` ``finished`` не считается
+done-утверждением, а закрытие конвейера считается отдельно
+(``pipeline_finished``) по этапам progress. ``finished`` вместе с упавшим
+этапом остаётся противоречием (правило 3): свой turn нельзя объявлять
+законченным поверх failed.
 
 Текст для проверки собирает ``collect_issue_text``: тело progress-комментария
 (``<!-- harness-progress v1 -->``) + тело state-комментария
@@ -82,6 +92,10 @@ _UNFINISHED_STATES = {"pending", "running"}
 # последних на оператора не отменяет незавершённый этап конвейера; если этап
 # неприменим, его помечают skipped, а не pending.
 _FINISHED_REQUIRED_STAGES = ("patch", "verify", "external")
+
+# Этапы конвейера после агента: их ведёт харнес (PR, external verify,
+# merge, deploy, итог). finished агента их не закрывает — см. pipeline_finished.
+_PIPELINE_STAGES = ("pr", "external", "merge", "deploy", "done")
 
 # done-утверждения в тексте комментария.
 DONE_LABEL = "harness:done"
@@ -213,21 +227,71 @@ def _stage_states(text: str, progress: dict[str, Any] | None) -> dict[str, str]:
     return _stage_states_from_markdown(text)
 
 
-def _state_finished(state: dict[str, Any] | None) -> bool:
-    """finished в state может быть bool, "true"/"да" строкой и т.п."""
+def agent_finished(state: dict[str, Any] | None) -> bool:
+    """Агент объявил свой turn законченным.
+
+    ``finished`` в state может быть bool, "true"/"да" строкой и т.п. Это
+    утверждение об агенте, а не о конвейере: PR/verify/merge/deploy после
+    него ведёт харнес (см. ``pipeline_finished``).
+    """
     return truthy(str((state or {}).get("finished")))
 
 
-def _done_sources(raw: str, state: dict[str, Any] | None) -> list[str]:
+def pipeline_finished(stages: dict[str, str] | None) -> bool:
+    """Конвейер закрыт: после агента нет незавершённых/упавших этапов.
+
+    Чистая функция над состояниями этапов progress. Пустой или неизвестный
+    набор закрытием не считается: отсутствие отчёта не доказательство.
+    ``deploy`` может законно отставать от merge (live smoke у оператора),
+    поэтому merge=done уже считается закрытием и без этапа «Итог».
+    """
+    recorded = {
+        key: value for key, value in (stages or {}).items() if key in _PIPELINE_STAGES
+    }
+    if not recorded:
+        return False
+    if any(
+        value in _UNFINISHED_STATES or value == "failed"
+        for value in recorded.values()
+    ):
+        return False
+    if "give-up" in recorded.values():
+        return False
+    return recorded.get("done") == "done" or recorded.get("merge") == "done"
+
+
+def _finished_claims_closure(
+    state: dict[str, Any] | None, stages: dict[str, str]
+) -> bool:
+    """``finished: true`` заявляет закрытие конвейера только при пустом next.
+
+    Если ``next`` называет оставшиеся шаги (по контракту агента внешние шаги
+    живут там, пока ``finished`` уже true), это agent_finished: PR/verify/
+    merge ведёт харнес, и pending-этапы конвейера не противоречат отчёту.
+    Уже закрытый конвейер (``pipeline_finished``) заявлять нечего.
+    Без state JSON (legacy markdown-комментарий) разделить нельзя — считаем
+    заявкой, как раньше.
+    """
+    if not agent_finished(state):
+        return False
+    if pipeline_finished(stages):
+        return False
+    return _norm((state or {}).get("next")) in NEXT_NOOP
+
+
+def _done_sources(
+    raw: str, state: dict[str, Any] | None, *, pipeline_claim: bool
+) -> list[str]:
     """Какие именно done-утверждения найдены (для текста противоречия)."""
     norm = _norm(raw)
     sources: list[str] = []
     if DONE_LABEL in norm:
         sources.append(f"лейбл `{DONE_LABEL}`")
-    if FINISHED_TRUE_RE.search(norm) or _state_finished(state):
-        sources.append("state: `finished: true`")
-    if FINISHED_LINE_RE.search(norm):
-        sources.append("строка «Завершено: да»")
+    if pipeline_claim:
+        if FINISHED_TRUE_RE.search(norm) or agent_finished(state):
+            sources.append("state: `finished: true`")
+        if FINISHED_LINE_RE.search(norm):
+            sources.append("строка «Завершено: да»")
     return sources
 
 
@@ -270,11 +334,17 @@ def find_contradictions(text: str) -> list[str]:
 
     contradictions: list[str] = []
 
-    done_sources = _done_sources(stripped, state)
+    # finished с непустым next = agent_finished, а не закрытие конвейера:
+    # внешние шаги (verify/merge) агент по контракту пишет в next. Legacy
+    # markdown без state JSON разделить не даёт — считаем заявкой.
+    pipeline_claim = (
+        _finished_claims_closure(state, stages) if state is not None else True
+    )
+    done_sources = _done_sources(stripped, state, pipeline_claim=pipeline_claim)
     # failed-этап так же несовместим с done-утверждением, как pending:
     # «задача закрыта» при упавшем PR/merge — противоречие. Если state сам
     # утверждает finished: true, failed-этап уже ловит правило 3 — не дублируем.
-    failed_counts = not _state_finished(state)
+    failed_counts = not agent_finished(state)
     unfinished_stages = [
         key
         for key in ("pr", "merge")
@@ -303,17 +373,19 @@ def find_contradictions(text: str) -> list[str]:
             f"но задача помечена `{FAILED_LABEL}`"
         )
 
-    if _state_finished(state) and failed_stages:
+    if agent_finished(state) and failed_stages:
         names = ", ".join(f"«{STAGE_LABEL_RU[key]}»" for key in failed_stages)
         contradictions.append(
             "state утверждает `finished: true`, но этап " + names + " — failed"
         )
 
-    # #342: finished: true требует завершённых этапов конвейера. pr/merge
+    # #342: заявка на закрытие конвейера требует завершённых этапов. pr/merge
     # ловит правило 1, failed-этапы — правило 3; патч, проверки target и
     # внешняя проверка в pending/running раньше проходили молча, и отчёт
-    # «задача завершена» выглядел успехом при живом конвейере.
-    if _state_finished(state):
+    # «задача завершена» выглядел успехом при живом конвейере. finished с
+    # непустым next сюда не входит: это agent_finished, конвейер ещё ведёт
+    # харнес (см. docstring правил 1 и 5).
+    if pipeline_claim:
         unfinished = [
             key
             for key in _FINISHED_REQUIRED_STAGES
