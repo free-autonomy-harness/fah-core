@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Triage-переходы unconfirmed-issue: confirm/drop/keep/escalate (U4).
+"""Triage-переходы unconfirmed-issue: confirm/drop/keep/escalate (U4-U5).
 
 Модуль **чистый**: без сети, без GitHub-мутаций и без чтения состояния из
-API. Он только решает, что делать с issue в состоянии ``unconfirmed``, и
-готовит детерминированный переход (лейблы + маскированный комментарий).
-Реальное применение (add/remove labels, close, comment) -- wiring срезов
-U5+, не здесь.
+API. Он решает, что делать с issue в состоянии ``unconfirmed``, и готовит
+детерминированный переход: лейблы, закрытие и аудит-комментарий.
+:func:`plan_transition` (U5) собирает исполнимый план, идемпотентный и
+fail-closed; реальное применение (add/remove labels, close, comment) по
+прежнему делает wiring, а не этот модуль.
 
 Контракт ``issue_state`` (mapping; лишние поля игнорируются)::
 
@@ -41,10 +42,19 @@ U5+, не здесь.
 escalate; нет merge-доступа -> escalate; дальше reproduced: True ->
 confirm, False -> drop, не bool -> keep. Без доступа к merge-системе
 мутаций нет даже при ``reproduced is False``.
+
+U5 (``plan_transition``) добавляет строгие guard'ы поверх решения U4:
+неожиданное состояние (нет точного маркера ``unconfirmed``, уже
+``confirmed``/``harness:unconfirmed-dropped``, closed, мусорные labels) ->
+noop без мутаций; класс ``content`` -> noop (unconfirmed issue для него по
+контракту не существует), ``owner`` -> escalate без лейблов. План
+идемпотентен: после применения confirm/drop повторный вызов даёт noop.
+Физического удаления issue нет -- GitHub API не умеет delete issue.
 """
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from scripts.common import redact, redact_secret_values, redact_secrets
@@ -57,10 +67,12 @@ __all__ = [
     "NORMAL_LABELS",
     "OWNER_CLASS",
     "TRIAGE_ACTIONS",
+    "TransitionPlan",
     "UNCONFIRMED_LABEL",
     "build_triage_comment",
     "decide_triage",
     "label_transition",
+    "plan_transition",
 ]
 
 # Лейблы жизненного цикла unconfirmed-issue (те же значения, что в U1).
@@ -281,3 +293,118 @@ def build_triage_comment(action: Any, verification: Any) -> str:
         if evidence:
             lines.extend(["", "Evidence:", _quote(evidence)])
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------- transition plan (U5)
+@dataclass(frozen=True)
+class TransitionPlan:
+    """Исполнимый переход unconfirmed-issue: лейблы, закрытие, аудит.
+
+    ``mutates`` показывает, есть ли побочные эффекты (лейблы/закрытие):
+    комментарий -- только аудит и мутацией не считается. План идемпотентен:
+    после применения confirm/drop повторный :func:`plan_transition` на новом
+    состоянии возвращает noop без мутаций.
+    """
+
+    action: str
+    add_labels: tuple[str, ...] = ()
+    remove_labels: tuple[str, ...] = ()
+    close: bool = False
+    close_reason: str = ""
+    comment: str = ""
+    reason: str = ""
+
+    @property
+    def mutates(self) -> bool:
+        return bool(self.add_labels or self.remove_labels or self.close)
+
+
+def _masked_reason(verification: Any, limit: int = 500) -> str:
+    """Свободная причина из verification: маскирована и обрезана."""
+    if not isinstance(verification, Mapping):
+        return ""
+    return _mask(verification.get("reason"), verification.get("secrets"), limit)
+
+
+def _plan_comment(action: str, reason: str, verification: Any) -> str:
+    """Аудит-комментарий: для noop -- причина guard'а, иначе штатный текст + reason."""
+    if action == "noop":
+        return f"**Triage `unconfirmed`: no-op**\n\n{reason}. Ничего не меняю."
+    comment = build_triage_comment(action, verification)
+    if reason:
+        comment += f"\n\nReason: {reason}"
+    return comment
+
+
+def _noop(reason: str, verification: Any = None) -> TransitionPlan:
+    return TransitionPlan(
+        "noop",
+        comment=_plan_comment("noop", reason, verification),
+        reason=reason,
+    )
+
+
+def plan_transition(issue_state: Any, verification: Any) -> TransitionPlan:
+    """Полный переход unconfirmed-issue: confirm/drop/keep/escalate/noop.
+
+    Fail-closed: мусорное состояние, отсутствие точного маркера
+    ``unconfirmed``, уже ``confirmed``/``harness:unconfirmed-dropped`` или
+    закрытый issue дают noop без мутаций -- чужой issue без маркера не
+    трогается. Класс ``content`` не переводится (для него unconfirmed issue
+    по контракту не существует), ``owner`` эскалируется без изменения
+    лейблов. Confirm снимает ``unconfirmed`` и ставит ``confirmed`` +
+    обычные labels; drop закрывает как ``not planned`` с маркером
+    ``harness:unconfirmed-dropped``. Физического удаления issue нет:
+    GitHub API не умеет delete issue.
+    """
+    labels = _labels(issue_state)
+    if labels is None:
+        return _noop("состояние issue не разобрать (fail-closed)", verification)
+    if UNCONFIRMED_LABEL not in labels:
+        return _noop("нет точного маркера `unconfirmed` -- issue не трогаю", verification)
+    if _closed(issue_state):
+        return _noop("issue уже закрыт -- переход не нужен", verification)
+    if CONFIRMED_LABEL in labels:
+        return _noop("issue уже `confirmed` -- повторный переход запрещён", verification)
+    if DROPPED_LABEL in labels:
+        return _noop(
+            "issue уже `harness:unconfirmed-dropped` -- повторный переход запрещён",
+            verification,
+        )
+    error_class = _error_class(issue_state)
+    if error_class == "content":
+        return _noop(
+            "класс `content`: unconfirmed issue не создаётся (no-issue путь T127)",
+            verification,
+        )
+
+    action = decide_triage(issue_state, verification)
+    if action == "confirm":
+        reason = "merge-доступ есть, проблема воспроизведена"
+    elif action == "drop":
+        reason = "merge-доступ есть, проблема не воспроизводится"
+    elif action == "escalate":
+        reason = (
+            "класс ошибки `owner`: нужен владелец"
+            if error_class == OWNER_CLASS
+            else "нет merge-доступа: эскалация без мутаций"
+        )
+    elif action == "keep":
+        reason = "проверка неполная: `reproduced`/`has_merge_access` не булевы"
+    else:  # decide_triage не должен давать noop после guard'ов, но не доверяем
+        return _noop("неожиданное состояние -- fail-closed", verification)
+    masked = _masked_reason(verification)
+    if masked:
+        reason = f"{reason} ({masked})"
+
+    add, remove = label_transition(labels, action)
+    close = action == "drop"
+    return TransitionPlan(
+        action,
+        tuple(add),
+        tuple(remove),
+        close=close,
+        close_reason=DROP_CLOSE_REASON if close else "",
+        comment=_plan_comment(action, reason, verification),
+        reason=reason,
+    )
