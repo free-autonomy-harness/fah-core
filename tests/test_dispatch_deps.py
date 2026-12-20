@@ -237,6 +237,17 @@ class ResumePublishDepsTest(unittest.TestCase):
         ]
         self.api.list_issues.return_value[0]["body"] = "Depends-on: #5"
         self.deps[5] = done_payload(5)
+        # Валидный открытый PR: если dry-run-ветка пропадёт, resume дойдёт
+        # до force_merge dispatch, и assert_not_called ниже поймает это по
+        # существу, а не случайной ошибкой мока на list_pulls.
+        self.api.list_pulls.return_value = [
+            {
+                "number": 7,
+                "head": {"ref": "harness/issue-66-777"},
+                "base": {"ref": "main"},
+                "created_at": "2026-12-10T10:00:00Z",
+            }
+        ]
         self.assertEqual(self.run_resume(), 0)
         self.api.dispatch_workflow.assert_not_called()
         self.api.add_labels.assert_called_once_with(
