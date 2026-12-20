@@ -8,21 +8,31 @@
 
 Контракт fail-soft: любая ошибка, недоступность Snap или неуверенный ответ
 дают ``None``, и вызывающий код идёт прежним детерминированным путём.
+Redaction обязательна: если ``scripts.common`` недоступен, модуль всё равно
+импортируется, но triage возвращает ``None`` и неотредактированный текст
+провайдеру не уходит.
 
 Окружение:
 
 * ``HARNESS_SNAP_DECISIONS=0|false`` — kill-switch, Snap не вызывается;
-* ``SNAP_TRIAGE_TIMEOUT`` — таймаут запроса в секундах (по умолчанию 20).
+* ``SNAP_TRIAGE_TIMEOUT`` — бюджет triage-запроса в секундах (по умолчанию 20).
+  Он всегда передаётся в ``decide`` явно и перекрывает ``models.snap.timeout``
+  из ``fah.config.yml``: конфиг клиента действует, только когда timeout не
+  передан.
 
 Circuit breaker: после :data:`MAX_CONSECUTIVE_FAILURES` подряд исключений
-Snap отключается до конца процесса. Мусорный или неуверенный ответ
-исключением не считается и breaker не открывает.
+(подготовка state или вызов Snap) Snap отключается до конца процесса и
+пишет предупреждение в лог. Мусорный или неуверенный ответ исключением не
+считается и breaker не открывает.
 """
 from __future__ import annotations
 
+import logging
 import math
 import os
 from typing import Any, Callable, Iterable, Mapping
+
+_log = logging.getLogger(__name__)
 
 # Пороги решения. Ответ принимается только если он уверенный и однозначный:
 # вероятность лучшего маршрута, отрыв от второго и confidence самой модели.
@@ -64,18 +74,23 @@ _circuit_open = False
 
 DecideFn = Callable[..., Any]
 
-# Redaction-функции common опциональны: модуль должен импортироваться и без
-# них (например, в изолированном unit-контексте), но с ними текст задачи
-# обязательно чистится перед отправкой провайдеру.
+# Redaction-функции common опциональны для импорта: модуль должен
+# импортироваться и без них (изолированный unit-контекст). Но fallback
+# fail-closed: без redaction текст задачи провайдеру не отправляется, а
+# snap_triage возвращает None.
 try:
     from scripts.common import redact_secret_values, redact_secrets
 except ImportError:  # pragma: no cover - common есть в репозитории
 
     def redact_secrets(text: str) -> str:  # type: ignore[misc]
-        return text
+        raise RuntimeError(
+            "scripts.common unavailable: refusing to send unredacted text"
+        )
 
     def redact_secret_values(text: str) -> str:  # type: ignore[misc]
-        return text
+        raise RuntimeError(
+            "scripts.common unavailable: refusing to send unredacted text"
+        )
 
 
 # ------------------------------------------------------------------- helpers
@@ -100,7 +115,9 @@ def _timeout() -> float:
 
 
 def _targets(values: Iterable[str] | None) -> list[str]:
-    """Уникальные непустые alias'ы в исходном порядке."""
+    """Уникальные непустые alias'ы в исходном порядке; строка = один alias."""
+    if isinstance(values, str):
+        values = (values,)
     out: list[str] = []
     seen: set[str] = set()
     for item in values or ():
@@ -112,6 +129,8 @@ def _targets(values: Iterable[str] | None) -> list[str]:
 
 
 def _labels(values: Iterable[str] | None) -> list[str]:
+    if isinstance(values, str):
+        values = (values,)
     return [str(item).strip() for item in values or () if str(item).strip()]
 
 
@@ -129,9 +148,17 @@ def _redact(text: str) -> str:
 
 
 def _state(text: str, targets: list[str], labels: list[str]) -> dict[str, Any]:
-    """Только текст задачи и контекст маршрута: без номеров issue и авторов."""
+    """Только текст задачи и контекст маршрута: без номеров issue и авторов.
+
+    И текст, и labels приходят из issue и не считаются доверенными, поэтому
+    оба проходят redaction. known_targets — alias'ы из конфига репозитория.
+    """
     task = _redact(str(text or ""))[:TRIAGE_TEXT_LIMIT]
-    return {"task": task, "known_targets": targets, "labels": labels}
+    return {
+        "task": task,
+        "known_targets": targets,
+        "labels": [_redact(label) for label in labels],
+    }
 
 
 def _questions(criteria: list[str]) -> list[dict[str, Any]]:
@@ -245,8 +272,13 @@ def _call_decide(
 def _record_failure() -> None:
     global _consecutive_failures, _circuit_open
     _consecutive_failures += 1
-    if _consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+    if _consecutive_failures >= MAX_CONSECUTIVE_FAILURES and not _circuit_open:
         _circuit_open = True
+        # Только счётчик: ни state, ни текст задачи, ни секреты в лог не идут.
+        _log.warning(
+            "Snap triage circuit breaker opened after %d consecutive failures",
+            _consecutive_failures,
+        )
 
 
 def _record_success() -> None:
@@ -266,16 +298,18 @@ def snap_triage(
     Возвращает ``{"action": "label", "target": alias}``,
     ``{"action": "create_repo"}`` или ``{"action": "clarify"}``.
     ``None`` означает «Snap не дал решения»: выключен kill-switch'ем,
-    открыт circuit breaker, Snap недоступен/упал или ответ неуверенный.
+    открыт circuit breaker, Snap недоступен/упал, redaction недоступна или
+    ответ неуверенный.
     """
     if _snap_disabled() or _circuit_open:
         return None
-    targets = _targets(known_targets)
-    criteria = _criteria(targets)
-    state = _state(text, targets, _labels(labels))
-    questions = _questions(criteria)
     try:
-        answers = _call_decide(decide_fn, state, questions, _timeout())
+        targets = _targets(known_targets)
+        criteria = _criteria(targets)
+        state = _state(text, targets, _labels(labels))
+        questions = _questions(criteria)
+        timeout = _timeout()
+        answers = _call_decide(decide_fn, state, questions, timeout)
     except Exception:  # noqa: BLE001 - Snap не должен ронять вызывающий код
         _record_failure()
         return None

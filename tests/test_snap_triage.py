@@ -1,11 +1,14 @@
 """Тесты Snap-triage: fake decide_fn, без сети и без реальной модели.
 
 Проверяем контракт fail-soft: успешный target/create_repo/clarify, пороги
-probability/margin/confidence, мусорный ответ, исключение, kill-switch,
-redaction секретов в state, таймаут и circuit breaker после трёх ошибок.
+probability/margin/confidence и их границы, мусорный ответ, исключение,
+kill-switch, redaction секретов в state (включая порядок redact→truncate),
+fail-closed без scripts.common, таймаут и circuit breaker после трёх ошибок.
 """
 from __future__ import annotations
 
+import importlib
+import math
 import os
 import sys
 import unittest
@@ -135,6 +138,16 @@ class SnapTriageTest(unittest.TestCase):
             ],
         )
 
+    def test_string_targets_is_one_alias(self) -> None:
+        # Строка не должна итерироваться по символам: "core" → один alias.
+        fake = self.decide_fn(answer(full("target:core")))
+        decision = snap_triage.snap_triage("Задача", "core", decide_fn=fake)
+        self.assertEqual(decision, {"action": "label", "target": "core"})
+        self.assertEqual(fake.calls[0]["state"]["known_targets"], ["core"])
+        self.assertEqual(
+            fake.calls[0]["questions"][0]["criteria"], CRITERIA
+        )
+
     # ---------------------------------------------------------- state/question
     def test_state_shape_and_question(self) -> None:
         _, fake = self.triage(
@@ -184,6 +197,27 @@ class SnapTriageTest(unittest.TestCase):
         self.assertNotIn(token, task)
         self.assertIn("***", task)
 
+    def test_labels_are_redacted(self) -> None:
+        token = "ghp_" + "E" * 30
+        _, fake = self.triage(
+            answer(full("target:core")), labels=["allow-deps", token]
+        )
+        self.assertEqual(
+            fake.calls[0]["state"]["labels"], ["allow-deps", "***"]
+        )
+
+    def test_redact_happens_before_truncate_at_limit(self) -> None:
+        # Токен начинается до лимита и выходит за него: при обрезке до
+        # redaction на границе остался бы кусок токена.
+        token = "ghp_" + "D" * 30
+        prefix = "x" * (snap_triage.TRIAGE_TEXT_LIMIT - 10)
+        _, fake = self.triage(
+            answer(full("target:core")), text=prefix + token
+        )
+        task = fake.calls[0]["state"]["task"]
+        self.assertNotIn("ghp_", task)
+        self.assertEqual(task, prefix + "***")
+
     # -------------------------------------------------------------- thresholds
     def test_low_probability_is_none(self) -> None:
         decision, _ = self.triage(
@@ -200,6 +234,30 @@ class SnapTriageTest(unittest.TestCase):
     def test_low_confidence_is_none(self) -> None:
         decision, _ = self.triage(
             answer(full("target:core"), confidence=0.4)
+        )
+        self.assertIsNone(decision)
+
+    def test_probability_boundary_is_inclusive(self) -> None:
+        # Ровно 0.6 проходит (top < MIN отсекает только меньше).
+        decision, _ = self.triage(
+            answer(full("target:core", top=0.6, second=0.1))
+        )
+        self.assertEqual(decision, {"action": "label", "target": "core"})
+        below = math.nextafter(0.6, 0.0)
+        decision, _ = self.triage(
+            answer(full("target:core", top=below, second=0.1))
+        )
+        self.assertIsNone(decision)
+
+    def test_margin_boundary_is_inclusive(self) -> None:
+        # 0.65 - 0.45 == 0.2 ровно: порог включительный.
+        decision, _ = self.triage(
+            answer(full("target:core", top=0.65, second=0.45))
+        )
+        self.assertEqual(decision, {"action": "label", "target": "core"})
+        # 0.7 - 0.5 == 0.19999999999999996: чуть ниже порога.
+        decision, _ = self.triage(
+            answer(full("target:core", top=0.7, second=0.5))
         )
         self.assertIsNone(decision)
 
@@ -294,10 +352,12 @@ class SnapTriageTest(unittest.TestCase):
 
     def test_circuit_breaker_after_three_exceptions(self) -> None:
         failing = self.decide_fn(RuntimeError("down"))
-        for _ in range(3):
-            self.assertIsNone(
-                snap_triage.snap_triage("Задача", ["core"], decide_fn=failing)
-            )
+        with self.assertLogs("scripts.snap_triage", level="WARNING") as logs:
+            for _ in range(3):
+                self.assertIsNone(
+                    snap_triage.snap_triage("Задача", ["core"], decide_fn=failing)
+                )
+        self.assertIn("circuit breaker", "\n".join(logs.output))
         self.assertEqual(len(failing.calls), 3)
         self.assertTrue(snap_triage._circuit_open)
         # После открытия Snap не вызывается до конца процесса.
@@ -333,9 +393,32 @@ class SnapTriageTest(unittest.TestCase):
         _, fake = self.triage(answer(full("target:core")))
         self.assertEqual(fake.calls[0]["timeout"], snap_triage.SNAP_TRIAGE_TIMEOUT)
 
+    def test_timeout_invalid_values_fall_back_to_default(self) -> None:
+        for value in ("nan", "inf", "-inf", "0", "-1", "", "  "):
+            with self.subTest(value=value):
+                os.environ["SNAP_TRIAGE_TIMEOUT"] = value
+                _, fake = self.triage(answer(full("target:core")))
+                self.assertEqual(
+                    fake.calls[0]["timeout"], snap_triage.SNAP_TRIAGE_TIMEOUT
+                )
+
     def test_unavailable_decision_model_is_noop(self) -> None:
         with mock.patch.dict("sys.modules", {"scripts.decision_model": None}):
             self.assertIsNone(snap_triage.snap_triage("Задача", ["core"]))
+
+    def test_missing_common_never_sends_unredacted_text(self) -> None:
+        # F1: без scripts.common redaction fail-closed, а не identity:
+        # decide_fn не вызывается и токен никуда не уходит.
+        token = "ghp_" + "B" * 30
+        fake = self.decide_fn(answer(full("target:core")))
+        self.addCleanup(importlib.reload, snap_triage)
+        with mock.patch.dict("sys.modules", {"scripts.common": None}):
+            importlib.reload(snap_triage)
+            decision = snap_triage.snap_triage(
+                f"token {token} тут", ["core"], decide_fn=fake
+            )
+        self.assertIsNone(decision)
+        self.assertEqual(fake.calls, [])
 
 
 if __name__ == "__main__":
