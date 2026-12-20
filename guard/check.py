@@ -213,9 +213,15 @@ def gitleaks(repo: Path, patch_path: Path | None = None) -> list[str]:
         "--no-banner", "--no-color", "-v",
     ]
     # Явный --config: allowlist expression'ов не зависит от cwd/окружения.
-    # Если файла нет (старый checkout), поведение прежнее — default rules.
+    # Если файла нет (старый checkout), поведение прежнее — default rules,
+    # но потеря allowlist'а видна в stderr, а не молчит.
     if GITLEAKS_CONFIG.is_file():
         cmd.extend(["--config", str(GITLEAKS_CONFIG)])
+    else:
+        print(
+            f"guard: {GITLEAKS_CONFIG} is missing; gitleaks runs with default rules",
+            file=sys.stderr,
+        )
     proc = subprocess.run(
         cmd,
         input="\n".join(lines) + "\n",

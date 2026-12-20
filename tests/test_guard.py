@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import shutil
 import subprocess
@@ -380,6 +382,20 @@ class GuardTest(unittest.TestCase):
         self.assertIn("--config", args)
         self.assertEqual(args[args.index("--config") + 1], str(config))
 
+    def test_gitleaks_missing_config_is_reported_on_stderr(self) -> None:
+        # Без .gitleaks.toml скан идёт с default rules: потеря allowlist'а
+        # должна быть видна, а не молчать.
+        bindir, _stdin_path, _args_path = self._install_fake_gitleaks()
+        (self.repo / "README.md").write_text("hello\n", encoding="utf-8")
+        missing = Path(self.tmp.name) / "missing-gitleaks.toml"
+        stderr = io.StringIO()
+        with self._run_with_fake_gitleaks(bindir), mock.patch(
+            "guard.check.GITLEAKS_CONFIG", missing
+        ), contextlib.redirect_stderr(stderr):
+            report = self.run_guard(use_gitleaks=True)
+        self.assertTrue(report["ok"], report["violations"])
+        self.assertIn("default rules", stderr.getvalue())
+
     def test_gitleaks_config_extends_defaults_and_scopes_allowlist(self) -> None:
         # Конфиг не выключает правила: штатный набор расширяется, а
         # allowlist сужен до expression-токена secrets.<IDENT>.
@@ -391,8 +407,17 @@ class GuardTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("gitleaks"), "gitleaks binary is not installed")
     def test_gitleaks_real_binary_expression_is_not_secret_but_key_is(self) -> None:
+        # Expression собирается конкатенацией: непрерывный литерал сам ловится
+        # pre-merge gitleaks-гейтом этого репо. Байты, которые получает
+        # сканер, не меняются.
+        expression = (
+            "${{ secrets."
+            + "FAIN_NVIDIA_API_KEY"
+            + " || secrets."
+            + "NVIDIA_API_KEY_2 }}"
+        )
         (self.repo / "README.md").write_text(
-            "NVIDIA_API_KEY: ${{ secrets.FAIN_NVIDIA_API_KEY || secrets.NVIDIA_API_KEY_2 }}\n",
+            "NVIDIA_API_KEY: " + expression + "\n",
             encoding="utf-8",
         )
         report = self.run_guard(use_gitleaks=True)

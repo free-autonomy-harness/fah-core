@@ -20,6 +20,14 @@ jobs:
           python-version: "3.12"
       - name: Install dependencies
         run: pip install -r requirements.txt
+      # Та же pinned версия gitleaks (v8.30.1), что в verify-pr.yml/publish.yml:
+      # тесты реального сканера в tests/test_guard.py не должны скипаться.
+      - name: Install gitleaks
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -sSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz \
+            | tar -xz -C "$HOME/.local/bin" gitleaks
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Unit tests
         run: python -m unittest discover -s tests -v
       # Shadow до cutover: check_docs из fah-docs ждёт
