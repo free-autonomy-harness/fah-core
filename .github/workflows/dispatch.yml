@@ -39,9 +39,10 @@ on:
 
 permissions:
   contents: read
-  # merge-failure создаёт unconfirmed issue и комментарий-эскалацию. Право
-  # точечное: остальные сценарии dispatch по-прежнему только читают.
-  issues: write
+  # issues: write здесь НЕТ: право мутировать issue нужно только
+  # merge-failure-пути, поэтому оно выдано job-level в job `merge-failure`
+  # ниже. Остальные прогоны dispatch (cron/issues/issue_comment/review-fix)
+  # остаются read-only.
 
 concurrency:
   group: core-dispatch
@@ -67,6 +68,7 @@ jobs:
         && github.event.sender.type != 'Bot'
         && github.event.comment.user.login != 'free-autonomy-harness-bot[bot]'
         && startsWith(github.event.comment.body, '/harness ')))
+      && !(github.event_name == 'repository_dispatch' && github.event.action == 'merge-failure')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
@@ -167,4 +169,46 @@ jobs:
           NVIDIA_API_KEY_14: ${{ secrets.NVIDIA_API_KEY_14 }}
           NVIDIA_API_KEY_15: ${{ secrets.NVIDIA_API_KEY_15 }}
           NVIDIA_API_KEY_16: ${{ secrets.NVIDIA_API_KEY_16 }}
+        run: python scripts/dispatch.py
+
+  # merge-failure: единственный путь dispatch, который мутирует issue
+  # (unconfirmed issue / комментарий-эскалация). Отдельный job, потому что
+  # permissions в GitHub Actions задаются на job, а не на шаг: issues: write
+  # выдан ТОЛЬКО здесь и не достаётся остальным прогонам workflow.
+  # Обработчик -- тот же scripts/dispatch.py: для repository_dispatch
+  # merge-failure он строго валидирует client_payload и завершается, не
+  # трогая очередь issue (без payload -- явный fail-closed отказ).
+  merge-failure:
+    if: >-
+      github.event_name == 'repository_dispatch'
+      && github.event.action == 'merge-failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: GitHub App token
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Handle merge-failure signal
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: python scripts/dispatch.py

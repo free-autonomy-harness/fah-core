@@ -84,6 +84,13 @@ DISPATCH_OLD_CONDITION = (
     " && startsWith(github.event.comment.body, '/harness ')))"
 )
 
+# merge-failure обрабатывает отдельный job с собственными правами
+# (issues: write только там), поэтому основной dispatch job его исключает.
+DISPATCH_MERGE_FAILURE_EXCLUSION = (
+    "!(github.event_name == 'repository_dispatch'"
+    " && github.event.action == 'merge-failure')"
+)
+
 
 def load(name: str) -> dict:
     return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
@@ -191,7 +198,13 @@ class WorkflowRefGuardTest(unittest.TestCase):
 
     def test_dispatch_keeps_event_matrix_under_guard(self) -> None:
         actual = normalized(job_if(load("dispatch.yml"), "dispatch"))
-        self.assertEqual(actual, normalized(f"({GUARD}) && {DISPATCH_OLD_CONDITION}"))
+        self.assertEqual(
+            actual,
+            normalized(
+                f"({GUARD}) && {DISPATCH_OLD_CONDITION}"
+                f" && {DISPATCH_MERGE_FAILURE_EXCLUSION}"
+            ),
+        )
 
     def test_target_register_only_dispatch_job_is_guarded(self) -> None:
         doc = load("target-register.yml")

@@ -4939,6 +4939,7 @@ def main() -> int:
     # repository_dispatch идут обычным путём.
     review_fix_payload: Any = None
     merge_failure_payload: Any = None
+    merge_failure_event = False
     if env("GITHUB_EVENT_NAME") == "repository_dispatch":
         event_path = env("GITHUB_EVENT_PATH", required=True)
         try:
@@ -4951,7 +4952,19 @@ def main() -> int:
             if repo_event_type == REVIEW_FIX_EVENT:
                 review_fix_payload = repo_event.get("client_payload")
             elif repo_event_type == MERGE_FAILURE_EVENT:
+                merge_failure_event = True
                 merge_failure_payload = repo_event.get("client_payload")
+
+    # Fail-closed: merge-failure без client_payload (ключа нет или null) --
+    # это не обычное событие очереди. Явно отказываем и НЕ трогаем очередь
+    # issue: без сигнала обрабатывать нечего, а тихий проход в queue-путь
+    # скрыл бы сломанный dispatch от merger'а.
+    if merge_failure_event and merge_failure_payload is None:
+        log(
+            "merge-failure: client_payload отсутствует -- событие отклонено "
+            "fail-closed, очередь issue не трогаем"
+        )
+        return 1
 
     # Вариант A (инцидент #48): на ЛЮБОМ событии дособираем `/harness …`-
     # команды, потерянные отменённым или упавшим issue_comment-прогоном.

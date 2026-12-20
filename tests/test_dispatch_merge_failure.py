@@ -389,13 +389,29 @@ class MergeFailureWorkflowTest(unittest.TestCase):
 
     def test_repository_dispatch_declares_both_types(self) -> None:
         types = self.on["repository_dispatch"]["types"]
-        self.assertIn("review-fix", types)
-        self.assertIn("merge-failure", types)
+        # Точный список: лишний/неожиданный тип триггера должен ломать тест.
+        self.assertEqual(types, ["review-fix", "merge-failure"])
 
-    def test_permissions_allow_issue_mutation(self) -> None:
-        permissions = self.doc["permissions"]
-        self.assertEqual(permissions["issues"], "write")
-        self.assertEqual(permissions["contents"], "read")
+    def test_issue_write_permission_scoped_to_merge_failure_job(self) -> None:
+        # Workflow-level права не расширены: issues: write нет у остальных
+        # прогонов dispatch (cron/issues/issue_comment/review-fix).
+        self.assertEqual(self.doc["permissions"], {"contents": "read"})
+        self.assertNotIn("issues", self.doc["jobs"]["dispatch"].get("permissions", {}))
+        merge_failure = self.doc["jobs"]["merge-failure"]
+        self.assertEqual(
+            merge_failure["permissions"], {"contents": "read", "issues": "write"}
+        )
+
+    def test_merge_failure_job_is_event_scoped(self) -> None:
+        condition = self.doc["jobs"]["merge-failure"]["if"]
+        self.assertIn("github.event_name == 'repository_dispatch'", condition)
+        self.assertIn("github.event.action == 'merge-failure'", condition)
+        # Обычный job не должен обрабатывать merge-failure повторно.
+        self.assertIn(
+            "!(github.event_name == 'repository_dispatch' && "
+            "github.event.action == 'merge-failure')",
+            self.doc["jobs"]["dispatch"]["if"],
+        )
 
 
 class MergeFailureMainWiringTest(unittest.TestCase):
@@ -453,6 +469,38 @@ class MergeFailureMainWiringTest(unittest.TestCase):
                 code = dispatch.main()
         self.assertEqual(code, 0)
         handler.assert_not_called()
+
+    def test_main_rejects_merge_failure_without_client_payload(self) -> None:
+        # Fail-closed: событие merge-failure без client_payload (ключа нет
+        # или null) не должно тихо уходить в обычный queue-путь.
+        for event in (
+            {"action": "merge-failure"},
+            {"action": "merge-failure", "client_payload": None},
+        ):
+            with self.subTest(event=event), tempfile.TemporaryDirectory() as tmp:
+                event_path = Path(tmp) / "event.json"
+                event_path.write_text(json.dumps(event), encoding="utf-8")
+                api = mock.Mock()
+                api.get_variable.return_value = "false"
+                env = {
+                    "GITHUB_REPOSITORY": CORE,
+                    "GITHUB_EVENT_NAME": "repository_dispatch",
+                    "GITHUB_EVENT_PATH": str(event_path),
+                }
+                out = io.StringIO()
+                with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                    dispatch, "GitHub", return_value=api
+                ), mock.patch.object(
+                    dispatch, "rescue_comment_commands", return_value=0
+                ), mock.patch.object(
+                    dispatch, "handle_merge_failure"
+                ) as handler, redirect_stdout(out):
+                    code = dispatch.main()
+                self.assertEqual(code, 1)
+                handler.assert_not_called()
+                # Очередь issue не тронута.
+                api.list_issues.assert_not_called()
+                self.assertIn("fail-closed", out.getvalue())
 
 
 if __name__ == "__main__":

@@ -1233,8 +1233,18 @@ class DispatchWorkflowSecretScopeTest(unittest.TestCase):
     def _job(self) -> dict:
         workflow = yaml.safe_load(self.WORKFLOW.read_text(encoding="utf-8"))
         jobs = workflow["jobs"]
-        self.assertEqual(len(jobs), 1)
-        return next(iter(jobs.values()))
+        # merge-failure -- отдельный job с собственными правами; провайдерские
+        # секреты ему не нужны. Контракт scoping проверяем на dispatch job, но
+        # сначала убеждаемся, что второй job их не получил.
+        self.assertEqual(set(jobs), {"dispatch", "merge-failure"})
+        merge_failure = jobs["merge-failure"]
+        self.assertNotIn("SUBQ_API_KEY", merge_failure.get("env") or {})
+        self.assertNotIn("NVIDIA_API_KEY", merge_failure.get("env") or {})
+        for step in merge_failure.get("steps") or []:
+            env = step.get("env") or {}
+            self.assertNotIn("SUBQ_API_KEY", env)
+            self.assertNotIn("NVIDIA_API_KEY", env)
+        return jobs["dispatch"]
 
     @staticmethod
     def _steps_with(job: dict, env_name: str) -> list[dict]:
