@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts import ab_batch, ab_compare, ab_quality  # noqa: E402
+from scripts import ab_batch, ab_quality  # noqa: E402
 
 PATCH_A = (
     "diff --git a/src/a.py b/src/a.py\n"
@@ -602,81 +602,11 @@ class Ported367QualityTest(unittest.TestCase):
         self.assertEqual(quality["regression_files"], ["README.md"])
 
 
-def arm(**overrides) -> dict:
-    data = {
-        "status": "success", "pr": 1, "attempts": 1, "wall_s": 100.0,
-        "cost_usd": 0.01, "lessons": 0,
-    }
-    data.update(overrides)
-    return data
-
-
-class CompareQualityTest(unittest.TestCase):
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
-
-    def compare(self, pairs: list[dict], **kwargs) -> dict:
-        path = self.root / "ab_batch_report.json"
-        path.write_text(json.dumps({
-            "version": 1, "status": "completed",
-            "finished_at": "2026-01-01T00:00:00+00:00",
-            "pairs": pairs,
-        }), encoding="utf-8")
-        return ab_compare.compare([str(path)], **kwargs)
-
-    def test_quality_rates_unknown_excluded_and_winner_unchanged(self) -> None:
-        pairs = [
-            {"pair": "p1",
-             "baseline": arm(valid_pr=True, verify_passed=True,
-                             merge_sha="abc123", patch_size=10, retries=1,
-                             cost_usd="unknown",
-                             regression_files=["src/b.py"]),
-             "retrieved": arm(valid_pr=False, verify_passed=None,
-                              merged=False, patch_size=20, retries=None,
-                              cost_usd=0.02, regression_files=[])},
-            {"pair": "p2", "baseline": arm(cost_usd="unknown"),
-             "retrieved": arm(cost_usd="unknown")},
-        ]
-        result = self.compare(pairs, min_pairs=2)
-        baseline, retrieved = result["baseline"], result["retrieved"]
-        self.assertEqual(baseline["valid_pr_rate"], 1.0)
-        self.assertEqual(baseline["valid_pr_known"], 1)
-        self.assertEqual(retrieved["valid_pr_rate"], 0.0)
-        self.assertEqual(baseline["verify_pass_rate"], 1.0)
-        self.assertIsNone(retrieved["verify_pass_rate"])
-        self.assertEqual(baseline["merge_rate"], 1.0)
-        self.assertEqual(retrieved["merge_rate"], 0.0)
-        self.assertEqual(baseline["patch_size_avg"], 10.0)
-        self.assertEqual(retrieved["patch_size_avg"], 20.0)
-        self.assertEqual(baseline["retries_sum"], 1)
-        self.assertIsNone(retrieved["retries_sum"])
-        self.assertEqual(baseline["regression_files_total"], 1)
-        self.assertEqual(retrieved["regression_files_total"], 0)
-        # "unknown" cost не посчитан нулём: у baseline нет известных стоимостей.
-        self.assertIsNone(baseline["cost_usd_sum"])
-        self.assertEqual(baseline["cost_usd_count"], 0)
-        self.assertEqual(result["delta"]["valid_pr_rate"], -1.0)
-        self.assertIsNone(result["delta"]["verify_pass_rate"])
-        # Вердикт прежний: success PR и wall равны, cost baseline неизвестен.
-        self.assertEqual(result["winner"], "tie")
-        markdown = ab_compare.format_md(result)
-        self.assertIn("valid PR rate", markdown)
-        self.assertIn("verify pass rate", markdown)
-
-    def test_old_report_without_quality_fields(self) -> None:
-        result = self.compare([
-            {"pair": "p1", "baseline": arm(), "retrieved": arm()},
-        ])
-        self.assertIsNone(result["baseline"]["valid_pr_rate"])
-        self.assertIsNone(result["baseline"]["verify_pass_rate"])
-        self.assertIsNone(result["baseline"]["merge_rate"])
-        self.assertIsNone(result["delta"]["valid_pr_rate"])
-        markdown = ab_compare.format_md(result)
-        self.assertIn("valid PR rate", markdown)
-        self.assertIn("n/a", markdown)
-
+# CompareQualityTest + helper arm() (quality rates, old report without
+# quality fields) не дублируются здесь: core-копия scripts/ab_compare.py
+# покрыта в tests/test_ab_compare.py (CompareTest.test_quality_*). Core-копия
+# остаётся до T113 (DISPATCH_AB_REMOVAL §0: нет evidence-run и канала
+# core-ab-removal), поэтому этот файл больше её не импортирует.
 
 
 if __name__ == "__main__":
