@@ -533,8 +533,8 @@ class RedactSecretsTest(unittest.TestCase):
         self.assertEqual(self.redact(text, env), text)
 
     def test_longest_secret_is_replaced_first(self) -> None:
-        env = {"DEMO_API_KEY": "abcdefgh", "DEMO_API_KEY_2": "abcdefgh1234"}
-        self.assertEqual(self.redact("value=abcdefgh1234", env), "value=***")
+        env = {"DEMO_API_KEY": "aaaaaaaa", "DEMO_API_KEY_2": "aaaaaaaa1234"}
+        self.assertEqual(self.redact("value=aaaaaaaa1234", env), "value=***")
 
     def test_short_or_empty_values_are_left_alone(self) -> None:
         env = {"DEMO_API_KEY_2": "short", "DEMO_API_KEY": ""}
