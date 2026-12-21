@@ -1,8 +1,11 @@
-"""Тесты triage-переходов unconfirmed-issue (U4): чистые функции без сети.
+"""Тесты triage-переходов unconfirmed-issue (U4-U5): чистые функции без сети.
 
 Проверяем решение confirm/drop/keep/escalate/noop и его приоритеты
 (закрытый issue, owner-класс, отсутствие merge-доступа), взаимоисключающие
 лейблы, детерминизм, маскирование evidence и мусорные входы без исключений.
+U5: исполнимый план перехода (лейблы + not planned + аудит), идемпотентность,
+fail-closed guard'ы (нет unconfirmed, уже confirmed/dropped, closed, чужой
+лейбл), отсутствие мутаций для content/owner и отсутствие утечек секретов.
 """
 from __future__ import annotations
 
@@ -327,6 +330,207 @@ class BuildTriageCommentTest(unittest.TestCase):
         ut.build_triage_comment("confirm", data)
         self.assertEqual(data, {"reproduced": True, "has_merge_access": True,
                                 "evidence": "log"})
+
+
+def apply_plan(state: dict, plan: ut.TransitionPlan) -> dict:
+    """Чистая проекция: состояние issue после применения плана."""
+    labels = [
+        label for label in state.get("labels", []) if label not in plan.remove_labels
+    ]
+    for label in plan.add_labels:
+        if label not in labels:
+            labels.append(label)
+    result = dict(state)
+    result["labels"] = labels
+    if plan.close:
+        result["state"] = "closed"
+        result["state_reason"] = plan.close_reason
+    return result
+
+
+class TransitionPlanTest(unittest.TestCase):
+    def test_confirm_plan(self) -> None:
+        plan = ut.plan_transition(issue("unconfirmed", "target:core"), verify(True, True))
+        self.assertEqual(plan.action, "confirm")
+        self.assertEqual(plan.add_labels, ("confirmed", "harness:task"))
+        self.assertEqual(plan.remove_labels, ("unconfirmed",))
+        self.assertFalse(plan.close)
+        self.assertEqual(plan.close_reason, "")
+        self.assertTrue(plan.mutates)
+        self.assertIn("confirmed", plan.comment)
+        self.assertTrue(plan.comment.startswith("**Triage `unconfirmed`:"))
+
+    def test_drop_plan_closes_not_planned(self) -> None:
+        plan = ut.plan_transition(issue("unconfirmed"), verify(False, True))
+        self.assertEqual(plan.action, "drop")
+        self.assertEqual(plan.add_labels, (ut.DROPPED_LABEL,))
+        self.assertEqual(plan.remove_labels, ("unconfirmed",))
+        self.assertTrue(plan.close)
+        self.assertEqual(plan.close_reason, "not_planned")
+        self.assertTrue(plan.mutates)
+        self.assertIn("not planned", plan.comment)
+
+    def test_confirm_idempotent(self) -> None:
+        state = issue("unconfirmed", "target:core")
+        first = ut.plan_transition(state, verify(True, True))
+        after = apply_plan(state, first)
+        self.assertIn("confirmed", after["labels"])
+        self.assertNotIn("unconfirmed", after["labels"])
+        second = ut.plan_transition(after, verify(True, True))
+        self.assertEqual(second.action, "noop")
+        self.assertFalse(second.mutates)
+        self.assertEqual(second.add_labels, ())
+        self.assertEqual(second.remove_labels, ())
+        self.assertFalse(second.close)
+
+    def test_drop_idempotent(self) -> None:
+        state = issue("unconfirmed")
+        first = ut.plan_transition(state, verify(False, True))
+        after = apply_plan(state, first)
+        self.assertEqual(after["state"], "closed")
+        self.assertIn(ut.DROPPED_LABEL, after["labels"])
+        second = ut.plan_transition(after, verify(False, True))
+        self.assertEqual(second.action, "noop")
+        self.assertFalse(second.mutates)
+
+    def test_closed_issue_fail_closed(self) -> None:
+        for state in (
+            issue("unconfirmed", state="closed"),
+            issue("unconfirmed", "confirmed", state="closed"),
+        ):
+            with self.subTest(state=state):
+                plan = ut.plan_transition(state, verify(True, True))
+                self.assertEqual(plan.action, "noop")
+                self.assertFalse(plan.mutates)
+
+    def test_already_confirmed_fail_closed(self) -> None:
+        for labels in (("unconfirmed", "confirmed"), ("confirmed",)):
+            with self.subTest(labels=labels):
+                plan = ut.plan_transition(issue(*labels), verify(True, True))
+                self.assertEqual(plan.action, "noop")
+                self.assertFalse(plan.mutates)
+                self.assertEqual(plan.add_labels, ())
+                self.assertEqual(plan.remove_labels, ())
+
+    def test_already_dropped_open_fail_closed(self) -> None:
+        plan = ut.plan_transition(
+            issue("unconfirmed", ut.DROPPED_LABEL), verify(False, True)
+        )
+        self.assertEqual(plan.action, "noop")
+        self.assertFalse(plan.mutates)
+
+    def test_without_unconfirmed_never_touched(self) -> None:
+        for labels in ((), ("harness:task",), ("target:core", "harness:failed"),
+                       ("Unconfirmed",)):
+            with self.subTest(labels=labels):
+                plan = ut.plan_transition(issue(*labels), verify(True, True))
+                self.assertEqual(plan.action, "noop")
+                self.assertFalse(plan.mutates)
+
+    def test_content_class_no_mutations(self) -> None:
+        # Для content unconfirmed issue по контракту не существует: даже с
+        # подтверждающей верификацией не трогаем чужой/ошибочный issue.
+        plan = ut.plan_transition(
+            issue("unconfirmed", error_class="content"), verify(True, True)
+        )
+        self.assertEqual(plan.action, "noop")
+        self.assertFalse(plan.mutates)
+        self.assertIn("content", plan.reason)
+
+    def test_owner_class_escalates_without_mutations(self) -> None:
+        plan = ut.plan_transition(
+            issue("unconfirmed", error_class="owner"), verify(True, True)
+        )
+        self.assertEqual(plan.action, "escalate")
+        self.assertFalse(plan.mutates)
+        self.assertEqual(plan.add_labels, ())
+        self.assertEqual(plan.remove_labels, ())
+        self.assertFalse(plan.close)
+        self.assertIn("owner", plan.reason)
+
+    def test_no_merge_access_escalates_without_mutations(self) -> None:
+        plan = ut.plan_transition(issue("unconfirmed"), verify(False, False))
+        self.assertEqual(plan.action, "escalate")
+        self.assertFalse(plan.mutates)
+
+    def test_keep_when_verification_incomplete(self) -> None:
+        for verification in (verify(None, True), verify(True, None), {}):
+            with self.subTest(verification=verification):
+                plan = ut.plan_transition(issue("unconfirmed"), verification)
+                self.assertEqual(plan.action, "keep")
+                self.assertFalse(plan.mutates)
+
+    def test_garbage_states_fail_closed(self) -> None:
+        for garbage in (None, "unconfirmed", 42, [], {"labels": "unconfirmed"},
+                        {"labels": 5}, {"labels": ["unconfirmed", 3]},
+                        {"labels": [{"noname": "x"}]}):
+            with self.subTest(garbage=garbage):
+                plan = ut.plan_transition(garbage, verify(True, True))
+                self.assertEqual(plan.action, "noop")
+                self.assertFalse(plan.mutates)
+
+    def test_github_label_shape(self) -> None:
+        state = {"labels": [{"name": "unconfirmed"}, {"name": "target:core"}]}
+        plan = ut.plan_transition(state, verify(True, True))
+        self.assertEqual(plan.action, "confirm")
+        self.assertEqual(plan.remove_labels, ("unconfirmed",))
+
+    def test_missing_state_means_open(self) -> None:
+        plan = ut.plan_transition({"labels": ["unconfirmed"]}, verify(True, True))
+        self.assertEqual(plan.action, "confirm")
+
+    def test_inputs_not_mutated(self) -> None:
+        labels = ["unconfirmed"]
+        state = {"labels": labels}
+        data = verify(True, True, evidence="log", reason="why")
+        ut.plan_transition(state, data)
+        self.assertEqual(labels, ["unconfirmed"])
+        self.assertEqual(
+            data,
+            {"reproduced": True, "has_merge_access": True, "evidence": "log",
+             "reason": "why"},
+        )
+
+    def test_deterministic_comment(self) -> None:
+        left = ut.plan_transition(issue("unconfirmed"), verify(False, True, evidence="x"))
+        right = ut.plan_transition(issue("unconfirmed"), verify(False, True, evidence="x"))
+        self.assertEqual(left, right)
+
+    def test_masks_token_pattern_in_reason_and_comment(self) -> None:
+        plan = ut.plan_transition(
+            issue("unconfirmed"),
+            verify(True, True, evidence=f"header {TOKEN_PATTERN}",
+                   reason=f"token {TOKEN_PATTERN}"),
+        )
+        self.assertNotIn(TOKEN_PATTERN, plan.comment)
+        self.assertNotIn(TOKEN_PATTERN, plan.reason)
+        self.assertIn("***", plan.comment)
+
+    def test_masks_env_secret_in_reason(self) -> None:
+        with mock.patch.dict(os.environ, {ENV_SECRET: ENV_SECRET_VALUE}):
+            plan = ut.plan_transition(
+                issue("unconfirmed"),
+                verify(False, True, reason=f"token={ENV_SECRET_VALUE}"),
+            )
+        self.assertNotIn(ENV_SECRET_VALUE, plan.comment)
+        self.assertNotIn(ENV_SECRET_VALUE, plan.reason)
+        self.assertIn("***", plan.comment)
+
+    def test_masks_explicit_secret_in_reason(self) -> None:
+        plan = ut.plan_transition(
+            issue("unconfirmed"),
+            verify(False, True, reason="value abcdefgh123", secrets=["abcdefgh123"]),
+        )
+        self.assertNotIn("abcdefgh123", plan.comment)
+        self.assertNotIn("abcdefgh123", plan.reason)
+
+    def test_noop_comment_has_reason_and_no_evidence(self) -> None:
+        plan = ut.plan_transition(
+            issue("harness:task"), verify(True, True, evidence="secret-ish log")
+        )
+        self.assertIn("no-op", plan.comment)
+        self.assertIn("unconfirmed", plan.comment)
+        self.assertNotIn("secret-ish log", plan.comment)
 
 
 if __name__ == "__main__":
