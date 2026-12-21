@@ -132,18 +132,10 @@ jobs:
           # override HARNESS_KEY_LIMIT_*); объём очереди ёмкость НЕ раздувает.
           # Пусто/нечисло → 1 (прежнее поведение).
           HARNESS_KEY_SLOTS: ${{ vars.HARNESS_KEY_SLOTS || '1' }}
-          # Живой SubQ-ключ (Q4): ТОЛЬКО в этом шаге (scripts/dispatch.py) —
-          # другие шаги job'а, включая intake, секрет не видят. Только имя
-          # секрета, значение в логи не попадает. Не «безлимит»: 5 задач на
-          # ключ из fah.config.yml. Пусто/недоступен → явная деградация на
-          # NVIDIA-коридор.
-          SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
-          # Второй SubQ-ключ (Q5): явное имя, без toJSON. Ёмкость = число
-          # живых ключей × лимит на ключ (декларативно: fah.config.yml /
-          # HARNESS_KEY_LIMIT_SUBQ). core передаёт слот в work как key_slot,
-          # но подстановка SUBQ_API_KEY_<N> на стороне work — зависимость
-          # T117 (см. scripts/dispatch.py).
-          SUBQ_API_KEY_2: ${{ secrets.SUBQ_API_KEY_2 }}
+          # SubQ/Savant убран 2026-12-21 (срочная замена владельца, баланс
+          # SubQ исчерпан): SUBQ-секреты в dispatch не передаются, поэтому
+          # scripts/dispatch.py идёт штатным NVIDIA-режимом по ключам ниже
+          # (NVIDIA_API_KEY база + NVIDIA_API_KEY_2 и далее по allowlist).
           # LLM-triage target/лейблов: ключ нужен и здесь, не только в work.
           # Org secret NVIDIA_API_KEY должен быть доступен fah-core
           # (selected repositories), иначе triage fail-soft -> clarify.
