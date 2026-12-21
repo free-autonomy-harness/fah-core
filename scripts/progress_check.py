@@ -401,28 +401,49 @@ _PIPELINE_NEXT_RE = re.compile(
     r"(?:"
     r"готов[аоы]?\s+к\s+(?:merge|мерж\w*)|"
     r"ready\s+(?:to|for)\s+merge|"
+    r"merge[-\s]?ready|"
     r"(?:merge|мерж\w*)\s*(?:pr\b|пул\w*|pull|#\d+)|"
     r"(?:merge|мерж\w*)\s*$|"
+    r"(?:merge|мерж\w*)\s+(?:after|после)\s+"
+    r"(?:review|ревью|checks?|провер\w*)|"
     r"(?:pr|pull request)\s*#?\d*[^\n]{0,20}?(?:merge|мерж\w*)|"
     r"(?:запустить|дождаться|проверить|ждать)\s+(?:внешн\w*\s+)?"
-    r"(?:проверк\w*|checks?|чек\w*|meta-?review|ревью|review)|"
-    r"внешн\w*\s+(?:проверк\w*|verify)|"
+    r"(?:провер\w*|checks?|чек\w*|meta-?review|ревью|review)|"
+    r"(?:wait(?:ing)?|await|watch|run|check|verify)\s+(?:for\s+)?(?:the\s+)?"
+    r"(?:external\s+)?(?:checks?|ci|tests?|review|verification|verify)|"
+    r"внешн\w*\s+(?:провер\w*|verify)|"
     r"(?:депло\w*|deploy\w*)"
     r")",
     re.IGNORECASE,
 )
 # Явная работа агента в next отменяет скидку на шаг конвейера: «merge после
-# фикса теста» — это не только merge.
+# фикса теста» — это не только merge. Английские формы важны: next часто
+# пишется по-английски («fix before merge»).
 _NEXT_WORK_RE = re.compile(
     r"(?:фикс|чинить|починить|исправить|поправить|доделать|доработать|"
-    r"написать|дописать|переделать|довести|тест|код\b)",
+    r"написать|дописать|переделать|довести|тест|код\b|"
+    r"\bfix(?:es|ing|ed)?\b|\bdebug\w*|\bimplement\w*|\bpatch(?:ing|ed)?\b|"
+    r"\brefactor\w*|\binvestigat\w*|\bwrit(?:e|ing)\b)",
+    re.IGNORECASE,
+)
+# Отрицание/отмена шага конвейера не разрешение: «не merge» и «отменить
+# деплой» противоречат summary «всё готово», а не объясняют его.
+_NEXT_NEGATION_RE = re.compile(
+    r"(?:\bне\b|\bнет\b|\bнельзя\b|\bno\b|\bnot\b|\bdon'?t\b|"
+    r"\bотмен\w*|\bcancel\w*|\bстоп\b|\bstop\b|\bblocked?\b)",
     re.IGNORECASE,
 )
 
 
 def _next_is_pipeline_step(next_value: str) -> bool:
-    """next описывает шаг конвейера, а не оставшуюся работу агента (#377)."""
+    """next описывает шаг конвейера, а не оставшуюся работу агента (#377).
+
+    Отрицание («не merge», «отменить деплой») не даёт разрешения: это
+    по-прежнему противоречие с summary «всё готово».
+    """
     text = _norm(next_value)
+    if _NEXT_NEGATION_RE.search(text):
+        return False
     return bool(_PIPELINE_NEXT_RE.search(text)) and not _NEXT_WORK_RE.search(text)
 
 

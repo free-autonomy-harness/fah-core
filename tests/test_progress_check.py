@@ -233,6 +233,44 @@ class FindContradictionsTest(unittest.TestCase):
             self.assertEqual(len(contradictions), 1, f"next={next_value!r}")
             self.assertIn("next", contradictions[0])
 
+    def test_summary_vse_gotovo_with_more_pipeline_forms_is_silent(self) -> None:
+        """merge-ready / ожидание проверок / merge после ревью ведёт харнес."""
+        for next_value in (
+            "merge-ready",
+            "дождаться проверок",
+            "wait for checks",
+            "мержить после ревью",
+        ):
+            text = progress_check.collect_issue_text(
+                "",
+                state_comment({"finished": True, "summary": "всё готово", "next": next_value}),
+                [],
+            )
+            self.assertEqual(
+                progress_check.find_contradictions(text),
+                [],
+                f"next={next_value!r} описывает шаг конвейера",
+            )
+
+    def test_summary_vse_gotovo_with_negated_or_english_work_next_flags(self) -> None:
+        """Отрицание merge и английская работа агента не дают разрешения."""
+        for next_value in (
+            "не merge",
+            "не надо merge",
+            "отменить merge",
+            "не деплой",
+            "fix before merge",
+            "merge after fixing tests",
+        ):
+            text = progress_check.collect_issue_text(
+                "",
+                state_comment({"summary": "всё готово", "next": next_value}),
+                [],
+            )
+            contradictions = progress_check.find_contradictions(text)
+            self.assertEqual(len(contradictions), 1, f"next={next_value!r}")
+            self.assertIn("next", contradictions[0])
+
     def test_markdown_only_without_json(self) -> None:
         """Старые комментарии без JSON-блока тоже проверяются (markdown-фолбэк)."""
         body = (
@@ -889,6 +927,28 @@ class MergeBlockerTest(unittest.TestCase):
             {"finished": True, "summary": "Всё готово", "next": "Merge PR #386"},
         )
         self.assertEqual(progress_check.find_merge_blockers(text), [])
+
+    def test_summary_done_with_waiting_checks_next_is_not_blocker(self):
+        """merge-ready / ожидание проверок / merge после ревью не блокер."""
+        for next_value in ("merge-ready", "дождаться проверок", "wait for checks"):
+            text = self.collect(
+                {},
+                {"finished": True, "summary": "всё готово", "next": next_value},
+            )
+            self.assertEqual(
+                progress_check.find_merge_blockers(text), [], next_value
+            )
+
+    def test_summary_done_with_negated_merge_next_blocks(self):
+        """«Не merge»/«отменить merge» не разрешение, а противоречие."""
+        for next_value in ("не merge", "не надо merge", "отменить merge", "fix before merge"):
+            text = self.collect(
+                {},
+                {"finished": True, "summary": "всё готово", "next": next_value},
+            )
+            blockers = progress_check.find_merge_blockers(text)
+            self.assertEqual(len(blockers), 1, next_value)
+            self.assertIn("next", blockers[0])
 
     def test_impossible_subagent_counters_block(self):
         text = self.collect(
