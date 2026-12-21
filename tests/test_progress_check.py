@@ -1060,5 +1060,74 @@ class ArchiveAndMalformedStageTest(unittest.TestCase):
         self.assertIn("failed", contradictions[0])
 
 
+class NextHeuristicTableTest(unittest.TestCase):
+    """Таблица next-эвристики: прежние фразы + уточнение негации.
+
+    Негация относится к шагу конвейера, только если стоит при самом
+    действии; идиомы «блокеров нет» — разрешение, а явная работа агента
+    и «не merge» по-прежнему блок.
+    """
+
+    CASES = {
+        # шаг конвейера -> разрешение (прежнее поведение)
+        "Merge PR #386": True,
+        "мержить": True,
+        "готово к merge": True,
+        "ready to merge": True,
+        "запустить внешнюю проверку": True,
+        "дождаться checks": True,
+        "live-проверка на проде после деплоя": True,
+        "merge-ready": True,
+        "дождаться проверок": True,
+        "wait for checks": True,
+        "waiting for CI": True,
+        "мержить после ревью": True,
+        "merge after review": True,
+        "deploy": True,
+        # негация/отмена самого шага -> блок
+        "не merge": False,
+        "не надо merge": False,
+        "отменить merge": False,
+        "не деплой": False,
+        "do not merge": False,
+        "don't merge": False,
+        "no merge": False,
+        "не мержить пока": False,
+        "merge not needed": False,
+        # явная работа агента -> блок (в т.ч. английская)
+        "fix before merge": False,
+        "merge after fixing tests": False,
+        "merge после фикса теста": False,
+        "Merge PR, потом чинить flaky": False,
+        # идиомы «блокеров нет» -> разрешение, а не «no merge»
+        "Merge PR, no blockers": True,
+        "merge PR, нет блокеров": True,
+        "blockers: none": True,
+        "no issues blocking": True,
+        "merge after checks, no failures": True,
+    }
+
+    def test_next_heuristic_table(self) -> None:
+        for next_value, allowed in self.CASES.items():
+            with self.subTest(next=next_value):
+                text = progress_check.collect_issue_text(
+                    "",
+                    state_comment(
+                        {
+                            "finished": True,
+                            "summary": "всё готово",
+                            "next": next_value,
+                        }
+                    ),
+                    [],
+                )
+                contradictions = progress_check.find_contradictions(text)
+                if allowed:
+                    self.assertEqual(contradictions, [], next_value)
+                else:
+                    self.assertEqual(len(contradictions), 1, next_value)
+                    self.assertIn("next", contradictions[0], next_value)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -426,11 +426,29 @@ _NEXT_WORK_RE = re.compile(
     r"\brefactor\w*|\binvestigat\w*|\bwrit(?:e|ing)\b)",
     re.IGNORECASE,
 )
+# Действие конвейера, которое может быть отменено негацией.
+_NEXT_ACTION = r"(?:merge|мерж\w*|депло\w*|deploy\w*|verify|провер\w*)"
+_NEXT_NEGATION = (
+    r"(?:не|нет|нельзя|no|not|don'?t|отмен\w*|cancel\w*|стоп|stop|blocked?)"
+)
 # Отрицание/отмена шага конвейера не разрешение: «не merge» и «отменить
-# деплой» противоречат summary «всё готово», а не объясняют его.
-_NEXT_NEGATION_RE = re.compile(
-    r"(?:\bне\b|\bнет\b|\bнельзя\b|\bno\b|\bnot\b|\bdon'?t\b|"
-    r"\bотмен\w*|\bcancel\w*|\bстоп\b|\bstop\b|\bblocked?\b)",
+# деплой» противоречат summary «всё готово», а не объясняют его. Негация
+# относится к шагу, только если стоит вплотную к самому действию:
+# «no blockers» или «blockers: none» — не «no merge».
+_NEXT_NEGATED_STEP_RE = re.compile(
+    rf"{_NEXT_NEGATION}\s+(?:\w+\s+){{0,2}}?{_NEXT_ACTION}"
+    rf"|{_NEXT_ACTION}\s+(?:\w+\s+){{0,1}}?{_NEXT_NEGATION}",
+    re.IGNORECASE,
+)
+# Идиомы «всё чисто»: снятие блокеров, а не отмена шага. Вырезаются перед
+# проверкой негации, иначе «Merge PR, no blockers» читалось бы как «no merge».
+_NEXT_CLEARANCE_RE = re.compile(
+    r"(?:"
+    r"\b(?:no|zero|0)\s+(?:\w+\s+){0,2}?(?:blockers?|issues?|problems?|failures?)\b|"
+    r"\bнет\s+(?:\w+\s+){0,2}?блокеров?\b|"
+    r"\bblockers?\s*:\s*(?:none|no|0|нет)\b|"
+    r"\b(?:not|nothing)\s+(?:\w+\s+){0,2}?block(?:ed|ing)\b"
+    r")",
     re.IGNORECASE,
 )
 
@@ -439,12 +457,18 @@ def _next_is_pipeline_step(next_value: str) -> bool:
     """next описывает шаг конвейера, а не оставшуюся работу агента (#377).
 
     Отрицание («не merge», «отменить деплой») не даёт разрешения: это
-    по-прежнему противоречие с summary «всё готово».
+    по-прежнему противоречие с summary «всё готово». Негация при постороннем
+    слове («no blockers», «blockers: none») шаг не отменяет: это идиома
+    «блокеров нет», и она разрешение, а не запрет.
     """
     text = _norm(next_value)
-    if _NEXT_NEGATION_RE.search(text):
+    if _NEXT_NEGATED_STEP_RE.search(_NEXT_CLEARANCE_RE.sub(" ", text)):
         return False
-    return bool(_PIPELINE_NEXT_RE.search(text)) and not _NEXT_WORK_RE.search(text)
+    if _NEXT_WORK_RE.search(text):
+        return False
+    if _NEXT_CLEARANCE_RE.search(text):
+        return True
+    return bool(_PIPELINE_NEXT_RE.search(text))
 
 
 @dataclass(frozen=True)
