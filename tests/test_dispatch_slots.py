@@ -1254,24 +1254,15 @@ class DispatchWorkflowSecretScopeTest(unittest.TestCase):
             if env_name in (step.get("env") or {})
         ]
 
-    def test_subq_key_scoped_to_dispatch_step_only(self) -> None:
-        # Meta-review: секрет SubQ не должен быть доступен другим шагам job'а.
+    def test_no_subq_key_in_dispatch_workflow(self) -> None:
+        # SubQ/Savant убран 2026-12-21: SUBQ-секреты в dispatch.yml не
+        # передаются ни в один шаг; dispatch идёт NVIDIA-режимом.
         job = self._job()
         self.assertNotIn("SUBQ_API_KEY", job.get("env") or {})
         steps = self._steps_with(job, "SUBQ_API_KEY")
-        self.assertEqual(len(steps), 1, [s.get("name") for s in steps])
-        step = steps[0]
-        self.assertIn("scripts/dispatch.py", step.get("run") or "")
-        self.assertEqual(
-            step["env"]["SUBQ_API_KEY"], "${{ secrets.SUBQ_API_KEY }}"
-        )
-        # #332: второй SubQ-ключ передаётся явным именем, без toJSON(secrets).
-        self.assertEqual(
-            step["env"]["SUBQ_API_KEY_2"], "${{ secrets.SUBQ_API_KEY_2 }}"
-        )
+        self.assertEqual(steps, [], [s.get("name") for s in steps])
         text = self.WORKFLOW.read_text(encoding="utf-8")
-        self.assertEqual(text.count("secrets.SUBQ_API_KEY }}"), 1)
-        self.assertEqual(text.count("secrets.SUBQ_API_KEY_2 }}"), 1)
+        self.assertEqual(text.count("secrets.SUBQ_API_KEY"), 0)
         self.assertNotIn("toJSON(secrets)", text)
 
     def test_nvidia_key_scoped_to_dispatch_step_only(self) -> None:
