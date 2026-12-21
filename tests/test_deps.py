@@ -169,6 +169,16 @@ class ParseDependsOnTest(unittest.TestCase):
         self.assertEqual(len(parsed.invalid), 6)
         self.assertTrue(parsed)
 
+    def test_huge_ref_number_is_invalid_not_crash(self) -> None:
+        """4300+ цифр: int() бросает ValueError по лимиту Python — это invalid."""
+        huge = "9" * 5000
+        for body in (f"Depends-on: #{huge}", f"Depends-on: owner/repo#{huge}"):
+            with self.subTest(body=body[:24]):
+                parsed = parse_depends_on(body, REPO)
+                self.assertEqual(parsed.refs, [])
+                self.assertEqual(len(parsed.invalid), 1)
+                self.assertTrue(parsed)
+
     def test_empty_marker_list_is_invalid(self) -> None:
         parsed = parse_depends_on("Depends-on:\n", REPO)
         self.assertEqual(parsed.refs, [])
@@ -336,6 +346,13 @@ class DependencyCheckerTest(unittest.TestCase):
 
     def test_malformed_child_body_is_invalid(self) -> None:
         api = FakeAPI({(REPO, 2): done_payload(2, body="Depends-on: garbage")})
+        status = self.check("Depends-on: #2", api)
+        self.assertEqual(status.state, "invalid")
+        self.assertTrue(any("o/core#2" in item for item in status.invalid))
+
+    def test_huge_child_ref_is_invalid_not_crash(self) -> None:
+        """Огромный номер в теле зависимости не должен ронять check() трейсбеком."""
+        api = FakeAPI({(REPO, 2): issue_payload(2, body="Depends-on: #" + "9" * 5000)})
         status = self.check("Depends-on: #2", api)
         self.assertEqual(status.state, "invalid")
         self.assertTrue(any("o/core#2" in item for item in status.invalid))
