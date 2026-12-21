@@ -237,6 +237,106 @@ class ProfilesAndMetadataTest(unittest.TestCase):
         )
         self.assertEqual(manifest_profiles({}), [])
 
+    def test_manifest_profiles_normalizes_scalar_and_non_iterable(self) -> None:
+        # Скаляр `profiles: static-site` не должен разбираться на символы,
+        # а неитерируемое значение — ронять построение проверок трейсбеком.
+        self.assertEqual(manifest_profiles({"profiles": "static-site"}), ["static-site"])
+        self.assertEqual(manifest_profiles({"profiles": 5}), ["5"])
+        self.assertEqual(manifest_profiles({"profiles": None}), [])
+
+    def test_node_app_profile_rejects_non_mapping_dependencies(self) -> None:
+        for field in ("dependencies", "devDependencies"):
+            with self.subTest(field=field):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    (root / "package.json").write_text(
+                        json.dumps({field: ["vite"], "scripts": {}}), encoding="utf-8"
+                    )
+                    checks = node_app_checks(root, {})
+                    self.assertEqual([item["name"] for item in checks], ["node-app:package-json"])
+                    self.assertTrue(checks[0]["fail_guard"])
+                    self.assertIn(f"{field} must be a JSON object", checks[0]["run"])
+
+    def test_detect_profile_rejects_non_mapping_dependencies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "package.json").write_text(
+                json.dumps({"dependencies": []}), encoding="utf-8"
+            )
+            with self.assertRaisesRegex(HarnessError, "dependencies must be a JSON object"):
+                detect_profile(root)
+
+    def test_expand_profiles_bad_package_json_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "package.json").write_text(
+                json.dumps({"dependencies": ["vite"]}), encoding="utf-8"
+            )
+            checks = expand_profiles(root, {})
+            self.assertEqual([item["name"] for item in checks], ["mode:auto-detect"])
+            self.assertTrue(checks[0]["fail_guard"])
+
+    def test_expand_profiles_non_iterable_profiles_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            checks = expand_profiles(Path(tmp), {"profiles": 5})
+            self.assertEqual([item["name"] for item in checks], ["mode:unknown"])
+            self.assertTrue(checks[0]["fail_guard"])
+
+    def test_expand_profiles_non_mapping_options_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifests = (
+                {"profile": "static-site", "profile_options": {"site": "x"}},
+                {"profile": "static-site", "profile_options": [1]},
+            )
+            for manifest in manifests:
+                with self.subTest(manifest=manifest):
+                    checks = expand_profiles(root, manifest)
+                    self.assertEqual(len(checks), 1)
+                    self.assertTrue(checks[0]["fail_guard"])
+
+    def test_expand_profiles_invalid_timeouts_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.html").write_text("<html><body></body></html>", encoding="utf-8")
+            for timeouts in (
+                "abc",
+                {"structure": "abc"},
+                {"structure": 0},
+                {"structure": -5},
+                {"structure": float("inf")},
+                {"structure": float("-inf")},
+                {"structure": float("nan")},
+                {"structure": True},
+                {"structure": None},
+            ):
+                with self.subTest(timeouts=timeouts):
+                    checks = expand_profiles(
+                        root,
+                        {
+                            "profile": "static-site",
+                            "profile_options": {"site": {"timeouts": timeouts}},
+                        },
+                    )
+                    self.assertEqual(len(checks), 1)
+                    self.assertTrue(checks[0]["fail_guard"])
+                    self.assertIn("timeout", checks[0]["run"])
+
+    def test_expand_profiles_valid_timeouts_are_applied(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.html").write_text("<html><body></body></html>", encoding="utf-8")
+            checks = expand_profiles(
+                root,
+                {
+                    "profile": "static-site",
+                    "profile_options": {"site": {"timeouts": {"structure": 10}}},
+                },
+            )
+            by_name = {item["name"]: item for item in checks}
+            self.assertEqual(by_name["static-site:structure"]["timeout_seconds"], 10)
+            self.assertEqual(by_name["static-site:links"]["timeout_seconds"], 120)
+
     def test_pr_body_and_refresh_have_current_iteration(self) -> None:
         body = pr_body(
             issue_repo="o/fah-core",
