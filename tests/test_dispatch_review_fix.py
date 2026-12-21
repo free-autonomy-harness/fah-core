@@ -708,7 +708,9 @@ class RepositoryDispatchWiringTest(unittest.TestCase):
             )
         )
         on = doc.get("on", doc.get(True, {}))
-        self.assertEqual(on["repository_dispatch"]["types"], ["review-fix"])
+        self.assertEqual(
+            on["repository_dispatch"]["types"], ["review-fix", "merge-failure"]
+        )
 
 
 if __name__ == "__main__":
