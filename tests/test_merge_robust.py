@@ -608,6 +608,16 @@ class MainOwnedNewsAllowlistTest(unittest.TestCase):
             base, main, b'{"updated_at": "\xff"}'
         ))
 
+    def test_deeply_nested_json_is_refused_not_raised(self) -> None:
+        # Валидный JSON глубже лимита рекурсии парсера: json.loads бросает
+        # RecursionError. Это невалидный снимок (fail-closed отказ), а не
+        # падение merge трейсбеком.
+        deep = "[" * 200_000 + "]" * 200_000
+        base = {"updated_at": "t0", "sources": ["a"], "items": [{"id": 1}]}
+        main = {"updated_at": "t2", "sources": ["a"], "items": [{"id": 1}]}
+        self.assertFalse(can_discard_pr_news_snapshot(base, main, deep))
+        self.assertFalse(can_discard_pr_news_snapshot(deep, main, base))
+
 
 class MainOwnedNewsRebaseTest(unittest.TestCase):
     """Настоящий git по сценариям main-owned data/news.json."""
@@ -906,6 +916,29 @@ class MainOwnedNewsRebaseTest(unittest.TestCase):
         audit = stderr.getvalue()
         self.assertIn("news data/news.json: refuse PR snapshot", audit)
         self.assertIn("dropped entries without 50-cap rotation", audit)
+        self.assertEqual(self._origin_ref(sc, sc.branch), sc.pr_before)
+        self.assertEqual(self._origin_ref(sc, "main"), sc.main_ref)
+
+    def test_deeply_nested_news_snapshot_is_refused_not_raised(self) -> None:
+        # PR-снимок news.json глубже лимита рекурсии парсера: RecursionError
+        # обязан стать отказом (rebase не пушится), а не трейсбеком.
+        deep = "[" * 200_000 + "]" * 200_000 + "\n"
+        sc = self._build(
+            base_files={
+                "data/news.json": self._news_text("t0", ["a"], [{"id": 1}]),
+                "app.js": "console.log(1)\n",
+            },
+            pr_files={
+                "data/news.json": deep,
+                "app.js": "console.log(2)\n",
+            },
+            main_files={
+                "data/news.json": self._news_text("t2", ["a"], [{"id": 1}])
+            },
+        )
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertIsNone(rebase_pr_branch(sc.work, sc.branch, "main", ""))
         self.assertEqual(self._origin_ref(sc, sc.branch), sc.pr_before)
         self.assertEqual(self._origin_ref(sc, "main"), sc.main_ref)
 

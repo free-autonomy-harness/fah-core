@@ -227,7 +227,7 @@ def _coerce_news_snapshot(value: Any) -> tuple[Any, bool]:
             if not text.strip():
                 return _MISSING, False
             return json.loads(text), True
-        except (json.JSONDecodeError, UnicodeDecodeError):
+        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
             return _MISSING, False
     return value, True
 
@@ -539,7 +539,7 @@ def resolve_generated_conflicts(
                 pr_value = (
                     json.loads(pr_text) if pr_text is not None else _MISSING
                 )
-            except (json.JSONDecodeError, TypeError):
+            except (json.JSONDecodeError, TypeError, RecursionError):
                 return False
             discard, reason = _news_snapshot_decision(
                 base_value, main_value, pr_value
@@ -561,7 +561,7 @@ def resolve_generated_conflicts(
             base_value = json.loads(base_text) if base_text is not None else _MISSING
             main_value = json.loads(main_text)
             pr_value = json.loads(pr_text) if pr_text is not None else _MISSING
-        except (json.JSONDecodeError, TypeError):
+        except (json.JSONDecodeError, TypeError, RecursionError):
             return False
         merged, conflicts = merge_json_three_way(base_value, main_value, pr_value)
         if conflicts or merged is _MISSING:
@@ -607,7 +607,7 @@ def _apply_main_owned_news_after_rebase(
             base_value = json.loads(base_text) if base_text is not None else _MISSING
             main_value = json.loads(main_text)
             pr_value = json.loads(pr_text) if pr_text is not None else _MISSING
-        except (json.JSONDecodeError, TypeError):
+        except (json.JSONDecodeError, TypeError, RecursionError):
             _audit_news_decision(path, "refuse", "invalid json snapshot")
             return False
         discard, reason = _news_snapshot_decision(
