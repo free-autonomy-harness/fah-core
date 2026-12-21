@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -665,6 +666,30 @@ class AgentVsPipelineFinishedTest(unittest.TestCase):
         self.assertFalse(progress_check.agent_finished({"finished": "no"}))
         self.assertFalse(progress_check.agent_finished(None))
 
+    def test_agent_finished_accepts_da_string(self) -> None:
+        """Docstring обещает "да": русский отчёт не должен терять finished.
+
+        Молчаливый пропуск здесь скрывал правило 3 (finished при failed-этапе).
+        """
+        self.assertTrue(progress_check.agent_finished({"finished": "да"}))
+        self.assertTrue(progress_check.agent_finished({"finished": " Да "}))
+        text = self.collect(
+            {"patch": {"state": "failed"}}, {"iteration": 1, "finished": "да"}
+        )
+        contradictions = progress_check.find_contradictions(text)
+        self.assertEqual(len(contradictions), 1)
+        self.assertIn("failed", contradictions[0])
+
+    def test_agent_finished_non_dict_is_false_not_crash(self) -> None:
+        """Враждебный вход: list вместо state не бросает AttributeError."""
+        self.assertFalse(progress_check.agent_finished(["finished", True]))  # type: ignore[arg-type]
+
+    def test_pipeline_finished_fails_closed_on_non_string_values(self) -> None:
+        """Unhashable/list значения этапов не роняют TypeError и не закрывают конвейер."""
+        self.assertFalse(progress_check.pipeline_finished({"merge": ["done"]}))  # type: ignore[dict-item]
+        self.assertFalse(progress_check.pipeline_finished({"merge": {"state": "done"}}))  # type: ignore[dict-item]
+        self.assertTrue(progress_check.pipeline_finished({"merge": "done"}))
+
 
 class FinishedStageConsistencyTest(unittest.TestCase):
     """#342: finished: true требует завершённых этапов конвейера."""
@@ -923,6 +948,56 @@ class MergeBlockerTest(unittest.TestCase):
                 [bot_comment(contradictory)], [], bot=BOT
             )
         )
+
+
+class ArchiveAndMalformedStageTest(unittest.TestCase):
+    """Архив прошлого прогона не аргумент; кривое значение этапа не теряется."""
+
+    @staticmethod
+    def archived_progress(progress: dict[str, Any]) -> str:
+        return (
+            "<details><summary>Предыдущий прогон (архив)</summary>\n\n"
+            + PROGRESS_MARKER
+            + "\n```json\n"
+            + json.dumps(progress)
+            + "\n```\n\n</details>"
+        )
+
+    def test_archived_progress_json_is_not_a_current_claim(self) -> None:
+        """JSON-маркер внутри <details> не возвращает старые failed/pending."""
+        text = (
+            self.archived_progress(
+                {"pr": {"state": "failed"}, "merge": {"state": "pending"}}
+            )
+            + "\n\n"
+            + state_comment({"iteration": 1, "finished": True})
+        )
+        self.assertEqual(progress_check.find_contradictions(text), [])
+
+    def test_current_progress_after_archive_wins(self) -> None:
+        """Если свежий прогресс идёт после архива, читается свежий."""
+        text = (
+            self.archived_progress({"pr": {"state": "failed"}})
+            + "\n\n"
+            + render_progress({"pr": {"state": "done"}, "merge": {"state": "done"}})
+            + "\n\n"
+            + state_comment({"iteration": 1, "finished": True})
+        )
+        self.assertEqual(progress_check.find_contradictions(text), [])
+
+    def test_bare_string_stage_state_is_not_silently_dropped(self):
+        """{"patch": "failed"} — упавший этап, а не «этапа нет»."""
+        text = (
+            PROGRESS_MARKER
+            + "\n```json\n"
+            + json.dumps({"patch": "failed"})
+            + "\n```\n\n"
+            + state_comment({"iteration": 1, "finished": True})
+        )
+        contradictions = progress_check.find_contradictions(text)
+        self.assertEqual(len(contradictions), 1)
+        self.assertIn("Патч и guard", contradictions[0])
+        self.assertIn("failed", contradictions[0])
 
 
 if __name__ == "__main__":

@@ -215,6 +215,46 @@ def _safe_marked_json(text: str, marker: str) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+def _archive_ranges(text: str) -> list[tuple[int, int]]:
+    """Границы ``<details>``-архивов (с балансом вложенности, как _strip_archive)."""
+    ranges: list[tuple[int, int]] = []
+    depth = 0
+    start = 0
+    for match in _DETAILS_TAG_RE.finditer(text):
+        if match.group(0).startswith("</"):
+            if depth == 0:
+                continue
+            depth -= 1
+            if depth == 0:
+                ranges.append((start, match.end()))
+        else:
+            if depth == 0:
+                start = match.start()
+            depth += 1
+    if depth > 0:
+        ranges.append((start, len(text)))
+    return ranges
+
+
+def _marked_json_outside_archive(text: str, marker: str) -> dict[str, Any] | None:
+    """_safe_marked_json, но маркер внутри <details>-архива не считается.
+
+    Текстовый анализ уже выбрасывает архив (``_strip_archive``); JSON-блок
+    прошлого прогона внутри <details> не должен возвращаться как текущее
+    утверждение. Маркер вне архива разбирается ровно как раньше.
+    """
+    source = str(text or "")
+    ranges = _archive_ranges(source)
+    position = 0
+    while True:
+        index = source.find(marker, position)
+        if index < 0:
+            return None
+        if not any(start <= index < end for start, end in ranges):
+            return _safe_marked_json(source[index:], marker)
+        position = index + len(marker)
+
+
 def _stage_states_from_json(progress: dict[str, Any]) -> dict[str, str]:
     """Состояния этапов текущего прогона из JSON progress-блока.
 
@@ -224,6 +264,10 @@ def _stage_states_from_json(progress: dict[str, Any]) -> dict[str, str]:
     out: dict[str, str] = {}
     for key, _label in PROGRESS_STAGES:
         item = progress.get(key)
+        # Голое строковое значение этапа ("failed") понимаем как state:
+        # молча терять упавший этап нельзя, это скрывает противоречие.
+        if isinstance(item, str):
+            item = {"state": item}
         if not isinstance(item, dict):
             continue
         state = str(item.get("state") or "").strip().lower()
@@ -261,7 +305,10 @@ def agent_finished(state: dict[str, Any] | None) -> bool:
     утверждение об агенте, а не о конвейере: PR/verify/merge/deploy после
     него ведёт харнес (см. ``pipeline_finished``).
     """
-    return truthy(str((state or {}).get("finished")))
+    if not isinstance(state, dict):
+        return False
+    value = _norm(state.get("finished"))
+    return truthy(value) or value == "да"
 
 
 def pipeline_finished(stages: dict[str, str] | None) -> bool:
@@ -278,7 +325,11 @@ def pipeline_finished(stages: dict[str, str] | None) -> bool:
     if not recorded:
         return False
     if any(
-        value in _UNFINISHED_STATES or value == "failed"
+        # Не-строковое значение этапа не доказывает завершение: fail-closed
+        # вместо TypeError на unhashable (list/dict) враждебного входа.
+        not isinstance(value, str)
+        or value in _UNFINISHED_STATES
+        or value == "failed"
         for value in recorded.values()
     ):
         return False
@@ -396,8 +447,8 @@ def _find(text: str) -> list[_Finding]:
     if not raw.strip():
         return []
 
-    progress = _safe_marked_json(raw, PROGRESS_MARKER)
-    state = _safe_marked_json(raw, STATE_MARKER)
+    progress = _marked_json_outside_archive(raw, PROGRESS_MARKER)
+    state = _marked_json_outside_archive(raw, STATE_MARKER)
     # Архив прошлого прогона выбрасываем из текстового анализа: строки
     # «предыдущего прогона» не описывают текущее состояние задачи.
     stripped = _strip_archive(raw)
