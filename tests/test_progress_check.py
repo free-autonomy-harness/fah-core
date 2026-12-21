@@ -986,6 +986,23 @@ class MergeBlockerTest(unittest.TestCase):
         self.assertEqual(len(blockers), 1)
         self.assertIn("calls=inf", blockers[0])
 
+    def test_hostile_json_infinite_counters_block_without_crash(self):
+        """Реальный JSON 1e999 → float('inf') не роняет гейт трейсбеком.
+
+        ``int(float('inf'))`` бросает OverflowError, а не ValueError: без его
+        перехвата исключение уходило из валидатора в publish и закрывало PR с
+        удалением ветки. Неконечный счётчик остаётся невозможным числом, то
+        есть блокером merge, а не разрешением.
+        """
+        hostile = (
+            "<!-- harness-state v1 -->\n```json\n"
+            '{"finished": true, "subagents": {"calls": 1e999, "failed": 2}}\n'
+            "```"
+        )
+        blockers = progress_check.find_merge_blockers(hostile)
+        self.assertEqual(len(blockers), 1)
+        self.assertIn("calls=inf", blockers[0])
+
     def test_empty_and_legacy_text_does_not_block(self):
         """Пустой/битый/старый текст не выдумывает блокеров (и не падает)."""
         broken = PROGRESS_MARKER + "\n```json\n{not json\n```\n"
