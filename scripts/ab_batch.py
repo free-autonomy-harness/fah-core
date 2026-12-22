@@ -1157,30 +1157,73 @@ class Batch:
         meta: dict[str, Any] = {}
         if meta_path.exists():
             try:
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                loaded_meta = json.loads(meta_path.read_text(encoding="utf-8"))
             except (ValueError, RecursionError):
                 # ValueError покрывает JSONDecodeError/UnicodeDecodeError и
                 # лимит 4300 цифр у int; RecursionError — глубокая вложенность.
                 metrics["error"] = "artifact: meta.json не парсится"
+            except OSError as exc:
+                # Каталог вместо файла или нет прав на чтение: артефакт битый,
+                # но сбор метрик не падает.
+                metrics["error"] = f"artifact: meta.json: {exc.strerror or exc}"
+            else:
+                if isinstance(loaded_meta, dict):
+                    meta = loaded_meta
+                else:
+                    # Top-level не объект (null/число/строка/массив) — fail-closed:
+                    # не используем и фиксируем ошибку артефакта.
+                    metrics["error"] = "artifact: meta.json не объект"
         if meta:
-            attempts = [a for a in meta.get("attempts") or [] if a.get("kind") != "preflight"]
-            metrics["attempts"] = len(attempts)
-            route_time = sum(float(a.get("duration_s") or 0) for a in attempts)
+            raw_attempts = meta.get("attempts")
+            attempts: list[dict[str, Any]] = []
+            if isinstance(raw_attempts, list):
+                attempts = [
+                    a for a in raw_attempts
+                    if isinstance(a, dict) and a.get("kind") != "preflight"
+                ]
+                metrics["attempts"] = len(attempts)
+            elif raw_attempts is None:
+                metrics["attempts"] = 0
+            # Иначе (мусор: строка/число/объект) attempts остаётся None (unknown).
+            route_time = 0.0
+            for attempt in attempts:
+                try:
+                    route_time += float(attempt.get("duration_s") or 0)
+                except (TypeError, ValueError):
+                    continue
             metrics["wall_s"] = round(route_time, 1) if route_time else None
             metrics["meta_status"] = meta.get("status")
-            blob = json.dumps(meta, ensure_ascii=False)
+            try:
+                blob = json.dumps(meta, ensure_ascii=False)
+            except RecursionError:
+                # meta распарсилась, но слишком глубока для ре-сериализации.
+                blob = ""
             if PROVIDER_ERROR_RE.search(blob):
                 metrics["provider_error"] = True
             if meta.get("error"):
                 metrics["error"] = str(meta["error"])[:500]
         memory_path = dest / "memory.json"
         if memory_path.exists():
+            memory: Any = None
+            memory_loaded = False
             try:
                 memory = json.loads(memory_path.read_text(encoding="utf-8"))
-                metrics["lessons"] = len(memory.get("lesson_ids") or [])
+                memory_loaded = True
             except (ValueError, RecursionError):
                 # Битый memory.json не должен ронять сбор метрик.
                 pass
+            except OSError:
+                # Каталог вместо файла или нет прав на чтение.
+                pass
+            if isinstance(memory, dict):
+                lesson_ids = memory.get("lesson_ids")
+                if isinstance(lesson_ids, list):
+                    metrics["lessons"] = len(lesson_ids)
+                elif lesson_ids is None:
+                    metrics["lessons"] = 0
+                # Иначе (мусор) lessons остаётся None (unknown).
+            elif memory_loaded and metrics["error"] is None:
+                metrics["error"] = "artifact: memory.json не объект"
         usage_report = aggregate(dest)
         metrics["cost_usd"] = usage_cost_usd(usage_report)
         patch_size, patch_files = patch_stats_from_dir(dest)

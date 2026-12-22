@@ -225,6 +225,32 @@ def fake_artifact(meta: str, lessons: int = 2, cost: float = 0.01) -> dict[str, 
     }
 
 
+class LayoutArtifactGitHub(FakeGitHub):
+    """FakeGitHub, раскладывающий артефакт по layout: файл/каталог/без прав.
+
+    Значение layout: JSON-текст файла, ``"dir"`` (каталог с именем файла)
+    или ``"unreadable"`` (файл без прав на чтение).
+    """
+
+    def __init__(self, layout: dict[str, str]) -> None:
+        super().__init__()
+        self.layout = layout
+
+    def download_artifact_named(self, repo, run_id, name, dest):
+        dest = Path(dest)
+        dest.mkdir(parents=True, exist_ok=True)
+        for filename, kind in self.layout.items():
+            path = dest / filename
+            if kind == "dir":
+                path.mkdir()
+            elif kind == "unreadable":
+                path.write_text("{}", encoding="utf-8")
+                path.chmod(0)
+            else:
+                path.write_text(kind, encoding="utf-8")
+        return dest
+
+
 def make_config(tmpdir: str, pairs, **overrides):
     cfg = {
         "pairs": pairs,
@@ -1311,6 +1337,97 @@ class CollectMetricsJsonLimitsTest(unittest.TestCase):
             batch = ab_batch.Batch(api, make_config(tmp, pairs=[]))
             metrics = batch.collect_metrics(562)
             self.assertEqual(metrics["error"], "artifact: meta.json не парсится")
+
+    def _collect_artifact(self, artifact=None, *, layout=None):
+        """Метрики для артефакта: обычного (artifact) или специального (layout)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            if layout is not None:
+                api = LayoutArtifactGitHub(layout)
+            else:
+                api = FakeGitHub()
+                api.artifacts[563] = artifact or {}
+            batch = ab_batch.Batch(api, make_config(tmp, pairs=[]))
+            return batch.collect_metrics(563)
+
+    def test_collect_metrics_survives_non_object_meta(self):
+        # Top-level не объект: не .get по числу/строке/массиву и не падение.
+        for payload in ("null", "5", '"str"', "[1, 2]"):
+            with self.subTest(payload=payload):
+                metrics = self._collect_artifact({"meta.json": payload})
+                self.assertEqual(metrics["error"], "artifact: meta.json не объект")
+                self.assertIsNone(metrics["attempts"])
+                self.assertIsNone(metrics["wall_s"])
+
+    def test_collect_metrics_survives_non_object_memory(self):
+        for payload in ("null", "5", '"str"', "[1]"):
+            with self.subTest(payload=payload):
+                metrics = self._collect_artifact(
+                    {"meta.json": make_meta(), "memory.json": payload}
+                )
+                self.assertEqual(metrics["error"], "artifact: memory.json не объект")
+                self.assertIsNone(metrics["lessons"])
+
+    def test_collect_metrics_survives_deep_array_meta(self):
+        metrics = self._collect_artifact({"meta.json": "[" * 1000 + "]" * 1000})
+        self.assertEqual(metrics["error"], "artifact: meta.json не объект")
+        self.assertIsNone(metrics["attempts"])
+
+    def test_collect_metrics_survives_garbage_attempts(self):
+        cases = (("nope", None), ({"kind": "route"}, None), ([1, 2], 0))
+        for attempts, expected in cases:
+            with self.subTest(attempts=attempts):
+                metrics = self._collect_artifact(
+                    {"meta.json": json.dumps({"attempts": attempts})}
+                )
+                self.assertEqual(metrics["attempts"], expected)
+                self.assertIsNone(metrics["wall_s"])
+
+    def test_collect_metrics_counts_only_dict_attempts(self):
+        meta = {"attempts": [
+            1,
+            {"kind": "route", "duration_s": 10},
+            {"kind": "preflight", "duration_s": 1},
+            "x",
+        ]}
+        metrics = self._collect_artifact({"meta.json": json.dumps(meta)})
+        self.assertEqual(metrics["attempts"], 1)
+        self.assertEqual(metrics["wall_s"], 10.0)
+
+    def test_collect_metrics_survives_garbage_duration(self):
+        meta = {"attempts": [{"kind": "route", "duration_s": "abc"}]}
+        metrics = self._collect_artifact({"meta.json": json.dumps(meta)})
+        self.assertEqual(metrics["attempts"], 1)
+        self.assertIsNone(metrics["wall_s"])
+
+    def test_collect_metrics_survives_garbage_lesson_ids(self):
+        metrics = self._collect_artifact(
+            {"meta.json": make_meta(), "memory.json": json.dumps({"lesson_ids": 5})}
+        )
+        self.assertIsNone(metrics["lessons"])
+
+    def test_collect_metrics_survives_meta_directory(self):
+        metrics = self._collect_artifact(layout={"meta.json": "dir"})
+        self.assertTrue(metrics["error"].startswith("artifact: meta.json:"))
+        self.assertIsNone(metrics["attempts"])
+
+    def test_collect_metrics_survives_memory_directory(self):
+        metrics = self._collect_artifact(
+            layout={"meta.json": make_meta(), "memory.json": "dir"}
+        )
+        self.assertIsNone(metrics["lessons"])
+
+    @unittest.skipIf(os.geteuid() == 0, "root читает файл без прав")
+    def test_collect_metrics_survives_unreadable_meta(self):
+        metrics = self._collect_artifact(layout={"meta.json": "unreadable"})
+        self.assertTrue(metrics["error"].startswith("artifact: meta.json:"))
+        self.assertIsNone(metrics["attempts"])
+
+    @unittest.skipIf(os.geteuid() == 0, "root читает файл без прав")
+    def test_collect_metrics_survives_unreadable_memory(self):
+        metrics = self._collect_artifact(
+            layout={"meta.json": make_meta(), "memory.json": "unreadable"}
+        )
+        self.assertIsNone(metrics["lessons"])
 
 
 class ProbeArtifactsRetentionTest(unittest.TestCase):
