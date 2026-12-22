@@ -538,6 +538,67 @@ class KeyCapacityUnitTest(unittest.TestCase):
         self.assertEqual(dispatch.subq_slot_for_issue(10**9 + 1, env), 10**9 + 1)
         self.assertEqual(dispatch.subq_slot_for_issue(2 * 10**9 + 1, env), 1)
 
+    def test_issue_selection_over_maxsize_does_not_overflow(self) -> None:
+        # k*limit > sys.maxsize: len() сетки честно бросает OverflowError,
+        # bool() раньше падал вместе с ним, и subq_slot_for_issue умирал на
+        # ровном месте. Выбор слота обязан остаться точной арифметикой int.
+        huge = {"HARNESS_KEY_LIMIT_SUBQ": str(10**18)}
+        for index in range(1, 11):
+            name = "SUBQ_API_KEY" if index == 1 else f"SUBQ_API_KEY_{index}"
+            huge[name] = f"k{index}"
+        total = 10 * 10**18
+        self.assertGreater(total, sys.maxsize)
+        with redirect_stdout(io.StringIO()):
+            grid = dispatch.subq_slot_numbers(huge)
+        with self.assertRaises(OverflowError):
+            len(grid)
+        # bool не должен наследовать overflow от len.
+        self.assertTrue(bool(grid))
+        self.assertEqual(grid.total, total)
+        self.assertIn(f"len={total}", repr(grid))
+        self.assertEqual(dispatch.subq_slot_for_issue(1, huge), 1)
+        self.assertEqual(dispatch.subq_slot_for_issue(10**18, huge), 10**18)
+        self.assertEqual(
+            dispatch.subq_slot_for_issue(10**18 + 1, huge), 10**18 + 1
+        )
+        self.assertEqual(dispatch.subq_slot_for_issue(total, huge), total)
+        self.assertEqual(dispatch.subq_slot_for_issue(total + 1, huge), 1)
+        self.assertEqual(dispatch.subq_slot_for_issue(total + 7, huge), 7)
+
+        # Ровно maxsize+1 на одном ключе: len() тоже переполняется.
+        single = {
+            "SUBQ_API_KEY": "k1",
+            "HARNESS_KEY_LIMIT_SUBQ": str(sys.maxsize + 1),
+        }
+        with redirect_stdout(io.StringIO()):
+            grid = dispatch.subq_slot_numbers(single)
+        with self.assertRaises(OverflowError):
+            len(grid)
+        self.assertEqual(
+            dispatch.subq_slot_for_issue(1, single), 1
+        )
+        self.assertEqual(
+            dispatch.subq_slot_for_issue(sys.maxsize + 1, single), sys.maxsize + 1
+        )
+        self.assertEqual(dispatch.subq_slot_for_issue(sys.maxsize + 2, single), 1)
+
+    def test_grid_membership_follows_index_protocol(self) -> None:
+        # Та же семантика, что у конструктора: operator.index → int-подобные
+        # принимаются, float/str/None → False без исключения.
+        grid = dispatch.SubqSlotGrid([1], 5)  # слоты 1..5
+        self.assertIn(1, grid)
+        self.assertIn(True, grid)  # bool — это int, как у list
+        self.assertNotIn(1.0, grid)
+        self.assertNotIn("1", grid)
+        self.assertNotIn(None, grid)
+        try:
+            import numpy as np
+        except ImportError:  # pragma: no cover - numpy не в requirements.txt
+            np = None
+        if np is not None:
+            self.assertIn(np.int64(1), grid)
+            self.assertNotIn(np.int64(6), grid)
+
     def test_grid_getitem_follows_list_index_protocol(self) -> None:
         # Sequence как list: bool — это int, а float/str не коэрсятся молча.
         grid = dispatch.SubqSlotGrid([1], 5)

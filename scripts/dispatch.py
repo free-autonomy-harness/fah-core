@@ -600,7 +600,9 @@ class SubqSlotGrid(Sequence[int]):
     Материализовать все номера нельзя: лимит приходит из доверенного
     конфига, и уже при ``limit=10**6`` это десятки мегабайт, а при
     ``limit=10**9`` — гигабайты. Сетка хранит только индексы живых ключей и
-    лимит; ``len``/``[]``/``in`` считаются арифметикой блока.
+    лимит; ``total``/``[]``/``in`` считаются арифметикой блока. ``len()``
+    ограничен sys.maxsize и для гигантских сеток честно бросает
+    OverflowError, поэтому внутренний код использует ``total`` (и ``bool``).
 
     Индексы валидируются в конструкторе: принимаются только канонические
     int 1..SUBQ_MAX_KEY_INDEX, всё остальное (0, отрицательные, bool,
@@ -639,16 +641,30 @@ class SubqSlotGrid(Sequence[int]):
     def indices(self) -> tuple[int, ...]:
         return self._indices
 
+    @property
+    def total(self) -> int:
+        """Точное число слотов как int, без ограничения sys.maxsize.
+
+        В отличие от ``len()`` не бросает OverflowError: на этом свойстве
+        держится выбор слота для гигантских лимитов.
+        """
+        return self._total()
+
     def _total(self) -> int:
         """Точная длина сетки как int, без ограничения sys.maxsize.
 
         ``len()`` поверх неё честно бросает OverflowError для гигантских
-        лимитов, но ``[]``/``in`` остаются арифметикой и работают.
+        лимитов, но ``total``/``[]``/``in`` остаются арифметикой и работают.
         """
         return len(self._indices) * self._limit
 
     def __len__(self) -> int:
         return self._total()
+
+    def __bool__(self) -> bool:
+        # Не через __len__: для k*limit > sys.maxsize len() бросает
+        # OverflowError, а непустая сетка всё равно истинна.
+        return bool(self._indices) and self._limit > 0
 
     def __getitem__(self, key: int | slice) -> int | list[int]:
         total = self._total()  # не len(): для 16×10^18 он бросает OverflowError
@@ -663,22 +679,32 @@ class SubqSlotGrid(Sequence[int]):
         return (self._indices[block] - 1) * self._limit + offset + 1
 
     def __contains__(self, slot: object) -> bool:
-        if not isinstance(slot, int) or isinstance(slot, bool):
+        # Та же семантика, что у конструктора: operator.index принимает
+        # int-подобные (bool → int, np.int64), а float/str → TypeError → False.
+        try:
+            number = operator.index(slot)
+        except TypeError:
             return False
-        if slot < 1 or self._limit < 1:
+        if number < 1 or self._limit < 1:
             return False
-        return (slot - 1) // self._limit + 1 in self._index_set
+        return (number - 1) // self._limit + 1 in self._index_set
 
     def __iter__(self) -> Iterator[int]:
         for index in self._indices:
             start = (index - 1) * self._limit + 1
             yield from range(start, start + self._limit)
 
+    def __reversed__(self) -> Iterator[int]:
+        # Sequence.__reversed__ идёт через len(self) и падал бы на гигантской
+        # сетке; здесь та же арифметика, что и в __getitem__.
+        for index in range(self._total() - 1, -1, -1):
+            yield self[index]
+
     def __eq__(self, other: object) -> bool:
         if isinstance(other, SubqSlotGrid):
             return (self._indices, self._limit) == (other._indices, other._limit)
         if isinstance(other, Sequence) and not isinstance(other, (str, bytes)):
-            return len(self) == len(other) and all(
+            return self._total() == len(other) and all(
                 left == right for left, right in zip(self, other)
             )
         return NotImplemented
@@ -686,7 +712,7 @@ class SubqSlotGrid(Sequence[int]):
     def __repr__(self) -> str:
         return (
             f"SubqSlotGrid(indices={list(self._indices)}, "
-            f"limit={self._limit}, len={len(self)})"
+            f"limit={self._limit}, len={self._total()})"
         )
 
 
@@ -702,7 +728,7 @@ def subq_slot_numbers(env: Mapping[str, str] | None = None) -> SubqSlotGrid:
     Возвращается ленивая :class:`SubqSlotGrid` (read-only Sequence): номера
     не материализуются, память O(1) от лимита. work-side formula pending
     fah-work#70 (в fah-work main пока ordinal-выбор). Пустая сетка
-    (``len == 0``) = живых ключей нет (или лимит не задан).
+    (``total == 0``) = живых ключей нет (или лимит не задан).
     """
     source = os.environ if env is None else env
     limit = provider_key_limit("subq", source)
@@ -723,18 +749,23 @@ def subq_slot_for_issue(
 ) -> int | None:
     """Канонический слот issue: round-robin по живым каноническим номерам.
 
-    ``slots[(issue - 1) % len(slots)]`` (work-side formula pending
+    ``slots[(issue - 1) % slots.total]`` (work-side formula pending
     fah-work#70; в fah-work main пока ``ordered[(slot - 1) % len]``). Один и
     тот же issue получает стабильный слот. Нет живых слотов или issue < 1 →
     None (fail-closed).
+
+    ``slots.total``, а не ``len(slots)``/``bool(slots)``: для лимита
+    ``k*limit > sys.maxsize`` len() бросает OverflowError, и dispatch падал бы
+    на ровном месте. ``total`` — точная арифметика int без этого предела.
     """
     issue = int(issue)
     if issue < 1:
         return None
     slots = subq_slot_numbers(env)
-    if not slots:
+    total = slots.total
+    if total < 1:
         return None
-    return slots[(issue - 1) % len(slots)]
+    return slots[(issue - 1) % total]
 
 
 def active_subq_key_slot(
