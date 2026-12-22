@@ -514,9 +514,10 @@ class MainOwnedNewsAllowlistTest(unittest.TestCase):
                 )
 
     def test_deletion_semantics_respect_50_cap_rotation(self) -> None:
-        # R3 (T46): пропажа item объяснима только ротацией 50-cap (снимок на
-        # лимите и пропал ровно хвост). У sources лимита нет: любая пропажа,
-        # которую main не удалял, — ручная дельта (fail-closed).
+        # R3 (T46): пропажа элемента объяснима только ротацией 50-cap (снимок
+        # на лимите и пропал ровно хвост). Лимит 50 общий для items и sources:
+        # любая не-хвостовая пропажа, которую main не удалял, — ручная дельта
+        # (fail-closed).
 
         def items(ids: list[int]) -> list[dict]:
             return [{"id": i, "title": f"item-{i}"} for i in ids]
@@ -559,14 +560,50 @@ class MainOwnedNewsAllowlistTest(unittest.TestCase):
                 [0, *base_items[1:]], base_sources
             ),
             "incomplete counter": snapshot(base_items[:-1], base_sources),
-            # sources без 50-cap: пропажа даже хвостового source при снимке
-            # ровно на 50 НЕ объяснима ротацией.
+            # Не-хвостовая пропажа source при снимке ровно на 50 не
+            # объяснима ротацией: лимит есть, но пропадать обязан хвост.
             "middle source dropped": snapshot(
                 base_items, [0, *base_sources[:24], *base_sources[25:]]
             ),
             "incomplete source counter": snapshot(
                 base_items, base_sources[:-1]
             ),
+        }
+        for name, pr_snapshot in refused.items():
+            with self.subTest(name=name):
+                self.assertFalse(
+                    can_discard_pr_news_snapshot(base, main, pr_snapshot)
+                )
+
+    def test_sources_rotation_respects_50_cap(self) -> None:
+        # Тот же лимит 50 применяется к sources: хвостовая пропажа при
+        # снимке ровно на лимите — ротация, а не ручная дельта.
+        base_sources = [f"src-{i}" for i in range(1, 51)]
+        items = [{"id": i, "title": f"item-{i}"} for i in range(1, 51)]
+        base = {"updated_at": "t0", "sources": base_sources, "items": items}
+        main = {
+            "updated_at": "t2",
+            "sources": ["src-0", *base_sources],
+            "items": items,
+        }
+
+        def snapshot(source_ids: list[int]) -> dict:
+            return {
+                "updated_at": "t1",
+                "sources": [f"src-{i}" for i in source_ids],
+                "items": items,
+            }
+
+        # Снимок ровно на 50: добавлен src-0, пропал только хвост src-50.
+        self.assertTrue(can_discard_pr_news_snapshot(
+            base, main, snapshot([0, *range(1, 50)])
+        ))
+        refused = {
+            "head dropped": snapshot([0, *range(2, 51)]),
+            "middle dropped": snapshot(
+                [0, *range(1, 25), *range(26, 51)]
+            ),
+            "below cap": snapshot(range(1, 50)),
         }
         for name, pr_snapshot in refused.items():
             with self.subTest(name=name):
@@ -913,32 +950,51 @@ class MainOwnedNewsRebaseTest(unittest.TestCase):
                 self.assertEqual(self._origin_ref(sc, "main"), sc.main_ref)
 
     def test_refusal_reason_is_audited(self) -> None:
-        # stderr-аудит несёт новую причину отказа (не содержимое ленты).
+        # stderr-аудит несёт новую причину отказа (не содержимое ленты) для
+        # обоих списков: items и sources судятся одинаково.
         base_items = [{"id": i, "title": f"item-{i}"} for i in range(1, 4)]
-        sc = self._build(
-            base_files={
-                "data/news.json": self._news_text("t0", ["a"], base_items),
-                "app.js": "console.log(1)\n",
-            },
-            pr_files={
-                # Удаление головы списка короче лимита 50 не объяснимо.
-                "data/news.json": self._news_text("t1", ["a"], base_items[1:]),
-                "app.js": "console.log(2)\n",
-            },
-            main_files={
-                "data/news.json": self._news_text(
-                    "t2", ["a"], [*base_items, {"id": 4, "title": "four"}]
+        variants = {
+            # Удаление головы items короче лимита 50 не объяснимо.
+            "items": self._news_text("t1", ["a"], base_items[1:]),
+            # Пропажа source, которую main не удалял, тоже не объяснима.
+            "sources": self._news_text("t1", [], base_items),
+        }
+        for key, pr_news in variants.items():
+            with self.subTest(key=key):
+                sc = self._build(
+                    base_files={
+                        "data/news.json": self._news_text(
+                            "t0", ["a"], base_items
+                        ),
+                        "app.js": "console.log(1)\n",
+                    },
+                    pr_files={
+                        "data/news.json": pr_news,
+                        "app.js": "console.log(2)\n",
+                    },
+                    main_files={
+                        "data/news.json": self._news_text(
+                            "t2", ["a", "b"],
+                            [*base_items, {"id": 4, "title": "four"}],
+                        )
+                    },
                 )
-            },
-        )
-        stderr = io.StringIO()
-        with contextlib.redirect_stderr(stderr):
-            self.assertIsNone(rebase_pr_branch(sc.work, sc.branch, "main", ""))
-        audit = stderr.getvalue()
-        self.assertIn("news data/news.json: refuse PR snapshot", audit)
-        self.assertIn("dropped entries without 50-cap rotation", audit)
-        self.assertEqual(self._origin_ref(sc, sc.branch), sc.pr_before)
-        self.assertEqual(self._origin_ref(sc, "main"), sc.main_ref)
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    self.assertIsNone(
+                        rebase_pr_branch(sc.work, sc.branch, "main", "")
+                    )
+                audit = stderr.getvalue()
+                self.assertIn(
+                    "news data/news.json: refuse PR snapshot", audit
+                )
+                self.assertIn(
+                    f"{key} dropped entries without 50-cap rotation", audit
+                )
+                self.assertEqual(
+                    self._origin_ref(sc, sc.branch), sc.pr_before
+                )
+                self.assertEqual(self._origin_ref(sc, "main"), sc.main_ref)
 
     def test_deeply_nested_news_snapshot_is_refused_not_raised(self) -> None:
         # PR-снимок news.json глубже лимита рекурсии парсера: RecursionError
