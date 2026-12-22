@@ -17,6 +17,7 @@ from publish.run import (
     MAX_SUBAGENTS_ENV_BYTES,
     _check_state_depth,
     _subagents_env_value,
+    agent_evidence_parts,
     external_verify_enabled,
     post_state,
 )
@@ -245,6 +246,58 @@ class PublishTest(unittest.TestCase):
                     validate_meta(meta, target="sandbox", issue=7)
                 self.assertIn("invalid route", str(caught.exception))
                 self.assertLessEqual(len(str(caught.exception)), MAX_ERROR_TEXT)
+
+    def test_validate_meta_rejects_deep_model(self) -> None:
+        # model уходит в f-string pr_body: 100k вложенности не должен давать
+        # RecursionError вместо доменной ошибки.
+        for model in (3, _nested(100_000)):
+            with self.subTest(kind=type(model).__name__):
+                meta = {
+                    "target": "sandbox",
+                    "issue": 7,
+                    "status": "success",
+                    "base_sha": "a" * 40,
+                    "model": model,
+                }
+                with self.assertRaises(HarnessError) as caught:
+                    validate_meta(meta, target="sandbox", issue=7)
+                self.assertIn("invalid model", str(caught.exception))
+                self.assertLessEqual(len(str(caught.exception)), MAX_ERROR_TEXT)
+        # Строковый model и его отсутствие валидны.
+        meta = {
+            "target": "sandbox",
+            "issue": 7,
+            "status": "success",
+            "base_sha": "a" * 40,
+            "model": "glm-5.3-flash-cloudflare",
+        }
+        validate_meta(meta, target="sandbox", issue=7)
+        validate_meta({**meta, "model": None}, target="sandbox", issue=7)
+
+    def test_agent_evidence_survives_deep_transcript_and_summary(self) -> None:
+        # str() глубокого transcript/summary вне guard ронял publish
+        # RecursionError'ом (pre-existing).
+        artifact = Path(self.tmp.name) / "artifact-evidence"
+        artifact.mkdir()
+        deep = _nested(100_000)
+        parts, sources = agent_evidence_parts(
+            {"attempts": [{"kind": "route", "route": "r", "exit": 1, "transcript": deep}]},
+            {"summary": deep},
+            artifact,
+        )
+        joined = "\n".join(parts)
+        self.assertIn("transcript", joined)
+        self.assertIn("summary", joined)
+        self.assertLessEqual(len(joined), 1000)
+        self.assertEqual(len(sources), 2)
+        # Обычные значения проходят без изменений.
+        parts, sources = agent_evidence_parts(
+            {"attempts": [{"kind": "route", "route": "r", "exit": 0, "transcript": "hello"}]},
+            {"summary": "done"},
+            artifact,
+        )
+        self.assertEqual(parts, ["hello", "done"])
+        self.assertEqual(len(sources), 2)
 
     def test_40000_deep_subagents_meta_is_a_short_harness_error(self) -> None:
         # meta.json пишет агент: 40000-вложенный subagents проходит
@@ -726,6 +779,19 @@ class PublishTest(unittest.TestCase):
         status = git(self.repo, "status", "--porcelain").stdout
         self.assertIn("README.md", status)
         self.assertNotIn("harness-state.json", status)
+
+    def test_take_state_rejects_invalid_and_deep_json(self) -> None:
+        # read_json не ловил ValueError (битый JSON, int > 4300 цифр) и
+        # RecursionError (глубокая вложенность): take_state обязан отдать
+        # доменную ошибку, а не сырое исключение.
+        path = self.repo / "harness-state.json"
+        for raw in ("{broken", "[" * 100_000 + "]" * 100_000):
+            with self.subTest(size=len(raw)):
+                path.write_text(raw, encoding="utf-8")
+                with self.assertRaises(HarnessError) as caught:
+                    take_state(self.repo)
+                self.assertIn("invalid harness-state.json", str(caught.exception))
+                self.assertTrue(path.exists())
 
     def test_find_open_pr_ignores_other_base(self) -> None:
         api = mock.Mock()

@@ -2355,6 +2355,19 @@ def recheck_updated_head(
 AGENT_REPORT_MAX_CHARS = 4000
 
 
+def _evidence_text(value: Any, label: str) -> str:
+    """str() внешнего значения для evidence: глубина не должна ронять publish.
+
+    ``transcript``/``summary`` пишет агент: на 100k-вложенном JSON ``str``
+    падает RecursionError ещё до обрезки. Возвращаем короткий маркер вместо
+    исходного текста, чтобы evidence-блок не терял остальные части.
+    """
+    try:
+        return str(value or "").strip()
+    except RecursionError:
+        return f"<{label}: слишком глубокая вложенность, текст не показан>"
+
+
 def agent_evidence_parts(
     meta: dict[str, Any], state: dict[str, Any] | None, artifact_dir: Path
 ) -> tuple[list[str], list[str]]:
@@ -2370,7 +2383,7 @@ def agent_evidence_parts(
     for attempt in reversed(attempts):
         if attempt.get("kind") not in (None, "route"):
             continue
-        text = str(attempt.get("transcript") or "").strip()
+        text = _evidence_text(attempt.get("transcript"), "transcript")
         if text:
             sources.append(
                 f"transcript route `{attempt.get('route') or '?'}` "
@@ -2387,7 +2400,7 @@ def agent_evidence_parts(
                 parts.append(answer)
     except OSError:
         pass
-    summary = str((state or {}).get("summary") or "").strip()
+    summary = _evidence_text((state or {}).get("summary"), "summary")
     if summary:
         sources.append("summary из harness-state.json")
         parts.append(summary)

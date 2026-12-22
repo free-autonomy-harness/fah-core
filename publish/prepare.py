@@ -96,6 +96,11 @@ def validate_meta(meta: dict[str, Any], *, target: str, issue: int) -> None:
     route = meta.get("route")
     if route is not None and not isinstance(route, str):
         raise HarnessError(f"invalid route in meta: {_clip(route, 80)}")
+    # model тоже уходит в f-string pr_body: глубокое значение дало бы
+    # RecursionError вместо доменной ошибки.
+    model = meta.get("model")
+    if model is not None and not isinstance(model, str):
+        raise HarnessError(f"invalid model in meta: {_clip(model, 80)}")
 
 
 def load_patch(artifact_dir: Path) -> Path:
