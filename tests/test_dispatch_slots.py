@@ -7,8 +7,8 @@
   один active = один занятый слот; занятость SubQ считается ПО КЛЮЧАМ;
 - за один запуск dispatch поднимает не больше свободных слотов;
 - SubQ-слот канонический: блок индекса i = (i-1)*limit+1..i*limit; issue
-  выбирает из ЖИВЫХ канонических номеров ((issue-1) % len), как в
-  work/scripts/key_slots.py; пустой ключ блока не подменяется чужим;
+  выбирает из ЖИВЫХ канонических номеров ((issue-1) % len); work-side
+  formula pending fah-work#70; пустой ключ блока не подменяется чужим;
 - NVIDIA-слот issue = issue % N (0 → N), тот же, что в work/scripts/key_slots.py;
 - watchdog снимает застрявшие active пачкой (все слоты, не только первый).
 """
@@ -483,9 +483,87 @@ class KeyCapacityUnitTest(unittest.TestCase):
         )
         self.assertEqual(dispatch.subq_slot_numbers({}), [])
 
+    def test_default_limit_grid_keeps_list_contract(self) -> None:
+        # Дефолтный лимит (5 из fah.config.yml): ленивая сетка ведёт себя
+        # как прежний список — len, индексация, срез, членство, итерация.
+        env = {"SUBQ_API_KEY": "k1", "SUBQ_API_KEY_2": "k2"}
+        with redirect_stdout(io.StringIO()):
+            grid = dispatch.subq_slot_numbers(env)
+        expected = list(range(1, 11))
+        self.assertEqual(grid, expected)
+        self.assertEqual(expected, grid)
+        self.assertEqual(len(grid), 10)
+        self.assertEqual(grid[0], 1)
+        self.assertEqual(grid[-1], 10)
+        self.assertEqual(grid[2:5], [3, 4, 5])
+        self.assertIn(10, grid)
+        self.assertNotIn(11, grid)
+        self.assertEqual(list(grid), expected)
+        self.assertEqual(list(reversed(grid)), list(reversed(expected)))
+        self.assertTrue(grid)
+        self.assertFalse(dispatch.subq_slot_numbers({}))
+
+    def test_huge_limit_does_not_materialize_slots(self) -> None:
+        # Лимит приходит из доверенного конфига и может быть огромным:
+        # сетка обязана остаться ленивой. Материализация live*limit давала
+        # 40 MB при 10^6 и ~40 GB при 10^9.
+        import tracemalloc
+
+        env = {
+            "SUBQ_API_KEY": "k1",
+            "SUBQ_API_KEY_2": "k2",
+            "HARNESS_KEY_LIMIT_SUBQ": "1000000000",
+        }
+        tracemalloc.start()
+        try:
+            with redirect_stdout(io.StringIO()):
+                slots = dispatch.subq_slot_numbers(env)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        # O(1), а не live*limit: порог с запасом покрывает разовую загрузку
+        # fah.config.yml, но на порядки ниже 40 MB уже при limit=10^6.
+        self.assertLess(peak, 5 * 1024 * 1024)
+        self.assertEqual(len(slots), 2 * 10**9)
+        self.assertEqual(slots[0], 1)
+        self.assertEqual(slots[10**9 - 1], 10**9)
+        self.assertEqual(slots[10**9], 10**9 + 1)  # начало блока ключа 2
+        self.assertEqual(slots[-1], 2 * 10**9)
+        self.assertIn(1, slots)
+        self.assertIn(10**9 + 1, slots)
+        self.assertNotIn(2 * 10**9 + 1, slots)
+        self.assertEqual(slots[:3], [1, 2, 3])
+        # Выбор issue тоже без материализации: обычный round-robin.
+        self.assertEqual(dispatch.subq_slot_for_issue(1, env), 1)
+        self.assertEqual(dispatch.subq_slot_for_issue(10**9 + 1, env), 10**9 + 1)
+        self.assertEqual(dispatch.subq_slot_for_issue(2 * 10**9 + 1, env), 1)
+
+    def test_non_str_key_values_fail_closed_without_crash(self) -> None:
+        # Значение env может быть не строкой: перечисление такие имена
+        # пропускает, выбор слота обязан вернуть None с логом, а не упасть
+        # на .strip().
+        env = {
+            "SUBQ_API_KEY": 123,
+            "SUBQ_API_KEY_2": None,
+            "SUBQ_API_KEY_3": "k3",
+            "HARNESS_KEY_LIMIT_SUBQ": "5",
+        }
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(dispatch.subq_key_names(env), ["SUBQ_API_KEY_3"])
+            slots = dispatch.subq_slot_numbers(env)
+            self.assertIsNone(dispatch.subq_key_for_slot(1, env))
+            self.assertIsNone(dispatch.subq_key_for_slot(6, env))
+            self.assertEqual(dispatch.subq_key_for_slot(11, env), "SUBQ_API_KEY_3")
+        self.assertEqual(slots, [11, 12, 13, 14, 15])
+        log = out.getvalue()
+        self.assertIn("fail-closed", log)
+        self.assertIn("SUBQ_API_KEY", log)
+        self.assertNotIn("123", log)
+
     def test_issue_slot_selection_matches_work_canonical(self) -> None:
-        # work/key_slots.py: candidates[(issue - 1) % len(candidates)] по живым
-        # каноническим номерам — core и work выбирают один и тот же ключ.
+        # Round-robin по живым каноническим номерам: candidates[(issue-1) %
+        # len(candidates)]. work-side formula pending fah-work#70.
         only_second = {"SUBQ_API_KEY_2": "k2", "HARNESS_KEY_LIMIT_SUBQ": "5"}
         slots = [6, 7, 8, 9, 10]
         self.assertEqual(
@@ -1035,6 +1113,38 @@ class DispatchSlotsTest(unittest.TestCase):
         self.assertEqual(
             dispatch.active_subq_key_slot(api, "o/r", 7, [6, 7, 8, 9, 10]), 8
         )
+
+    def test_active_subq_key_slot_does_not_materialize_valid_slots(self) -> None:
+        # set(valid_slots) на весь канонический диапазон при большом лимите
+        # съел бы память: проверка членства обязана идти по коллекции.
+        class NoIterCollection:
+            def __init__(self, allowed: set[int]) -> None:
+                self.allowed = allowed
+
+            def __contains__(self, item: object) -> bool:
+                return item in self.allowed
+
+            def __iter__(self):
+                raise AssertionError("valid_slots must not be materialized")
+
+            def __len__(self) -> int:
+                return 2 * 10**9
+
+        def progress(key_slot: str) -> dict:
+            return {
+                "id": 1,
+                "user": {"login": "free-autonomy-harness-bot[bot]"},
+                "body": marked(
+                    PROGRESS_MARKER,
+                    {"dispatch": {"state": "done", "key_slot": key_slot}},
+                ),
+            }
+
+        valid = NoIterCollection({6, 7, 8, 9, 10})
+        api = self._api({}, {7: [progress("8")]})
+        self.assertEqual(dispatch.active_subq_key_slot(api, "o/r", 7, valid), 8)
+        api = self._api({}, {7: [progress("11")]})
+        self.assertIsNone(dispatch.active_subq_key_slot(api, "o/r", 7, valid))
 
     def test_active_occupancy_uses_persisted_key_not_recomputed(self) -> None:
         # Issue 7 при текущих 10 слотах пересчиталась бы в слот 7 (ключ 2),
