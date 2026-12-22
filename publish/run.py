@@ -183,6 +183,22 @@ def _int_or(value: Any, default: int) -> int:
         return default
 
 
+def state_iteration(state: dict[str, Any]) -> int:
+    """Номер итерации для лимита: мусор/Infinity → 1, 0 и False тоже 1.
+
+    Прежнее ``int(state.get("iteration") or 1)`` считало 0 и False первой
+    итерацией; ``or 1`` сохраняет это, а ``_int_or`` убирает OverflowError.
+    """
+    return _int_or(state.get("iteration"), 1) or 1
+
+
+def subagents_calls_count(subagents: Any) -> int:
+    """Вызовы сабагентов для отчёта verify: Infinity/NaN/мусор → 0."""
+    if not isinstance(subagents, dict):
+        return 0
+    return _int_or(subagents.get("calls"), 0)
+
+
 def merge_pr_with_gate(
     api: GitHub,
     repo: str,
@@ -2656,7 +2672,7 @@ def publish(args: argparse.Namespace) -> int:
             # Любой прогресс кода сбрасывает серию пустых итераций; иначе
             # продолжаем серию из опубликованного ранее state.
             state["nochange_streak"] = previous_streak if state_only else 0
-            iteration = _int_or(state.get("iteration"), 1)
+            iteration = state_iteration(state)
             branch = f"harness/issue-{args.issue}-continue"
             log(f"iterative task: iteration={iteration} finished={state.get('finished')}")
             # План первой итерации должен быть виден в issue сразу, даже если
@@ -3155,7 +3171,7 @@ def publish(args: argparse.Namespace) -> int:
                         f"- Verify: {checks_line or '—'}\n"
                         f"- Files: {files_line}\n"
                         f"- State: iteration {iteration}, finished={state.get('finished') if state else 'n/a'}\n"
-                        f"- Subagents: {_int_or((subagents or {}).get('calls'), 0)}\n"
+                        f"- Subagents: {subagents_calls_count(subagents)}\n"
                         f"- Publish: {publish_url}{done_when_block}"
                     )
                 },
