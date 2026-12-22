@@ -68,6 +68,9 @@ MAX_ATTEMPTS = 3
 BACKOFF_SECONDS = (1.0, 2.0)
 MAX_RETRY_AFTER = 60.0
 PROBABILITY_TOLERANCE = 0.01
+# Тело HTTP-ошибки внешнего API не ограничено по размеру, а текст исключения
+# уходит в логи и комментарии: detail режем после редакции ключа.
+MAX_ERROR_DETAIL = 300
 
 QUESTION_TYPES = frozenset({"noul", "choice", "score"})
 _QUESTION_FIELDS = frozenset({"name", "type", "instructions", "criteria"})
@@ -378,8 +381,9 @@ def _http_error_detail(exc: urllib.error.HTTPError, key: str) -> str:
         elif inner:
             detail = str(inner)
     if not detail:
-        detail = " ".join(raw.split())[:300]
-    return _redact(detail, key) or "no detail"
+        detail = " ".join(raw.split())[:MAX_ERROR_DETAIL]
+    detail = _redact(detail, key)
+    return detail[:MAX_ERROR_DETAIL] or "no detail"
 
 
 def _post_json(

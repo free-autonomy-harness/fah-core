@@ -626,6 +626,41 @@ class HttpErrorBodyLimitsTest(DecisionTestCase):
             decide("s", [_noul_question()])
         self.assertEqual(fake.call_count, 1)
 
+    def test_400_with_10mb_json_detail_is_capped(self) -> None:
+        # JSON-строку detail json.loads принимает целиком: cap нужен после парсинга.
+        self.urlopen(_http_error(400, b'{"detail": "' + b"x" * 10_000_000 + b'"}'))
+        with self.assertRaises(DecisionModelError) as caught:
+            decide("s", [_noul_question()])
+        self.assertLessEqual(
+            len(str(caught.exception)), decision_model.MAX_ERROR_DETAIL + 32
+        )
+
+    def test_400_with_4300_digit_int_detail_is_capped(self) -> None:
+        # Ровно на лимите int-цифр JSON ещё парсится, detail = str(гигантского int).
+        self.urlopen(_http_error(400, b'{"detail": ' + b"9" * 4300 + b"}"))
+        with self.assertRaises(DecisionModelError) as caught:
+            decide("s", [_noul_question()])
+        self.assertLessEqual(
+            len(str(caught.exception)), decision_model.MAX_ERROR_DETAIL + 32
+        )
+
+    def test_400_detail_is_redacted_before_capping(self) -> None:
+        # Ключ стоит у границы cap: обрезка до редакции оставила бы его префикс.
+        body = (
+            b'{"detail": "'
+            + b"a" * 290
+            + API_KEY.encode("utf-8")
+            + b"b" * 10_000_000
+            + b'"}'
+        )
+        self.urlopen(_http_error(400, body))
+        with self.assertRaises(DecisionModelError) as caught:
+            decide("s", [_noul_question()])
+        message = str(caught.exception)
+        self.assertIn("***", message)
+        self.assertNotIn(API_KEY[:8], message)
+        self.assertLessEqual(len(message), decision_model.MAX_ERROR_DETAIL + 32)
+
 
 class SecretLeakTest(DecisionTestCase):
     def test_key_never_appears_in_http_error(self) -> None:

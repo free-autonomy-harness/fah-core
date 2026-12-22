@@ -1198,6 +1198,22 @@ class GitHubHttpTest(unittest.TestCase):
             with self.assertRaisesRegex(RepoError, r"GitHub API 404"):
                 gh.get_repo("o/r")
 
+    def test_http_error_body_redacts_token(self) -> None:
+        # Тело ответа внешнее и может эхом вернуть токен: в текст ошибки нельзя.
+        gh = GitHub(token="ghp-secret-token")
+        err = urllib.error.HTTPError(
+            "https://api.github.com/repos/o/r",
+            401,
+            "Unauthorized",
+            {},
+            io.BytesIO(b'{"message": "bad credentials ghp-secret-token"}'),
+        )
+        with mock.patch("urllib.request.urlopen", side_effect=err):
+            with self.assertRaises(RepoError) as caught:
+                gh.get_repo("o/r")
+        self.assertNotIn("ghp-secret-token", str(caught.exception))
+        self.assertIn("***", str(caught.exception))
+
     def test_timeout_becomes_repo_error(self) -> None:
         # RN-6: socket timeout не должен вылетать сырым TimeoutError.
         gh = GitHub(token="t0k")

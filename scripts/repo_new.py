@@ -122,9 +122,11 @@ class GitHub:
             with urllib.request.urlopen(req, timeout=60) as resp:
                 payload = resp.read()
         except urllib.error.HTTPError as exc:
-            raise RepoError.api(
-                exc.code, exc.read().decode("utf-8", "replace"), url
-            ) from exc
+            body = exc.read().decode("utf-8", "replace")
+            if self.token:
+                # Тело ответа внешнее: токен не должен попасть в текст ошибки.
+                body = body.replace(self.token, "***")
+            raise RepoError.api(exc.code, body, url) from exc
         except urllib.error.URLError as exc:
             raise RepoError(f"GitHub API network error for {url}: {exc.reason}", url=url) from exc
         except TimeoutError as exc:

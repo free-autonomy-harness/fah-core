@@ -11,7 +11,7 @@ from unittest import mock
 
 from publish.apply import apply_patch, commit_all, has_staged_changes, take_state
 from publish.pr import find_open_pr, pr_body, wait_for_checks
-from publish.prepare import load_meta, load_patch, validate_meta
+from publish.prepare import MAX_ERROR_TEXT, load_meta, load_patch, validate_meta
 from publish.run import external_verify_enabled, post_state
 from scripts.health import heartbeat
 from scripts.common import (
@@ -105,6 +105,53 @@ class PublishTest(unittest.TestCase):
                 (artifact / "meta.json").write_text(raw, encoding="utf-8")
                 with self.assertRaises(HarnessError):
                     load_meta(artifact)
+
+    def test_validate_meta_rejects_non_finite_issue(self) -> None:
+        # JSON 1e999 парсится как inf: int(inf) бросает OverflowError.
+        meta = {
+            "target": "sandbox",
+            "issue": 1e999,
+            "status": "success",
+            "base_sha": "a" * 40,
+        }
+        with self.assertRaises(HarnessError) as caught:
+            validate_meta(meta, target="sandbox", issue=7)
+        self.assertIn("invalid issue", str(caught.exception))
+
+    def test_validate_meta_tolerates_malformed_attempts(self) -> None:
+        for attempts in ([1, 2, 3, 4], {"a": 1}, "abcd", 3):
+            with self.subTest(attempts=attempts):
+                meta = {
+                    "target": "sandbox",
+                    "issue": 7,
+                    "status": "failed",
+                    "attempts": attempts,
+                }
+                with self.assertRaises(HarnessError) as caught:
+                    validate_meta(meta, target="sandbox", issue=7)
+                self.assertIn("agent failed", str(caught.exception))
+
+    def test_validate_meta_keeps_attempts_detail(self) -> None:
+        meta = {
+            "target": "sandbox",
+            "issue": 7,
+            "status": "failed",
+            "attempts": [{"route": "glm", "error": "boom"}],
+        }
+        with self.assertRaises(HarnessError) as caught:
+            validate_meta(meta, target="sandbox", issue=7)
+        self.assertIn("glm: boom", str(caught.exception))
+
+    def test_validate_meta_caps_huge_error(self) -> None:
+        meta = {
+            "target": "sandbox",
+            "issue": 7,
+            "status": "failed",
+            "error": "x" * 10_000_000,
+        }
+        with self.assertRaises(HarnessError) as caught:
+            validate_meta(meta, target="sandbox", issue=7)
+        self.assertLessEqual(len(str(caught.exception)), MAX_ERROR_TEXT)
 
     def test_render_prompt(self) -> None:
         text = render_prompt("{{TITLE}}\n{{BODY}}", {"TITLE": "t", "BODY": "b"})

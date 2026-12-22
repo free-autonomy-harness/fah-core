@@ -33,23 +33,51 @@ def load_meta(artifact_dir: Path) -> dict[str, Any]:
 # Такой результат публикуется как PR, но НЕ мержатся автоматически.
 PUBLISHABLE_STATUSES = ("success", "partial")
 
+# meta.json пишет агент: его тексты недоверенные и могут быть любого размера.
+MAX_ERROR_TEXT = 300
+
+
+def _clip(value: Any, limit: int = MAX_ERROR_TEXT) -> str:
+    """Короткий безопасный текст внешнего значения для сообщения об ошибке."""
+    try:
+        text = str(value)
+    except (TypeError, ValueError, RecursionError):
+        return "<unprintable>"
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3] + "..."
+
+
+def _attempts_detail(attempts: Any) -> str:
+    """Последние попытки агента; не-список и не-словари из meta игнорируются."""
+    if not isinstance(attempts, list):
+        return ""
+    items = [item for item in attempts[-4:] if isinstance(item, dict)]
+    parts = []
+    for item in items:
+        route = _clip(item.get("route"), 100)
+        reason = _clip(item.get("error") or item.get("exit"), 200)
+        parts.append(f"{route}: {reason}")
+    return _clip("; ".join(parts))
+
 
 def validate_meta(meta: dict[str, Any], *, target: str, issue: int) -> None:
     if str(meta.get("target")) != target:
         raise HarnessError(f"meta target {meta.get('target')!r} != {target!r}")
     try:
         meta_issue = int(meta.get("issue"))
-    except (TypeError, ValueError) as exc:
-        raise HarnessError(f"invalid issue in meta: {meta.get('issue')!r}") from exc
+    except (TypeError, ValueError, OverflowError) as exc:
+        # OverflowError: JSON 1e999 парсится как inf, int(inf) бросает его.
+        raise HarnessError(
+            f"invalid issue in meta: {_clip(meta.get('issue'), 80)}"
+        ) from exc
     if meta_issue != issue:
         raise HarnessError(f"meta issue {meta_issue} != {issue}")
     status = str(meta.get("status") or "")
     if status not in PUBLISHABLE_STATUSES:
-        attempts = meta.get("attempts") or []
-        detail = "; ".join(
-            f"{a.get('route')}: {a.get('error') or a.get('exit')}" for a in attempts[-4:]
-        )
-        raise HarnessError(f"agent failed: {meta.get('error') or detail or 'unknown error'}")
+        detail = _attempts_detail(meta.get("attempts"))
+        reason = _clip(meta.get("error") or detail or "unknown error")
+        raise HarnessError(_clip(f"agent failed: {reason}"))
     if status == "partial" and not (meta.get("files") or []):
         raise HarnessError("partial result carries no files")
     if not meta.get("base_sha"):
