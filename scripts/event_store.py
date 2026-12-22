@@ -4,6 +4,14 @@
 читают console и независимые модули. Запись идемпотентна по ``id`` (или
 ``run_id``), секреты вырезаются по значению и по имени query-параметра.
 Никаких сетевых вызовов и запуска модулей здесь нет.
+
+Известные ограничения (найдены ревью, осознанно не менялись):
+- ``read_events(limit=N)`` сканирует файл целиком и только потом берёт
+  хвост: ранний выход с конца усложнил бы ``after_id`` и подсчёт записей.
+- dedup-скан в ``append_event`` линейный по файлу на каждую запись, то есть
+  O(n²) на серию append'ов; для небольших локальных store это приемлемо.
+- каталог после создания файла не fsync'ается: содержимое файла durable,
+  но сама запись каталога может потеряться при падении сразу после создания.
 """
 from __future__ import annotations
 
@@ -164,6 +172,27 @@ def _open_store(target: Path, mode: str):
         ) from exc
 
 
+def _is_finite_json(value: Any) -> bool:
+    """Нет ли в значении не-конечных float (``NaN``/``Infinity``).
+
+    ``json.loads`` принимает нестрогие константы ``NaN``/``Infinity``/
+    ``-Infinity`` (а ``1e999`` разбирается в ``inf``), хотя writer их
+    запрещает через ``allow_nan=False``. Такая строка не может быть нашей
+    записью, и отдавать её читателю нельзя: downstream снова получит
+    невалидный JSON.
+    """
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, dict):
+        return all(
+            _is_finite_json(key) and _is_finite_json(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return all(_is_finite_json(item) for item in value)
+    return True
+
+
 def _is_valid_event(item: Any) -> bool:
     """Валидна ли строка файла для read_events (тот же критерий в dedup-скане).
 
@@ -175,9 +204,12 @@ def _is_valid_event(item: Any) -> bool:
         return False
     try:
         _ensure_utf8(item)
+        if not _is_finite_json(item):
+            return False
     except (EventError, RecursionError):
-        # JSON-escape "\ud800" и прочие нечитаемые записи read_events
-        # пропускает; dedup не должен считать их существующим событием.
+        # JSON-escape "\ud800", глубокая вложенность и прочие нечитаемые
+        # записи: read_events их пропускает; dedup не должен считать их
+        # существующим событием.
         return False
     return True
 
@@ -249,7 +281,13 @@ def append_event(
     except Exception as exc:
         raise EventError(f"secret_values could not be read: {exc}") from exc
     try:
-        record = _redact(dict(event), secret_values)
+        # Ключи верхнего уровня — фиксированная схема (уже проверена по
+        # _ALLOWED), а не данные: редактировать их нельзя. Иначе
+        # secret_values=["type"] превращал ключ в "***", и последующий
+        # record["type"] падал бы сырым KeyError вместо записи события.
+        record = {
+            key: _redact(value, secret_values) for key, value in event.items()
+        }
         _ensure_utf8(record)
     except EventError:
         raise
@@ -285,37 +323,46 @@ def append_event(
         raise EventError(
             f"cannot prepare event store {target}: {exc.strerror or exc}"
         ) from exc
-    with _open_store(target, "a+b") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        try:
-            handle.seek(0)
-            tail = b""
-            for index, raw in enumerate(handle):
-                tail = raw[-1:]
-                line = _decode_line(raw, first=index == 0)
-                if line is None:
-                    continue
-                try:
-                    existing = json.loads(line)
-                except (ValueError, RecursionError):
-                    # JSONDecodeError входит в ValueError; лимит int-строки и
-                    # глубокая вложенность тоже означают битую строку.
-                    continue
-                if (
-                    _is_valid_event(existing)
-                    and existing["id"] == record["id"]
-                ):
-                    return existing, False
-            handle.seek(0, os.SEEK_END)
-            if tail and tail != b"\n":
-                # Файл без завершающего перевода строки: иначе новая запись
-                # склеится с последней строкой и обе станут нечитаемыми.
-                payload = b"\n" + payload
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    # open/mkdir уже обёрнуты в EventError; ошибки самого I/O (flock, write,
+    # flush, fsync, close) тоже не должны утекать сырым OSError: ENOSPC или
+    # сбой fsync означают, что событие не записано надёжно.
+    try:
+        with _open_store(target, "a+b") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                handle.seek(0)
+                tail = b""
+                for index, raw in enumerate(handle):
+                    tail = raw[-1:]
+                    line = _decode_line(raw, first=index == 0)
+                    if line is None:
+                        continue
+                    try:
+                        existing = json.loads(line)
+                    except (ValueError, RecursionError):
+                        # JSONDecodeError входит в ValueError; лимит int-строки
+                        # и глубокая вложенность тоже означают битую строку.
+                        continue
+                    if (
+                        _is_valid_event(existing)
+                        and existing["id"] == record["id"]
+                    ):
+                        return existing, False
+                handle.seek(0, os.SEEK_END)
+                if tail and tail != b"\n":
+                    # Файл без завершающего перевода строки: иначе новая
+                    # запись склеится с последней строкой и обе станут
+                    # нечитаемыми.
+                    payload = b"\n" + payload
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except OSError as exc:
+        raise EventError(
+            f"cannot write event store {target}: {exc.strerror or exc}"
+        ) from exc
     return record, True
 
 

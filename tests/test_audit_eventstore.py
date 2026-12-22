@@ -18,6 +18,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from scripts.event_store import SCHEMA, EventError, append_event, read_events
 
@@ -639,6 +640,108 @@ class EventStoreFuzzResidualsTest(unittest.TestCase):
                     self.path, {"type": "t", "title": "x"}, secret_values=values
                 )
         self.assertFalse(self.path.exists())
+
+
+class EventStoreReviewResidualsTest(unittest.TestCase):
+    """Low/Nit-находки ревью по PR #398.
+
+    1) Low: ключи верхнего уровня события — фиксированная схема, а не
+       данные. ``secret_values=["type"]`` не должен давать ``KeyError`` на
+       ``record["type"]`` и не должен оставлять второй ключ ``"***"`` рядом
+       с ``"schema"``; значения полей по-прежнему редактируются.
+    2) Nit: ``OSError`` на flock/write/flush/fsync оборачивается в доменную
+       ``EventError``, как уже обёрнуты open/mkdir.
+    3) Nit: строка файла с ``NaN``/``Infinity`` (или ``1e999``) при чтении
+       пропускается: writer такие значения запрещает через ``allow_nan=False``,
+       значит это не наша запись и downstream снова получил бы невалидный JSON.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "data" / "events.jsonl"
+        self.path.parent.mkdir(parents=True)
+
+    def test_secret_matching_top_level_field_name_is_not_redacted(self) -> None:
+        record, created = append_event(
+            self.path,
+            {"type": "t", "title": "type", "detail": "type secret"},
+            secret_values=["type"],
+        )
+        self.assertTrue(created)
+        self.assertEqual(record["type"], "t")
+        self.assertEqual(record["schema"], SCHEMA)
+        # Значения по-прежнему редактируются.
+        self.assertEqual(record["title"], "***")
+        self.assertEqual(record["detail"], "*** secret")
+        self.assertEqual(
+            sorted(record),
+            ["detail", "id", "received_at", "schema", "title", "type"],
+        )
+
+    def test_secret_matching_schema_field_does_not_duplicate_key(self) -> None:
+        record, _ = append_event(
+            self.path,
+            {"schema": SCHEMA, "type": "t", "title": "x"},
+            secret_values=["schema"],
+        )
+        self.assertEqual(record["schema"], SCHEMA)
+        line = self.path.read_text(encoding="utf-8").strip()
+        self.assertEqual(line.count('"schema"'), 1)
+        self.assertNotIn('"***"', line)
+
+    def test_write_io_errors_are_domain_errors(self) -> None:
+        cases = (
+            (
+                "fsync",
+                mock.patch(
+                    "scripts.event_store.os.fsync",
+                    side_effect=OSError(28, "No space left on device"),
+                ),
+                "No space left",
+            ),
+            (
+                "flock",
+                mock.patch(
+                    "scripts.event_store.fcntl.flock",
+                    side_effect=OSError(5, "Input/output error"),
+                ),
+                "Input/output",
+            ),
+        )
+        for name, patcher, expected in cases:
+            with self.subTest(case=name), patcher:
+                with self.assertRaises(EventError) as raised:
+                    append_event(self.path, {"type": "t", "title": "x"})
+                message = str(raised.exception)
+                self.assertIn(str(self.path), message)
+                self.assertIn(expected, message)
+
+    def test_read_skips_non_finite_json_lines(self) -> None:
+        lines = (
+            '{"schema": "fah-event/v1", "id": "nan", "type": "t", "title": "x", "detail": NaN}',
+            '{"schema": "fah-event/v1", "id": "inf", "type": "t", "title": "x", "detail": Infinity}',
+            '{"schema": "fah-event/v1", "id": "neginf", "type": "t", "title": "x", "detail": -Infinity}',
+            '{"schema": "fah-event/v1", "id": "overflow", "type": "t", "title": "x", "detail": 1e999}',
+            '{"schema": "fah-event/v1", "id": "nested", "type": "t", "title": "x", "detail": [{"n": NaN}]}',
+        )
+        valid = json.dumps({"schema": SCHEMA, "id": "ok", "type": "t", "title": "x"})
+        self.path.write_text(
+            "\n".join(lines) + "\n" + valid + "\n", encoding="utf-8"
+        )
+        self.assertEqual([item["id"] for item in read_events(self.path)], ["ok"])
+
+    def test_append_dedup_ignores_non_finite_line(self) -> None:
+        self.path.write_text(
+            '{"schema": "fah-event/v1", "id": "dup", "type": "t", "title": "x", "detail": NaN}\n',
+            encoding="utf-8",
+        )
+        record, created = append_event(
+            self.path, {"type": "t", "title": "x", "id": "dup"}
+        )
+        self.assertTrue(created)
+        self.assertEqual(record["id"], "dup")
+        self.assertEqual([item["id"] for item in read_events(self.path)], ["dup"])
 
 
 if __name__ == "__main__":
