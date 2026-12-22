@@ -82,13 +82,18 @@ class EventIdentityTest(unittest.TestCase):
         self.assertEqual(first["id"], second["id"])
 
     def test_id_is_unique_for_different_events(self) -> None:
-        base = daily.integration_payload("daily_digest", "t", "d", "u", run_id="123")
-        variants = [
-            daily.integration_payload("daily_digest", "t", "d", "other", run_id="123"),
-            daily.integration_payload("other_event", "t", "d", "u", run_id="123"),
-            daily.integration_payload("daily_digest", "t", "d", "u", run_id="124"),
-            daily.integration_payload("daily_digest", "t", "d", "u"),
-        ]
+        # env очищен: вызов без run_id не должен подхватить живой GITHUB_RUN_ID
+        # (иначе при значении ровно "123" id совпал бы с base и тест схлопнулся).
+        with mock.patch.dict(os.environ, {}, clear=True):
+            base = daily.integration_payload("daily_digest", "t", "d", "u", run_id="123")
+            variants = [
+                daily.integration_payload("daily_digest", "t", "d", "other", run_id="123"),
+                daily.integration_payload("other_event", "t", "d", "u", run_id="123"),
+                daily.integration_payload("daily_digest", "t", "d", "u", run_id="124"),
+                daily.integration_payload("daily_digest", "t", "d", "u"),
+            ]
+        # Кейс отсутствия env: run_id не передан и GITHUB_RUN_ID нет -> поля нет.
+        self.assertNotIn("run_id", variants[-1])
         ids = {base["id"], *(item["id"] for item in variants)}
         self.assertEqual(len(ids), len(variants) + 1)
 
@@ -211,9 +216,16 @@ class KickIntegrationsTest(unittest.TestCase):
         self.assertEqual((repo, token), ("o/fah-connection", "int-tok"))
         self.assertEqual(payload["event_type"], "harness-event")
         client = payload["client_payload"]
+        # Точное равенство полного dict: лишние ключи тоже проваливают тест.
         self.assertEqual(
-            {key: client[key] for key in ("type", "title", "detail", "url")},
-            {"type": "daily_digest", "title": "Дайджест", "detail": "d", "url": "u"},
+            client,
+            {
+                "id": daily.integration_event_id("daily_digest", "u", ""),
+                "type": "daily_digest",
+                "title": "Дайджест",
+                "detail": "d",
+                "url": "u",
+            },
         )
         # id детерминирован по (run, type, url); GITHUB_RUN_ID в env нет.
         self.assertEqual(client["id"], daily.integration_event_id("daily_digest", "u", ""))
