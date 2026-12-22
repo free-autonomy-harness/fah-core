@@ -2364,6 +2364,8 @@ def _evidence_text(value: Any, label: str) -> str:
     """
     try:
         return str(value or "").strip()
+    except ValueError:
+        return f"<{label}: число слишком длинное, текст не показан>"
     except RecursionError:
         return f"<{label}: слишком глубокая вложенность, текст не показан>"
 
@@ -2376,6 +2378,8 @@ def _evidence_label(value: Any, label: str) -> str:
     """Короткий скаляр для строки-источника evidence: длина и глубина не злят."""
     try:
         text = str(value)
+    except ValueError:
+        return f"<{label}: слишком длинное число>"
     except RecursionError:
         return f"<{label}: слишком глубокая вложенность>"
     if len(text) > MAX_EVIDENCE_LABEL:

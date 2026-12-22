@@ -44,9 +44,12 @@ MAX_META_NAME_LEN = 1024
 
 
 def _too_long(value: Any, limit: int) -> bool:
-    """Длина скаляра без str() на гигантском int (ValueError) или глубине."""
+    """Длина скаляра в UTF-8 байтах без str() на гигантском int или глубине.
+
+    Байты, не символы: лимиты (ref-компонент, argv) заданы в байтах.
+    """
     try:
-        return len(str(value)) > limit
+        return len(str(value).encode("utf-8")) > limit
     except (ValueError, RecursionError):
         return True
 
@@ -79,8 +82,9 @@ def validate_meta(meta: dict[str, Any], *, target: str, issue: int) -> None:
     meta_target = meta.get("target")
     try:
         target_matches = str(meta_target) == target
-    except RecursionError:
-        # Глубокая вложенность внешнего значения: сравнить нечего, это mismatch.
+    except (ValueError, RecursionError):
+        # ValueError: int > 4300 цифр; RecursionError: глубокая вложенность.
+        # Внешнее значение сравнить не с чем, это mismatch.
         target_matches = False
     if not target_matches:
         raise HarnessError(f"meta target {_clip(meta_target)} != {_clip(target)}")
@@ -110,7 +114,7 @@ def validate_meta(meta: dict[str, Any], *, target: str, issue: int) -> None:
     if _too_long(base_sha, MAX_BASE_SHA_LEN):
         raise HarnessError(
             f"base_sha too long in meta: {_clip(base_sha, 80)} "
-            f"(max {MAX_BASE_SHA_LEN})"
+            f"(max {MAX_BASE_SHA_LEN} bytes)"
         )
     route = meta.get("route")
     if route is not None and not isinstance(route, str):

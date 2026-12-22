@@ -185,6 +185,23 @@ class PublishTest(unittest.TestCase):
                     validate_meta(meta, target="sandbox", issue=7)
                 self.assertLessEqual(len(str(caught.exception)), 1000)
 
+    def test_validate_meta_caps_huge_int_target(self) -> None:
+        # Повторный фаззинг: int > 4300 цифр в target → str() бросает
+        # ValueError, а ловился только RecursionError.
+        limit = sys.get_int_max_str_digits()
+        if not limit or limit > 4300:
+            self.skipTest("int digit limit does not trigger on 10**4300")
+        meta = {
+            "target": 10**4300,
+            "issue": 7,
+            "status": "success",
+            "base_sha": "a" * 40,
+        }
+        with self.assertRaises(HarnessError) as caught:
+            validate_meta(meta, target="sandbox", issue=7)
+        self.assertIn("meta target", str(caught.exception))
+        self.assertLessEqual(len(str(caught.exception)), MAX_ERROR_TEXT)
+
     def test_validate_meta_caps_huge_issue(self) -> None:
         # 4300 цифр проходят int(), но не должны раздувать mismatch-сообщение.
         limit = sys.get_int_max_str_digits()
@@ -230,6 +247,23 @@ class PublishTest(unittest.TestCase):
             validate_meta(meta, target="sandbox", issue=7)
         self.assertIn("invalid base_sha", str(caught.exception))
         self.assertLessEqual(len(str(caught.exception)), MAX_ERROR_TEXT)
+
+    def test_validate_meta_caps_base_sha_in_utf8_bytes(self) -> None:
+        # base_sha уходит компонентом ref: лимит git'а 255 БАЙТ, а не
+        # символов. 255 четырёхбайтовых символов (~1KB) проходили cap.
+        meta = {
+            "target": "sandbox",
+            "issue": 7,
+            "status": "success",
+            "base_sha": "😀" * 255,
+        }
+        self.assertGreater(len(meta["base_sha"].encode("utf-8")), 255)
+        with self.assertRaises(HarnessError) as caught:
+            validate_meta(meta, target="sandbox", issue=7)
+        self.assertIn("base_sha too long", str(caught.exception))
+        self.assertLessEqual(len(str(caught.exception)), MAX_ERROR_TEXT)
+        # Валидный ASCII SHA (40 байт) проходит.
+        validate_meta({**meta, "base_sha": "a" * 40}, target="sandbox", issue=7)
 
     def test_validate_meta_rejects_garbage_route(self) -> None:
         # route печатается f-string'ом в лог: не-str тип отклоняем до лога.
@@ -316,6 +350,31 @@ class PublishTest(unittest.TestCase):
         )
         self.assertEqual(parts, ["hello", "done"])
         self.assertEqual(len(sources), 2)
+
+    def test_agent_evidence_survives_huge_int_transcript_and_summary(self) -> None:
+        # Повторный фаззинг: int > 4300 цифр → str() бросает ValueError,
+        # а ловился только RecursionError.
+        limit = sys.get_int_max_str_digits()
+        if not limit or limit > 4300:
+            self.skipTest("int digit limit does not trigger on 10**4300")
+        artifact = Path(self.tmp.name) / "artifact-evidence-int"
+        artifact.mkdir()
+        huge = 10**4300
+        parts, sources = agent_evidence_parts(
+            {
+                "attempts": [
+                    {"kind": "route", "route": huge, "exit": huge, "transcript": huge}
+                ]
+            },
+            {"summary": huge},
+            artifact,
+        )
+        self.assertEqual(len(parts), 2)
+        self.assertEqual(len(sources), 2)
+        self.assertIn("transcript", parts[0])
+        self.assertIn("summary", parts[1])
+        for text in parts + sources:
+            self.assertLessEqual(len(text), 300)
 
     def test_agent_evidence_caps_deep_and_huge_route_and_exit(self) -> None:
         # route/exit печатались f-string'ом вне guard: 100k вложенности давал
