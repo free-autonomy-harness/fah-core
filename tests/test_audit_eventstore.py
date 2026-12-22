@@ -502,5 +502,96 @@ class EventStoreRedactionTest(unittest.TestCase):
         self.assertFalse(self.path.exists())
 
 
+class EventStoreFuzzResidualsTest(unittest.TestCase):
+    """Остатки фаззинга: строгий JSON, коллизии ключей, after_id, secret_values.
+
+    1) NaN/Infinity не пишутся в events.jsonl как нестрогий JSON:
+       не-конечный float отклоняется доменной EventError (fail-closed),
+       файл не создаётся.
+    2) Коллизия ключей после редактирования (``{"SECRET": 1, "***": 2}``)
+       не теряет ключ молча, а даёт EventError.
+    3) ``after_id`` сравнивается с id записи строго, как dedup:
+       int-id 5 не совпадает с ``after_id="5"``.
+    4) Исключение из переданного ``secret_values``-генератора
+       оборачивается в EventError, а не пробрасывается сырым.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "data" / "events.jsonl"
+
+    def test_non_finite_float_is_domain_error(self) -> None:
+        for value in (float("nan"), float("inf"), float("-inf")):
+            events = (
+                {"type": "t", "title": "x", "detail": value},
+                {"type": "t", "title": "x", "detail": [value]},
+                {"type": "t", "title": "x", "detail": {"nested": value}},
+            )
+            for event in events:
+                with self.subTest(value=value, event=event), self.assertRaises(
+                    EventError
+                ):
+                    append_event(self.path, event)
+        self.assertFalse(self.path.exists())
+
+    def test_written_events_are_strict_json(self) -> None:
+        append_event(self.path, {"type": "t", "title": "x", "detail": 1.5})
+        text = self.path.read_text(encoding="utf-8")
+
+        def reject(value: str):
+            raise ValueError(f"non-strict JSON constant: {value}")
+
+        for line in text.splitlines():
+            json.loads(line, parse_constant=reject)
+
+    def test_key_collision_after_redaction_is_domain_error(self) -> None:
+        cases = (
+            {"SECRET": 1, "***": 2},
+            {"***": 2, "SECRET": 1},
+            {"SECRET": {"SECRET": 1, "***": 2}},
+            {1: "a", "1": "b"},
+        )
+        for detail in cases:
+            with self.subTest(detail=detail), self.assertRaises(EventError):
+                append_event(
+                    self.path,
+                    {"type": "t", "title": "x", "detail": detail},
+                    secret_values=["SECRET"],
+                )
+        self.assertFalse(self.path.exists())
+
+    def test_after_id_matches_string_ids_only(self) -> None:
+        # dedup уже разводит int-id 5 и "5" (EventStoreDedupTest);
+        # read_events не должен считать их одним id через str().
+        self.path.parent.mkdir(parents=True)
+        lines = (
+            {"schema": SCHEMA, "id": 5, "type": "t", "title": "int id"},
+            {"schema": SCHEMA, "id": "5", "type": "t", "title": "str id"},
+            {"schema": SCHEMA, "id": "7", "type": "t", "title": "next"},
+        )
+        self.path.write_text(
+            "".join(json.dumps(item) + "\n" for item in lines), encoding="utf-8"
+        )
+        events = read_events(self.path, after_id="5")
+        self.assertEqual([item["id"] for item in events], ["7"])
+
+    def test_secret_values_generator_error_is_domain_error(self) -> None:
+        def failing_late():
+            yield "SECRET"
+            raise RuntimeError("boom")
+
+        def failing_early():
+            raise ValueError("bad secret source")
+            yield  # pragma: no cover
+
+        for values in (failing_late(), failing_early()):
+            with self.subTest(values=values), self.assertRaises(EventError):
+                append_event(
+                    self.path, {"type": "t", "title": "x"}, secret_values=values
+                )
+        self.assertFalse(self.path.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

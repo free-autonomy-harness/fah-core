@@ -10,6 +10,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 from datetime import datetime, timezone
@@ -54,7 +55,13 @@ def _redact(value: Any, secret_values: tuple[str, ...]) -> Any:
     Обходит ``tuple`` (``json.dumps`` пишет его как массив) и ключи словаря.
     Не-JSON значения (generator, ``set``, ``object()``) отклоняются доменной
     ``EventError`` до записи; generator при этом не исчерпывается.
+    Не-конечные float (``NaN``/``Infinity``) тоже отклоняются fail-closed:
+    это не валидный JSON, и записывать их как есть нельзя. Коллизия ключей
+    после редактирования/приведения к str (``{"SECRET": 1, "***": 2}``)
+    даёт ``EventError``, а не тихую потерю ключа со значением.
     """
+    if isinstance(value, float) and not math.isfinite(value):
+        raise EventError("event contains a non-finite float (NaN/Infinity)")
     if isinstance(value, str):
         return redact_text(value, secret_values)
     if isinstance(value, (list, tuple)):
@@ -72,9 +79,15 @@ def _redact(value: Any, secret_values: tuple[str, ...]) -> Any:
                 raise EventError(
                     f"event contains a non-JSON object key: {type(key).__name__}"
                 )
-            result[redact_text(key_text, secret_values)] = _redact(
-                item, secret_values
-            )
+            redacted_key = redact_text(key_text, secret_values)
+            if redacted_key in result:
+                # Иначе второй ключ молча перезаписал бы первый: в файле
+                # осталось бы только одно значение.
+                raise EventError(
+                    f"event contains keys that collide after redaction: "
+                    f"{redacted_key!r}"
+                )
+            result[redacted_key] = _redact(item, secret_values)
         return result
     if isinstance(value, _JSON_SCALARS):
         return value
@@ -172,6 +185,7 @@ def _event_id(event: dict[str, Any]) -> str:
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
+        allow_nan=False,
     )
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -220,7 +234,14 @@ def append_event(
 
     # secret_values может быть генератором: _redact вызывает redact_text на
     # каждом строковом поле, и без материализации он исчерпался бы на первом.
-    secret_values = tuple(secret_values)
+    # Ошибка самого генератора (RuntimeError и т.п.) — невалидный вход, а не
+    # сырое исключение из append_event: оборачиваем в доменную EventError.
+    try:
+        secret_values = tuple(secret_values)
+    except EventError:
+        raise
+    except Exception as exc:
+        raise EventError(f"secret_values could not be read: {exc}") from exc
     try:
         record = _redact(dict(event), secret_values)
         _ensure_utf8(record)
@@ -239,7 +260,8 @@ def append_event(
         record["id"] = record.get("id") or _event_id(record)
         record["received_at"] = record.get("received_at") or utcnow()
         payload = (
-            json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+            json.dumps(record, ensure_ascii=False, sort_keys=True, allow_nan=False)
+            + "\n"
         ).encode("utf-8")
     except UnicodeEncodeError as exc:
         raise EventError(f"event is not UTF-8 encodable: {exc}") from exc
@@ -303,6 +325,9 @@ def read_events(
     симлинк и прочие ``OSError`` при открытии (каталог вместо файла, нет
     прав) → доменная ``EventError``, как у ``append_event``: молча пустой
     ответ скрывал бы ошибку пути.
+
+    ``after_id`` сравнивается с id записи строго, без ``str()``: int-id 5
+    и ``"5"`` — разные id, ровно как в dedup ``append_event``.
     """
     if limit < 1:
         raise EventError("limit must be positive")
@@ -334,7 +359,7 @@ def read_events(
             if not _is_valid_event(item):
                 continue
             if not found_after:
-                if str(item.get("id")) == after_id:
+                if item.get("id") == after_id:
                     found_after = True
                 continue
             events.append(item)
