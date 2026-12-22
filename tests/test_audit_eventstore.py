@@ -148,6 +148,28 @@ class EventStoreDedupTest(unittest.TestCase):
         self.assertTrue(created)
         self.assertEqual(record["id"], "None")
 
+    def test_lines_read_events_rejects_do_not_match(self) -> None:
+        # read_events отбрасывает строку без schema/с чужим schema/с битым
+        # id: dedup по такому id терял бы новое событие (created=False, но
+        # прочитать его нельзя).
+        lines = (
+            b'{"id": "x"}\n',
+            b'{"schema": "other", "id": "x"}\n',
+            b'{"schema": "fah-event/v1", "id": "x", "type": "t", "title": "\\ud800"}\n',
+        )
+        for index, line in enumerate(lines):
+            with self.subTest(line=line):
+                path = Path(self.tmp.name) / f"case-{index}" / "events.jsonl"
+                path.parent.mkdir(parents=True)
+                path.write_bytes(line)
+                self.assertEqual(read_events(path), [])
+                record, created = append_event(
+                    path, {"type": "t", "title": "x", "id": "x"}
+                )
+                self.assertTrue(created)
+                self.assertEqual(record["id"], "x")
+                self.assertEqual([item["id"] for item in read_events(path)], ["x"])
+
 
 class EventStoreCorruptBytesTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -247,6 +269,15 @@ class EventStoreCorruptBytesTest(unittest.TestCase):
         message = str(raised.exception)
         self.assertIn(str(self.path), message)
         self.assertIn("symlink", message)
+
+    def test_append_broken_symlink_does_not_create_target(self) -> None:
+        # O_CREAT у open("a+b") создал бы цель симлинка и записал туда
+        # событие, хотя read_events на этот путь отдаёт EventError.
+        target = self.path.parent / "target.jsonl"
+        os.symlink(target, self.path)
+        with self.assertRaises(EventError):
+            append_event(self.path, {"type": "daily_digest", "title": "Daily"})
+        self.assertFalse(target.exists())
 
 
 class EventStoreInvalidUtf8InStringTest(unittest.TestCase):
@@ -376,6 +407,17 @@ class EventStoreReadPathErrorsTest(unittest.TestCase):
         message = str(raised.exception)
         self.assertIn(str(self.path), message)
         self.assertIn("symlink", message)
+
+    def test_null_byte_path_is_domain_error(self) -> None:
+        # Path("\0") валиден, но open()/lstat() на нём дают сырой
+        # ValueError("embedded null byte") вместо доменной EventError.
+        for path in ("\0", "dir\0/events.jsonl", self.path.parent / "a\0b"):
+            with self.subTest(path=path):
+                with self.assertRaises(EventError) as raised:
+                    read_events(path)
+                self.assertIn("NUL", str(raised.exception))
+                with self.assertRaises(EventError):
+                    append_event(path, {"type": "t", "title": "x"})
 
 
 class EventStoreRedactionTest(unittest.TestCase):

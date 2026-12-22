@@ -120,7 +120,9 @@ class EventStoreTest(unittest.TestCase):
         # барьер. Без flock каждый процесс прочитает файл до первой записи
         # и допишет свою копию: строк будет больше, чем раундов.
         workers, rounds = 8, 10
-        barrier = multiprocessing.Barrier(workers)
+        # timeout: при падении воркера до barrier.wait() остальные не висят
+        # вечно, а получают BrokenBarrierError (join ниже тоже с timeout).
+        barrier = multiprocessing.Barrier(workers, timeout=60)
         processes = [
             multiprocessing.Process(
                 target=_append_same_event_worker, args=(str(self.path), barrier, rounds)
@@ -131,7 +133,11 @@ class EventStoreTest(unittest.TestCase):
             process.start()
         for process in processes:
             process.join(timeout=120)
-            self.assertEqual(process.exitcode, 0)
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=10)
+        self.assertEqual([process.exitcode for process in processes], [0] * workers)
         lines = self.path.read_bytes().splitlines()
         self.assertEqual(len(lines), rounds)
         self.assertEqual(

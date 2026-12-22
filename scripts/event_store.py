@@ -123,18 +123,44 @@ def _ensure_utf8(value: Any, where: str = "event") -> None:
             _ensure_utf8(item, f"{where}[{key!r}]")
 
 
+def _store_path(value: str | Path) -> Path:
+    """Path с проверкой NUL: open() на таком пути даёт сырой ValueError."""
+    target = Path(value)
+    if "\0" in str(target):
+        raise EventError(f"event store path contains NUL byte: {target!r}")
+    return target
+
+
 def _open_store(target: Path, mode: str):
     """Открыть event-store или поднять доменную ошибку вместо OSError."""
+    if target.is_symlink() and not target.exists():
+        # O_CREAT у open() пошёл бы по симлинку и создал цель: read_events
+        # на такой путь уже отдаёт EventError, append должен вести себя так же.
+        raise EventError(f"event store path is a broken symlink: {target}")
     try:
         return target.open(mode)
     except OSError as exc:
-        if target.is_symlink() and not target.exists():
-            raise EventError(
-                f"event store path is a broken symlink: {target}"
-            ) from exc
         raise EventError(
             f"cannot open event store {target}: {exc.strerror or exc}"
         ) from exc
+
+
+def _is_valid_event(item: Any) -> bool:
+    """Валидна ли строка файла для read_events (тот же критерий в dedup-скане).
+
+    Dedup обязан сравнивать только те записи, которые read_events вернёт:
+    иначе append по id из строки без schema/битым id вернул бы created=False,
+    а событие потерялось бы (его никто не прочитает).
+    """
+    if not isinstance(item, dict) or item.get("schema") != SCHEMA or not item.get("id"):
+        return False
+    try:
+        _ensure_utf8(item)
+    except (EventError, RecursionError):
+        # JSON-escape "\ud800" и прочие нечитаемые записи read_events
+        # пропускает; dedup не должен считать их существующим событием.
+        return False
+    return True
 
 
 def _event_id(event: dict[str, Any]) -> str:
@@ -224,7 +250,7 @@ def append_event(
         # не-JSON значения: доменная EventError вместо сырых ошибок.
         raise EventError(f"event is not JSON serializable: {exc}") from exc
 
-    target = Path(path)
+    target = _store_path(path)
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -248,8 +274,7 @@ def append_event(
                     # глубокая вложенность тоже означают битую строку.
                     continue
                 if (
-                    isinstance(existing, dict)
-                    and isinstance(existing.get("id"), str)
+                    _is_valid_event(existing)
                     and existing["id"] == record["id"]
                 ):
                     return existing, False
@@ -281,7 +306,7 @@ def read_events(
     """
     if limit < 1:
         raise EventError("limit must be positive")
-    target = Path(path)
+    target = _store_path(path)
     try:
         handle = target.open("rb")
     except FileNotFoundError as exc:
@@ -306,15 +331,7 @@ def read_events(
             except (ValueError, RecursionError):
                 # см. append_event: битая строка пропускается, а не валит чтение.
                 continue
-            if not isinstance(item, dict) or item.get("schema") != SCHEMA or not item.get("id"):
-                continue
-            try:
-                # Тот же UTF-8 инвариант, что и на записи: JSON-escape
-                # "\ud800" даёт Python-строку с lone surrogate, которую
-                # нельзя закодировать в UTF-8. Такая строка пропускается,
-                # как и битая по вложенности (см. json.loads выше).
-                _ensure_utf8(item)
-            except (EventError, RecursionError):
+            if not _is_valid_event(item):
                 continue
             if not found_after:
                 if str(item.get("id")) == after_id:
