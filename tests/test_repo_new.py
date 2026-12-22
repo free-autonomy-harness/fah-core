@@ -5,6 +5,7 @@ import base64
 import http.client
 import io
 import json
+import sys
 import unittest
 import urllib.error
 from unittest import mock
@@ -72,6 +73,22 @@ class ValidateRepoNameTest(unittest.TestCase):
     def test_error_mentions_expected_format(self) -> None:
         with self.assertRaisesRegex(RepoError, "a-z0-9"):
             validate_repo_name("Bad!")
+
+
+class JsonLimitsTest(unittest.TestCase):
+    """Ответ API не доверенный: лимиты json не должны давать трейсбек."""
+
+    def test_invalid_json_limits_become_repo_error(self) -> None:
+        gh = GitHub(token="t0k")
+        payloads = [('{"a": ' * 100000 + "1" + "}" * 100000).encode()]
+        if sys.get_int_max_str_digits():
+            payloads.append(('{"n": ' + "9" * 5000 + "}").encode())
+        for raw in payloads:
+            with self.subTest(size=len(raw)):
+                resp = _mock_response(raw)
+                with mock.patch("urllib.request.urlopen", return_value=resp):
+                    with self.assertRaisesRegex(RepoError, "invalid JSON"):
+                        gh.request("GET", "/x")
 
 
 class PagesHomepageTest(unittest.TestCase):

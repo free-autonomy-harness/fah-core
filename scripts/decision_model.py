@@ -433,7 +433,9 @@ def _post_json(
             raise DecisionModelError("SubQ API returned an empty body")
         try:
             data = json.loads(raw.decode("utf-8", "replace"))
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        except (ValueError, RecursionError) as exc:
+            # ValueError покрывает JSONDecodeError/UnicodeDecodeError и лимит
+            # 4300 цифр у int; RecursionError — глубокая вложенность.
             raise DecisionModelError(f"SubQ API returned invalid JSON: {exc}") from exc
         if not isinstance(data, dict):
             raise DecisionModelError("SubQ API returned a non-object payload")

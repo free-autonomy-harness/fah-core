@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -91,6 +92,19 @@ class PublishTest(unittest.TestCase):
         (artifact / "meta.json").write_text("{broken", encoding="utf-8")
         with self.assertRaises(HarnessError):
             load_meta(artifact)
+
+    def test_meta_json_limits_fail_closed(self) -> None:
+        # Артефакт внешний: int > 4300 цифр и глубокая вложенность.
+        artifact = Path(self.tmp.name) / "artifact-limits"
+        artifact.mkdir()
+        payloads = ['{"a": ' * 100000 + "1" + "}" * 100000]
+        if sys.get_int_max_str_digits():
+            payloads.append('{"n": ' + "9" * 5000 + "}")
+        for raw in payloads:
+            with self.subTest(size=len(raw)):
+                (artifact / "meta.json").write_text(raw, encoding="utf-8")
+                with self.assertRaises(HarnessError):
+                    load_meta(artifact)
 
     def test_render_prompt(self) -> None:
         text = render_prompt("{{TITLE}}\n{{BODY}}", {"TITLE": "t", "BODY": "b"})
@@ -420,6 +434,21 @@ class PublishTest(unittest.TestCase):
         post_state(core, "org/fah-core", 3, state, 2, pr_url="new")
         core.update_comment.assert_called_once()
         self.assertEqual(core.comment.call_count, 1)
+
+    def test_post_state_survives_json_limits_in_env(self) -> None:
+        # HARNESS_SUBAGENTS — внешний env: битый JSON не должен ронять state.
+        core = mock.Mock()
+        core.get_issue.return_value = {"number": 3, "labels": []}
+        core.issue_comments.return_value = []
+        payloads = ['{"a": ' * 100000 + "1" + "}" * 100000]
+        if sys.get_int_max_str_digits():
+            payloads.append('{"n": ' + "9" * 5000 + "}")
+        for raw in payloads:
+            with self.subTest(size=len(raw)):
+                with mock.patch.dict(os.environ, {"HARNESS_SUBAGENTS": raw}):
+                    post_state(core, "org/fah-core", 3, {}, 1)
+                body = core.comment.call_args.args[2]
+                self.assertNotIn("99999", body)
 
     def test_has_staged_changes(self) -> None:
         self.assertFalse(has_staged_changes(self.repo))

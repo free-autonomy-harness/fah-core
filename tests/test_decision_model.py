@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import sys
 import tempfile
 import unittest
 import urllib.error
@@ -299,6 +300,17 @@ class ConfigTest(DecisionTestCase):
 
 
 class FailClosedTest(DecisionTestCase):
+    def test_response_with_json_limits_fails_closed(self) -> None:
+        # Ответ модели внешний: int > 4300 цифр и глубокая вложенность.
+        payloads = [('{"a": ' * 100000 + "1" + "}" * 100000).encode()]
+        if sys.get_int_max_str_digits():
+            payloads.append(('{"n": ' + "9" * 5000 + "}").encode())
+        self.urlopen(*[_raw_response(raw) for raw in payloads])
+        for raw in payloads:
+            with self.subTest(size=len(raw)):
+                with self.assertRaisesRegex(DecisionModelError, "invalid JSON"):
+                    decide("s", [_noul_question()])
+
     def test_missing_key_fails_before_http(self) -> None:
         os.environ.pop("SUBQ_API_KEY", None)
         fake = self.urlopen(AssertionError("no network expected"))

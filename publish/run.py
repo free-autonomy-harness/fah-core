@@ -1459,7 +1459,9 @@ def post_state(
         return
     try:
         posted_subagents = json.loads(os.environ.get("HARNESS_SUBAGENTS") or "{}")
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
+        # Битый env: ValueError (включая JSONDecodeError и лимит цифр int)
+        # или RecursionError на глубокой вложенности. Не роняем state-post.
         posted_subagents = {}
     if not isinstance(posted_subagents, dict):
         posted_subagents = {}

@@ -20,7 +20,9 @@ def load_meta(artifact_dir: Path) -> dict[str, Any]:
         raise HarnessError(f"artifact meta.json not found in {artifact_dir}")
     try:
         data = read_json(path)
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
+        # ValueError покрывает и JSONDecodeError, и лимит 4300 цифр у int;
+        # RecursionError — глубокая вложенность. Это битый внешний файл.
         raise HarnessError(f"invalid artifact meta.json in {artifact_dir}: {exc}") from exc
     if not isinstance(data, dict):
         raise HarnessError("meta.json must be an object")
