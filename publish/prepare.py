@@ -36,6 +36,20 @@ PUBLISHABLE_STATUSES = ("success", "partial")
 # meta.json пишет агент: его тексты недоверенные и могут быть любого размера.
 MAX_ERROR_TEXT = 300
 
+# base_sha уходит аргументом в git: компонент ref ограничен 255 байтами,
+# а execve отклоняет один аргумент от 128 KiB (E2BIG, OSError мимо run()).
+MAX_BASE_SHA_LEN = 255
+# model/route печатаются в логах и теле PR: длинное имя допустимо, полотно нет.
+MAX_META_NAME_LEN = 1024
+
+
+def _too_long(value: Any, limit: int) -> bool:
+    """Длина скаляра без str() на гигантском int (ValueError) или глубине."""
+    try:
+        return len(str(value)) > limit
+    except (ValueError, RecursionError):
+        return True
+
 
 def _clip(value: Any, limit: int = MAX_ERROR_TEXT) -> str:
     """Короткий безопасный текст внешнего значения для сообщения об ошибке."""
@@ -93,14 +107,27 @@ def validate_meta(meta: dict[str, Any], *, target: str, issue: int) -> None:
         raise HarnessError(f"invalid base_sha in meta: {_clip(base_sha, 80)}")
     if not base_sha:
         raise HarnessError("meta.json has no base_sha")
+    if _too_long(base_sha, MAX_BASE_SHA_LEN):
+        raise HarnessError(
+            f"base_sha too long in meta: {_clip(base_sha, 80)} "
+            f"(max {MAX_BASE_SHA_LEN})"
+        )
     route = meta.get("route")
     if route is not None and not isinstance(route, str):
         raise HarnessError(f"invalid route in meta: {_clip(route, 80)}")
+    if route is not None and len(route) > MAX_META_NAME_LEN:
+        raise HarnessError(
+            f"route too long in meta: {len(route)} chars (max {MAX_META_NAME_LEN})"
+        )
     # model тоже уходит в f-string pr_body: глубокое значение дало бы
     # RecursionError вместо доменной ошибки.
     model = meta.get("model")
     if model is not None and not isinstance(model, str):
         raise HarnessError(f"invalid model in meta: {_clip(model, 80)}")
+    if model is not None and len(model) > MAX_META_NAME_LEN:
+        raise HarnessError(
+            f"model too long in meta: {len(model)} chars (max {MAX_META_NAME_LEN})"
+        )
 
 
 def load_patch(artifact_dir: Path) -> Path:

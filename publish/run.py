@@ -2368,6 +2368,21 @@ def _evidence_text(value: Any, label: str) -> str:
         return f"<{label}: слишком глубокая вложенность, текст не показан>"
 
 
+# Ярлык источника evidence (route/exit) — одна короткая строка, не полотно.
+MAX_EVIDENCE_LABEL = 80
+
+
+def _evidence_label(value: Any, label: str) -> str:
+    """Короткий скаляр для строки-источника evidence: длина и глубина не злят."""
+    try:
+        text = str(value)
+    except RecursionError:
+        return f"<{label}: слишком глубокая вложенность>"
+    if len(text) > MAX_EVIDENCE_LABEL:
+        return text[: MAX_EVIDENCE_LABEL - 1] + "…"
+    return text
+
+
 def agent_evidence_parts(
     meta: dict[str, Any], state: dict[str, Any] | None, artifact_dir: Path
 ) -> tuple[list[str], list[str]]:
@@ -2385,9 +2400,10 @@ def agent_evidence_parts(
             continue
         text = _evidence_text(attempt.get("transcript"), "transcript")
         if text:
+            route = _evidence_label(attempt.get("route") or "?", "route")
+            exit_code = _evidence_label(attempt.get("exit"), "exit")
             sources.append(
-                f"transcript route `{attempt.get('route') or '?'}` "
-                f"(exit {attempt.get('exit')}) из meta.json"
+                f"transcript route `{route}` (exit {exit_code}) из meta.json"
             )
             parts.append(text)
             break

@@ -274,6 +274,24 @@ class PublishTest(unittest.TestCase):
         validate_meta(meta, target="sandbox", issue=7)
         validate_meta({**meta, "model": None}, target="sandbox", issue=7)
 
+    def test_validate_meta_caps_huge_model_base_sha_route(self) -> None:
+        # 10MB строки проходили type-check: base_sha уходил аргументом в git
+        # (OSError E2BIG мимо run()), model/route эхались в лог и тело PR.
+        huge = "x" * 10_000_000
+        for field in ("model", "base_sha", "route"):
+            with self.subTest(field=field):
+                meta = {
+                    "target": "sandbox",
+                    "issue": 7,
+                    "status": "success",
+                    "base_sha": "a" * 40,
+                    field: huge,
+                }
+                with self.assertRaises(HarnessError) as caught:
+                    validate_meta(meta, target="sandbox", issue=7)
+                self.assertIn(field, str(caught.exception))
+                self.assertLessEqual(len(str(caught.exception)), 300)
+
     def test_agent_evidence_survives_deep_transcript_and_summary(self) -> None:
         # str() глубокого transcript/summary вне guard ронял publish
         # RecursionError'ом (pre-existing).
@@ -298,6 +316,41 @@ class PublishTest(unittest.TestCase):
         )
         self.assertEqual(parts, ["hello", "done"])
         self.assertEqual(len(sources), 2)
+
+    def test_agent_evidence_caps_deep_and_huge_route_and_exit(self) -> None:
+        # route/exit печатались f-string'ом вне guard: 100k вложенности давал
+        # RecursionError, а 10MB строка раздувала строку-источник.
+        artifact = Path(self.tmp.name) / "artifact-evidence-route"
+        artifact.mkdir()
+        for kind, route, exit_code in (
+            ("deep", _nested(100_000), _nested(100_000)),
+            ("huge", "r" * 10_000_000, "e" * 10_000_000),
+        ):
+            with self.subTest(kind=kind):
+                parts, sources = agent_evidence_parts(
+                    {
+                        "attempts": [
+                            {
+                                "kind": "route",
+                                "route": route,
+                                "exit": exit_code,
+                                "transcript": "hello",
+                            }
+                        ]
+                    },
+                    None,
+                    artifact,
+                )
+                self.assertEqual(parts, ["hello"])
+                self.assertEqual(len(sources), 1)
+                self.assertLessEqual(len(sources[0]), 300)
+        # Обычные значения не меняются.
+        _parts, sources = agent_evidence_parts(
+            {"attempts": [{"kind": "route", "route": "r", "exit": 1, "transcript": "hello"}]},
+            None,
+            artifact,
+        )
+        self.assertEqual(sources, ["transcript route `r` (exit 1) из meta.json"])
 
     def test_40000_deep_subagents_meta_is_a_short_harness_error(self) -> None:
         # meta.json пишет агент: 40000-вложенный subagents проходит
