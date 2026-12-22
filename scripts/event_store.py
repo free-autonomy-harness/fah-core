@@ -45,14 +45,40 @@ def redact_text(value: str, secret_values: Iterable[str] = ()) -> str:
     return _BEARER.sub(r"\1***", text)
 
 
-def _redact(value: Any, secret_values: Iterable[str]) -> Any:
+_JSON_SCALARS = (int, float, bool, type(None))
+
+
+def _redact(value: Any, secret_values: tuple[str, ...]) -> Any:
+    """Рекурсивно вырезать секреты из JSON-значений события.
+
+    Обходит ``tuple`` (``json.dumps`` пишет его как массив) и ключи словаря.
+    Не-JSON значения (generator, ``set``, ``object()``) отклоняются доменной
+    ``EventError`` до записи; generator при этом не исчерпывается.
+    """
     if isinstance(value, str):
         return redact_text(value, secret_values)
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return [_redact(item, secret_values) for item in value]
     if isinstance(value, dict):
-        return {str(key): _redact(item, secret_values) for key, item in value.items()}
-    return value
+        result = {}
+        for key, item in value.items():
+            if isinstance(key, str):
+                key_text = key
+            elif key is None or isinstance(key, _JSON_SCALARS):
+                # json.dumps допускает такие ключи, приводя их к str;
+                # object() дал бы адрес памяти вместо стабильного значения.
+                key_text = str(key)
+            else:
+                raise EventError(
+                    f"event contains a non-JSON object key: {type(key).__name__}"
+                )
+            result[redact_text(key_text, secret_values)] = _redact(
+                item, secret_values
+            )
+        return result
+    if isinstance(value, _JSON_SCALARS):
+        return value
+    raise EventError(f"event contains a non-JSON value: {type(value).__name__}")
 
 
 def _decode_line(raw: bytes, *, first: bool = False) -> str | None:
@@ -137,6 +163,10 @@ def append_event(
     """
     if not isinstance(event, dict):
         raise EventError("event must be a JSON object")
+    if not all(isinstance(key, str) for key in event):
+        # sorted(set(event) - _ALLOWED) на смеси str/int/object дал бы сырой
+        # TypeError, а str(object()) — недетерминированный адрес памяти.
+        raise EventError("event field names must be strings")
     unknown = sorted(set(event) - _ALLOWED)
     if unknown:
         raise EventError(f"unknown event fields: {', '.join(unknown)}")
@@ -149,6 +179,11 @@ def append_event(
             raise EventError(f"event.{field} must be non-empty")
     if event.get("schema") not in (None, SCHEMA):
         raise EventError(f"event.schema must be {SCHEMA}")
+    for field in ("id", "received_at"):
+        value = event.get(field)
+        if value is not None and not isinstance(value, str):
+            # str(object()) записал бы адрес памяти: недетерминированный id.
+            raise EventError(f"event.{field} must be a string")
     if event.get("run_id") is not None:
         try:
             run_id = str(event["run_id"])
@@ -157,6 +192,9 @@ def append_event(
         if not run_id.isdigit():
             raise EventError("event.run_id must contain only digits")
 
+    # secret_values может быть генератором: _redact вызывает redact_text на
+    # каждом строковом поле, и без материализации он исчерпался бы на первом.
+    secret_values = tuple(secret_values)
     try:
         record = _redact(dict(event), secret_values)
         _ensure_utf8(record)
@@ -171,8 +209,9 @@ def append_event(
     record["type"] = record["type"].strip()
     record["title"] = record["title"].strip()
     try:
-        record["id"] = str(record.get("id") or _event_id(record))
-        record["received_at"] = str(record.get("received_at") or utcnow())
+        # id/received_at уже провалидированы как str (или отсутствуют).
+        record["id"] = record.get("id") or _event_id(record)
+        record["received_at"] = record.get("received_at") or utcnow()
         payload = (
             json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
         ).encode("utf-8")

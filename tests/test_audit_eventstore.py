@@ -378,5 +378,87 @@ class EventStoreReadPathErrorsTest(unittest.TestCase):
         self.assertIn("symlink", message)
 
 
+class EventStoreRedactionTest(unittest.TestCase):
+    """_redact обходит tuple и ключи словаря, generator secret_values не теряется.
+
+    Находка фаззинга: tuple в detail не редактился, секрет из ключа словаря
+    попадал в файл, а generator secret_values исчерпывался на первом поле.
+    Не-JSON значения отклоняются до записи и без частичного исчерпания.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "data" / "events.jsonl"
+
+    def test_secret_in_tuple_is_redacted(self) -> None:
+        record, _ = append_event(
+            self.path,
+            {
+                "type": "t",
+                "title": "x",
+                "detail": ({"secret": "SUPERSECRET"}, "SUPERSECRET"),
+            },
+            secret_values=["SUPERSECRET"],
+        )
+        self.assertNotIn("SUPERSECRET", self.path.read_text(encoding="utf-8"))
+        self.assertEqual(record["detail"], [{"secret": "***"}, "***"])
+
+    def test_secret_in_dict_key_is_redacted(self) -> None:
+        record, _ = append_event(
+            self.path,
+            {
+                "type": "t",
+                "title": "x",
+                "detail": {"SUPERSECRET": 1, "ok": "SUPERSECRET"},
+            },
+            secret_values=["SUPERSECRET"],
+        )
+        self.assertNotIn("SUPERSECRET", self.path.read_text(encoding="utf-8"))
+        self.assertEqual(record["detail"], {"***": 1, "ok": "***"})
+
+    def test_generator_secret_values_redact_every_field(self) -> None:
+        record, _ = append_event(
+            self.path,
+            {
+                "type": "t",
+                "title": "SUPERSECRET",
+                "detail": "SUPERSECRET",
+                "source": "SUPERSECRET",
+            },
+            secret_values=(item for item in ["SUPERSECRET"]),
+        )
+        self.assertNotIn("SUPERSECRET", self.path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            [record["title"], record["detail"], record["source"]], ["***"] * 3
+        )
+
+    def test_generator_value_is_domain_error_and_not_consumed(self) -> None:
+        values = (item for item in (1, 2, 3))
+        with self.assertRaises(EventError):
+            append_event(self.path, {"type": "t", "title": "x", "detail": values})
+        self.assertFalse(self.path.exists())
+        self.assertEqual(list(values), [1, 2, 3])
+
+    def test_object_id_and_received_at_are_domain_error(self) -> None:
+        for field in ("id", "received_at"):
+            with self.subTest(field=field), self.assertRaises(EventError):
+                append_event(self.path, {"type": "t", "title": "x", field: object()})
+        self.assertFalse(self.path.exists())
+
+    def test_non_string_top_level_key_is_domain_error(self) -> None:
+        for key in (5, object()):
+            with self.subTest(key=key), self.assertRaises(EventError):
+                append_event(self.path, {key: 1, "type": "t", "title": "x"})
+        self.assertFalse(self.path.exists())
+
+    def test_non_json_nested_key_is_domain_error(self) -> None:
+        with self.assertRaises(EventError):
+            append_event(
+                self.path, {"type": "t", "title": "x", "detail": {object(): 1}}
+            )
+        self.assertFalse(self.path.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
