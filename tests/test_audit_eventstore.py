@@ -146,6 +146,70 @@ class EventStoreCorruptBytesTest(unittest.TestCase):
         self.assertIn("symlink", message)
 
 
+class EventStoreInvalidUtf8InStringTest(unittest.TestCase):
+    """Битый UTF-8 внутри JSON-строки: строка пропускается, не искажается в U+FFFD.
+
+    Замена байтов на U+FFFD делала строку валидным JSON: событие читалось
+    искажённым, а dedup мог совпасть с такой искажённой записью.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "data" / "events.jsonl"
+        self.path.parent.mkdir(parents=True)
+
+    def test_read_skips_line_with_invalid_utf8_inside_json_string(self) -> None:
+        self.path.write_bytes(
+            _line("valid-1")
+            + b'{"schema": "fah-event/v1", "id": "bad\x80id", "type": "t", "title": "x"}\n'
+            + _line("valid-2")
+        )
+        ids = [item["id"] for item in read_events(self.path)]
+        self.assertEqual(ids, ["valid-1", "valid-2"])
+        self.assertNotIn("bad\ufffdid", ids)
+
+    def test_append_dedup_does_not_match_invalid_utf8_line(self) -> None:
+        self.path.write_bytes(
+            b'{"schema": "fah-event/v1", "id": "dup\x80id", "type": "t", "title": "x"}\n'
+        )
+        record, created = append_event(
+            self.path, {"type": "t", "title": "x", "id": "dup\ufffdid"}
+        )
+        self.assertTrue(created)
+        self.assertEqual(record["id"], "dup\ufffdid")
+        self.assertEqual(
+            [item["id"] for item in read_events(self.path)], ["dup\ufffdid"]
+        )
+
+
+class EventStoreSurrogateTest(unittest.TestCase):
+    """Lone surrogate несериализуем в UTF-8 → доменная EventError до записи."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "data" / "events.jsonl"
+
+    def test_append_lone_surrogate_is_domain_error(self) -> None:
+        events = (
+            {"type": "daily_digest", "title": "bad \ud800"},
+            {"type": "daily_digest", "title": "ok", "detail": ["\ud800"]},
+            {"type": "daily_digest", "title": "ok", "detail": {"\udfff": "v"}},
+        )
+        for event in events:
+            with self.subTest(event=event), self.assertRaises(EventError):
+                append_event(self.path, event)
+        self.assertFalse(self.path.exists())
+
+    def test_append_non_bmp_character_is_written_intact(self) -> None:
+        record, created = append_event(
+            self.path, {"type": "daily_digest", "title": "ok \U0001F600"}
+        )
+        self.assertTrue(created)
+        self.assertEqual(read_events(self.path), [record])
+
+
 class EventStoreReadPathErrorsTest(unittest.TestCase):
     """read_events: нет файла → [], остальные ошибки пути → EventError."""
 

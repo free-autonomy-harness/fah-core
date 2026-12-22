@@ -55,20 +55,46 @@ def _redact(value: Any, secret_values: Iterable[str]) -> Any:
     return value
 
 
-def _decode_line(raw: bytes, *, first: bool = False) -> str:
-    """Декодировать строку файла, не падая на битых байтах.
+def _decode_line(raw: bytes, *, first: bool = False) -> str | None:
+    """Декодировать строку файла строго; ``None`` для невалидного UTF-8.
 
-    Битые последовательности заменяются на U+FFFD: такая строка не пройдёт
-    ``json.loads`` и будет пропущена как любая другая битая строка. BOM в
-    начале файла отбрасывается, чтобы первая валидная запись не терялась.
+    Битые байты не заменяются на U+FFFD: внутри JSON-строки замена дала бы
+    валидный, но искажённый контент (``"bad\\x80id"`` → ``"bad�id"``), и
+    dedup мог бы совпасть с такой искажённой записью. Невалидная строка
+    пропускается вызывающим кодом так же, как битый JSON (fail-closed).
+    BOM в начале файла отбрасывается, чтобы первая валидная запись не
+    терялась.
     """
     try:
         line = raw.decode("utf-8")
     except UnicodeDecodeError:
-        line = raw.decode("utf-8", errors="replace")
+        return None
     if first and line.startswith("\ufeff"):
         line = line[1:]
     return line
+
+
+def _ensure_utf8(value: Any, where: str = "event") -> None:
+    """Отклонить строки, которые нельзя закодировать в UTF-8 (lone surrogate).
+
+    ``"\\ud800"`` нельзя записать в UTF-8: с ``ensure_ascii=False`` запись
+    упала бы сырым ``UnicodeEncodeError``. Доменная ``EventError`` до записи
+    лучше, чем строка, которую нельзя прочитать обратно (fail-closed).
+    """
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise EventError(
+                f"{where} contains a lone surrogate at index {exc.start}"
+            ) from exc
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _ensure_utf8(item, f"{where}[{index}]")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _ensure_utf8(key, f"{where} key {key!r}")
+            _ensure_utf8(item, f"{where}[{key!r}]")
 
 
 def _open_store(target: Path, mode: str):
@@ -123,6 +149,7 @@ def append_event(
         raise EventError("event.run_id must contain only digits")
 
     record = _redact(dict(event), secret_values)
+    _ensure_utf8(record)
     record["schema"] = SCHEMA
     record["type"] = record["type"].strip()
     record["title"] = record["title"].strip()
@@ -144,6 +171,8 @@ def append_event(
             for index, raw in enumerate(handle):
                 tail = raw[-1:]
                 line = _decode_line(raw, first=index == 0)
+                if line is None:
+                    continue
                 try:
                     existing = json.loads(line)
                 except (ValueError, RecursionError):
@@ -200,8 +229,11 @@ def read_events(
     found_after = not after_id
     with handle:
         for index, raw in enumerate(handle):
+            line = _decode_line(raw, first=index == 0)
+            if line is None:
+                continue
             try:
-                item = json.loads(_decode_line(raw, first=index == 0))
+                item = json.loads(line)
             except (ValueError, RecursionError):
                 # см. append_event: битая строка пропускается, а не валит чтение.
                 continue
