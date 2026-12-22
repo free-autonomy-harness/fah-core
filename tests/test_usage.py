@@ -77,6 +77,23 @@ class LoadUsageTests(unittest.TestCase):
             path = write_usage(Path(tmp), "usage.json", {"route": "glm", "api_calls": 1})
             self.assertEqual(usage.load_usage(path), {"route": "glm", "api_calls": 1})
 
+    def test_json_int_digit_limit_is_ignored(self):
+        # int длиннее 4300 цифр: json.loads кидает ValueError, файл пропускается.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_usage(Path(tmp), "usage.json", '{"n": ' + "1" * 5000 + "}")
+            self.assertEqual(usage.load_usage(path), {})
+
+    def test_deep_nesting_is_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_usage(Path(tmp), "usage.json", "[" * 200000 + "]" * 200000)
+            self.assertEqual(usage.load_usage(path), {})
+
+    def test_broken_utf8_is_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "usage.json"
+            path.write_bytes(b'{"route": "\xff"}')
+            self.assertEqual(usage.load_usage(path), {})
+
 
 class AggregateTests(unittest.TestCase):
     def aggregate(self, tmp: str):

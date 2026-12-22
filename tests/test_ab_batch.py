@@ -127,7 +127,10 @@ class FakeGitHub:
         if payload is None:
             raise HarnessError(f"artifact {name} for run {run_id} not found")
         for filename, content in payload.items():
-            (dest / filename).write_text(content, encoding="utf-8")
+            if isinstance(content, bytes):
+                (dest / filename).write_bytes(content)
+            else:
+                (dest / filename).write_text(content, encoding="utf-8")
         return dest
 
     # pulls
@@ -1279,6 +1282,35 @@ class RunModeActiveSlotTest(unittest.TestCase):
             self.assertIn(("add", 2, ["harness:active"]), api.label_calls)
             self.assertIn(("remove", 2, ["harness:active"]), api.label_calls)
             self.assertEqual(entry["retrieved"]["conclusion"], "success")
+
+
+class CollectMetricsJsonLimitsTest(unittest.TestCase):
+    """Битый артефакт (int-лимит/рекурсия/bytes) не роняет сбор метрик."""
+
+    def test_collect_metrics_survives_int_digit_limit_in_meta(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api = FakeGitHub()
+            api.artifacts[560] = {"meta.json": '{"n": ' + "1" * 5000 + "}"}
+            batch = ab_batch.Batch(api, make_config(tmp, pairs=[]))
+            metrics = batch.collect_metrics(560)
+            self.assertEqual(metrics["error"], "artifact: meta.json не парсится")
+            self.assertIsNone(metrics["attempts"])
+
+    def test_collect_metrics_survives_deep_nesting_in_memory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api = FakeGitHub()
+            api.artifacts[561] = {"memory.json": "[" * 200000 + "]" * 200000}
+            batch = ab_batch.Batch(api, make_config(tmp, pairs=[]))
+            metrics = batch.collect_metrics(561)
+            self.assertIsNone(metrics["lessons"])
+
+    def test_collect_metrics_survives_broken_utf8_in_meta(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api = FakeGitHub()
+            api.artifacts[562] = {"meta.json": b'{"status": "\xff"}'}
+            batch = ab_batch.Batch(api, make_config(tmp, pairs=[]))
+            metrics = batch.collect_metrics(562)
+            self.assertEqual(metrics["error"], "artifact: meta.json не парсится")
 
 
 class ProbeArtifactsRetentionTest(unittest.TestCase):

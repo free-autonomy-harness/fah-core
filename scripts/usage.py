@@ -13,7 +13,9 @@ from typing import Any
 def load_usage(path: Path) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
+        # ValueError покрывает JSONDecodeError/UnicodeDecodeError и лимит
+        # 4300 цифр у int; RecursionError — глубокая вложенность.
         return {}
     return data if isinstance(data, dict) else {}
 

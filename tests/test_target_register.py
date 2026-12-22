@@ -336,6 +336,12 @@ class TargetRegisterCleanupTest(unittest.TestCase):
         self.assertIsNone(target_register.bridge_alias(json.dumps(["notes"])))
         self.assertIsNone(target_register.bridge_alias(json.dumps({"repo": "o/x"})))
 
+    def test_bridge_alias_tolerates_json_limits(self) -> None:
+        # Значение repo variable внешнее: int-лимит и глубокая вложенность
+        # не должны ронять register/reconcile.
+        self.assertIsNone(target_register.bridge_alias('{"n": ' + "1" * 5000 + "}"))
+        self.assertIsNone(target_register.bridge_alias("[" * 200000 + "]" * 200000))
+
     def test_reconcile_deletes_only_migrated_bridges(self) -> None:
         self._manifest("notes")
         api = mock.MagicMock()

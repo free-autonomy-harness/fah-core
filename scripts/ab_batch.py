@@ -1158,7 +1158,9 @@ class Batch:
         if meta_path.exists():
             try:
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
+                # ValueError покрывает JSONDecodeError/UnicodeDecodeError и
+                # лимит 4300 цифр у int; RecursionError — глубокая вложенность.
                 metrics["error"] = "artifact: meta.json не парсится"
         if meta:
             attempts = [a for a in meta.get("attempts") or [] if a.get("kind") != "preflight"]
@@ -1176,7 +1178,8 @@ class Batch:
             try:
                 memory = json.loads(memory_path.read_text(encoding="utf-8"))
                 metrics["lessons"] = len(memory.get("lesson_ids") or [])
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
+                # Битый memory.json не должен ронять сбор метрик.
                 pass
         usage_report = aggregate(dest)
         metrics["cost_usd"] = usage_cost_usd(usage_report)

@@ -130,7 +130,9 @@ def bridge_alias(raw: str | None) -> str | None:
         return None
     try:
         data = json.loads(raw)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
+        # ValueError покрывает JSONDecodeError и лимит 4300 цифр у int;
+        # RecursionError — глубокая вложенность значения repo variable.
         return None
     if not isinstance(data, dict):
         return None
