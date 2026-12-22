@@ -68,6 +68,13 @@ DEFAULT_TIMEOUTS: dict[str, int] = {
     "secrets": 60,
 }
 
+# Верхняя граница таймаута одной проверки: 6 часов — предел job'а в CI
+# (GitHub Actions отменяет job дольше). Больший таймаут физически не может
+# сработать и означает ошибку конфигурации, а не намерение ждать дольше;
+# огромный int (10**400) к тому же не конвертируется в float и уронил бы
+# subprocess.run OverflowError'ом.
+MAX_TIMEOUT_SECONDS: int = 6 * 60 * 60
+
 # Маркеры bot-репозитория (серверный бот, например Telegram FAH-инфлюенсер).
 BOT_FILES = ("bot.py", "run_bot.py")
 BOT_DIRS = ("bot", "telegram", "discord")
@@ -214,18 +221,30 @@ def _timeout_value(name: str, value: Any) -> int:
 
     ``bool`` отвергается (подкласс int, но не таймаут); ``inf``/``nan``/
     строки/списки — тоже ошибка конфигурации, а не трейсбек позже в
-    ``subprocess.run``.
+    ``subprocess.run``. Значение обязано конвертироваться в float без
+    ``OverflowError`` (огромный int, например ``10**400``, не влезает в
+    C-double таймаута) и не превышать ``MAX_TIMEOUT_SECONDS``.
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise HarnessError(
             f"profile timeout {name!r} must be a finite positive number, got {value!r}"
         )
-    # int конечен всегда; math.isfinite на огромном int даёт OverflowError.
-    if isinstance(value, float) and not math.isfinite(value):
+    try:
+        seconds_float = float(value)
+    except OverflowError:
+        raise HarnessError(
+            f"profile timeout {name!r} is too large to be a timeout: {value!r}"
+        ) from None
+    if not math.isfinite(seconds_float):
         raise HarnessError(f"profile timeout {name!r} must be finite, got {value!r}")
     seconds = int(value)
     if seconds <= 0:
         raise HarnessError(f"profile timeout {name!r} must be positive, got {value!r}")
+    if seconds > MAX_TIMEOUT_SECONDS:
+        raise HarnessError(
+            f"profile timeout {name!r} must be at most {MAX_TIMEOUT_SECONDS} seconds "
+            f"(CI job limit), got {value!r}"
+        )
     return seconds
 
 

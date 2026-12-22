@@ -20,6 +20,7 @@ from scripts.common import HarnessError, TARGETS_DIR, load_target
 from verify.profiles import (
     APP,
     BOT,
+    MAX_TIMEOUT_SECONDS,
     NODE_APP,
     PYTHON,
     SITE,
@@ -309,6 +310,10 @@ class ProfilesAndMetadataTest(unittest.TestCase):
                 {"structure": float("nan")},
                 {"structure": True},
                 {"structure": None},
+                # Огромный int: subprocess.run упал бы OverflowError'ом.
+                {"structure": 10**400},
+                # Выше предела job-таймаута CI.
+                {"structure": MAX_TIMEOUT_SECONDS + 1},
             ):
                 with self.subTest(timeouts=timeouts):
                     checks = expand_profiles(
@@ -336,6 +341,41 @@ class ProfilesAndMetadataTest(unittest.TestCase):
             by_name = {item["name"]: item for item in checks}
             self.assertEqual(by_name["static-site:structure"]["timeout_seconds"], 10)
             self.assertEqual(by_name["static-site:links"]["timeout_seconds"], 120)
+
+    def test_expand_profiles_max_timeout_is_accepted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.html").write_text("<html><body></body></html>", encoding="utf-8")
+            checks = expand_profiles(
+                root,
+                {
+                    "profile": "static-site",
+                    "profile_options": {
+                        "site": {"timeouts": {"structure": MAX_TIMEOUT_SECONDS}}
+                    },
+                },
+            )
+            by_name = {item["name"]: item for item in checks}
+            self.assertEqual(
+                by_name["static-site:structure"]["timeout_seconds"], MAX_TIMEOUT_SECONDS
+            )
+            self.assertNotIn("fail_guard", by_name["static-site:structure"])
+
+    def test_expand_profiles_explicit_static_site_with_broken_package_json_fails_closed(
+        self,
+    ) -> None:
+        # profile_conflict зовёт detect_profile: нечитаемый package.json бросает
+        # HarnessError и должен стать падающей проверкой, а не трейсбеком.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.html").write_text("<html><body></body></html>", encoding="utf-8")
+            (root / "package.json").write_text(
+                json.dumps({"dependencies": ["vite"]}), encoding="utf-8"
+            )
+            checks = expand_profiles(root, {"profile": STATIC_SITE})
+            self.assertEqual(len(checks), 1)
+            self.assertTrue(checks[0]["fail_guard"])
+            self.assertIn("dependencies must be a JSON object", checks[0]["run"])
 
     def test_pr_body_and_refresh_have_current_iteration(self) -> None:
         body = pr_body(
