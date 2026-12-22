@@ -137,6 +137,9 @@ ERROR_CLASS_INFRA = "infra"
 ERROR_CLASS_CONTENT = "content"
 ERROR_CLASSES = (ERROR_CLASS_INFRA, ERROR_CLASS_CONTENT)
 _FAILURE_CLASS_RE = re.compile(r"\[(infra|content)\]\s*$")
+# common.GitHub.create_status режет description[:140]; класс должен
+# пережить эту обрезку, поэтому длину держим сами.
+MAX_STATUS_DESCRIPTION = 140
 
 
 class _FailurePosted(HarnessError):
@@ -541,12 +544,37 @@ def _failure_class(description: Any) -> str:
     return match.group(1) if match else ""
 
 
+def _api_failure(exc: BaseException) -> bool:
+    """Сбой GitHub API в цепочке причин: retryable, класс infra.
+
+    ``_get_pull`` заворачивает ``GitHubError`` в ``HarnessError`` (с
+    ``from``), поэтому одного isinstance на верхнем исключении мало.
+    """
+    current: BaseException | None = exc
+    for _ in range(3):
+        if current is None:
+            return False
+        if isinstance(current, GitHubError):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
 def _failure_description(message: Any, error_class: str = ERROR_CLASS_INFRA) -> str:
-    """Description failure-статуса с ровно одним классом в конце."""
+    """Description failure-статуса с ровно одним классом в конце.
+
+    Текст ужимается так, чтобы суффикс класса пережил обрезку
+    ``description[:140]`` в ``GitHub.create_status`` (common.py):
+    иначе длинная ошибка отрежет класс и failure станет неклассифицируемым.
+    """
     text = _FAILURE_CLASS_RE.sub("", str(message or "").strip()).strip()
     text = text or "verify-pr failed"
     cls = error_class if error_class in ERROR_CLASSES else ERROR_CLASS_INFRA
-    return f"{text} [{cls}]"
+    suffix = f" [{cls}]"
+    budget = MAX_STATUS_DESCRIPTION - len(suffix)
+    if len(text) > budget:
+        text = text[:budget].rstrip()
+    return f"{text}{suffix}"
 
 
 def _post_failure_best_effort(
@@ -1275,11 +1303,21 @@ def _report_phase_inner(
             expected_head_sha=pin,
             default_branch=default_branch,
         )
+    except GitHubError as exc:
+        # Сбой GitHub API на revalidation (5xx/429/сеть) retryable: класс
+        # infra, не content -- повтор может помочь.
+        _fail_closed(
+            api, repo, pin, "PR validation failed",
+            f"PR #{pr_number}: revalidation failed: {exc}", run_url,
+            error_class=ERROR_CLASS_INFRA,
+        )
     except HarnessError as exc:
         _fail_closed(
             api, repo, pin, "PR validation failed",
             f"PR #{pr_number}: revalidation failed: {exc}", run_url,
-            error_class=ERROR_CLASS_CONTENT,
+            error_class=(
+                ERROR_CLASS_INFRA if _api_failure(exc) else ERROR_CLASS_CONTENT
+            ),
         )
     if info["base_sha"] != clean["base_sha"]:
         _fail_closed(

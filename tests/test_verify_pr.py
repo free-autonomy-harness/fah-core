@@ -1215,6 +1215,21 @@ class VerifyPrV3Test(unittest.TestCase):
         self.assertEqual(self._harness_statuses()[-1][2], "failure")
         self.assertNotIn("success", [s[2] for s in self._harness_statuses()])
 
+    def test_report_revalidation_github_error_is_infra_class(self) -> None:
+        # Сетевой/API-сбой GitHub на revalidation retryable: [infra], не [content].
+        plan, result, record = self._full_ok()
+        self.api.get_pull_error = GitHubError(
+            502, '{"message":"Bad Gateway"}', "https://api.github.com/repos/x/pulls/1"
+        )
+        self.api.statuses.clear()
+        with self.assertRaisesRegex(HarnessError, "revalidation failed"):
+            self._report(plan, result, record=record)
+        self.assertEqual(
+            self._harness_statuses(),
+            [(HEAD, "harness/verify", "failure", "PR validation failed [infra]", RUN_URL)],
+        )
+        self.assertNotIn("success", [s[2] for s in self._harness_statuses()])
+
     def test_report_advisory_fail_fails(self) -> None:
         plan, _result_ok, record = self._full_ok()
         bad = copy.deepcopy(_result_ok)
@@ -1333,6 +1348,24 @@ class VerifyPrV3Test(unittest.TestCase):
         self.assertEqual(vp._failure_class("x [content]"), "content")
         self.assertEqual(vp._failure_class("x"), "")
 
+    def test_failure_description_truncates_keeping_class_suffix(self) -> None:
+        # common.GitHub.create_status режет description[:140]: длинный текст
+        # не должен отрезать суффикс класса.
+        for cls in ("infra", "content"):
+            with self.subTest(cls=cls):
+                description = vp._failure_description("x" * 500, cls)
+                self.assertLessEqual(len(description), vp.MAX_STATUS_DESCRIPTION)
+                self.assertEqual(len(description), vp.MAX_STATUS_DESCRIPTION)
+                self.assertTrue(description.endswith(f"[{cls}]"))
+                self.assertEqual(vp._failure_class(description), cls)
+                # Обрезка в common.py больше ничего не меняет.
+                self.assertEqual(description[:140], description)
+        # Короткий текст не трогаем.
+        self.assertEqual(
+            vp._failure_description("verify-pr failed", "infra"),
+            "verify-pr failed [infra]",
+        )
+
     def test_post_failure_best_effort_always_carries_class(self) -> None:
         vp._post_failure_best_effort(self.api, REPO, HEAD, "verify-pr failed", RUN_URL)
         self.assertEqual(self.api.statuses[-1][3], "verify-pr failed [infra]")
@@ -1415,6 +1448,44 @@ class VerifyPrV3Test(unittest.TestCase):
             self.assertEqual(json.loads(outputs["plan_json"])["schema"], vp.PLAN_SCHEMA)
             # Clone только GH_TOKEN, без GITHUB_TOKEN fallback.
             self.assertEqual(self.clone_calls[-1][3], "gh-only-token")
+
+    def test_cli_prepare_reads_max_producer_attempts_env(self) -> None:
+        # Wiring HARNESS_MAX_PRODUCER_ATTEMPTS -> max_attempts в _cmd_prepare.
+        seen: dict = {}
+        plan = {
+            "schema": vp.PLAN_SCHEMA, "target": "core", "repo": REPO, "pr": 123,
+            "head_sha": HEAD, "base_sha": BASE_SHA, "base_ref": "main",
+            "head_ref": "harness/issue-1", "labels": [],
+        }
+
+        def fake_prepare(api, verify_api, **kwargs):
+            seen.update(kwargs)
+            return {
+                "plan": plan,
+                "guard_pass": True,
+                "pending_status_id": None,
+                "prepare_started_at": STARTED_AT,
+                "external_dispatched": False,
+                "verify_repo": VERIFY_REPO,
+                "already_verified": True,
+            }
+
+        for raw, expected in (("7", 7), ("lots", None), ("", None)):
+            with self.subTest(raw=raw), tempfile.TemporaryDirectory() as tmp:
+                seen.clear()
+                env = {
+                    "TARGET_TOKEN": "fake-target-token",
+                    "HARNESS_MAX_PRODUCER_ATTEMPTS": raw,
+                }
+                with mock.patch.object(vp, "GitHub", return_value=self.api), \
+                        mock.patch.object(vp, "prepare_phase", side_effect=fake_prepare), \
+                        mock.patch.object(vp, "_write_step_outputs"), \
+                        mock.patch.dict(os.environ, env):
+                    rc = vp._cmd_prepare(SimpleNamespace(
+                        pr=123, head_sha=HEAD, plan=str(Path(tmp) / "plan.json"),
+                    ))
+                self.assertEqual(rc, 0)
+                self.assertEqual(seen["max_attempts"], expected)
 
     def test_cli_report_generic_failure_when_plan_file_invalid(self) -> None:
         for plan_text in ("not json", "[]"):
