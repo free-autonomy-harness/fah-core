@@ -731,7 +731,9 @@ class NewsKnownPoolIndexTest(unittest.TestCase):
 
     def test_non_dict_sources_keep_equality_semantics(self) -> None:
         # sources: строки и нехешируемые элементы; identity-индекс, внутри
-        # группы по-прежнему точное ==.
+        # группы по-прежнему точное ==. Группа identity может быть уже ==
+        # (например, [1] == [1.0], но канонический JSON различает их), тогда
+        # отказ строже старого перебора — это fail-closed направление.
         base = self._snapshot("t0", sources=["a", "a", [1, 2]])
         main = self._snapshot("t2", sources=["b", [1, 2]])
         pr = self._snapshot("t1", sources=[[1, 2], "a", "b", "a"])
