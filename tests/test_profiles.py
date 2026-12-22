@@ -8,9 +8,11 @@ node-зависимостей у него нет. Профили разведе�
 """
 from __future__ import annotations
 
+import codecs
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -276,6 +278,99 @@ class ProfilesAndMetadataTest(unittest.TestCase):
             checks = expand_profiles(root, {})
             self.assertEqual([item["name"] for item in checks], ["mode:auto-detect"])
             self.assertTrue(checks[0]["fail_guard"])
+
+    def _assert_package_bytes_fail_closed(self, root: Path, payload: bytes) -> None:
+        """Битые байты package.json: везде HarnessError/fail_check, без трейсбека."""
+        (root / "package.json").write_bytes(payload)
+        with self.assertRaises(HarnessError):
+            detect_profile(root)
+        checks = node_app_checks(root, {})
+        self.assertEqual([item["name"] for item in checks], ["node-app:package-json"])
+        self.assertTrue(checks[0]["fail_guard"])
+        expanded = expand_profiles(root, {})
+        self.assertEqual([item["name"] for item in expanded], ["mode:auto-detect"])
+        self.assertTrue(expanded[0]["fail_guard"])
+
+    def test_bad_package_json_bytes_fail_closed_without_traceback(self) -> None:
+        # Фаззинг PR #390: UnicodeDecodeError (BOM UTF-16/32, latin-1, битые
+        # multibyte/overlong), ValueError лимита цифр int и RecursionError
+        # глубокой вложенности не должны выходить трейсбеком мимо HarnessError.
+        payloads = {
+            "utf16le_bom": codecs.BOM_UTF16_LE + '{"dependencies": {}}'.encode("utf-16-le"),
+            "utf16be_bom": codecs.BOM_UTF16_BE + '{"dependencies": {}}'.encode("utf-16-be"),
+            "utf32le_bom": codecs.BOM_UTF32_LE + '{"dependencies": {}}'.encode("utf-32-le"),
+            "latin1_byte": b'{"a": "\xff"}',
+            "bad_continuation": b'{"a": "\xc3\x28"}',
+            "truncated_multibyte": b'{"a": "\xe2\x82"}',
+            "overlong_encoding": b'{"a": "\xc0\xaf"}',
+            "deep_object_100k": b'{"a": ' * 100000 + b"1" + b"}" * 100000,
+        }
+        if sys.version_info >= (3, 11):
+            # CPython >= 3.11 отвергает int-строки длиннее 4300 цифр.
+            payloads["int_4301_digits"] = b'{"x": ' + b"1" * 4301 + b"}"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.html").write_text("<html><body></body></html>", encoding="utf-8")
+            for label, payload in payloads.items():
+                with self.subTest(label=label):
+                    self._assert_package_bytes_fail_closed(root, payload)
+
+    def test_deeply_nested_package_json_message_is_stable(self) -> None:
+        # Сообщение RecursionError содержит нестабильный объём стека, поэтому
+        # наружу отдаётся стабильный текст.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "package.json").write_bytes(b"[" * 100000 + b"]" * 100000)
+            with self.assertRaisesRegex(HarnessError, "nested too deeply"):
+                detect_profile(root)
+            checks = node_app_checks(root, {})
+            self.assertEqual([item["name"] for item in checks], ["node-app:package-json"])
+            self.assertIn("nested too deeply", checks[0]["run"])
+
+    def test_unreadable_package_json_oserror_cases_stay_fail_closed(self) -> None:
+        # OSError-кейсы (каталог, симлинк, chmod 000, отсутствие файла) не
+        # должны регрессировать в трейсбек.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.html").write_text("<html><body></body></html>", encoding="utf-8")
+            pkg = root / "package.json"
+
+            # Каталог вместо package.json.
+            pkg.mkdir()
+            checks = node_app_checks(root, {})
+            self.assertEqual([item["name"] for item in checks], ["node-app:package-json"])
+            self.assertTrue(checks[0]["fail_guard"])
+            self.assertIn("not found", checks[0]["run"])
+            pkg.rmdir()
+
+            # Симлинк на /dev/null (не регулярный файл).
+            if os.name == "posix":
+                os.symlink("/dev/null", pkg)
+                checks = node_app_checks(root, {})
+                self.assertEqual([item["name"] for item in checks], ["node-app:package-json"])
+                self.assertTrue(checks[0]["fail_guard"])
+                pkg.unlink()
+
+            # Нет файла вовсе.
+            checks = node_app_checks(root, {})
+            self.assertEqual([item["name"] for item in checks], ["node-app:package-json"])
+            self.assertTrue(checks[0]["fail_guard"])
+
+            # chmod 000: PermissionError (OSError) при чтении. Под root файл
+            # всё равно читается, поэтому кейс только для непривилегированного.
+            if os.name == "posix" and os.geteuid() != 0:
+                pkg.write_text("{}", encoding="utf-8")
+                pkg.chmod(0o000)
+                try:
+                    checks = node_app_checks(root, {})
+                    expanded = expand_profiles(root, {})
+                finally:
+                    pkg.chmod(0o600)
+                self.assertEqual([item["name"] for item in checks], ["node-app:package-json"])
+                self.assertTrue(checks[0]["fail_guard"])
+                self.assertIn("invalid package.json", checks[0]["run"])
+                self.assertEqual([item["name"] for item in expanded], ["mode:auto-detect"])
+                self.assertTrue(expanded[0]["fail_guard"])
 
     def test_expand_profiles_non_iterable_profiles_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

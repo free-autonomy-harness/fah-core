@@ -160,7 +160,14 @@ def _load_package(workdir: Path) -> tuple[dict[str, Any] | None, str | None]:
         return None, f"profile {NODE_APP}: package.json not found in repo root"
     try:
         pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except RecursionError:
+        # Патологическая вложенность JSON: сообщение RecursionError содержит
+        # нестабильный объём стека, поэтому отдаём стабильный текст.
+        return None, f"profile {NODE_APP}: invalid package.json: nested too deeply"
+    except (OSError, ValueError) as exc:
+        # ValueError покрывает json.JSONDecodeError, UnicodeDecodeError
+        # (BOM/UTF-16/битая кодировка) и лимит цифр int в CPython >= 3.11:
+        # это битый вход, а не повод для трейсбека мимо fail-closed.
         return None, f"profile {NODE_APP}: invalid package.json: {exc}"
     if not isinstance(pkg, dict):
         return None, f"profile {NODE_APP}: package.json must be a JSON object"
