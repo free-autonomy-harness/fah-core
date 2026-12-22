@@ -15,6 +15,7 @@ from publish.prepare import MAX_ERROR_TEXT, load_meta, load_patch, validate_meta
 from publish.run import (
     MAX_STATE_DEPTH,
     _check_state_depth,
+    _subagents_env_value,
     external_verify_enabled,
     post_state,
 )
@@ -211,6 +212,66 @@ class PublishTest(unittest.TestCase):
         with self.assertRaises(HarnessError) as caught:
             validate_meta(meta, target="sandbox", issue=7)
         self.assertLessEqual(len(str(caught.exception)), MAX_ERROR_TEXT)
+
+    def test_validate_meta_rejects_deep_base_sha(self) -> None:
+        # base_sha уходит в str()/clone_target: 100k вложенности не SHA.
+        nested: object = "x"
+        for _ in range(100_000):
+            nested = [nested]
+        meta = {
+            "target": "sandbox",
+            "issue": 7,
+            "status": "success",
+            "base_sha": nested,
+        }
+        with self.assertRaises(HarnessError) as caught:
+            validate_meta(meta, target="sandbox", issue=7)
+        self.assertIn("invalid base_sha", str(caught.exception))
+        self.assertLessEqual(len(str(caught.exception)), MAX_ERROR_TEXT)
+
+    def test_validate_meta_rejects_garbage_route(self) -> None:
+        # route печатается f-string'ом в лог: не-str тип отклоняем до лога.
+        for route in ([], {}, 3, _nested(100_000)):
+            with self.subTest(kind=type(route).__name__):
+                meta = {
+                    "target": "sandbox",
+                    "issue": 7,
+                    "status": "success",
+                    "base_sha": "a" * 40,
+                    "route": route,
+                }
+                with self.assertRaises(HarnessError) as caught:
+                    validate_meta(meta, target="sandbox", issue=7)
+                self.assertIn("invalid route", str(caught.exception))
+                self.assertLessEqual(len(str(caught.exception)), MAX_ERROR_TEXT)
+
+    def test_40000_deep_subagents_meta_is_a_short_harness_error(self) -> None:
+        # meta.json пишет агент: 40000-вложенный subagents проходит
+        # load_meta+validate_meta, затем json.dumps падал RecursionError,
+        # чьё сообщение содержит repr объекта (сотни килобайт).
+        raw = (
+            '{"target": "sandbox", "issue": 7, "status": "success", '
+            '"base_sha": "' + "a" * 40 + '", "subagents": '
+            + '{"a": ' * 40_000 + "0" + "}" * 40_000 + "}"
+        )
+        artifact = Path(self.tmp.name) / "artifact-subagents"
+        artifact.mkdir()
+        (artifact / "meta.json").write_text(raw, encoding="utf-8")
+        try:
+            meta = load_meta(artifact)
+        except HarnessError:
+            self.skipTest("json.loads of 40000 levels is recursive on this Python")
+        validate_meta(meta, target="sandbox", issue=7)
+        with self.assertRaises(HarnessError) as caught:
+            _subagents_env_value(meta["subagents"])
+        message = str(caught.exception)
+        self.assertIn("nested too deeply", message)
+        self.assertLessEqual(len(message), MAX_ERROR_TEXT)
+
+    def test_subagents_env_value_serializes_plain_dict(self) -> None:
+        self.assertEqual(_subagents_env_value({"calls": 2}), '{"calls": 2}')
+        self.assertEqual(_subagents_env_value("not-a-dict"), "{}")
+        self.assertEqual(_subagents_env_value(None), "{}")
 
     def test_render_prompt(self) -> None:
         text = render_prompt("{{TITLE}}\n{{BODY}}", {"TITLE": "t", "BODY": "b"})

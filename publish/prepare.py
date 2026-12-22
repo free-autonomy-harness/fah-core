@@ -86,8 +86,16 @@ def validate_meta(meta: dict[str, Any], *, target: str, issue: int) -> None:
         raise HarnessError(_clip(f"agent failed: {reason}"))
     if status == "partial" and not (meta.get("files") or []):
         raise HarnessError("partial result carries no files")
-    if not meta.get("base_sha"):
+    # base_sha/route идут дальше в str(), f-string логов и clone: принимаем
+    # только скалярные типы контракта. bool — не SHA, глубокий объект не str.
+    base_sha = meta.get("base_sha")
+    if isinstance(base_sha, bool) or not isinstance(base_sha, (str, int)):
+        raise HarnessError(f"invalid base_sha in meta: {_clip(base_sha, 80)}")
+    if not base_sha:
         raise HarnessError("meta.json has no base_sha")
+    route = meta.get("route")
+    if route is not None and not isinstance(route, str):
+        raise HarnessError(f"invalid route in meta: {_clip(route, 80)}")
 
 
 def load_patch(artifact_dir: Path) -> Path:

@@ -64,7 +64,12 @@ from publish.pr import (  # noqa: E402
     status_marker,
     wait_for_checks,
 )
-from publish.prepare import load_meta, load_patch, validate_meta  # noqa: E402
+from publish.prepare import (  # noqa: E402
+    MAX_ERROR_TEXT,
+    load_meta,
+    load_patch,
+    validate_meta,
+)
 from publish.revert import revert_merge  # noqa: E402
 from scripts import progress_check  # noqa: E402
 from scripts.common import (  # noqa: E402
@@ -1439,8 +1444,10 @@ def dispatch_kernel_merge(
     return True
 
 
-def _check_state_depth(value: Any, limit: int = MAX_STATE_DEPTH) -> None:
-    """Итеративно проверить вложенность state до json.dumps в state_comment.
+def _check_json_depth(
+    value: Any, label: str = "harness state", limit: int = MAX_STATE_DEPTH
+) -> None:
+    """Итеративно проверить вложенность внешнего JSON-значения до дампа.
 
     ``state_comment`` сериализует state с ``indent=2``: размер вывода
     квадратичен по глубине (глубина 40000 → гигабайты), а на Python 3.12
@@ -1453,13 +1460,36 @@ def _check_state_depth(value: Any, limit: int = MAX_STATE_DEPTH) -> None:
         node, depth = stack.pop()
         if depth > limit:
             raise HarnessError(
-                f"harness state is nested too deeply (limit {limit}); "
+                f"{label} is nested too deeply (limit {limit}); "
                 "refusing to serialize it"
             )
         if isinstance(node, dict):
             stack.extend((child, depth + 1) for child in node.values())
         elif isinstance(node, (list, tuple)):
             stack.extend((child, depth + 1) for child in node)
+
+
+def _check_state_depth(value: Any, limit: int = MAX_STATE_DEPTH) -> None:
+    _check_json_depth(value, label="harness state", limit=limit)
+
+
+def _subagents_env_value(subagents: Any) -> str:
+    """JSON для HARNESS_SUBAGENTS: только dict и с depth-guard до дампа.
+
+    meta.json пишет агент: 40000-вложенный subagents проходит load_meta и
+    validate_meta, а json.dumps на нём падает RecursionError, чьё сообщение
+    содержит repr объекта (сотни килобайт). Guard итеративный, а сообщение
+    об ошибке короткое и без исходного исключения.
+    """
+    if not isinstance(subagents, dict):
+        return "{}"
+    _check_json_depth(subagents, label="artifact subagents")
+    try:
+        return json.dumps(subagents)
+    except RecursionError:
+        raise HarnessError(
+            "artifact subagents is nested too deeply to serialize"
+        ) from None
 
 
 def post_state(
@@ -2653,16 +2683,32 @@ def publish(args: argparse.Namespace) -> int:
         )
 
     # Счётчик сабагентов из артефакта должен дойти и до state-комментария.
+    # subagents — внешний JSON: depth-guard и короткая ошибка до json.dumps,
+    # иначе 40000-вложенный объект роняет publish неотловленным RecursionError.
     subagents = meta.get("subagents")
-    os.environ["HARNESS_SUBAGENTS"] = json.dumps(subagents if isinstance(subagents, dict) else {})
+    try:
+        os.environ["HARNESS_SUBAGENTS"] = _subagents_env_value(subagents)
+    except HarnessError as exc:
+        return record_failure(
+            core,
+            issue_repo,
+            args.issue,
+            str(exc),
+            run_url=run_url,
+            target_api=target_api,
+            target_repo=target_repo,
+        )
     base_sha = str(meta["base_sha"])
     route = meta.get("route")
     # partial: маршруты не закончили задачу, но правки сохранены. Такой PR
     # публикуется, но не мержатся — иначе недоделанная работа попадёт в main.
     partial = str(meta.get("status") or "") == "partial"
+    # route уже нормализован validate_meta (str/None), но он внешний: капнем
+    # в лог, чтобы не печатать мегабайты.
+    route_text = route[:MAX_ERROR_TEXT] if isinstance(route, str) else "unknown"
     log(
         f"issue #{args.issue} target={args.target} base={base_sha[:12]} "
-        f"route={route}{' partial' if partial else ''}"
+        f"route={route_text}{' partial' if partial else ''}"
     )
     # Live re-read после снимка на входе: give-up мог появиться, пока
     # грузились meta/patch. Snapshot-проверка наверху не покрывает этот лаг.
