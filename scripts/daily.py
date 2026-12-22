@@ -1416,7 +1416,7 @@ def integration_event_id(event_type: str, url: str = "", run_id: str = "") -> st
         sort_keys=True,
         separators=(",", ":"),
     )
-    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return "sha256:" + hashlib.sha256(canonical.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def integration_payload(

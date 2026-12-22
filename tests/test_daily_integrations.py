@@ -8,6 +8,7 @@ token-step, core-token не расширяется на внешний репо)
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -123,6 +124,42 @@ class EventIdentityTest(unittest.TestCase):
                     payload = daily.integration_payload("daily_digest", "t")
                 self.assertNotIn("run_id", payload)
                 self.assertTrue(payload["id"])
+
+    def test_lone_surrogates_do_not_raise_and_keep_id_injective(self) -> None:
+        """Lone surrogate легален в str (os.environ/json.loads) и падал на encode.
+
+        ``ensure_ascii=False`` оставляет суррогат в canonical JSON, а обычный
+        ``.encode("utf-8")`` бросает UnicodeEncodeError. ``surrogatepass``
+        кодирует его инъективно: id детерминирован и не совпадает с id
+        «очищенного» варианта той же строки.
+        """
+        normal = daily.integration_event_id("daily_digest", "https://x/u", "123")
+        canonical = json.dumps(
+            {"run_id": "123", "type": "daily_digest", "url": "https://x/u"},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        # Нормальные строки кодируются как раньше: id не изменился.
+        self.assertEqual(
+            normal, "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        )
+        cases = [
+            ("event_type", "bad\ud800type", "badtype"),
+            ("url", "https://x/\udfff", "https://x/"),
+            ("run_id", "12\ud8003", "123"),
+        ]
+        base = {"event_type": "daily_digest", "url": "https://x/u", "run_id": "123"}
+        for field, dirty, clean in cases:
+            with self.subTest(field=field):
+                dirty_kwargs = dict(base, **{field: dirty})
+                first = daily.integration_event_id(**dirty_kwargs)
+                second = daily.integration_event_id(**dirty_kwargs)
+                self.assertEqual(first, second)
+                self.assertTrue(first.startswith("sha256:"))
+                self.assertNotEqual(
+                    first, daily.integration_event_id(**dict(base, **{field: clean}))
+                )
 
     def test_payload_matches_connection_schema(self) -> None:
         """Ключи — подмножество схемы #7; run_id положительный целый."""
