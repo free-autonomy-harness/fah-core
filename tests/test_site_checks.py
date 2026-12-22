@@ -37,6 +37,26 @@ class EntryPagesTests(unittest.TestCase):
             self.assertEqual(names, ["ABOUT.HTML", "index.html", "z.htm"])
 
 
+@unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root обходит биты прав")
+class UnreadableRootTests(unittest.TestCase):
+    def test_unreadable_root_has_no_entry_pages(self) -> None:
+        # Регрессия: chmod 000 на корне давал PermissionError из iterdir().
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            root.mkdir()
+            (root / "index.html").write_text("<html><body>x</body></html>", encoding="utf-8")
+            root.chmod(0)
+            try:
+                self.assertEqual(entry_pages(root), [])
+                self.assertEqual(link_problems(root), [])
+                self.assertEqual(
+                    structure_problems(root, strict=True),
+                    ["no HTML entry page in repo root (expected index.html)"],
+                )
+            finally:
+                root.chmod(0o755)
+
+
 class StructureProblemsTests(unittest.TestCase):
     def test_no_entry_pages_strict_vs_non_strict(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

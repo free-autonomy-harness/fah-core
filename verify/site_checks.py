@@ -26,10 +26,14 @@ def entry_pages(root: Path) -> list[Path]:
     """HTML-страницы в корне репозитория (входные страницы сайта)."""
     if not root.is_dir():
         return []
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        # Корень нечитаем (права, битый mount): страниц не видно. Трейсбек
+        # PermissionError не должен валить весь verify вместо отчёта.
+        return []
     return sorted(
-        path
-        for path in root.iterdir()
-        if path.is_file() and path.suffix.lower() in HTML_SUFFIXES
+        path for path in entries if path.is_file() and path.suffix.lower() in HTML_SUFFIXES
     )
 
 
