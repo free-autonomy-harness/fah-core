@@ -125,6 +125,12 @@ COST_RUNS_LIMIT = 5
 # упирается в лимит цифр int→str (ValueError, Python 3.11+), а имя временной
 # папки упирается в лимит длины файла (OSError с 4+ КБ цифр в тексте).
 RUN_ID_MAX_DIGITS = 20
+# Счётчики и ячейки таблиц: int больше 10**20 (или отрицательный счётчик) —
+# уже не число отчёта. Огромный int нельзя ни отформатировать, ни
+# сериализовать: str()/json.dumps упираются в лимит цифр int→str
+# (ValueError на 10**5000), а float() — в OverflowError. Кап держит рендер
+# и json.dumps(cost, allow_nan=False) безопасными для любых totals.
+COUNT_MAX = 10 ** RUN_ID_MAX_DIGITS
 USAGE_ARTIFACT_EXACT = ("harness-output",)
 USAGE_ARTIFACT_CONTAINS = "usage"
 ARTIFACT_DOWNLOAD_TIMEOUT = 120
@@ -557,34 +563,44 @@ def _run_number(value: Any) -> int | None:
 
 
 def _count(value: Any) -> int:
-    """Счётчик как int; ``nan``/``inf``/мусор → 0 (fail-soft).
+    """Счётчик как int; ``nan``/``inf``/мусор/минус → 0, кап ``COUNT_MAX``.
 
     ``int(nan)``/``int(inf)`` бросают ValueError/OverflowError, а totals
     приходят из разобранных usage-файлов: подменённые значения не должны
-    ронять дайджест. Конечные float усекаются как ``int()``, bool → 0/1.
+    ронять дайджест. Огромный int (10**5000) не форматируется и не
+    сериализуется в JSON, поэтому кап; отрицательный счётчик бессмысленен.
+    Конечные float усекаются как ``int()``, bool → 0/1.
     """
     if isinstance(value, bool):
         return int(value)
     if isinstance(value, int):
-        return value
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError):
+        number = value
+    else:
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+        if not math.isfinite(number):
+            return 0
+        number = int(number)
+    if number < 0:
         return 0
-    if not math.isfinite(number):
-        return 0
-    return int(number)
+    return number if number <= COUNT_MAX else COUNT_MAX
 
 
 def _finite_cost(value: Any) -> float | None:
-    """Цена как конечное число; ``inf``/``nan``/мусор → None (unknown)."""
+    """Цена как конечное неотрицательное число; ``inf``/``nan``/минус → None.
+
+    Отрицательная цена — не «известный итог», а мусор: показывать её как
+    $ -1.0000 нельзя, честнее unknown.
+    """
     if value is None or isinstance(value, bool):
         return None
     try:
         result = float(value)
     except (TypeError, ValueError, OverflowError):
         return None
-    return result if math.isfinite(result) else None
+    return result if math.isfinite(result) and result >= 0 else None
 
 
 def collect_cost(
@@ -683,7 +699,12 @@ def collect_cost(
                 with zipfile.ZipFile(zip_path) as archive:
                     archive.extractall(out_dir)
                 report = usage_aggregate(out_dir)
-        except (GitHubError, zipfile.BadZipFile, OSError) as exc:
+        except (
+            GitHubError, zipfile.BadZipFile, OSError, OverflowError, ValueError
+        ) as exc:
+            # OverflowError/ValueError — от usage-файлов с гигантскими
+            # числами: float(huge) в _int_field и json.loads литерала
+            # длиннее int→str лимита. Прогон пропускается, дайджест живёт.
             errors.append(f"run {run_id}: {exc}")
             continue
         totals = report.get("totals") or {}
@@ -1105,7 +1126,17 @@ def collect_digest(
 
 
 def _cell(value: Any) -> str:
-    """Значение ячейки markdown-таблицы: None/пустое → «—», '|' экранируем."""
+    """Значение ячейки markdown-таблицы: None/пустое → «—», '|' экранируем.
+
+    Огромный int не превращается в строку: int→str упирается в лимит цифр
+    (ValueError на 10**5000). |value| > ``COUNT_MAX`` рендерится как «…».
+    """
+    if (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and abs(value) > COUNT_MAX
+    ):
+        value = "…"
     text = "" if value is None else str(value).strip()
     text = text.replace("|", "\\|")
     return text or "—"
@@ -1165,42 +1196,45 @@ def _cost_section(cost: dict[str, Any]) -> list[str]:
     граница (прогоны без цены в неё не входят).
     """
     lines = ["## Стоимость"]
-    cost = cost or {}
-    status = str(cost.get("status") or "off")
-    rows = list(cost.get("rows") or [])
+    cost = cost if isinstance(cost, dict) else {}
+    status = _cell(cost.get("status") or "off")
+    raw_rows = cost.get("rows") or []
+    rows = list(raw_rows) if isinstance(raw_rows, (list, tuple)) else []
     if status != "ok" or not rows:
-        reason = str(cost.get("detail") or "")
+        reason = _cell(cost.get("detail")) if cost.get("detail") else ""
         if status == "off":
             reason = "источник стоимости не задан"
         elif status == "no-data" and not reason:
             reason = "в окне нет usage-артефактов"
         elif status == "error":
-            errors = list(cost.get("errors") or [])
-            reason = errors[0] if errors else reason
+            raw_errors = cost.get("errors") or []
+            errors = list(raw_errors) if isinstance(raw_errors, (list, tuple)) else []
+            reason = _cell(errors[0]) if errors else reason
         lines.append("н/д" + (f" ({reason})" if reason else ""))
         return lines
 
     lines.append(
-        f"Окно {int(cost.get('window_hours') or 0)} ч "
-        f"(с {str(cost.get('since') or '')[:16]}), прогоны "
-        f"{cost.get('repo')}: {cost.get('runs_scanned')} из "
-        f"{cost.get('runs_in_window')} сканировано."
+        f"Окно {_count(cost.get('window_hours'))} ч "
+        f"(с {_cell(cost.get('since'))[:16]}), прогоны "
+        f"{_cell(cost.get('repo'))}: {_count(cost.get('runs_scanned'))} из "
+        f"{_count(cost.get('runs_in_window'))} сканировано."
     )
     lines += [
         "| прогон | workflow | создан | вызовы | токены in | токены out | usd |",
         "|---|---|---|---|---|---|---|",
     ]
     for row in rows:
-        run_cost = row.get("estimated_cost_usd")
+        row = row if isinstance(row, dict) else {}
+        run_cost = _finite_cost(row.get("estimated_cost_usd"))
         lines.append(
             f"| {_cell(row.get('run_id'))} | {_cell(row.get('name'))} "
-            f"| {_cell(str(row.get('created_at') or '')[:16])} "
+            f"| {_cell(row.get('created_at'))[:16]} "
             f"| {_cell(row.get('api_calls'))} | {_cell(row.get('input_tokens'))} "
             f"| {_cell(row.get('output_tokens'))} "
             f"| {_cell(f'{run_cost:.4f}' if run_cost is not None else 'н/д')} |"
         )
     unknown = _count(cost.get("cost_unknown_count"))
-    total = cost.get("estimated_cost_usd")
+    total = _finite_cost(cost.get("estimated_cost_usd"))
     if total is None:
         reason = (
             "сумма цен переполнена"
@@ -1221,7 +1255,8 @@ def _cost_section(cost: dict[str, Any]) -> list[str]:
                 f"({unknown} прогон(ов) без цены в сумму не включены — "
                 "это нижняя граница)"
             )
-    errors = list(cost.get("errors") or [])
+    raw_errors = cost.get("errors") or []
+    errors = list(raw_errors) if isinstance(raw_errors, (list, tuple)) else []
     if errors:
         lines.append(f"Ошибки чтения артефактов: {len(errors)} (см. лог прогона)")
     return lines
@@ -1472,14 +1507,17 @@ def _normalize_run_id(value: Any) -> str:
 
     Цифры — строго ASCII ``[0-9]``: ``str.isdigit()`` считает цифрами и
     надстрочные/юникод-символы (``"²"``, ``"１２３"``), на которых
-    ``int()`` бросает ValueError, ломая fail-soft. ``int()`` здесь не
-    используется вовсе, поэтому мусор не может поднять исключение.
+    ``int()`` бросает ValueError, ломая fail-soft.
+
+    Длина ограничена ``RUN_ID_MAX_DIGITS`` (как и у id прогонов в cost):
+    огромный run_id раздувает payload, а его int→str упирается в лимит
+    цифр. Проверка идёт через ``_run_number`` без ``str(int)``, поэтому
+    ``10**5000`` не бросает ValueError, а просто не шлётся.
     """
-    raw = str(value if value is not None else "").strip()
-    digits = raw.lstrip("0")
-    if not digits or not (digits.isascii() and digits.isdigit()):
+    number = _run_number(value)
+    if number is None or number <= 0:
         return ""
-    return digits
+    return str(number)
 
 
 def integration_run_id(environ: Mapping[str, str] | None = None) -> str:

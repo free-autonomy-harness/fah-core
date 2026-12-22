@@ -793,15 +793,20 @@ class AbExperimentHygieneTest(unittest.TestCase):
         self.assertEqual(daily.ab_label_plan(issue), {"add": [], "remove": []})
 
 
-def make_usage_zip(files: dict[str, dict]) -> bytes:
-    """Zip с usage*.json — то, что отдаёт скачивание артефакта прогона."""
+def make_usage_zip(files: dict[str, dict | str]) -> bytes:
+    """Zip с usage*.json — то, что отдаёт скачивание артефакта прогона.
+
+    Строковый payload пишется как есть: так тест кладёт в JSON литерал
+    длиннее int→str лимита (json.dumps на нём сам падает).
+    """
     import io
     import zipfile as zf
 
     buffer = io.BytesIO()
     with zf.ZipFile(buffer, "w") as archive:
         for name, payload in files.items():
-            archive.writestr(name, json.dumps(payload))
+            text = payload if isinstance(payload, str) else json.dumps(payload)
+            archive.writestr(name, text)
     return buffer.getvalue()
 
 
@@ -1095,6 +1100,106 @@ class CollectCostTest(unittest.TestCase):
         self.assertEqual(cost["cost_unknown_count"], 0)
         self.assertEqual(cost["estimated_cost_usd"], 0.25)
 
+    def test_huge_totals_are_capped_and_json_safe(self) -> None:
+        """F5: 10**5000 в totals: кап, рендер и allow_nan=False без исключений."""
+        gh = self.cost_gh(
+            [RUN_TODAY],
+            artifacts={501: [{"id": 11, "name": "harness-output"}]},
+            zips={11: make_usage_zip({"usage-1.json": USAGE_RICH})},
+        )
+        huge = 10 ** 5000
+        report = {
+            "rows": [{
+                "file": "usage-1.json", "route": "test",
+                "api_calls": 3, "input_tokens": 1000, "output_tokens": 200,
+                "estimated_cost_usd": 0.25, "cost_missing": False,
+            }],
+            "totals": {
+                "api_calls": huge, "input_tokens": huge,
+                "output_tokens": -huge, "estimated_cost_usd": 0.25,
+                "cost_unknown_count": huge,
+            },
+        }
+        with mock.patch.object(daily, "usage_aggregate", return_value=report):
+            cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
+        # Кап и отсечка минуса: огромный int не доходит до int→str.
+        self.assertEqual(cost["api_calls"], daily.COUNT_MAX)
+        self.assertEqual(cost["input_tokens"], daily.COUNT_MAX)
+        self.assertEqual(cost["output_tokens"], 0)
+        self.assertEqual(cost["cost_unknown_count"], daily.COUNT_MAX)
+        text = render_digest({"cost": cost}, date_iso="2026-12-08")
+        self.assertIn("## Стоимость", text)
+        # Рендер и сериализация не бросают ValueError на лимите цифр.
+        json.dumps(cost, allow_nan=False)
+
+    def test_real_usage_json_huge_int_is_fail_soft(self) -> None:
+        """F5: реальный usage-json с гигантским числом не роняет collect_cost.
+
+        400-значный int: json.loads ок, но float(huge) в _int_field бросает
+        OverflowError; 5001-значный литерал падает уже в json.loads
+        (int→str лимит, ValueError). Оба ловятся как ошибка прогона.
+        """
+        cases = {
+            "float-overflow": {"api_calls": int("9" * 400)},
+            "json-int-limit": '{"api_calls": ' + "9" * 5001 + "}",
+        }
+        for label, payload in cases.items():
+            with self.subTest(case=label):
+                gh = self.cost_gh(
+                    [RUN_TODAY],
+                    artifacts={501: [{"id": 11, "name": "harness-output"}]},
+                    zips={11: make_usage_zip({"usage-1.json": payload})},
+                )
+                cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
+                self.assertEqual(cost["status"], "error")
+                self.assertEqual(cost["rows"], [])
+                self.assertTrue(cost["errors"])
+                text = render_digest({"cost": cost}, date_iso="2026-12-08")
+                self.assertIn("н/д", text)
+                json.dumps(cost, allow_nan=False)
+
+    def test_negative_cost_is_unknown(self) -> None:
+        """F6: отрицательная цена — не known: н/д, а не $-1.0000."""
+        gh = self.cost_gh(
+            [RUN_TODAY],
+            artifacts={501: [{"id": 11, "name": "harness-output"}]},
+            zips={11: make_usage_zip({
+                "usage-1.json": {"api_calls": 1, "estimated_cost_usd": -1},
+            })},
+        )
+        cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
+        self.assertIsNone(cost["estimated_cost_usd"])
+        self.assertIsNone(cost["rows"][0]["estimated_cost_usd"])
+        self.assertEqual(cost["cost_unknown_count"], 1)
+        text = render_digest({"cost": cost}, date_iso="2026-12-08")
+        self.assertNotIn("$-1", text)
+        json.dumps(cost, allow_nan=False)
+
+    def test_negative_unknown_count_is_zero(self) -> None:
+        """F6: cost_unknown_count=-1 не доходит до рендера как «ещё прогоны»."""
+        gh = self.cost_gh(
+            [RUN_TODAY],
+            artifacts={501: [{"id": 11, "name": "harness-output"}]},
+            zips={11: make_usage_zip({"usage-1.json": USAGE_RICH})},
+        )
+        report = {
+            "rows": [{
+                "file": "usage-1.json", "route": "test",
+                "api_calls": 3, "input_tokens": 1000, "output_tokens": 200,
+                "estimated_cost_usd": 0.25, "cost_missing": False,
+            }],
+            "totals": {
+                "api_calls": 3, "input_tokens": 1000, "output_tokens": 200,
+                "estimated_cost_usd": 0.25, "cost_unknown_count": -1,
+            },
+        }
+        with mock.patch.object(daily, "usage_aggregate", return_value=report):
+            cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
+        self.assertEqual(cost["cost_unknown_count"], 0)
+        text = render_digest({"cost": cost}, date_iso="2026-12-08")
+        self.assertNotIn("нижняя граница", text)
+        json.dumps(cost, allow_nan=False)
+
     def test_digit_string_run_id_is_accepted(self) -> None:
         gh = self.cost_gh(
             [dict(RUN_TODAY, id="501")],
@@ -1199,6 +1304,46 @@ class RenderCostTest(unittest.TestCase):
             "cost": {"status": "error", "errors": ["GitHub API 403 for artifacts"]},
         }, date_iso="2026-12-08")
         self.assertIn("н/д (GitHub API 403", err)
+
+    def test_render_survives_huge_ints(self) -> None:
+        """F5: любые int в cost-словаре не роняют _cost_section/_cell."""
+        huge = 10 ** 5000
+        text = render_digest({
+            "cost": {
+                "status": "ok", "repo": huge, "window_hours": huge,
+                "since": huge, "runs_in_window": huge, "runs_scanned": huge,
+                "rows": [{
+                    "run_id": huge, "name": huge, "created_at": huge,
+                    "api_calls": huge, "input_tokens": huge,
+                    "output_tokens": huge, "estimated_cost_usd": huge,
+                }],
+                "estimated_cost_usd": huge,
+                "cost_unknown_count": -1,
+            },
+        }, date_iso="2026-12-08")
+        self.assertIn("## Стоимость", text)
+        self.assertIn("Всего: н/д", text)
+
+
+class NormalizeRunIdTest(unittest.TestCase):
+    """F6: run_id для harness-event ограничен той же длиной, что id прогонов."""
+
+    def test_overlong_run_id_is_dropped(self) -> None:
+        for value in ("9" * 21, "9" * 5000, 10 ** 5000, -(10 ** 5000)):
+            with self.subTest(kind=type(value).__name__):
+                self.assertEqual(daily._normalize_run_id(value), "")
+
+    def test_cap_length_is_accepted_and_normalized(self) -> None:
+        self.assertEqual(daily._normalize_run_id("9" * 20), "9" * 20)
+        self.assertEqual(daily._normalize_run_id("000123"), "123")
+        self.assertEqual(daily._normalize_run_id(123), "123")
+
+    def test_overlong_run_id_omitted_from_payload(self) -> None:
+        payload = daily.integration_payload(
+            "daily_digest", "t", run_id="9" * 5000
+        )
+        self.assertNotIn("run_id", payload)
+        self.assertTrue(payload["id"])
 
 
 class CollectCanaryTest(unittest.TestCase):
