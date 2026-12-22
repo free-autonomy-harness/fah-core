@@ -397,6 +397,20 @@ class GroupingByRepoTest(unittest.TestCase):
         # провал остаётся в секции харнеса (core), а не теряется
         self.assertEqual([item["number"] for item in repo_of(facts, "core")["failures"]], [42])
 
+    def test_unknown_title_prefix_is_not_a_project(self) -> None:
+        """Неизвестный префикс заголовка не создаёт фантомную секцию.
+
+        Проект по префиксу определяется по ``known`` (target-манифесты +
+        ``core``): служебный маркер без target-репо попадает в ``core``.
+        """
+        gh = FakeGitHub(
+            issues=[make_issue(43, "[not-a-target] Служебный маркер", ["harness:failed"],
+                               closed_at="2026-12-07T13:00:00Z", state="closed")],
+        )
+        facts = facts_for_day(gh)
+        self.assertNotIn("not-a-target", [group["alias"] for group in facts["repos"]])
+        self.assertEqual([item["number"] for item in repo_of(facts, "core")["failures"]], [43])
+
 
 class MergeLifecycleTest(unittest.TestCase):
     """P4.6: в жизненном цикле задачи есть merge, а не только PR."""
@@ -648,7 +662,7 @@ class AliasDriftTest(unittest.TestCase):
         `common.target_alias` канонизирует только лейбл `target:connection`,
         поэтому здесь проверяются собственные пути хроники: префикс
         заголовка `[connection]` и поле «Проект» вердикта test-user. Без
-        `ALIAS_DRIFT` в chronicle.py оба создают фантомную секцию
+        `TARGET_ALIAS_DRIFT` из common оба создают фантомную секцию
         `connection` с пустым repo.
         """
         verdict = VERDICT_BODY.replace("- Проект: sandbox", "- Проект: connection")
