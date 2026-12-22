@@ -100,6 +100,21 @@ def _redact(text: str, secret: str) -> str:
     return out
 
 
+def _clip(value: Any, limit: int = MAX_ERROR_DETAIL) -> str:
+    """Короткий безопасный текст внешнего значения для сообщения об ошибке.
+
+    ``str`` глубокой вложенной структуры падает RecursionError, а гигантская
+    строка раздувает исключение, которое уходит в логи и комментарии.
+    """
+    try:
+        text = str(value)
+    except (TypeError, ValueError, RecursionError):
+        return "<unprintable>"
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3] + "..."
+
+
 def _number(value: Any) -> float | None:
     """Число из JSON или числовой env-строки; None для мусора, bool и NaN/inf.
 
@@ -460,7 +475,7 @@ def _validate_probabilities(value: Any, name: str) -> dict[str, float]:
         if not isinstance(option, str) or not option:
             raise DecisionModelError(f"answer {name!r} has a non-string probability key")
         out[option] = _require_probability(
-            probability, f"answer {name!r} probability {option!r}"
+            probability, f"answer {name!r} probability {_clip(option)}"
         )
     total = sum(out.values())
     if abs(total - 1.0) > PROBABILITY_TOLERANCE:
@@ -476,7 +491,7 @@ def _sanitize_answer(name: str, question: dict[str, Any], answer: Any) -> dict[s
     qtype = question["type"]
     if answer.get("type") != qtype:
         raise DecisionModelError(
-            f"answer {name!r} has type {str(answer.get('type'))[:MAX_ERROR_DETAIL]!r},"
+            f"answer {name!r} has type {_clip(answer.get('type'))},"
             f" expected {qtype!r}"
         )
     extra = set(answer) - _ANSWER_FIELDS[qtype]
@@ -499,7 +514,7 @@ def _sanitize_answer(name: str, question: dict[str, Any], answer: Any) -> dict[s
         choice = answer.get("choice")
         if choice not in options:
             raise DecisionModelError(
-                f"answer {name!r} choice {str(choice)[:MAX_ERROR_DETAIL]!r}"
+                f"answer {name!r} choice {_clip(choice)}"
                 " is not one of the options"
             )
         if set(probabilities) != set(options):
@@ -530,7 +545,12 @@ def _sanitize_answer(name: str, question: dict[str, Any], answer: Any) -> dict[s
             raise DecisionModelError(
                 f"answer {name!r} legend keys must match probabilities"
             )
-        legend = {str(key): str(value) for key, value in legend.items()}
+        try:
+            legend = {str(key): str(value) for key, value in legend.items()}
+        except RecursionError as exc:
+            raise DecisionModelError(
+                f"answer {name!r} legend value is too deeply nested"
+            ) from exc
     return {
         "type": "score",
         "score": score,
@@ -545,7 +565,9 @@ def _sanitize_answers(
 ) -> dict[str, Any]:
     extra = set(data) - _RESPONSE_FIELDS
     if extra:
-        raise DecisionModelError(f"SubQ response has unexpected fields: {sorted(extra)}")
+        raise DecisionModelError(
+            f"SubQ response has unexpected fields: {_clip(sorted(extra))}"
+        )
     if "model" in data and not isinstance(data["model"], str):
         raise DecisionModelError("SubQ response model must be a string")
     if "usage" in data and not isinstance(data["usage"], dict):
@@ -557,11 +579,13 @@ def _sanitize_answers(
     unknown = set(answers) - set(expected)
     if unknown:
         raise DecisionModelError(
-            f"SubQ response answers unknown questions: {sorted(unknown)}"
+            f"SubQ response answers unknown questions: {_clip(sorted(unknown))}"
         )
     missing = set(expected) - set(answers)
     if missing:
-        raise DecisionModelError(f"SubQ response misses answers: {sorted(missing)}")
+        raise DecisionModelError(
+            f"SubQ response misses answers: {_clip(sorted(missing))}"
+        )
     return {
         name: _sanitize_answer(name, question, answers[name])
         for name, question in expected.items()

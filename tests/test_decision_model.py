@@ -429,6 +429,67 @@ class FailClosedTest(DecisionTestCase):
                     decide("s", [question])
                 self.assertLessEqual(len(str(caught.exception)), 1000)
 
+    def test_probability_error_caps_huge_option(self) -> None:
+        # option из probabilities повторялся в label без cap (10MB -> 10MB текст).
+        huge = "x" * 10_000_000
+        question = {"name": "owner", "type": "choice", "criteria": ["a", "b"]}
+        payload = {
+            "answers": {
+                "owner": {
+                    "type": "choice",
+                    "choice": "a",
+                    "probabilities": {huge: "not-a-number"},
+                    "confidence": 1.0,
+                }
+            }
+        }
+        self.urlopen(_response(payload))
+        with self.assertRaises(DecisionModelError) as caught:
+            decide("s", [question])
+        self.assertLessEqual(len(str(caught.exception)), 1000)
+
+    def test_deeply_nested_answer_value_is_a_decision_error(self) -> None:
+        # str() глубокого значения падал RecursionError вместо DecisionModelError.
+        deep: object = "leaf"
+        for _ in range(100_000):
+            deep = [deep]
+        with self.assertRaises(DecisionModelError) as caught:
+            decision_model._sanitize_answer(
+                "gate", _noul_question(), {"type": deep, "noul": 0.5}
+            )
+        self.assertLessEqual(len(str(caught.exception)), 1000)
+
+    def test_deeply_nested_legend_value_is_a_decision_error(self) -> None:
+        # str() глубокого legend-значения тоже не должен давать трейсбек.
+        deep: object = "leaf"
+        for _ in range(100_000):
+            deep = [deep]
+        question = {"name": "u", "type": "score", "criteria": ["low", "high"]}
+        answer = {
+            "type": "score",
+            "score": 0.5,
+            "probabilities": {"0": 0.5, "1": 0.5},
+            "confidence": 0.5,
+            "legend": {"0": deep, "1": "ok"},
+        }
+        with self.assertRaises(DecisionModelError) as caught:
+            decision_model._sanitize_answer("u", question, answer)
+        self.assertLessEqual(len(str(caught.exception)), 1000)
+
+    def test_response_errors_cap_external_keys(self) -> None:
+        # Ключи верхнего уровня и имена неизвестных answer тоже эхом из JSON.
+        huge = "x" * 10_000_000
+        payloads = [
+            {"answers": {}, huge: True},
+            {"answers": {huge: {"type": "noul", "noul": 0.5}}},
+        ]
+        self.urlopen(*[_response(payload) for payload in payloads])
+        for index in range(len(payloads)):
+            with self.subTest(case=index):
+                with self.assertRaises(DecisionModelError) as caught:
+                    decide("s", [_noul_question()])
+                self.assertLessEqual(len(str(caught.exception)), 1000)
+
     def test_noul_out_of_range(self) -> None:
         self.urlopen(_response(_noul_payload(1.5)))
         with self.assertRaisesRegex(DecisionModelError, "0..1"):
