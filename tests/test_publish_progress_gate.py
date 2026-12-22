@@ -74,6 +74,24 @@ class MergeProgressBlockersTest(unittest.TestCase):
         with self.assertRaises(publish_run.ProgressContradictionError):
             publish_run.merge_progress_blockers(api, "o/core", 9)
 
+    def test_infinite_counters_are_blocker_not_crash(self):
+        """Infinity в state JSON: блокер, а не OverflowError из int()."""
+        comments = [
+            bot_comment(
+                state_comment(
+                    {
+                        "iteration": 2,
+                        "finished": True,
+                        "subagents": {"calls": float("inf"), "failed": 1},
+                    }
+                ),
+                1,
+            ),
+        ]
+        blockers = publish_run.merge_progress_blockers(self.api(comments), "o/core", 9)
+        self.assertEqual(len(blockers), 1)
+        self.assertIn("calls=inf", blockers[0])
+
 
 class PublishMergeGateTest(unittest.TestCase):
     """Сквозная проверка: блокер останавливает publish до merge_pr."""
@@ -310,6 +328,29 @@ class PublishMergeGateTest(unittest.TestCase):
         self.assertEqual(out.result, 1)
         out.merge_pr.assert_not_called()
         self.assertIn("harness:failed", out.failure.call_args.args[3])
+        self.assertTrue(out.failure.call_args.kwargs.get("keep_pr"))
+
+    def test_infinite_counters_block_merge_and_keep_pr(self):
+        """Неконечные счётчики: отказ до merge с сохранением PR и ветки."""
+        out = self.run_publish(
+            comments=[
+                bot_comment(
+                    state_comment(
+                        {
+                            "iteration": 2,
+                            "finished": True,
+                            "subagents": {"calls": float("inf")},
+                        }
+                    ),
+                    1,
+                )
+            ]
+        )
+        self.assertEqual(out.result, 1)
+        out.merge_pr.assert_not_called()
+        out.success.assert_not_called()
+        out.failure.assert_called_once()
+        self.assertIn("merge запрещён", out.failure.call_args.args[3])
         self.assertTrue(out.failure.call_args.kwargs.get("keep_pr"))
 
 

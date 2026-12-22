@@ -78,6 +78,12 @@ class NormalizeStateTest(unittest.TestCase):
         self.assertNotIn("iteration", state)
         self.assertTrue(any("iteration" in w for w in warnings))
 
+    def test_iteration_infinity_is_dropped(self) -> None:
+        """Infinity из json.loads: int(float('inf')) → OverflowError, поле убираем."""
+        state, warnings = normalize_state({"iteration": float("inf")})
+        self.assertNotIn("iteration", state)
+        self.assertTrue(any("iteration" in w for w in warnings))
+
     def test_finished_truthy_strings(self) -> None:
         for value in ("true", "YES", "да", 1, True):
             state, _ = normalize_state({"finished": value})

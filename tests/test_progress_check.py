@@ -420,6 +420,16 @@ class SyncCommentTest(unittest.TestCase):
         self.assertEqual(len(api.posted), 1)
         self.assertIn("новое", api.posted[0][2])
 
+    def test_infinite_comment_id_does_not_crash(self) -> None:
+        """int(Infinity) из JSON API не роняет health: отчёт создаётся заново."""
+        existing = bot_comment(progress_check.render_check_comment(["старое"]), 55)
+        existing["id"] = float("inf")
+        api = FakeApi(comments=[existing])
+        action = progress_check.sync_comment(api, "o/r", 7, ["новое"], bot=BOT)
+        self.assertEqual(action, "created")
+        self.assertEqual(api.updated, [])
+        self.assertIn("новое", api.posted[0][2])
+
     def test_render_is_deterministic_and_deduplicated(self) -> None:
         first = progress_check.render_check_comment(["B", "A", "B"])
         second = progress_check.render_check_comment(["A", "B"])
@@ -959,6 +969,22 @@ class MergeBlockerTest(unittest.TestCase):
         self.assertEqual(len(blockers), 1)
         self.assertIn("failed=2", blockers[0])
         self.assertIn("calls=1", blockers[0])
+
+    def test_infinite_subagent_counters_block_without_crash(self):
+        """Infinity из json.loads: блокер, а не OverflowError трейсбеком.
+
+        ``int(float('inf'))`` бросает OverflowError, а не ValueError: раньше
+        исключение уходило из валидатора в publish и закрывало PR с удалением
+        ветки вместо keep_pr. Неконечный счётчик — невозможное число.
+        """
+        text = self.collect(
+            {},
+            {"finished": True, "subagents": {"calls": float("inf"), "failed": 1}},
+        )
+        self.assertIn("Infinity", text)
+        blockers = progress_check.find_merge_blockers(text)
+        self.assertEqual(len(blockers), 1)
+        self.assertIn("calls=inf", blockers[0])
 
     def test_empty_and_legacy_text_does_not_block(self):
         """Пустой/битый/старый текст не выдумывает блокеров (и не падает)."""

@@ -56,6 +56,7 @@ pr/external/merge в merge-контексте не блокируют: их пр
 """
 from __future__ import annotations
 
+import math
 import re
 import sys
 from dataclasses import dataclass
@@ -480,9 +481,15 @@ class _Finding:
 
 
 def _nonneg_int(value: Any) -> int | None:
+    """Неотрицательное целое из внешнего JSON; мусор и Infinity → None.
+
+    ``int(float('inf'))`` бросает OverflowError, а не ValueError: без него
+    исключение уходило из валидатора в publish, и PR закрывался с удалением
+    ветки вместо keep_pr.
+    """
     try:
         number = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return number if number >= 0 else None
 
@@ -642,7 +649,25 @@ def _find(text: str) -> list[_Finding]:
         if isinstance(subagents, dict):
             calls = _nonneg_int(subagents.get("calls"))
             failed = _nonneg_int(subagents.get("failed"))
-            if calls is not None and failed is not None and failed > calls:
+            # Infinity/NaN из json.loads: int() бросает OverflowError (для NaN
+            # хватает ValueError), и раньше это уходило трейсбеком из
+            # валидатора в publish: PR закрывался, ветка удалялась вместо
+            # keep_pr. Неконечный счётчик — тоже невозможное число.
+            nonfinite = [
+                f"{name}={subagents[name]!r}"
+                for name in ("calls", "failed")
+                if isinstance(subagents.get(name), float)
+                and not math.isfinite(subagents[name])
+            ]
+            if nonfinite:
+                findings.append(
+                    _Finding(
+                        frozenset({"impossible-counters"}),
+                        "счётчики сабагентов не конечные числа: "
+                        + ", ".join(nonfinite),
+                    )
+                )
+            elif calls is not None and failed is not None and failed > calls:
                 findings.append(
                     _Finding(
                         frozenset({"impossible-counters"}),
@@ -797,11 +822,15 @@ def sync_comment(
     if existing is not None and str(existing.get("body") or "") == body:
         return "same"
     if existing is not None:
-        try:
-            api.update_comment(repo, int(existing["id"]), body)
-            return "updated" if has_items else "resolved"
-        except HarnessError:
-            pass  # комментарий удалён между GET и PATCH — создадим новый
+        # id приходит из JSON API: кривое значение не должно ронять health
+        # трейсбеком (int(Infinity) → OverflowError).
+        comment_id = _nonneg_int(existing.get("id"))
+        if comment_id is not None:
+            try:
+                api.update_comment(repo, comment_id, body)
+                return "updated" if has_items else "resolved"
+            except HarnessError:
+                pass  # комментарий удалён между GET и PATCH — создадим новый
     if has_items:
         api.comment(repo, number, body)
         return "created"

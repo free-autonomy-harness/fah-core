@@ -171,6 +171,18 @@ def log(message: str) -> None:
     print(f"[publish] {message}", flush=True)
 
 
+def _int_or(value: Any, default: int) -> int:
+    """``int`` из внешнего JSON без падения на Infinity/NaN и мусоре.
+
+    ``int(float('inf'))`` бросает OverflowError, а не ValueError: без него
+    исключение из разбора state закрывало PR и удаляло ветку вместо keep_pr.
+    """
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
 def merge_pr_with_gate(
     api: GitHub,
     repo: str,
@@ -1592,10 +1604,7 @@ def previous_iteration_of(state: dict[str, Any] | None) -> int | None:
     """
     if state is None:
         return None
-    try:
-        value = int(state.get("iteration") or 0)
-    except (TypeError, ValueError):
-        return 0
+    value = _int_or(state.get("iteration"), 0)
     if value <= 0:
         return 0
     published = any(
@@ -1610,10 +1619,7 @@ def previous_iteration_of(state: dict[str, Any] | None) -> int | None:
 def previous_nochange_streak(state: dict[str, Any] | None) -> int:
     if not state:
         return 0
-    try:
-        return max(0, int(state.get("nochange_streak") or 0))
-    except (TypeError, ValueError):
-        return 0
+    return max(0, _int_or(state.get("nochange_streak"), 0))
 
 
 def next_nochange_streak(
@@ -2650,7 +2656,7 @@ def publish(args: argparse.Namespace) -> int:
             # Любой прогресс кода сбрасывает серию пустых итераций; иначе
             # продолжаем серию из опубликованного ранее state.
             state["nochange_streak"] = previous_streak if state_only else 0
-            iteration = int(state.get("iteration") or 1)
+            iteration = _int_or(state.get("iteration"), 1)
             branch = f"harness/issue-{args.issue}-continue"
             log(f"iterative task: iteration={iteration} finished={state.get('finished')}")
             # План первой итерации должен быть виден в issue сразу, даже если
@@ -3149,7 +3155,7 @@ def publish(args: argparse.Namespace) -> int:
                         f"- Verify: {checks_line or '—'}\n"
                         f"- Files: {files_line}\n"
                         f"- State: iteration {iteration}, finished={state.get('finished') if state else 'n/a'}\n"
-                        f"- Subagents: {int((subagents or {}).get('calls') or 0)}\n"
+                        f"- Subagents: {_int_or((subagents or {}).get('calls'), 0)}\n"
                         f"- Publish: {publish_url}{done_when_block}"
                     )
                 },

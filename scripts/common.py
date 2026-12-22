@@ -222,7 +222,9 @@ def normalize_state(
     raw_iteration = state.get("iteration")
     try:
         state["iteration"] = int(float(raw_iteration))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError — Infinity/огромное число из json.loads: это мусор,
+        # а не сбой publish (int(float('inf')) не ValueError).
         if raw_iteration is not None:
             warnings.append(f"iteration {raw_iteration!r} не число — поле удалено")
         state.pop("iteration", None)
