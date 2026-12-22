@@ -71,6 +71,13 @@ PROBABILITY_TOLERANCE = 0.01
 # Тело HTTP-ошибки внешнего API не ограничено по размеру, а текст исключения
 # уходит в логи и комментарии: detail режем после редакции ключа.
 MAX_ERROR_DETAIL = 300
+# Явный cap вложенности внешних JSON-значений (state, criteria): глубже него
+# json-энкодер не вызывается вовсе. Рекурсивный энкодер падает RecursionError,
+# а итеративный (Python 3.14) всё равно квадратичен по памяти с indent.
+MAX_JSON_DEPTH = 100
+# Payload оборачивает state/questions в объект и список: несколько уровней
+# сверх cap самого значения. Отдельный cap payload — defense-in-depth.
+_PAYLOAD_MAX_DEPTH = MAX_JSON_DEPTH + 8
 
 QUESTION_TYPES = frozenset({"noul", "choice", "score"})
 _QUESTION_FIELDS = frozenset({"name", "type", "instructions", "criteria"})
@@ -113,6 +120,26 @@ def _clip(value: Any, limit: int = MAX_ERROR_DETAIL) -> str:
     if len(text) <= limit:
         return text
     return text[: limit - 3] + "..."
+
+
+def _check_depth(value: Any, what: str, limit: int = MAX_JSON_DEPTH) -> None:
+    """Итеративно проверить вложенность JSON-значения до сериализации.
+
+    Рекурсивный обход здесь недопустим: проверяем ровно тот вход, на котором
+    падает json-энкодер, и сами не должны упасть на нём же. Глубже ``limit``
+    значение не отдаётся ни json.dumps, ни HTTP-запросу.
+    """
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > limit:
+            raise DecisionModelError(
+                f"{what} is nested too deeply (limit {limit})"
+            )
+        if isinstance(node, dict):
+            stack.extend((child, depth + 1) for child in node.values())
+        elif isinstance(node, (list, tuple)):
+            stack.extend((child, depth + 1) for child in node)
 
 
 def _number(value: Any) -> float | None:
@@ -317,6 +344,12 @@ def _validate_questions(questions: Any) -> list[dict[str, Any]]:
             raise DecisionModelError(
                 f"question {name!r} type must be one of {sorted(QUESTION_TYPES)}"
             )
+        # criteria уходит в payload как есть: глубина проверяется до любого
+        # json.dumps и до type-specific разбора (100k-вложенность иначе
+        # доходила до дампа и падала RecursionError вне except).
+        criteria = item.get("criteria")
+        if criteria is not None:
+            _check_depth(criteria, f"question {name!r} criteria")
         question: dict[str, Any] = {"name": name, "type": qtype}
         instructions = item.get("instructions")
         if instructions is not None:
@@ -326,7 +359,6 @@ def _validate_questions(questions: Any) -> list[dict[str, Any]]:
                 )
             if instructions.strip():
                 question["instructions"] = instructions
-        criteria = item.get("criteria")
         if qtype == "noul":
             if criteria is not None:
                 if not isinstance(criteria, dict):
@@ -347,6 +379,7 @@ def _validate_questions(questions: Any) -> list[dict[str, Any]]:
 def _validate_state(state: Any) -> None:
     if not isinstance(state, (str, dict, list)):
         raise DecisionModelError("state must be text, an object or an array")
+    _check_depth(state, "state")
     try:
         json.dumps(state)
     except RecursionError as exc:
@@ -415,8 +448,17 @@ def _post_json(
     budget: float,
 ) -> dict[str, Any]:
     """POST с ограниченными ретраями 429/5xx в пределах общего budget."""
+    # Defense-in-depth: decide() уже проверил state/criteria, но payload
+    # собирается здесь и не должен уйти в json.dumps глубже cap.
+    _check_depth(payload, "decision request", limit=_PAYLOAD_MAX_DEPTH)
     try:
         body = json.dumps(payload).encode("utf-8")
+    except RecursionError as exc:
+        # Итеративный энкодер 3.14 не падает, но 3.12 рекурсивен: ловим и
+        # здесь, чтобы ни один путь не дал трейсбек.
+        raise DecisionModelError(
+            "decision request is nested too deeply to encode"
+        ) from exc
     except (TypeError, ValueError) as exc:
         raise DecisionModelError(f"decision request is not JSON-serializable: {exc}") from exc
     headers = {

@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -70,6 +71,20 @@ def _noul_payload(value: float = 0.8, name: str = "gate") -> dict:
         "answers": {name: {"type": "noul", "noul": value}},
         "usage": {"input_tokens": 12, "output_tokens": 0},
     }
+
+
+def _deep_list(levels: int) -> object:
+    value: object = "leaf"
+    for _ in range(levels):
+        value = [value]
+    return value
+
+
+def _deep_dict(levels: int) -> object:
+    value: object = "leaf"
+    for _ in range(levels):
+        value = {"a": value}
+    return value
 
 
 class DecisionTestCase(unittest.TestCase):
@@ -369,6 +384,54 @@ class FailClosedTest(DecisionTestCase):
         with self.assertRaisesRegex(DecisionModelError, "nested too deeply"):
             decide(deep, [_noul_question()])
         fake.assert_not_called()
+
+    def test_deeply_nested_criteria_is_a_decision_error(self) -> None:
+        # criteria не проверялся на глубину: 100k-вложенность доходила до
+        # json.dumps(payload), который ловил только TypeError/ValueError.
+        cases = {
+            "noul": lambda: {
+                "name": "gate", "type": "noul", "criteria": _deep_dict(100_000)
+            },
+            "choice": lambda: {
+                "name": "gate", "type": "choice", "criteria": _deep_list(100_000)
+            },
+            "score": lambda: {
+                "name": "gate", "type": "score", "criteria": _deep_list(100_000)
+            },
+        }
+        fake = self.urlopen(AssertionError("no network expected"))
+        for qtype, build in cases.items():
+            with self.subTest(type=qtype):
+                with self.assertRaisesRegex(DecisionModelError, "nested too deeply"):
+                    decide("s", [build()])
+        fake.assert_not_called()
+
+    def test_depth_check_boundary(self) -> None:
+        # Cap включительный: ровно MAX_JSON_DEPTH уровней проходят, +1 — нет.
+        at_limit = _deep_list(decision_model.MAX_JSON_DEPTH)
+        decision_model._check_depth(at_limit, "state")
+        with self.assertRaisesRegex(DecisionModelError, "nested too deeply"):
+            decision_model._check_depth([at_limit], "state")
+
+    def test_depth_at_limit_reaches_http(self) -> None:
+        # Payload оборачивает state/questions: валидная граница не должна
+        # отвергаться defense-in-depth проверкой в _post_json.
+        cases = {
+            "state": (_deep_list(decision_model.MAX_JSON_DEPTH), [_noul_question()]),
+            "criteria": (
+                "s",
+                [{
+                    "name": "gate",
+                    "type": "noul",
+                    "criteria": _deep_dict(decision_model.MAX_JSON_DEPTH),
+                }],
+            ),
+        }
+        fake = self.urlopen(*[_response(_noul_payload()) for _ in cases])
+        for label, (state, questions) in cases.items():
+            with self.subTest(case=label):
+                self.assertEqual(decide(state, questions)["gate"]["type"], "noul")
+        self.assertEqual(fake.call_count, len(cases))
 
     def test_missing_key_fails_before_http(self) -> None:
         os.environ.pop("SUBQ_API_KEY", None)
@@ -816,6 +879,68 @@ class HttpErrorBodyLimitsTest(DecisionTestCase):
         self.assertIn("***", message)
         self.assertNotIn(API_KEY[:8], message)
         self.assertLessEqual(len(message), decision_model.MAX_ERROR_DETAIL + 32)
+
+
+class MemoryBudgetTest(DecisionTestCase):
+    """Глубокий вход даёт доменную ошибку, а не гигабайтный пик памяти.
+
+    Считаем maxrss в отдельном процессе: ru_maxrss текущего теста был бы
+    максимумом по всей сессии и не поймал бы рост этого кейса.
+    """
+
+    MAXRSS_KIB = 300 * 1024
+
+    def _child_maxrss(self, body: str) -> int:
+        script = (
+            "import resource\n"
+            "import urllib.request\n"
+            "from pathlib import Path\n"
+            "from scripts import decision_model\n"
+            "decision_model.CONFIG_PATH = Path('/nonexistent-fah-config.yml')\n"
+            "def _no_network(*args, **kwargs):\n"
+            "    raise AssertionError('no network expected')\n"
+            "urllib.request.urlopen = _no_network\n"
+            "from scripts.decision_model import decide, DecisionModelError\n"
+            + body
+            + "\nprint(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)\n"
+        )
+        process = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(process.returncode, 0, process.stderr)
+        return int(process.stdout.strip().splitlines()[-1])
+
+    def test_deep_criteria_stays_within_memory_budget(self) -> None:
+        maxrss = self._child_maxrss(
+            "deep = 'leaf'\n"
+            "for _ in range(100_000):\n"
+            "    deep = {'a': deep}\n"
+            "try:\n"
+            "    decide('s', [{'name': 'q', 'type': 'noul', 'criteria': deep}])\n"
+            "except DecisionModelError:\n"
+            "    pass\n"
+            "else:\n"
+            "    raise SystemExit('expected DecisionModelError')\n"
+        )
+        self.assertLess(maxrss, self.MAXRSS_KIB)
+
+    def test_deep_state_stays_within_memory_budget(self) -> None:
+        maxrss = self._child_maxrss(
+            "deep = 'leaf'\n"
+            "for _ in range(100_000):\n"
+            "    deep = [deep]\n"
+            "try:\n"
+            "    decide(deep, [{'name': 'q', 'type': 'noul'}])\n"
+            "except DecisionModelError:\n"
+            "    pass\n"
+            "else:\n"
+            "    raise SystemExit('expected DecisionModelError')\n"
+        )
+        self.assertLess(maxrss, self.MAXRSS_KIB)
 
 
 class SecretLeakTest(DecisionTestCase):

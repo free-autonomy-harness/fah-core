@@ -12,7 +12,12 @@ from unittest import mock
 from publish.apply import apply_patch, commit_all, has_staged_changes, take_state
 from publish.pr import find_open_pr, pr_body, wait_for_checks
 from publish.prepare import MAX_ERROR_TEXT, load_meta, load_patch, validate_meta
-from publish.run import external_verify_enabled, post_state
+from publish.run import (
+    MAX_STATE_DEPTH,
+    _check_state_depth,
+    external_verify_enabled,
+    post_state,
+)
 from scripts.health import heartbeat
 from scripts.common import (
     HarnessError,
@@ -33,6 +38,13 @@ def git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
         capture_output=True,
         check=True,
     )
+
+
+def _nested(levels: int) -> object:
+    value: object = "leaf"
+    for _ in range(levels):
+        value = {"a": value}
+    return value
 
 
 class PublishTest(unittest.TestCase):
@@ -528,6 +540,54 @@ class PublishTest(unittest.TestCase):
                     post_state(core, "org/fah-core", 3, {}, 1)
                 body = core.comment.call_args.args[2]
                 self.assertNotIn("99999", body)
+
+    def test_state_depth_guard_boundary(self) -> None:
+        # Cap включительный: ровно MAX_STATE_DEPTH уровней проходят, +1 — нет.
+        _check_state_depth(_nested(MAX_STATE_DEPTH))
+        with self.assertRaisesRegex(HarnessError, "nested too deeply"):
+            _check_state_depth(_nested(MAX_STATE_DEPTH + 1))
+
+    def test_state_depth_guard_rejects_40000_levels(self) -> None:
+        # json.dumps(indent=2) на такой глубине квадратичен: 3.2 GB вывода.
+        with self.assertRaisesRegex(HarnessError, "nested too deeply"):
+            _check_state_depth({"subagents": _nested(40_000)})
+
+    def test_post_state_skips_too_deep_subagents_env(self) -> None:
+        # HARNESS_SUBAGENTS внешний: парсится json.loads, но дамп state должен
+        # быть отсечён guard'ом, а не упасть RecursionError/MemoryError.
+        core = mock.Mock()
+        core.get_issue.return_value = {"number": 3, "labels": []}
+        core.issue_comments.return_value = []
+        raw = json.dumps(_nested(200))
+        with mock.patch.dict(os.environ, {"HARNESS_SUBAGENTS": raw}), \
+                mock.patch("publish.run.upsert_state") as upsert, \
+                mock.patch("publish.run.log") as log:
+            post_state(core, "org/fah-core", 3, {}, 1)
+        upsert.assert_not_called()
+        core.comment.assert_not_called()
+        self.assertTrue(
+            any("nested too deeply" in str(call.args[0]) for call in log.call_args_list)
+        )
+
+    def test_40000_deep_subagents_env_is_a_harness_error(self) -> None:
+        # На Python 3.14 json.loads итеративен и разбирает 40000 уровней;
+        # именно после этого старый код уходил в дамп на 3.2 GB.
+        raw = '{"a": ' * 40_000 + "0" + "}" * 40_000
+        try:
+            parsed = json.loads(raw)
+        except RecursionError:
+            self.skipTest("json.loads of 40000 levels is recursive on this Python")
+        with self.assertRaisesRegex(HarnessError, "nested too deeply"):
+            _check_state_depth({"subagents": parsed})
+
+        core = mock.Mock()
+        core.get_issue.return_value = {"number": 3, "labels": []}
+        core.issue_comments.return_value = []
+        with mock.patch.dict(os.environ, {"HARNESS_SUBAGENTS": raw}), \
+                mock.patch("publish.run.upsert_state") as upsert:
+            post_state(core, "org/fah-core", 3, {}, 1)
+        upsert.assert_not_called()
+        core.comment.assert_not_called()
 
     def test_has_staged_changes(self) -> None:
         self.assertFalse(has_staged_changes(self.repo))

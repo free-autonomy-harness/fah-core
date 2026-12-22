@@ -124,6 +124,8 @@ from verify.run import verify  # noqa: E402
 
 FAILURE_VAR = "HARNESS_FAILURES"
 PAUSE_VAR = "HARNESS_PAUSED"
+# state уходит в state_comment с indent=2: глубже cap не сериализуем.
+MAX_STATE_DEPTH = 100
 
 
 class ProgressContradictionError(HarnessError):
@@ -1437,6 +1439,29 @@ def dispatch_kernel_merge(
     return True
 
 
+def _check_state_depth(value: Any, limit: int = MAX_STATE_DEPTH) -> None:
+    """Итеративно проверить вложенность state до json.dumps в state_comment.
+
+    ``state_comment`` сериализует state с ``indent=2``: размер вывода
+    квадратичен по глубине (глубина 40000 → гигабайты), а на Python 3.12
+    рекурсивный энкодер ещё и падает RecursionError. common.py держат другие
+    PR, поэтому guard стоит на стороне вызывающего. Обход итеративный: на
+    том же входе рекурсивная проверка упала бы сама.
+    """
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > limit:
+            raise HarnessError(
+                f"harness state is nested too deeply (limit {limit}); "
+                "refusing to serialize it"
+            )
+        if isinstance(node, dict):
+            stack.extend((child, depth + 1) for child in node.values())
+        elif isinstance(node, (list, tuple)):
+            stack.extend((child, depth + 1) for child in node)
+
+
 def post_state(
     core: GitHub,
     repo: str,
@@ -1478,11 +1503,17 @@ def post_state(
         "publish_run_url": env("PUBLISH_RUN_URL") or None,
     }
     try:
+        # Глубокий state нельзя отдавать state_comment: json.dumps(indent=2)
+        # квадратичен по глубине, а на Python 3.12 ещё и рекурсивен.
+        _check_state_depth(posted_state)
         # Тот же upsert, что dispatch/state: один state-комментарий и живая
         # summary в теле issue, без отдельной расходящейся реализации PATCH.
         upsert_state(core, repo, issue, posted_state)
     except HarnessError as exc:
         log(f"cannot post harness state: {exc}")
+    except RecursionError:
+        # Defense-in-depth: common.py держат другие PR, его дамп не обёрнут.
+        log("cannot post harness state: state is nested too deeply to serialize")
 
 
 def transition_to_continue(core: GitHub, repo: str, issue: int) -> bool:
