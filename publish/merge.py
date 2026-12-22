@@ -215,6 +215,44 @@ def _equal_modulo_volatile(pr_value: Any, known_value: Any) -> bool:
     return pr_value == known_value
 
 
+def _news_projected(item: dict[str, Any]) -> dict[str, Any]:
+    """Запись без volatile-ключей: ровно то, что сравнивает
+    ``_equal_modulo_volatile``."""
+    return {
+        field: value for field, value in item.items()
+        if not _is_volatile_news_key(field)
+    }
+
+
+def _news_freeze(value: Any) -> Any:
+    """Hashable ключ значения, совместимый с ``==``, или ``_MISSING``.
+
+    Равные значения дают равные ключи: dict/list замораживаются рекурсивно,
+    hashable скаляры возвращаются как есть (их ``==`` и ``hash`` уже
+    согласованы). Нехешируемое не-dict/list (set, bytearray) не
+    индексируется: ``_MISSING`` означает «сравнивай линейно».
+    """
+    if isinstance(value, dict):
+        pairs = []
+        for field, item in value.items():
+            frozen_field = _news_freeze(field)
+            frozen_item = _news_freeze(item)
+            if frozen_field is _MISSING or frozen_item is _MISSING:
+                return _MISSING
+            pairs.append((frozen_field, frozen_item))
+        return ("__dict__", frozenset(pairs))
+    if isinstance(value, list):
+        frozen = [_news_freeze(item) for item in value]
+        if any(item is _MISSING for item in frozen):
+            return _MISSING
+        return ("__list__", tuple(frozen))
+    try:
+        hash(value)
+    except TypeError:
+        return _MISSING
+    return value
+
+
 def _json_too_deep(value: Any, limit: int = NEWS_SNAPSHOT_MAX_DEPTH) -> bool:
     """Глубже ``limit``? Обход итеративный: не зависит от лимита рекурсии."""
     stack: list[tuple[Any, int]] = [(value, 1)]
@@ -278,17 +316,47 @@ def _news_list_is_known(
     for known in (base_value, main_value):
         if isinstance(known, list):
             known_pool.extend(known)
+    # Identity известного пула считается ОДИН раз за вызов: раньше она
+    # пересчитывалась для каждого known на каждый элемент PR
+    # (O(|pr|·|known|), на 10k dict-элементах это десятки секунд). Проверки
+    # ниже — поиск по индексу, а равенство по-прежнему подтверждается
+    # точным сравнением кандидатов (_equal_modulo_volatile / ==).
+    # Dict-кандидаты с одинаковой identity дополнительно разложены по
+    # не-volatile проекции: иначе ведро дублей identity сканировалось бы
+    # на каждый PR-элемент. Если проекцию заморозить нельзя, для этой
+    # identity остаётся линейный перебор ведра (fail-closed, не теряем).
+    known_dicts: dict[Any, list[dict[str, Any]]] = {}
+    known_by_projection: dict[Any, dict[Any, list[dict[str, Any]]]] = {}
+    unindexed_identities: set[Any] = set()
+    known_others: dict[Any, list[Any]] = {}
+    for known in known_pool:
+        if not isinstance(known, dict):
+            known_others.setdefault(_news_entry_identity(known), []).append(known)
+            continue
+        identity = _news_item_identity(known)
+        known_dicts.setdefault(identity, []).append(known)
+        projection = _news_freeze(_news_projected(known))
+        if projection is _MISSING:
+            unindexed_identities.add(identity)
+        else:
+            known_by_projection.setdefault(identity, {}).setdefault(
+                projection, []
+            ).append(known)
     for entry in pr_value:
-        if isinstance(entry, dict):
-            identity = _news_item_identity(entry)
-            candidates = [
-                known for known in known_pool
-                if isinstance(known, dict)
-                and _news_item_identity(known) == identity
-            ]
-            if not any(_equal_modulo_volatile(entry, cand) for cand in candidates):
+        if not isinstance(entry, dict):
+            candidates = known_others.get(_news_entry_identity(entry), ())
+            if not any(entry == known for known in candidates):
                 return False
-        elif not any(entry == known for known in known_pool):
+            continue
+        identity = _news_item_identity(entry)
+        projection = _news_freeze(_news_projected(entry))
+        if projection is _MISSING or identity in unindexed_identities:
+            candidates = known_dicts.get(identity, ())
+        else:
+            candidates = known_by_projection.get(identity, {}).get(
+                projection, ()
+            )
+        if not any(_equal_modulo_volatile(entry, cand) for cand in candidates):
             return False
     return True
 

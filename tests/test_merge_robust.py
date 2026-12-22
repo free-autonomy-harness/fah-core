@@ -32,6 +32,7 @@ from publish.merge import (  # noqa: E402
     merge_pr,
     rebase_pr_branch,
 )
+from publish import merge as merge_module  # noqa: E402
 from publish.pr import ensure_up_to_date_branch  # noqa: E402
 from scripts.common import GitHubError, HarnessError  # noqa: E402
 
@@ -675,6 +676,133 @@ class MainOwnedNewsAllowlistTest(unittest.TestCase):
         main = '{"updated_at": "t1", "items": [{"payload": ' + payload + "}]}"
         pr = '{"updated_at": "t2", "items": [{"payload": ' + payload + "}]}"
         self.assertTrue(can_discard_pr_news_snapshot(base, main, pr))
+
+
+class NewsKnownPoolIndexTest(unittest.TestCase):
+    """Identity known-пула считается один раз; семантика сравнения та же."""
+
+    @staticmethod
+    def _snapshot(updated_at: str, **lists: list) -> dict:
+        return {"updated_at": updated_at, **lists}
+
+    def test_duplicate_identity_across_base_and_main(self) -> None:
+        # Одна identity встречается и в base, и в main с разным содержимым:
+        # PR-элемент обязан находить подходящую копию в любом из снимков.
+        base = self._snapshot("t0", items=[{"id": 1, "title": "old"}])
+        main = self._snapshot("t2", items=[{"id": 1, "title": "new"}])
+        self.assertTrue(can_discard_pr_news_snapshot(
+            base, main, self._snapshot("t1", items=[{"id": 1, "title": "new"}]),
+        ))
+        self.assertFalse(can_discard_pr_news_snapshot(
+            base, main, self._snapshot("t1", items=[{"id": 1, "title": "other"}]),
+        ))
+
+    def test_volatile_key_difference_matches_known_copy(self) -> None:
+        item = {"id": 1, "title": "one"}
+        base = self._snapshot("t0", items=[item])
+        main = self._snapshot("t0", items=[item])
+        pr = self._snapshot("t1", items=[{**item, "updated_at": "t9"}])
+        self.assertTrue(can_discard_pr_news_snapshot(base, main, pr))
+
+    def test_head_and_tail_order_does_not_matter(self) -> None:
+        # Голова/хвост: known-пул и PR в обратном порядке — снимок объясним.
+        items = [{"id": i, "title": f"item-{i}"} for i in range(1, 51)]
+        base = self._snapshot("t0", items=items)
+        main = self._snapshot("t2", items=items)
+        pr = self._snapshot("t1", items=list(reversed(items)))
+        self.assertTrue(can_discard_pr_news_snapshot(base, main, pr))
+        # Неизвестная голова при полном хвосте — ручная дельта, не ротация.
+        unknown_head = [{"id": 99, "title": "manual"}, *items[1:]]
+        self.assertFalse(can_discard_pr_news_snapshot(
+            base, main, self._snapshot("t1", items=unknown_head),
+        ))
+
+    def test_main_deletion_explains_missing_pr_copy(self) -> None:
+        kept = {"id": 2, "title": "kept"}
+        deleted = {"id": 1, "title": "deleted"}
+        base = self._snapshot("t0", items=[deleted, kept])
+        main = self._snapshot("t2", items=[kept])  # main тоже удалил deleted
+        pr = self._snapshot("t1", items=[kept])
+        self.assertTrue(can_discard_pr_news_snapshot(base, main, pr))
+        # Без удаления в main пропажа головы при длине < лимита — дельта PR.
+        self.assertFalse(can_discard_pr_news_snapshot(
+            base, self._snapshot("t2", items=[deleted, kept]), pr,
+        ))
+
+    def test_non_dict_sources_keep_equality_semantics(self) -> None:
+        # sources: строки и нехешируемые элементы; identity-индекс, внутри
+        # группы по-прежнему точное ==.
+        base = self._snapshot("t0", sources=["a", "a", [1, 2]])
+        main = self._snapshot("t2", sources=["b", [1, 2]])
+        pr = self._snapshot("t1", sources=[[1, 2], "a", "b", "a"])
+        self.assertTrue(can_discard_pr_news_snapshot(base, main, pr))
+        self.assertFalse(can_discard_pr_news_snapshot(
+            base, main, self._snapshot("t1", sources=[["a"]]),
+        ))
+
+    def test_unhashable_identity_field_is_indexed(self) -> None:
+        item = {"id": [1, 2], "title": "one"}
+        base = self._snapshot("t0", items=[item])
+        main = self._snapshot("t2", items=[])
+        self.assertTrue(can_discard_pr_news_snapshot(
+            base, main, self._snapshot("t1", items=[item]),
+        ))
+        self.assertFalse(can_discard_pr_news_snapshot(
+            base, main,
+            self._snapshot("t1", items=[{"id": [1, 2], "title": "two"}]),
+        ))
+
+    def test_known_pool_identity_is_linear_not_quadratic(self) -> None:
+        # Регрессия перф-находки: identity known-пула не пересчитывается на
+        # каждый PR-элемент (было O(|pr|·|known|)).
+        n = 2000
+        items = [{"id": i, "title": f"item-{i}"} for i in range(n)]
+        base = self._snapshot("t0", items=items, sources=[])
+        main = self._snapshot("t2", items=items, sources=[])
+        pr = self._snapshot("t1", items=list(reversed(items)), sources=[])
+        real_identity = merge_module._news_item_identity
+        calls = 0
+
+        def counting_identity(value):
+            nonlocal calls
+            calls += 1
+            return real_identity(value)
+
+        with mock.patch.object(
+            merge_module, "_news_item_identity", counting_identity
+        ):
+            self.assertTrue(can_discard_pr_news_snapshot(base, main, pr))
+        # Линейно: индекс 2n + проверка PR n + ротация ~3n. Квадратичный
+        # вариант дал бы ~n·2n = 8M вызовов; порог с большим запасом.
+        self.assertLessEqual(calls, 10 * n)
+
+    def test_same_identity_entries_do_not_scan_whole_bucket(self) -> None:
+        # Все записи делят identity: без вторичного индекса по проекции
+        # каждый PR-элемент перебирал бы всё ведро (O(|pr|·|known|)).
+        n = 1000
+        base = self._snapshot(
+            "t0", items=[{"id": 1, "title": f"base-{i}"} for i in range(n)],
+        )
+        main = self._snapshot(
+            "t2", items=[{"id": 1, "title": f"main-{i}"} for i in range(n)],
+        )
+        pr = self._snapshot(
+            "t1", items=[{"id": 1, "title": f"main-{n - 1}"} for _ in range(n)],
+        )
+        real_equal = merge_module._equal_modulo_volatile
+        calls = 0
+
+        def counting_equal(pr_value, known_value):
+            nonlocal calls
+            calls += 1
+            return real_equal(pr_value, known_value)
+
+        with mock.patch.object(
+            merge_module, "_equal_modulo_volatile", counting_equal
+        ):
+            self.assertTrue(can_discard_pr_news_snapshot(base, main, pr))
+        # Один кандидат на элемент; линейный перебор ведра дал бы ~n·2n.
+        self.assertLessEqual(calls, 5 * n)
 
 
 class MainOwnedNewsRebaseTest(unittest.TestCase):
