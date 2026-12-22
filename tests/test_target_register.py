@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest import mock
 
@@ -671,6 +672,45 @@ class NewTargetManifestTest(unittest.TestCase):
         self.assertEqual(manifest["auto_labels"], ["allow-tests"])
         # Мост нового target'а не слабее файла манифеста (target-register.yml).
         self.assertTrue(manifest["require_external_verify"])
+
+
+class ManifestYamlGuardTest(unittest.TestCase):
+    """_read_manifest/render_target_manifest: битый YAML → доменная ошибка."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_deep_yaml_is_domain_error(self) -> None:
+        # Глубокая вложенность YAML: парсер упирается в RecursionError,
+        # наружу выходит HarnessError, а не падение.
+        path = self.root / "notes.yml"
+        depth = 10_000
+        path.write_text("a: " + "[" * depth + "]" * depth, encoding="utf-8")
+        with self.assertRaises(HarnessError):
+            target_register._read_manifest(path, "notes")
+
+    def test_yaml_date_is_domain_error(self) -> None:
+        # YAML-дата читается как datetime.date и не сериализуется в JSON:
+        # рендер даёт доменную ошибку, а не TypeError.
+        path = self.root / "notes.yml"
+        path.write_text("repo: o/notes\nsince: 2024-01-02\n", encoding="utf-8")
+        manifest = target_register._read_manifest(path, "notes")
+        self.assertEqual(manifest["since"], date(2024, 1, 2))
+        with self.assertRaises(HarnessError):
+            target_register.render_target_manifest(manifest)
+
+    def test_deep_manifest_render_is_domain_error(self) -> None:
+        # Манифест слишком глубок для json.dumps (RecursionError).
+        deep: list = []
+        current = deep
+        for _ in range(100_000):
+            nested: list = []
+            current.append(nested)
+            current = nested
+        with self.assertRaises(HarnessError):
+            target_register.render_target_manifest({"repo": "o/notes", "verify": deep})
 
 
 class TriageRegistersTargetTest(unittest.TestCase):

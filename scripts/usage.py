@@ -54,13 +54,14 @@ def _int_field(data: dict[str, Any], *keys: str) -> int:
 def _cost(data: dict[str, Any]) -> float | None:
     """Стоимость из estimated_cost (приоритет) или estimated_cost_usd.
 
-    Отсутствие обоих полей и мусор дают None; явный 0 остаётся 0.0 и не
-    подменяется вторым полем.
+    Отсутствие обоих полей, мусор и отрицательная цена дают None: стоимость
+    не бывает < 0, поэтому -1 не known-цена (как и мусор, она не подменяет
+    второе поле). Явный 0 остаётся 0.0 и не подменяется вторым полем.
     """
     for key in ("estimated_cost", "estimated_cost_usd"):
         if key in data:
             parsed = _safe_float(data[key])
-            if parsed is not None:
+            if parsed is not None and parsed >= 0:
                 return parsed
     return None
 

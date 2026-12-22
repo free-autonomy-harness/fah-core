@@ -182,7 +182,7 @@ def pair_seed(pair: dict[str, Any], default: object = None) -> int | None:
 
 
 def usage_file_has_cost(path: object) -> bool:
-    """В usage-JSON есть явная числовая цена (aggregate молча делает 0.0)."""
+    """В usage-JSON есть явная неотрицательная числовая цена (aggregate молча делает 0.0)."""
     name = str_or_none(path)
     if name is None:
         return False
@@ -205,6 +205,9 @@ def usage_file_has_cost(path: object) -> bool:
             # NaN/Infinity из json.loads: aggregate такую цену тоже не берёт
             # (row cost = None), поэтому known-ценой она не считается.
             continue
+        if number < 0:
+            # Отрицательная цена не стоимость: aggregate тоже даёт None.
+            continue
         return True
     return False
 
@@ -215,8 +218,8 @@ def usage_cost_usd(report: dict[str, Any]) -> float | str:
     ``usage.aggregate`` подставляет 0.0, когда цены в usage-файле нет, поэтому
     одних rows/totals недостаточно: total known только если цена есть в каждом
     usage-файле (иначе это нижняя граница, а не стоимость). Явный 0.0 остаётся
-    known-ценой. Нефинитный totals (переполнение суммы, старый отчёт с inf/NaN)
-    тоже COST_UNKNOWN: бесконечность — не стоимость.
+    known-ценой. Нефинитный или отрицательный totals (переполнение суммы,
+    старый отчёт с inf/NaN, цена < 0) тоже COST_UNKNOWN: это не стоимость.
     """
     rows = report.get("rows") or []
     if not rows:
@@ -234,9 +237,10 @@ def usage_cost_usd(report: dict[str, Any]) -> float | str:
         value = float(total)
     except (TypeError, ValueError, OverflowError):
         return COST_UNKNOWN
-    if not math.isfinite(value):
+    if not math.isfinite(value) or value < 0:
         # Переполнение суммы конечных цен (или старый отчёт с inf/NaN):
-        # не пропускаем нефинитную стоимость наружу.
+        # не пропускаем нефинитную стоимость наружу. Отрицательный итог —
+        # не стоимость: cost_usd никогда не -1.
         return COST_UNKNOWN
     return round(value, 6)
 

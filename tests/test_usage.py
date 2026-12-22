@@ -178,13 +178,26 @@ class AggregateTests(unittest.TestCase):
         self.assertEqual(report["totals"]["estimated_cost_usd"], 0.0)
         self.assertEqual(report["totals"]["cost_unknown_count"], 0)
 
-    def test_negative_cost_is_known(self):
+    def test_negative_cost_is_unknown(self):
+        # Отрицательная цена не стоимость: unknown, в итог не входит.
         with tempfile.TemporaryDirectory() as tmp:
             write_usage(Path(tmp), "usage.json", {"estimated_cost_usd": -0.5})
             report = self.aggregate(tmp)
-        self.assertEqual(report["rows"][0]["estimated_cost_usd"], -0.5)
-        self.assertEqual(report["totals"]["estimated_cost_usd"], -0.5)
-        self.assertEqual(report["totals"]["cost_unknown_count"], 0)
+        row = report["rows"][0]
+        self.assertIsNone(row["estimated_cost_usd"])
+        self.assertTrue(row["cost_missing"])
+        self.assertEqual(report["totals"]["estimated_cost_usd"], 0.0)
+        self.assertEqual(report["totals"]["cost_unknown_count"], 1)
+
+    def test_negative_first_field_falls_back_to_second(self):
+        # Отрицательная цена — не known (как мусор): не подменяет второе поле.
+        with tempfile.TemporaryDirectory() as tmp:
+            write_usage(
+                Path(tmp), "usage.json",
+                {"estimated_cost": -1, "estimated_cost_usd": 0.75},
+            )
+            report = self.aggregate(tmp)
+        self.assertEqual(report["rows"][0]["estimated_cost_usd"], 0.75)
 
     def test_string_number_cost(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -203,8 +216,9 @@ class AggregateTests(unittest.TestCase):
             write_usage(directory, "nested/usage-e.json", {"api_calls": 1})
             report = self.aggregate(tmp)
         self.assertEqual(len(report["rows"]), 5)
-        self.assertEqual(report["totals"]["estimated_cost_usd"], 0.25)
-        self.assertEqual(report["totals"]["cost_unknown_count"], 2)
+        self.assertEqual(report["totals"]["estimated_cost_usd"], 0.5)
+        # usage-b garbage, usage-d negative, usage-e без цены.
+        self.assertEqual(report["totals"]["cost_unknown_count"], 3)
 
     def test_single_huge_cost_is_kept(self):
         # 1e308 конечен: одиночная цена остаётся как есть, не unknown.
@@ -227,13 +241,14 @@ class AggregateTests(unittest.TestCase):
         self.assertEqual([row["estimated_cost_usd"] for row in report["rows"]], [1e308, 1e308])
         self.assertEqual(totals["cost_unknown_count"], 1)
 
-    def test_cost_sum_negative_overflow_is_unknown(self):
+    def test_negative_cost_is_not_summed(self):
+        # Отрицательные цены не входят в сумму: итог не уходит в минус.
         with tempfile.TemporaryDirectory() as tmp:
             write_usage(Path(tmp), "usage-a.json", {"estimated_cost_usd": -1e308})
             write_usage(Path(tmp), "usage-b.json", {"estimated_cost_usd": -1e308})
             report = self.aggregate(tmp)
-        self.assertIsNone(report["totals"]["estimated_cost_usd"])
-        self.assertEqual(report["totals"]["cost_unknown_count"], 1)
+        self.assertEqual(report["totals"]["estimated_cost_usd"], 0.0)
+        self.assertEqual(report["totals"]["cost_unknown_count"], 2)
 
     def test_cost_after_overflow_stays_unknown(self):
         # После переполнения итог не «восстанавливается» частичной суммой.

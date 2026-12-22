@@ -352,7 +352,16 @@ def render_target_manifest(manifest: dict[str, Any]) -> str:
     for key, value in manifest.items():
         if key == "alias":
             continue
-        lines.append(f"{key}: {json.dumps(value, ensure_ascii=False)}")
+        try:
+            encoded = json.dumps(value, ensure_ascii=False)
+        except (TypeError, RecursionError, ValueError) as exc:
+            # YAML-дата (TypeError), слишком глубокая вложенность
+            # (RecursionError) или цикл из YAML-якорей (ValueError) —
+            # доменная ошибка манифеста, а не падение рендера.
+            raise HarnessError(
+                f"target {alias}: не удалось сериализовать поле {key!r}: {exc}"
+            ) from exc
+        lines.append(f"{key}: {encoded}")
     return "\n".join(lines) + "\n"
 
 
@@ -379,6 +388,11 @@ def _read_manifest(path: Path, alias: str) -> dict[str, Any]:
         raise HarnessError(f"target {alias}: не удалось прочитать {path}: {exc}") from exc
     except yaml.YAMLError as exc:
         raise HarnessError(f"target {alias}: invalid YAML in {path}: {exc}") from exc
+    except RecursionError as exc:
+        # Глубокая вложенность YAML: парсер упирается в лимит рекурсии.
+        raise HarnessError(
+            f"target {alias}: YAML слишком глубоко вложен в {path}"
+        ) from exc
     if not isinstance(data, dict):
         raise HarnessError(f"target {alias}: {path} must be a mapping")
     data.setdefault("alias", alias)

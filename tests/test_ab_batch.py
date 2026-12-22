@@ -1497,6 +1497,17 @@ class CollectMetricsJsonLimitsTest(unittest.TestCase):
                 )
                 self.assertEqual(metrics["cost_usd"], ab_batch.COST_UNKNOWN)
 
+    def test_collect_metrics_negative_cost_is_unknown(self):
+        # Отрицательная цена из usage-JSON не проходит как known: cost_usd
+        # никогда не -1.
+        metrics = self._collect_artifact(
+            {
+                "meta.json": make_meta(),
+                "usage.json": json.dumps({"estimated_cost_usd": -1}),
+            }
+        )
+        self.assertEqual(metrics["cost_usd"], ab_batch.COST_UNKNOWN)
+
     def test_collect_metrics_drops_duration_sum_overflow(self):
         # Каждое значение finite, но сумма переполняется в inf.
         metrics = self._collect_artifact(
@@ -1561,6 +1572,20 @@ class UsageFileHasCostTest(unittest.TestCase):
             name = self._write(tmp, b'{"estimated_cost_usd": 1.0}\xff')
             self.assertFalse(ab_batch.usage_file_has_cost(name))
 
+    def test_negative_is_not_cost(self):
+        # Отрицательная цена не стоимость: aggregate даёт для неё None.
+        with tempfile.TemporaryDirectory() as tmp:
+            name = self._write(tmp, '{"estimated_cost_usd": -1}')
+            self.assertFalse(ab_batch.usage_file_has_cost(name))
+
+    def test_negative_first_field_falls_back_to_second(self):
+        # Как и мусор, отрицательная цена не подменяет второе поле.
+        with tempfile.TemporaryDirectory() as tmp:
+            name = self._write(
+                tmp, '{"estimated_cost": -1, "estimated_cost_usd": 0.75}'
+            )
+            self.assertTrue(ab_batch.usage_file_has_cost(name))
+
 
 class UsageCostUsdTests(unittest.TestCase):
     """usage_cost_usd: нефинитный итог не пропускается как стоимость."""
@@ -1601,6 +1626,14 @@ class UsageCostUsdTests(unittest.TestCase):
                 "totals": {"estimated_cost_usd": 0.0},
             }
             self.assertEqual(ab_batch.usage_cost_usd(report), ab_batch.COST_UNKNOWN)
+
+    def test_negative_total_is_unknown(self):
+        # Отрицательный итог не стоимость: cost_usd никогда не -1.
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(
+                ab_batch.usage_cost_usd(self._report(tmp, -1.0)),
+                ab_batch.COST_UNKNOWN,
+            )
 
 
 class ProbeArtifactsRetentionTest(unittest.TestCase):
