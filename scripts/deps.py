@@ -194,6 +194,19 @@ def _valid_repo_name(owner: str, name: str) -> bool:
     return True
 
 
+def _ref_number(raw: str) -> int | None:
+    """Номер из ref'а или None, если int его не осилит.
+
+    Тело issue приходит извне, а Python ограничивает перевод строки в int
+    (``sys.int_info.default_max_str_digits``, 4300 цифр): огромный номер
+    должен стать malformed-токеном (invalid), а не трейсбеком парсера.
+    """
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
 def parse_depends_on(body: str | None, default_repo: str) -> DepParseResult:
     """Разобрать маркеры ``Depends-on:`` из тела issue.
 
@@ -219,8 +232,8 @@ def parse_depends_on(body: str | None, default_repo: str) -> DepParseResult:
             cleaned = token.strip("`\"'()[]<>")
             local = _LOCAL_REF_RE.fullmatch(cleaned)
             if local:
-                number = int(local.group(1))
-                if number <= 0 or not default_normalized:
+                number = _ref_number(local.group(1))
+                if number is None or number <= 0 or not default_normalized:
                     invalid.append(token)
                     continue
                 ref = DepRef(repo=default_normalized, number=number)
@@ -231,8 +244,8 @@ def parse_depends_on(body: str | None, default_repo: str) -> DepParseResult:
             cross = _CROSS_REF_RE.fullmatch(cleaned)
             if cross:
                 owner, name, number_raw = cross.group(1), cross.group(2), cross.group(3)
-                number = int(number_raw)
-                if number <= 0 or not _valid_repo_name(owner, name):
+                number = _ref_number(number_raw)
+                if number is None or number <= 0 or not _valid_repo_name(owner, name):
                     invalid.append(token)
                     continue
                 ref = DepRef(

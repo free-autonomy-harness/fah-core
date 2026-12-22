@@ -142,8 +142,10 @@ def plan_autocreated_done(
             continue
         if "harness:autocreated" not in labels:
             continue
-        if labels & (ACTIVE_LABELS | {"harness:keep"}):
-            # Ишью в работе/под защитой не закрываем, даже если bootstrap жив.
+        if labels & PROTECTED_LABELS:
+            # Ишью в работе/под защитой не закрываем, даже если bootstrap жив:
+            # publish ждёт Depends-on, дневник и keep не трогаются, give-up
+            # терминален (снят выше).
             continue
         aliases = [label.removeprefix("target:") for label in labels if label.startswith("target:")]
         if len(aliases) != 1 or aliases[0] not in bootstrap_aliases:

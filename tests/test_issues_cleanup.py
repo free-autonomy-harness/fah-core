@@ -251,6 +251,22 @@ class PlanClosuresTest(unittest.TestCase):
                 )
                 self.assertEqual(plan([created, bootstrap]), [])
 
+    def test_autocreated_done_respects_all_protected_labels(self) -> None:
+        """Любой PROTECTED_LABEL сильнее autocreated-done: publish/дневник тоже."""
+        bootstrap = issue(
+            178,
+            ["harness:task", "target:fah-docs"],
+            title="[fah-docs] Bootstrap o/fah-docs: репозиторий к работе",
+        )
+        for label in sorted(issues_cleanup.PROTECTED_LABELS):
+            with self.subTest(label=label):
+                created = issue(
+                    169,
+                    ["harness:task", "harness:autocreated", "target:fah-docs", label],
+                    title="Создать репо fah-docs",
+                )
+                self.assertEqual(plan([created, bootstrap]), [])
+
     def test_bootstrap_with_project_label_counts_as_live(self) -> None:
         created = issue(
             169,
