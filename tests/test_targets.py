@@ -11,6 +11,67 @@ from scripts.common import TARGETS_DIR, load_target, matches_any, target_alias
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# Immune-репо: авторитетные проверки и merge-права живут здесь.
+IMMUNE_REPOS = {
+    "free-autonomy-harness/fah-verify": "fah-verify",
+    "free-autonomy-harness/fah-manage-settings": "fah-manage-settings",
+}
+IMMUNE_ALIASES = {alias: repo for repo, alias in IMMUNE_REPOS.items()}
+
+# Кейсы guard'а: (stem манифеста, repo, ожидается ли нарушение).
+IMMUNE_GUARD_CASES = [
+    # Позитив: штатная регистрация гейт-репо под своим именем (#402/#404).
+    ("fah-verify", "free-autonomy-harness/fah-verify", False),
+    ("fah-manage-settings", "free-autonomy-harness/fah-manage-settings", False),
+    # Негатив: immune-репо под чужим stem.
+    ("evil", "free-autonomy-harness/fah-verify", True),
+    # Негатив: хвостовой слэш не обходит нормализацию.
+    ("evil-slash", "free-autonomy-harness/fah-verify/", True),
+    # Негатив: immune-alias ведёт в чужой репозиторий.
+    ("fah-verify", "free-autonomy-harness/harness-sandbox", True),
+    # Негатив: перекрёстное указание между гейт-репо.
+    ("fah-verify", "free-autonomy-harness/fah-manage-settings", True),
+]
+
+
+def normalize_repo(repo: object) -> str:
+    """owner/name без пробелов и хвостовых слэшей, в нижнем регистре."""
+    return str(repo).strip().rstrip("/").lower()
+
+
+def immune_target_violation(repo: object, stem: str) -> str | None:
+    """Правило: immune-репо и его alias указывают только друг на друга."""
+    normalized = normalize_repo(repo)
+    expected = IMMUNE_REPOS.get(normalized)
+    if expected is not None and stem != expected:
+        return f"{stem}.yml points the agent at immune repository {normalized}"
+    alias_repo = IMMUNE_ALIASES.get(stem)
+    if alias_repo is not None and normalized != alias_repo:
+        return f"target {stem!r} must point at {alias_repo!r}, not {normalized!r}"
+    return None
+
+
+def immune_target_violations(targets_dir: Path) -> list[str]:
+    """Нарушения правила immune-репо в каталоге target-манифестов.
+
+    Вторая линия защиты: авторитетные проверки живут в immune-репо,
+    потому что core/tests не входят в kernel_paths; kernel-гейт покрывает
+    targets/ и другие kernel-пути.
+
+    Решение владельца B (2026-12-22): review-fix должен уметь чинить PR
+    в гейт-репо, поэтому манифесты для них разрешены (fah-core#402/#404) --
+    ровно под именем самого репозитория, без общего allow-all.
+    Токен-иммунитет держит fah-work repo_scope.py: DEFAULT_IMMUNE_LIST
+    сохранён; узкое исключение для review-fix/pr-fix -- fah-work#103
+    (PENDING, ещё open), до его merge иммунитет действует целиком.
+    """
+    violations: list[str] = []
+    for path in sorted(targets_dir.glob("*.yml")):
+        problem = immune_target_violation(load_target(path.stem)["repo"], path.stem)
+        if problem:
+            violations.append(problem)
+    return violations
+
 
 class TargetsTest(unittest.TestCase):
     def test_targets_are_valid(self) -> None:
@@ -22,20 +83,20 @@ class TargetsTest(unittest.TestCase):
                 self.assertTrue(check["name"])
                 self.assertTrue(check["run"])
 
-    def test_no_target_manifest_points_to_verify_or_manage_settings(self) -> None:
-        # Вторая линия защиты: авторитетные проверки живут в immune-репо,
-        # потому что core/tests не входят в kernel_paths.
-        immune_repos = {
-            "free-autonomy-harness/fah-verify",
-            "free-autonomy-harness/fah-manage-settings",
-        }
-        for path in sorted(TARGETS_DIR.glob("*.yml")):
-            manifest = load_target(path.stem)
-            self.assertNotIn(
-                str(manifest["repo"]).lower(),
-                immune_repos,
-                f"{path.name} points the agent at an immune repository",
-            )
+    def test_immune_repo_targets_only_under_their_own_alias(self) -> None:
+        self.assertEqual(immune_target_violations(TARGETS_DIR), [])
+
+    def test_immune_repo_guard_cases(self) -> None:
+        for stem, repo, expect_violation in IMMUNE_GUARD_CASES:
+            with self.subTest(stem=stem, repo=repo):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    (root / f"{stem}.yml").write_text(
+                        f'repo: "{repo}"\nbranch: main\n', encoding="utf-8"
+                    )
+                    with mock.patch.object(common, "TARGETS_DIR", root):
+                        violations = immune_target_violations(root)
+                self.assertEqual(bool(violations), expect_violation, violations)
 
     def test_sandbox_manifest(self) -> None:
         manifest = load_target("sandbox")
