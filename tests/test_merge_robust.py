@@ -752,6 +752,21 @@ class NewsKnownPoolIndexTest(unittest.TestCase):
             self._snapshot("t1", items=[{"id": [1, 2], "title": "two"}]),
         ))
 
+    def test_unfreezable_projection_falls_back_to_linear(self) -> None:
+        # Проекцию known нельзя заморозить (set) → для этой identity
+        # остаётся линейный перебор ведра; PR-значение, равное known по ==,
+        # обязано найтись, а неравное — по-прежнему отказ.
+        known = {"id": 1, "x": {1}}
+        base = self._snapshot("t0", items=[known])
+        main = self._snapshot("t2", items=[])
+        self.assertTrue(can_discard_pr_news_snapshot(
+            base, main,
+            self._snapshot("t1", items=[{"id": 1, "x": frozenset({1})}]),
+        ))
+        self.assertFalse(can_discard_pr_news_snapshot(
+            base, main, self._snapshot("t1", items=[{"id": 1, "x": {2}}]),
+        ))
+
     def test_known_pool_identity_is_linear_not_quadratic(self) -> None:
         # Регрессия перф-находки: identity known-пула не пересчитывается на
         # каждый PR-элемент (было O(|pr|·|known|)).
