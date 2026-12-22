@@ -1,0 +1,9 @@
+# Target `fah-verify`: репозиторий зарегистрирован харнесом автоматически.
+# Манифест минимальный: verify/профили дополняются по мере bootstrap.
+repo: "free-autonomy-harness/fah-verify"
+branch: "main"
+mode: "python"
+verify: []
+auto_labels: ["allow-tests"]
+require_external_verify: true
+require_native_ci: true
