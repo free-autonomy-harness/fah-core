@@ -1,11 +1,22 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 import tempfile
 import unittest
 from pathlib import Path
 
 from scripts.event_store import SCHEMA, EventError, append_event, read_events, redact_text
+
+
+def _append_same_event_worker(path: str, barrier, rounds: int) -> None:
+    # В каждом раунде все процессы аппендят один и тот же id: без flock
+    # они читают файл до первой записи и дописывают дубликаты.
+    for round_id in range(rounds):
+        barrier.wait()
+        append_event(
+            path, {"type": "daily_digest", "title": "race", "run_id": str(round_id)}
+        )
 
 
 class EventStoreTest(unittest.TestCase):
@@ -103,6 +114,30 @@ class EventStoreTest(unittest.TestCase):
         self.assertEqual(read_events(self.path), [])
         with self.assertRaises(EventError):
             read_events(self.path, limit=0)
+
+    def test_concurrent_appends_of_same_id_write_exactly_one_line(self) -> None:
+        # N процессов × M раундов: в раунде все аппендят один id через
+        # барьер. Без flock каждый процесс прочитает файл до первой записи
+        # и допишет свою копию: строк будет больше, чем раундов.
+        workers, rounds = 8, 10
+        barrier = multiprocessing.Barrier(workers)
+        processes = [
+            multiprocessing.Process(
+                target=_append_same_event_worker, args=(str(self.path), barrier, rounds)
+            )
+            for _ in range(workers)
+        ]
+        for process in processes:
+            process.start()
+        for process in processes:
+            process.join(timeout=120)
+            self.assertEqual(process.exitcode, 0)
+        lines = self.path.read_bytes().splitlines()
+        self.assertEqual(len(lines), rounds)
+        self.assertEqual(
+            sorted(json.loads(line)["id"] for line in lines),
+            sorted(f"run:{round_id}:daily_digest" for round_id in range(rounds)),
+        )
 
 
 if __name__ == "__main__":

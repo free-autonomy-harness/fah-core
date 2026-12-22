@@ -88,7 +88,7 @@ def _ensure_utf8(value: Any, where: str = "event") -> None:
             raise EventError(
                 f"{where} contains a lone surrogate at index {exc.start}"
             ) from exc
-    elif isinstance(value, list):
+    elif isinstance(value, (list, tuple)):
         for index, item in enumerate(value):
             _ensure_utf8(item, f"{where}[{index}]")
     elif isinstance(value, dict):
@@ -148,8 +148,11 @@ def append_event(
     if event.get("run_id") is not None and not str(event["run_id"]).isdigit():
         raise EventError("event.run_id must contain only digits")
 
-    record = _redact(dict(event), secret_values)
-    _ensure_utf8(record)
+    try:
+        record = _redact(dict(event), secret_values)
+        _ensure_utf8(record)
+    except RecursionError as exc:
+        raise EventError("event is nested too deeply") from exc
     record["schema"] = SCHEMA
     record["type"] = record["type"].strip()
     record["title"] = record["title"].strip()
@@ -179,12 +182,19 @@ def append_event(
                     # JSONDecodeError входит в ValueError; лимит int-строки и
                     # глубокая вложенность тоже означают битую строку.
                     continue
-                if isinstance(existing, dict) and str(existing.get("id")) == record["id"]:
+                if (
+                    isinstance(existing, dict)
+                    and isinstance(existing.get("id"), str)
+                    and existing["id"] == record["id"]
+                ):
                     return existing, False
             handle.seek(0, os.SEEK_END)
-            payload = (
-                json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
-            ).encode("utf-8")
+            try:
+                payload = (
+                    json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+                ).encode("utf-8")
+            except (UnicodeEncodeError, RecursionError) as exc:
+                raise EventError(f"event is not UTF-8 encodable: {exc}") from exc
             if tail and tail != b"\n":
                 # Файл без завершающего перевода строки: иначе новая запись
                 # склеится с последней строкой и обе станут нечитаемыми.
@@ -238,6 +248,14 @@ def read_events(
                 # см. append_event: битая строка пропускается, а не валит чтение.
                 continue
             if not isinstance(item, dict) or item.get("schema") != SCHEMA or not item.get("id"):
+                continue
+            try:
+                # Тот же UTF-8 инвариант, что и на записи: JSON-escape
+                # "\ud800" даёт Python-строку с lone surrogate, которую
+                # нельзя закодировать в UTF-8. Такая строка пропускается,
+                # как и битая по вложенности (см. json.loads выше).
+                _ensure_utf8(item)
+            except (EventError, RecursionError):
                 continue
             if not found_after:
                 if str(item.get("id")) == after_id:

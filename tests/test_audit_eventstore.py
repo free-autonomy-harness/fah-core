@@ -46,6 +46,32 @@ class EventStoreJsonLimitsTest(unittest.TestCase):
         self.assertEqual([item["id"] for item in read_events(self.path)], [record["id"]])
 
 
+class EventStoreDedupTest(unittest.TestCase):
+    """Dedup сравнивает только строковые id: иначе id=5 и "5" (или
+    отсутствующий id и "None") ложно считались бы одним событием."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "data" / "events.jsonl"
+        self.path.parent.mkdir(parents=True)
+
+    def test_non_string_ids_do_not_match(self) -> None:
+        self.path.write_text(
+            json.dumps({"schema": SCHEMA, "id": 5, "type": "t", "title": "int"}) + "\n"
+            + json.dumps({"schema": SCHEMA, "type": "t", "title": "no id"}) + "\n",
+            encoding="utf-8",
+        )
+        record, created = append_event(self.path, {"type": "t", "title": "x", "id": "5"})
+        self.assertTrue(created)
+        self.assertEqual(record["id"], "5")
+        record, created = append_event(
+            self.path, {"type": "t", "title": "x", "id": "None"}
+        )
+        self.assertTrue(created)
+        self.assertEqual(record["id"], "None")
+
+
 class EventStoreCorruptBytesTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -195,12 +221,40 @@ class EventStoreSurrogateTest(unittest.TestCase):
         events = (
             {"type": "daily_digest", "title": "bad \ud800"},
             {"type": "daily_digest", "title": "ok", "detail": ["\ud800"]},
+            {"type": "daily_digest", "title": "ok", "detail": ("\ud800",)},
             {"type": "daily_digest", "title": "ok", "detail": {"\udfff": "v"}},
         )
         for event in events:
             with self.subTest(event=event), self.assertRaises(EventError):
                 append_event(self.path, event)
         self.assertFalse(self.path.exists())
+
+    def test_append_deeply_nested_detail_is_domain_error(self) -> None:
+        detail: list = []
+        cursor = detail
+        for _ in range(100_000):
+            nested: list = []
+            cursor.append(nested)
+            cursor = nested
+        with self.assertRaises(EventError):
+            append_event(
+                self.path,
+                {"type": "daily_digest", "title": "ok", "detail": detail},
+            )
+        self.assertFalse(self.path.exists())
+
+    def test_read_skips_line_with_lone_surrogate_escape(self) -> None:
+        # JSON-escape "\ud800" декодируется в Python-строку с lone
+        # surrogate: downstream encode упал бы сырым UnicodeEncodeError.
+        self.path.parent.mkdir(parents=True)
+        self.path.write_bytes(
+            _line("valid-1")
+            + b'{"schema": "fah-event/v1", "id": "bad", "type": "t", "title": "\\ud800"}\n'
+            + _line("valid-2")
+        )
+        self.assertEqual(
+            [item["id"] for item in read_events(self.path)], ["valid-1", "valid-2"]
+        )
 
     def test_append_non_bmp_character_is_written_intact(self) -> None:
         record, created = append_event(
