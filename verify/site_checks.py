@@ -74,7 +74,11 @@ def _local_target(page: Path, ref: str, root: Path) -> Path | None:
         # Абсолютный путь зависит от base path Pages (/<repo>/) — в репозитории
         # такого файла может не быть, проверять нечего.
         return None
-    candidate = (page.parent / target).resolve()
+    try:
+        candidate = (page.parent / target).resolve()
+    except (OSError, ValueError):
+        # NUL/непредставимое имя: resolve падает, exists() ниже вернёт False.
+        candidate = page.parent / target
     try:
         candidate.relative_to(root.resolve())
     except ValueError:
@@ -86,7 +90,10 @@ def _local_target(page: Path, ref: str, root: Path) -> Path | None:
 
 def link_problems(root: Path) -> list[str]:
     """Битые локальные ссылки (href/src) на входных страницах."""
-    root = root.resolve()
+    try:
+        root = root.resolve()
+    except (OSError, ValueError):
+        return []
     problems: list[str] = []
     for page in entry_pages(root):
         for ref in _REF_RE.findall(_read(page)):

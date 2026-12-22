@@ -168,6 +168,23 @@ class LinkProblemsTests(unittest.TestCase):
             finally:
                 os.chdir(prev_cwd)
 
+    def test_nul_in_root_returns_empty_instead_of_raising(self) -> None:
+        # Регрессия: root.resolve() на пути с NUL падал ValueError'ом.
+        self.assertEqual(link_problems(Path("a\0b")), [])
+
+    def test_nul_in_href_reported_broken_without_crash(self) -> None:
+        # Регрессия: candidate.resolve() на href с NUL прерывал весь прогон.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.html").write_text(
+                '<html><body><a href="a\0b.html">x</a></body></html>',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                link_problems(root),
+                ["index.html: broken local link a\x00b.html"],
+            )
+
 
 class MainCliTests(unittest.TestCase):
     def test_cli_structure_and_links(self) -> None:
