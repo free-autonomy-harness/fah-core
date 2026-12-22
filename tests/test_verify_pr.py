@@ -589,6 +589,147 @@ class VerifyPrV3Test(unittest.TestCase):
         # Clone-токен передаётся параметром, а не через env дочерним git-процессам.
         self.assertEqual(self.clone_calls[0][3], "fake-gh-token")
 
+    # ------------------------------------------- prepare: идемпотентность и кап
+    def _seed_status(
+        self, state: str, description: str = "", context: str = "harness/verify"
+    ) -> dict:
+        return self.api.create_status(REPO, HEAD, context, state, description, None)
+
+    def _seed_history(self, *entries: tuple[str, str]) -> None:
+        """Полная история harness/verify на HEAD, старые первыми.
+
+        FakeTargetAPI.latest хранит один статус на context, поэтому история
+        задаётся через /statuses override (как в других тестах).
+        """
+        items = []
+        for index, (state, description) in enumerate(entries):
+            stamp = f"2026-01-01T00:00:{index:02d}Z"
+            items.append({
+                "id": 50 + index,
+                "context": "harness/verify",
+                "state": state,
+                "description": description,
+                "created_at": stamp,
+                "updated_at": stamp,
+                "creator": {"login": BOT},
+            })
+        self.api.list_statuses_result = items
+
+    def test_prepare_noop_when_success_already_on_exact_sha(self) -> None:
+        # Идемпотентность: success на exact SHA не перезаписывается pending'ом
+        # и не диспатчит external заново.
+        self._seed_status("success", "guard + verify passed")
+        before = list(self.api.statuses)
+        record = self._prepare_record()
+
+        self.assertTrue(record["already_verified"])
+        self.assertFalse(record["external_dispatched"])
+        self.assertIsNone(record["pending_status_id"])
+        self.assertEqual(self.api.statuses, before)
+        self.assertEqual(self.verify_api.posts, [])
+        self.assertEqual(self.clone_calls, [])
+        self.assertEqual(self.guard_calls, [])
+
+        # Outputs workflow'а: no-op виден downstream-гейтам как already_verified.
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "github_output.txt"
+            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(out_path)}):
+                vp._write_step_outputs(record)
+            outputs = dict(
+                line.split("=", 1)
+                for line in out_path.read_text(encoding="utf-8").splitlines()
+            )
+        self.assertEqual(outputs["already_verified"], "true")
+
+    def test_prepare_retries_when_latest_status_is_failure(self) -> None:
+        # success в истории, но последний статус failure: retry легитимен,
+        # иначе SHA навсегда застрял бы в failure.
+        self._seed_history(
+            ("success", "guard + verify passed"),
+            ("failure", "verify-pr failed [infra]"),
+        )
+        record = self._prepare_record()
+        self.assertFalse(record["already_verified"])
+        self.assertTrue(record["external_dispatched"])
+
+    def test_prepare_attempt_cap_exceeded_fails_closed_with_class(self) -> None:
+        self._seed_history(
+            *([("pending", "verify-pr pending"), ("failure", "verify-pr failed [infra]")] * 3)
+        )
+        with self.assertRaisesRegex(HarnessError, r"attempt cap reached.*\[content\]"):
+            self._prepare_record(max_attempts=3)
+
+        self.assertEqual(
+            self.api.statuses[-1],
+            (HEAD, "harness/verify", "failure", "verify-pr failed [content]", RUN_URL),
+        )
+        self.assertEqual(self.verify_api.posts, [])
+        self.assertEqual(self.clone_calls, [])
+        self.assertEqual(self.guard_calls, [])
+
+    def test_prepare_attempt_below_cap_proceeds(self) -> None:
+        self._seed_history(
+            ("pending", "verify-pr pending"),
+            ("failure", "verify-pr failed [infra]"),
+        )
+        record = self._prepare_record(max_attempts=3)
+        self.assertFalse(record["already_verified"])
+        self.assertTrue(record["external_dispatched"])
+
+    def test_prepare_attempt_count_does_not_double_count_one_run(self) -> None:
+        # Одна попытка = pending + failure: это 1, а не 2.
+        self._seed_history(
+            ("pending", "verify-pr pending"),
+            ("failure", "verify-pr failed [infra]"),
+        )
+        record = self._prepare_record(max_attempts=2)
+        self.assertTrue(record["external_dispatched"])
+
+    def test_prepare_garbage_or_nonpositive_cap_keeps_previous_behavior(self) -> None:
+        self._seed_history(*([("failure", f"verify-pr failed [infra] {i}") for i in range(5)]))
+        for cap in (None, 0, -2):
+            with self.subTest(cap=cap):
+                record = self._prepare_record(max_attempts=cap)
+                self.assertFalse(record["already_verified"])
+                self.assertTrue(record["external_dispatched"])
+        # Мусор в env = отсутствие капа (прежнее поведение).
+        self.assertIsNone(vp._parse_int_env("lots"))
+        self.assertIsNone(vp._parse_int_env(""))
+        self.assertEqual(vp._parse_int_env(" 3 "), 3)
+
+    def test_cap_failure_class_survives_generic_report_post(self) -> None:
+        # prepare ставит [content], report при недоступном plan постит generic
+        # failure поверх — он обязан сохранить класс, а не соврать про infra.
+        self._seed_history(
+            ("failure", "verify-pr failed [infra] 0"),
+            ("failure", "verify-pr failed [infra] 1"),
+        )
+        with self.assertRaises(HarnessError):
+            self._prepare_record(max_attempts=2)
+        self.assertEqual(self._harness_statuses()[-1][3], "verify-pr failed [content]")
+
+        # Report читает реальный latest, чтобы увидеть только что
+        # поставленный prepare failure, а не seeded override истории.
+        self.api.list_statuses_result = None
+        with tempfile.TemporaryDirectory() as tmp:
+            plan_path = Path(tmp) / "plan.json"
+            plan_path.write_text("not json", encoding="utf-8")
+            env = {
+                "TARGET_TOKEN": "fake-target-token",
+                "PR_NUMBER": "123",
+                "HEAD_SHA_PIN": HEAD,
+                "VERIFY_PR_RUN_URL": RUN_URL,
+                "VERIFY_REPO": VERIFY_REPO,
+            }
+            with mock.patch.object(vp, "GitHub", return_value=self.api), \
+                    mock.patch.object(vp, "load_target", return_value=dict(MANIFEST)), \
+                    mock.patch.dict(os.environ, env):
+                rc = vp.main(
+                    ["report", "--plan", str(plan_path), "--result", str(Path(tmp) / "r.json")]
+                )
+        self.assertEqual(rc, 1)
+        self.assertEqual(self._harness_statuses()[-1][3], "verify-pr failed [content]")
+
     # ------------------------------------------------------------------ check
     def test_check_success_strict_schema_sanitized_advisory_only(self) -> None:
         plan = self._prepare()
@@ -856,7 +997,7 @@ class VerifyPrV3Test(unittest.TestCase):
                     self._report(plan, forged, record=record)
                 self.assertEqual(
                     self._harness_statuses(),
-                    [(HEAD, "harness/verify", "failure", "check result invalid", RUN_URL)],
+                    [(HEAD, "harness/verify", "failure", "check result invalid [content]", RUN_URL)],
                 )
                 self.assertNotIn("success", [s[2] for s in self._harness_statuses()])
                 self.assertEqual(self.verify_api.posts, [])
@@ -913,7 +1054,7 @@ class VerifyPrV3Test(unittest.TestCase):
                     self._report(plan, forged, record=record)
                 self.assertEqual(
                     self._harness_statuses(),
-                    [(HEAD, "harness/verify", "failure", "check result invalid", RUN_URL)],
+                    [(HEAD, "harness/verify", "failure", "check result invalid [content]", RUN_URL)],
                 )
                 self.assertNotIn("success", [s[2] for s in self._harness_statuses()])
 
@@ -1092,7 +1233,7 @@ class VerifyPrV3Test(unittest.TestCase):
         plan, result, record = self._full_ok()
         mismatched = copy.deepcopy(result)
         mismatched["head_sha"] = OTHER_SHA
-        for candidate in (None, mismatched):
+        for candidate, expected_class in ((None, "infra"), (mismatched, "content")):
             with self.subTest(candidate="missing" if candidate is None else "mismatch"):
                 self.api.statuses.clear()
                 self._seed_fresh_external(record)
@@ -1100,7 +1241,10 @@ class VerifyPrV3Test(unittest.TestCase):
                     self._report(plan, candidate, record=record)
                 self.assertEqual(
                     self._harness_statuses(),
-                    [(HEAD, "harness/verify", "failure", "check result invalid", RUN_URL)],
+                    [(
+                        HEAD, "harness/verify", "failure",
+                        f"check result invalid [{expected_class}]", RUN_URL,
+                    )],
                 )
 
     def test_report_missing_external_config_posts_failure_never_success(self) -> None:
@@ -1112,7 +1256,7 @@ class VerifyPrV3Test(unittest.TestCase):
             self._report(plan, result, record=record, verify_repo="")
         self.assertEqual(
             self._harness_statuses(),
-            [(HEAD, "harness/verify", "failure", "external verify not configured", RUN_URL)],
+            [(HEAD, "harness/verify", "failure", "external verify not configured [content]", RUN_URL)],
         )
         self.assertNotIn("success", [s[2] for s in self._harness_statuses()])
 
@@ -1140,8 +1284,74 @@ class VerifyPrV3Test(unittest.TestCase):
             self._report(bad_plan, _result)
         self.assertEqual(
             self._harness_statuses(),
-            [(HEAD, "harness/verify", "failure", "verify-pr failed", RUN_URL)],
+            [(HEAD, "harness/verify", "failure", "verify-pr failed [content]", RUN_URL)],
         )
+
+    def test_report_guard_fail_description_is_content_class(self) -> None:
+        plan, result, record = self._full_ok()
+        self.api.statuses.clear()
+        self._seed_fresh_external(record)
+        with self.assertRaises(HarnessError):
+            self._report(plan, result, record=record, guard_pass=False)
+        self.assertEqual(self._harness_statuses()[-1][3], "guard failed [content]")
+
+    def test_report_advisory_fail_description_is_content_class(self) -> None:
+        plan, result, record = self._full_ok()
+        bad = copy.deepcopy(result)
+        bad["checks"][0] = {
+            "name": "unit-tests", "ok": False, "timeout": False, "detail": "boom",
+        }
+        bad["ok"] = False
+        self.api.statuses.clear()
+        with self.assertRaises(HarnessError):
+            self._report(plan, bad, record=record)
+        self.assertEqual(self._harness_statuses()[-1][3], "advisory check failed [content]")
+
+    def test_report_external_not_fresh_description_is_infra_class(self) -> None:
+        plan, result, record = self._full_ok()
+        self.api.seed_external(state="pending")
+        self.api.statuses.clear()
+        with self.assertRaises(HarnessError):
+            self._report(plan, result, record=record)
+        self.assertEqual(
+            self._harness_statuses()[-1][3], "external verify not fresh [infra]"
+        )
+
+    def test_failure_description_normalizes_to_single_class(self) -> None:
+        self.assertEqual(
+            vp._failure_description("verify-pr failed", "infra"),
+            "verify-pr failed [infra]",
+        )
+        # Явный класс заменяет прежний суффикс, а не дублирует его.
+        self.assertEqual(
+            vp._failure_description("guard failed [content]", "infra"),
+            "guard failed [infra]",
+        )
+        self.assertEqual(
+            vp._failure_description("", "bogus"), "verify-pr failed [infra]"
+        )
+        self.assertEqual(vp._failure_class("x [content]"), "content")
+        self.assertEqual(vp._failure_class("x"), "")
+
+    def test_post_failure_best_effort_always_carries_class(self) -> None:
+        vp._post_failure_best_effort(self.api, REPO, HEAD, "verify-pr failed", RUN_URL)
+        self.assertEqual(self.api.statuses[-1][3], "verify-pr failed [infra]")
+        vp._post_failure_best_effort(
+            self.api, REPO, HEAD, "external verify not fresh [infra]", RUN_URL
+        )
+        self.assertEqual(self.api.statuses[-1][3], "external verify not fresh [infra]")
+
+    def test_failure_descriptions_never_carry_secret_values(self) -> None:
+        plan, _result, record = self._full_ok()
+        self.api.statuses.clear()
+        with self.assertRaises(HarnessError):
+            self._report(plan, None, record=record)
+        descriptions = [entry[3] for entry in self._harness_statuses()]
+        self.assertTrue(descriptions)
+        for description in descriptions:
+            for secret in ("fake-target-token", "fake-gh-token", "fake-verify-token"):
+                self.assertNotIn(secret, description)
+            self.assertRegex(description, r"^[ -~]+\[(infra|content)\]$")
 
     def test_end_to_end_phases(self) -> None:
         # PR уехал во время check: report честно постит failure на pin.
@@ -1190,12 +1400,14 @@ class VerifyPrV3Test(unittest.TestCase):
             self.assertEqual(
                 {k: outputs[k] for k in (
                     "guard_pass", "head_sha", "base_sha", "pending_status_id",
+                    "already_verified",
                 )},
                 {
                     "guard_pass": "true",
                     "head_sha": HEAD,
                     "base_sha": BASE_SHA,
                     "pending_status_id": str(self.api.latest[(HEAD, "external/verify")]["id"]),
+                    "already_verified": "false",
                 },
             )
             self.assertIn("prepare_started_at", outputs)
@@ -1230,7 +1442,7 @@ class VerifyPrV3Test(unittest.TestCase):
                 self.assertEqual(rc, 1)
                 self.assertEqual(
                     self._harness_statuses(),
-                    [(HEAD, "harness/verify", "failure", "verify-pr failed", RUN_URL)],
+                    [(HEAD, "harness/verify", "failure", "verify-pr failed [infra]", RUN_URL)],
                 )
 
     def test_cli_report_generic_failure_skips_status_for_foreign_pr(self) -> None:
@@ -1414,7 +1626,7 @@ class VerifyPrWorkflowTest(unittest.TestCase):
         self.assertEqual(
             set(prepare["outputs"]),
             {"guard_pass", "head_sha", "base_sha", "pending_status_id",
-             "prepare_started_at", "plan_json"},
+             "prepare_started_at", "already_verified", "plan_json"},
         )
         for key in prepare["outputs"]:
             self.assertEqual(prepare["outputs"][key], f"${{{{ steps.prepare.outputs.{key} }}}}")
@@ -1422,12 +1634,16 @@ class VerifyPrWorkflowTest(unittest.TestCase):
         check_if = self.jobs["check"]["if"]
         self.assertIn("github.ref == 'refs/heads/main'", check_if)
         self.assertIn("needs.prepare.outputs.guard_pass == 'true'", check_if)
+        # Идемпотентный no-op prepare не гоняет check по уже успешному SHA.
+        self.assertIn("needs.prepare.outputs.already_verified != 'true'", check_if)
 
         report_if = self.jobs["report"]["if"]
         self.assertIn("always()", report_if)
         self.assertIn("needs.prepare.result != 'cancelled'", report_if)
         self.assertIn("needs.prepare.result != 'skipped'", report_if)
         self.assertIn("github.ref == 'refs/heads/main'", report_if)
+        # No-op prepare не перезаписывает уже стоящий success новым вердиктом.
+        self.assertIn("needs.prepare.outputs.already_verified != 'true'", report_if)
         # Report не требует success prepare: упавший prepare тоже даёт
         # ему работу (generic failure), иначе fail-open.
         self.assertNotIn("needs.prepare.result == 'success'", report_if)
@@ -1475,6 +1691,15 @@ class VerifyPrWorkflowTest(unittest.TestCase):
         self.assertLess(steps.index(gitleaks_step), steps.index(prepare))
         self.assertLess(steps.index(by_id["verify-token"]), steps.index(prepare))
         self.assertNotIn("env", gitleaks_step)
+
+    def test_prepare_attempt_cap_is_declarative_env(self) -> None:
+        # Кап попыток приходит только из vars (значения в workflow нет);
+        # пусто/мусор = прежнее поведение без капа.
+        prepare = self._by_id("prepare")["prepare"]
+        self.assertEqual(
+            prepare["env"]["HARNESS_MAX_PRODUCER_ATTEMPTS"],
+            "${{ vars.HARNESS_MAX_PRODUCER_ATTEMPTS }}",
+        )
 
     def test_check_job_has_no_write_tokens_anywhere(self) -> None:
         steps = self._steps("check")
