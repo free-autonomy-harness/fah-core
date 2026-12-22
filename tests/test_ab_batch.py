@@ -1429,6 +1429,18 @@ class CollectMetricsJsonLimitsTest(unittest.TestCase):
                 self.assertEqual(metrics["attempts"], 1)
                 self.assertIsNone(metrics["wall_s"])
 
+    def test_collect_metrics_ignores_bool_duration(self):
+        # bool — не время: True/False не должны давать 1.0/0.0 s в wall_s.
+        for duration in (True, False):
+            with self.subTest(duration=duration):
+                metrics = self._collect_artifact(
+                    {"meta.json": json.dumps({"attempts": [
+                        {"kind": "route", "duration_s": duration},
+                    ]})}
+                )
+                self.assertEqual(metrics["attempts"], 1)
+                self.assertIsNone(metrics["wall_s"])
+
     def test_collect_metrics_ignores_non_finite_or_negative_duration(self):
         # NaN/Infinity из json.loads и отрицательное время не пишем в wall_s.
         for duration in (float("nan"), float("inf"), float("-inf"), -1):
@@ -1517,6 +1529,37 @@ class CollectMetricsJsonLimitsTest(unittest.TestCase):
             layout={"meta.json": make_meta(), "memory.json": "unreadable"}
         )
         self.assertIsNone(metrics["lessons"])
+
+
+class UsageFileHasCostTest(unittest.TestCase):
+    """usage_file_has_cost: мусорные usage-файлы → False без падения."""
+
+    def _write(self, tmp, payload):
+        path = Path(tmp) / "usage.json"
+        if isinstance(payload, bytes):
+            path.write_bytes(payload)
+        else:
+            path.write_text(payload, encoding="utf-8")
+        return str(path)
+
+    def test_huge_int_is_not_cost(self):
+        # int из 5000 цифр: json.loads → ValueError (лимит цифр) или
+        # float() → OverflowError; оба пути дают False, не падение.
+        with tempfile.TemporaryDirectory() as tmp:
+            name = self._write(tmp, '{"estimated_cost_usd": ' + "9" * 5000 + "}")
+            self.assertFalse(ab_batch.usage_file_has_cost(name))
+
+    def test_deep_nesting_is_not_cost(self):
+        # Вложенность 200k: json.loads → RecursionError, не наружу.
+        with tempfile.TemporaryDirectory() as tmp:
+            name = self._write(tmp, "[" * 200_000 + "]" * 200_000)
+            self.assertFalse(ab_batch.usage_file_has_cost(name))
+
+    def test_broken_utf8_is_not_cost(self):
+        # Битый UTF-8: read_text → UnicodeDecodeError (ValueError), не наружу.
+        with tempfile.TemporaryDirectory() as tmp:
+            name = self._write(tmp, b'{"estimated_cost_usd": 1.0}\xff')
+            self.assertFalse(ab_batch.usage_file_has_cost(name))
 
 
 class UsageCostUsdTests(unittest.TestCase):

@@ -188,7 +188,7 @@ def usage_file_has_cost(path: object) -> bool:
         return False
     try:
         data = json.loads(Path(name).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         return False
     if not isinstance(data, dict):
         return False
@@ -1205,8 +1205,12 @@ class Batch:
             # Иначе (мусор: строка/число/объект) attempts остаётся None (unknown).
             route_time = 0.0
             for attempt in attempts:
+                raw_duration = attempt.get("duration_s")
+                if isinstance(raw_duration, bool):
+                    # bool — не время: True/False не должны давать 1.0/0.0 s.
+                    continue
                 try:
-                    duration = float(attempt.get("duration_s") or 0)
+                    duration = float(raw_duration or 0)
                 except (TypeError, ValueError, OverflowError):
                     # OverflowError — int из 309+ цифр не влезает в float.
                     continue

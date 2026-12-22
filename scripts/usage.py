@@ -150,7 +150,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     if totals["cost_unknown_count"]:
         print(
-            f"({totals['cost_unknown_count']} artifact(s) with unknown cost "
+            f"({totals['cost_unknown_count']} artifact(s) with unknown or overflowed cost "
             "are not included in the total)"
         )
     return 0

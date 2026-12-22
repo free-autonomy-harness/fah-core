@@ -352,7 +352,7 @@ class RenderTests(unittest.TestCase):
             write_usage(Path(tmp), "usage-b.json", {"estimated_cost_usd": "garbage"})
             output = self.render(Path(tmp))
         self.assertIn("0.5000", output)
-        self.assertIn("1 artifact(s) with unknown cost", output)
+        self.assertIn("1 artifact(s) with unknown or overflowed cost", output)
 
     def test_empty_directory_renders_zero_total(self):
         with tempfile.TemporaryDirectory() as tmp:
