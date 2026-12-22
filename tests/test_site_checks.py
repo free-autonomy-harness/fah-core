@@ -188,6 +188,48 @@ class LinkProblemsTests(unittest.TestCase):
             finally:
                 os.chdir(prev_cwd)
 
+    def test_relative_parent_root_returns_no_problems(self) -> None:
+        # Нита ревью: root вида Path('../site') (родительский относительный путь)
+        # не должен давать ложное "link leaves the repository" или исключение.
+        with tempfile.TemporaryDirectory() as tmp:
+            site = Path(tmp) / "site"
+            site.mkdir()
+            (site / "about.html").write_text("<html><body>about</body></html>", encoding="utf-8")
+            (site / "index.html").write_text(
+                '<html><body><a href="about.html">about</a></body></html>',
+                encoding="utf-8",
+            )
+            work = Path(tmp) / "work"
+            work.mkdir()
+            prev_cwd = Path.cwd()
+            os.chdir(work)
+            try:
+                self.assertEqual(link_problems(Path("../site")), [])
+            finally:
+                os.chdir(prev_cwd)
+
+    def test_relative_parent_root_still_reports_traversal(self) -> None:
+        # С относительным parent-root traversal наружу по-прежнему репортится.
+        with tempfile.TemporaryDirectory() as tmp:
+            site = Path(tmp) / "site"
+            site.mkdir()
+            (Path(tmp) / "secret.txt").write_text("secret", encoding="utf-8")
+            (site / "index.html").write_text(
+                '<html><body><a href="../secret.txt">leak</a></body></html>',
+                encoding="utf-8",
+            )
+            work = Path(tmp) / "work"
+            work.mkdir()
+            prev_cwd = Path.cwd()
+            os.chdir(work)
+            try:
+                self.assertEqual(
+                    link_problems(Path("../site")),
+                    ["index.html: link leaves the repository: ../secret.txt"],
+                )
+            finally:
+                os.chdir(prev_cwd)
+
     def test_nul_in_root_returns_empty_instead_of_raising(self) -> None:
         # Регрессия: root.resolve() на пути с NUL падал ValueError'ом.
         self.assertEqual(link_problems(Path("a\0b")), [])
