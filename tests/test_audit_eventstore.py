@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -24,6 +26,23 @@ def _line(event_id: str) -> bytes:
     return (
         json.dumps({"schema": SCHEMA, "id": event_id, "type": "t", "title": "x"}) + "\n"
     ).encode("utf-8")
+
+
+# Отдельный процесс на каждый PYTHONHASHSEED: в одном процессе seed уже
+# зафиксирован, поэтому порядок set там не переиграть.
+_HASH_SEED_SCRIPT = """\
+import json
+import sys
+
+from scripts.event_store import append_event
+
+record, _ = append_event(
+    sys.argv[1],
+    {"type": "t", "title": "x", "detail": sys.argv[2]},
+    secret_values=sys.argv[3:],
+)
+print(json.dumps({"id": record["id"], "detail": record["detail"]}))
+"""
 
 
 class EventStoreJsonLimitsTest(unittest.TestCase):
@@ -500,6 +519,35 @@ class EventStoreRedactionTest(unittest.TestCase):
                 self.path, {"type": "t", "title": "x", "detail": {object(): 1}}
             )
         self.assertFalse(self.path.exists())
+
+    def test_secret_order_is_deterministic_across_hash_seeds(self) -> None:
+        # Фаззинг: sorted(set(secret_values), key=len, reverse=True) оставлял
+        # равные по длине пересекающиеся секреты в порядке итерации set, а он
+        # зависит от PYTHONHASHSEED: 'abcd' → 'a***' или '***d', и
+        # content-hash id события различался между процессами.
+        root = Path(__file__).resolve().parents[1]
+        cases = (
+            ("abcd", ("abc", "bcd"), "***d"),
+            # longest-first сохранён: длинный секрет применяется первым.
+            ("abcd", ("abcd", "abc"), "***"),
+        )
+        for index, (text, secrets, expected) in enumerate(cases):
+            with self.subTest(text=text, secrets=secrets):
+                outputs = []
+                for seed in ("1", "2"):
+                    path = Path(self.tmp.name) / f"{index}-{seed}" / "events.jsonl"
+                    completed = subprocess.run(
+                        [sys.executable, "-c", _HASH_SEED_SCRIPT, str(path), text, *secrets],
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                        cwd=root,
+                        env={**os.environ, "PYTHONHASHSEED": seed},
+                    )
+                    outputs.append(json.loads(completed.stdout))
+                self.assertEqual(outputs[0], outputs[1])
+                # Лексикографически первый секрет равной длины идёт первым.
+                self.assertEqual(outputs[0]["detail"], expected)
 
 
 class EventStoreFuzzResidualsTest(unittest.TestCase):

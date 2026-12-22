@@ -40,7 +40,13 @@ def utcnow() -> str:
 def redact_text(value: str, secret_values: Iterable[str] = ()) -> str:
     """Удалить секреты из текста без изменения безопасной части события."""
     text = str(value)
-    for secret in sorted({str(item) for item in secret_values if str(item)}, key=len, reverse=True):
+    # Полный детерминированный порядок: длинные секреты первыми, при равной
+    # длине — лексикографически. `key=len, reverse=True` оставлял равные по
+    # длине пересекающиеся секреты в порядке итерации set, то есть от
+    # PYTHONHASHSEED: 'abcd' редактировался в '***d' или 'a***', и
+    # content-hash id события различался между процессами.
+    secrets = {str(item) for item in secret_values if str(item)}
+    for secret in sorted(secrets, key=lambda item: (-len(item), item)):
         text = text.replace(secret, "***")
     text = _SECRET_QUERY.sub(r"\1***", text)
     return _BEARER.sub(r"\1***", text)
