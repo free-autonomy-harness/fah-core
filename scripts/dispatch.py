@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import operator
 import os
 import re
 import sys
@@ -600,12 +601,33 @@ class SubqSlotGrid(Sequence[int]):
     конфига, и уже при ``limit=10**6`` это десятки мегабайт, а при
     ``limit=10**9`` — гигабайты. Сетка хранит только индексы живых ключей и
     лимит; ``len``/``[]``/``in`` считаются арифметикой блока.
+
+    Индексы валидируются в конструкторе: принимаются только канонические
+    int 1..SUBQ_MAX_KEY_INDEX, всё остальное (0, отрицательные, bool,
+    не-int) → ValueError. Это fail-fast, а не тихое отбрасывание: сетку
+    строит доверенный код из уже провалидированных имён ключей, и мусор
+    здесь означал бы баг вызывающего.
     """
 
     __slots__ = ("_indices", "_index_set", "_limit")
 
     def __init__(self, indices: Collection[int], limit: int) -> None:
-        self._indices = tuple(sorted(set(indices)))
+        canonical: set[int] = set()
+        for raw in indices:
+            if isinstance(raw, bool):
+                raise ValueError("SubQ key index must be an int, not bool")
+            try:
+                index = operator.index(raw)
+            except TypeError:
+                raise ValueError(
+                    f"SubQ key index must be int 1..{SUBQ_MAX_KEY_INDEX}: {raw!r}"
+                ) from None
+            if not 1 <= index <= SUBQ_MAX_KEY_INDEX:
+                raise ValueError(
+                    f"SubQ key index {index} outside 1..{SUBQ_MAX_KEY_INDEX}"
+                )
+            canonical.add(index)
+        self._indices = tuple(sorted(canonical))
         self._index_set = frozenset(self._indices)
         self._limit = max(0, int(limit))
 
@@ -617,16 +639,25 @@ class SubqSlotGrid(Sequence[int]):
     def indices(self) -> tuple[int, ...]:
         return self._indices
 
-    def __len__(self) -> int:
+    def _total(self) -> int:
+        """Точная длина сетки как int, без ограничения sys.maxsize.
+
+        ``len()`` поверх неё честно бросает OverflowError для гигантских
+        лимитов, но ``[]``/``in`` остаются арифметикой и работают.
+        """
         return len(self._indices) * self._limit
 
+    def __len__(self) -> int:
+        return self._total()
+
     def __getitem__(self, key: int | slice) -> int | list[int]:
+        total = self._total()  # не len(): для 16×10^18 он бросает OverflowError
         if isinstance(key, slice):
-            return [self[index] for index in range(*key.indices(len(self)))]
-        index = int(key)
+            return [self[index] for index in range(*key.indices(total))]
+        index = operator.index(key)  # как list: bool → int, float/str → TypeError
         if index < 0:
-            index += len(self)
-        if not 0 <= index < len(self):
+            index += total
+        if not 0 <= index < total:
             raise IndexError("SubQ slot index out of range")
         block, offset = divmod(index, self._limit)
         return (self._indices[block] - 1) * self._limit + offset + 1

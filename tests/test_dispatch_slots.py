@@ -538,6 +538,49 @@ class KeyCapacityUnitTest(unittest.TestCase):
         self.assertEqual(dispatch.subq_slot_for_issue(10**9 + 1, env), 10**9 + 1)
         self.assertEqual(dispatch.subq_slot_for_issue(2 * 10**9 + 1, env), 1)
 
+    def test_grid_getitem_follows_list_index_protocol(self) -> None:
+        # Sequence как list: bool — это int, а float/str не коэрсятся молча.
+        grid = dispatch.SubqSlotGrid([1], 5)
+        self.assertEqual(grid[True], grid[1])
+        self.assertEqual(grid[False], grid[0])
+        for bad in (1.9, 1.0, "2"):
+            with self.assertRaises(TypeError):
+                grid[bad]
+
+    def test_grid_over_maxsize_does_not_need_len(self) -> None:
+        # 2 ключа × 10^19 > sys.maxsize: len() честно бросает OverflowError,
+        # но []/срез/членство считаются арифметикой без len().
+        limit = 10**19
+        grid = dispatch.SubqSlotGrid([1, 16], limit)
+        self.assertGreater(2 * limit, sys.maxsize)
+        with self.assertRaises(OverflowError):
+            len(grid)
+        self.assertEqual(grid[0], 1)
+        self.assertEqual(grid[limit - 1], limit)
+        self.assertEqual(grid[limit], 15 * limit + 1)  # начало блока ключа 16
+        self.assertEqual(grid[-1], 16 * limit)
+        self.assertEqual(grid[2 * limit - 1], 16 * limit)
+        self.assertEqual(grid[:3], [1, 2, 3])
+        self.assertEqual(
+            grid[limit : limit + 2], [15 * limit + 1, 15 * limit + 2]
+        )
+        self.assertIn(1, grid)
+        self.assertIn(15 * limit + 1, grid)
+        self.assertNotIn(limit + 1, grid)  # дыра между блоками 1 и 16
+        self.assertNotIn(16 * limit + 1, grid)
+        with self.assertRaises(IndexError):
+            grid[2 * limit]
+
+    def test_grid_rejects_non_canonical_indices(self) -> None:
+        # Только канонические 1..SUBQ_MAX_KEY_INDEX: иначе блок i сдвигал бы
+        # диапазон (SubqSlotGrid([0], 5) итерировал −4..0).
+        self.assertEqual(list(dispatch.SubqSlotGrid([2], 5)), [6, 7, 8, 9, 10])
+        self.assertEqual(dispatch.SubqSlotGrid([], 0), [])
+        too_big = dispatch.SUBQ_MAX_KEY_INDEX + 1
+        for bad in ([0], [-1], [too_big], [1.5], ["2"], [True]):
+            with self.assertRaises(ValueError):
+                dispatch.SubqSlotGrid(bad, 5)
+
     def test_non_str_key_values_fail_closed_without_crash(self) -> None:
         # Значение env может быть не строкой: перечисление такие имена
         # пропускает, выбор слота обязан вернуть None с логом, а не упасть
