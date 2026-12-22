@@ -51,6 +51,8 @@ def _http_error(
 ) -> urllib.error.HTTPError:
     if isinstance(body, dict):
         raw = json.dumps(body).encode("utf-8")
+    elif isinstance(body, bytes):
+        raw = body
     else:
         raw = str(body or "").encode("utf-8")
     return urllib.error.HTTPError(
@@ -599,6 +601,30 @@ class RetryTest(DecisionTestCase):
         with self.assertRaisesRegex(DecisionModelError, "unavailable"):
             decide("s", [_noul_question()])
         self.assertEqual(fake.call_count, decision_model.MAX_ATTEMPTS)
+
+
+class HttpErrorBodyLimitsTest(DecisionTestCase):
+    """Тело HTTP-ошибки с гигантским int или глубокой вложенностью не роняет клиент."""
+
+    def _decide_with_500(self, raw: bytes) -> DecisionModelError:
+        self.urlopen(*[_http_error(500, raw) for _ in range(decision_model.MAX_ATTEMPTS)])
+        with self.assertRaises(DecisionModelError) as caught:
+            decide("s", [_noul_question()])
+        return caught.exception
+
+    def test_500_with_huge_int_body_is_a_decision_error(self) -> None:
+        exc = self._decide_with_500(b'{"detail": ' + b"9" * 5000 + b"}")
+        self.assertIn("500", str(exc))
+
+    def test_500_with_deeply_nested_body_is_a_decision_error(self) -> None:
+        exc = self._decide_with_500(b"[" * 20_000 + b"]" * 20_000)
+        self.assertIn("500", str(exc))
+
+    def test_400_with_huge_int_body_is_not_retried(self) -> None:
+        fake = self.urlopen(_http_error(400, b'{"detail": ' + b"9" * 5000 + b"}"))
+        with self.assertRaises(DecisionModelError):
+            decide("s", [_noul_question()])
+        self.assertEqual(fake.call_count, 1)
 
 
 class SecretLeakTest(DecisionTestCase):

@@ -365,7 +365,9 @@ def _http_error_detail(exc: urllib.error.HTTPError, key: str) -> str:
     detail = ""
     try:
         data = json.loads(raw)
-    except (json.JSONDecodeError, TypeError):
+    except (TypeError, ValueError, RecursionError):
+        # ValueError покрывает JSONDecodeError и лимит 4300 цифр у int;
+        # RecursionError — глубокая вложенность.
         data = None
     if isinstance(data, dict):
         inner = data.get("detail")
