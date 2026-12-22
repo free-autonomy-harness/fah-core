@@ -174,15 +174,31 @@ def read_events(
     limit: int = 50,
     after_id: str = "",
 ) -> list[dict[str, Any]]:
-    """Прочитать последние валидные события; битые строки пропускаются."""
+    """Прочитать последние валидные события; битые строки пропускаются.
+
+    Отсутствующий файл (хранилище ещё не создано) даёт ``[]``. Битый
+    симлинк и прочие ``OSError`` при открытии (каталог вместо файла, нет
+    прав) → доменная ``EventError``, как у ``append_event``: молча пустой
+    ответ скрывал бы ошибку пути.
+    """
     if limit < 1:
         raise EventError("limit must be positive")
     target = Path(path)
-    if not target.exists():
+    try:
+        handle = target.open("rb")
+    except FileNotFoundError as exc:
+        if target.is_symlink():
+            raise EventError(
+                f"event store path is a broken symlink: {target}"
+            ) from exc
         return []
+    except OSError as exc:
+        raise EventError(
+            f"cannot read event store {target}: {exc.strerror or exc}"
+        ) from exc
     events: list[dict[str, Any]] = []
     found_after = not after_id
-    with target.open("rb") as handle:
+    with handle:
         for index, raw in enumerate(handle):
             try:
                 item = json.loads(_decode_line(raw, first=index == 0))

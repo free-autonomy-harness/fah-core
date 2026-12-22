@@ -4,6 +4,8 @@
 пропускаются, а не валят read_events и dedup-скан append_event. Append не
 склеивает новую запись с последней строкой без `\\n`, BOM в начале файла не
 отбрасывает первую запись, а неоткрываемый путь даёт доменную EventError.
+read_events на отсутствующий файл отдаёт `[]`, а на битый симлинк, каталог
+или файл без прав — EventError (а не сырой OSError и не молчаливый `[]`).
 """
 from __future__ import annotations
 
@@ -139,6 +141,43 @@ class EventStoreCorruptBytesTest(unittest.TestCase):
         os.symlink(self.path.parent / "no-such-dir" / "target.jsonl", self.path)
         with self.assertRaises(EventError) as raised:
             append_event(self.path, {"type": "daily_digest", "title": "Daily"})
+        message = str(raised.exception)
+        self.assertIn(str(self.path), message)
+        self.assertIn("symlink", message)
+
+
+class EventStoreReadPathErrorsTest(unittest.TestCase):
+    """read_events: нет файла → [], остальные ошибки пути → EventError."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "data" / "events.jsonl"
+
+    def test_read_missing_store_returns_empty(self) -> None:
+        self.assertEqual(read_events(self.path), [])
+
+    def test_read_directory_is_domain_error(self) -> None:
+        self.path.mkdir(parents=True)
+        with self.assertRaises(EventError) as raised:
+            read_events(self.path)
+        self.assertIn(str(self.path), str(raised.exception))
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores file permission bits")
+    def test_read_unreadable_file_is_domain_error(self) -> None:
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text("", encoding="utf-8")
+        self.path.chmod(0)
+        self.addCleanup(self.path.chmod, 0o600)
+        with self.assertRaises(EventError) as raised:
+            read_events(self.path)
+        self.assertIn(str(self.path), str(raised.exception))
+
+    def test_read_broken_symlink_is_domain_error(self) -> None:
+        self.path.parent.mkdir(parents=True)
+        os.symlink(self.path.parent / "no-such-dir" / "target.jsonl", self.path)
+        with self.assertRaises(EventError) as raised:
+            read_events(self.path)
         message = str(raised.exception)
         self.assertIn(str(self.path), message)
         self.assertIn("symlink", message)
