@@ -14,6 +14,7 @@ from publish.pr import find_open_pr, pr_body, wait_for_checks
 from publish.prepare import MAX_ERROR_TEXT, load_meta, load_patch, validate_meta
 from publish.run import (
     MAX_STATE_DEPTH,
+    MAX_SUBAGENTS_ENV_BYTES,
     _check_state_depth,
     _subagents_env_value,
     external_verify_enabled,
@@ -272,6 +273,41 @@ class PublishTest(unittest.TestCase):
         self.assertEqual(_subagents_env_value({"calls": 2}), '{"calls": 2}')
         self.assertEqual(_subagents_env_value("not-a-dict"), "{}")
         self.assertEqual(_subagents_env_value(None), "{}")
+
+    def test_flat_10mb_subagents_is_rejected_before_spawn(self) -> None:
+        # Плоский dict проходит depth-guard (глубина 1), но 10MB env-строка
+        # в git_env() → OSError E2BIG на spawn. Size-cap не создаёт её вовсе.
+        with self.assertRaisesRegex(HarnessError, "too large for the environment"):
+            _subagents_env_value({"x": "a" * (10 * 1024 * 1024)})
+        # env без невалидного значения спавнится нормально.
+        subprocess.run(["true"], env={"PATH": os.environ.get("PATH", "")}, check=True)
+
+    def test_subagents_env_size_cap_boundary(self) -> None:
+        # Cap включительный по utf-8 байтам: ровно MAX проходит, +1 байт нет.
+        overhead = len('{"k": ""}')
+        exact = MAX_SUBAGENTS_ENV_BYTES - overhead
+        value = _subagents_env_value({"k": "a" * exact})
+        self.assertEqual(len(value.encode("utf-8")), MAX_SUBAGENTS_ENV_BYTES)
+        with self.assertRaisesRegex(HarnessError, "too large for the environment"):
+            _subagents_env_value({"k": "a" * (exact + 1)})
+
+    def test_subagents_env_rejects_sizes_near_execve_limit(self) -> None:
+        # 131000 байт ещё проходят execve, 132000 уже E2BIG; cap 64 KiB
+        # отсекает оба до spawn.
+        for size in (131_000, 132_000):
+            with self.subTest(size=size):
+                with self.assertRaisesRegex(
+                    HarnessError, "too large for the environment"
+                ):
+                    _subagents_env_value({"k": "a" * (size - 9)})
+
+    def test_huge_int_subagents_is_a_short_harness_error(self) -> None:
+        # json.dumps на int > 4300 цифр бросает ValueError, не HarnessError.
+        if not sys.get_int_max_str_digits():
+            self.skipTest("int conversion limit disabled on this Python")
+        with self.assertRaisesRegex(HarnessError, "too large to serialize") as caught:
+            _subagents_env_value({"n": 10**4999})
+        self.assertLessEqual(len(str(caught.exception)), MAX_ERROR_TEXT)
 
     def test_render_prompt(self) -> None:
         text = render_prompt("{{TITLE}}\n{{BODY}}", {"TITLE": "t", "BODY": "b"})

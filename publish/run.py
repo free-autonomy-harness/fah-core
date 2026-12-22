@@ -131,6 +131,10 @@ FAILURE_VAR = "HARNESS_FAILURES"
 PAUSE_VAR = "HARNESS_PAUSED"
 # state уходит в state_comment с indent=2: глубже cap не сериализуем.
 MAX_STATE_DEPTH = 100
+# HARNESS_SUBAGENTS уходит в каждый git-субпроцесс: execve отклоняет одну
+# env-строку от 128 KiB (E2BIG, MAX_ARG_STRLEN), поэтому держим JSON вдвое
+# короче с запасом на остальной env.
+MAX_SUBAGENTS_ENV_BYTES = 64 * 1024
 
 
 class ProgressContradictionError(HarnessError):
@@ -1474,22 +1478,41 @@ def _check_state_depth(value: Any, limit: int = MAX_STATE_DEPTH) -> None:
 
 
 def _subagents_env_value(subagents: Any) -> str:
-    """JSON для HARNESS_SUBAGENTS: только dict и с depth-guard до дампа.
+    """JSON для HARNESS_SUBAGENTS: только dict, depth-guard и size-cap.
 
     meta.json пишет агент: 40000-вложенный subagents проходит load_meta и
     validate_meta, а json.dumps на нём падает RecursionError, чьё сообщение
     содержит repr объекта (сотни килобайт). Guard итеративный, а сообщение
     об ошибке короткое и без исходного исключения.
+
+    Size-cap: значение уходит в каждый git-субпроцесс через git_env(), а
+    execve отклоняет одну env-строку от 128 KiB (E2BIG). Плоский 10MB dict
+    проходит depth-guard (глубина 1), поэтому длину JSON в utf-8 ограничиваем
+    MAX_SUBAGENTS_ENV_BYTES. Превышение — HarnessError, как и depth-guard:
+    publish() превращает её в record_failure, а невалидный env не создаётся.
     """
     if not isinstance(subagents, dict):
         return "{}"
     _check_json_depth(subagents, label="artifact subagents")
     try:
-        return json.dumps(subagents)
+        serialized = json.dumps(subagents)
     except RecursionError:
         raise HarnessError(
             "artifact subagents is nested too deeply to serialize"
         ) from None
+    except ValueError:
+        # int длиннее 4300 цифр: str() бросает ValueError ещё до записи
+        # результата; исходное сообщение не пробрасываем.
+        raise HarnessError(
+            "artifact subagents contains a value too large to serialize"
+        ) from None
+    size = len(serialized.encode("utf-8"))
+    if size > MAX_SUBAGENTS_ENV_BYTES:
+        raise HarnessError(
+            "artifact subagents is too large for the environment "
+            f"({size} bytes > {MAX_SUBAGENTS_ENV_BYTES}); refusing to export it"
+        )
+    return serialized
 
 
 def post_state(
