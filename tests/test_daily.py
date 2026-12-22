@@ -1013,6 +1013,11 @@ class CollectCostTest(unittest.TestCase):
         )
         cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
         self.assertIsNone(cost["estimated_cost_usd"])
+        # F2: переполнение суммы — тоже «неизвестно», а не 0.
+        self.assertGreaterEqual(cost["cost_unknown_count"], 1)
+        text = render_digest({"cost": cost}, date_iso="2026-12-08")
+        self.assertIn("Всего: н/д (сумма цен переполнена)", text)
+        self.assertNotIn("цена в usage-артефактах отсутствует", text)
 
     def test_bad_run_ids_are_skipped_not_raised(self) -> None:
         """Мусорный id: fail-soft skip, без ValueError/TypeError и усечения."""
@@ -1026,6 +1031,69 @@ class CollectCostTest(unittest.TestCase):
                 cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
                 self.assertEqual(cost["rows"], [])
                 self.assertEqual(gh.downloaded, [])
+
+    def test_overlong_run_id_is_skipped_before_str(self) -> None:
+        """F1/F3: id длиннее 20 цифр не доходит до f-string (int→str limit)."""
+        for bad in (10 ** 5000, -(10 ** 5000), "9" * 21, "9" * 4300):
+            key = int(bad) if isinstance(bad, str) else bad
+            size = len(bad) if isinstance(bad, str) else bad.bit_length()
+            with self.subTest(kind=type(bad).__name__, size=size):
+                gh = self.cost_gh(
+                    [dict(RUN_TODAY, id=bad)],
+                    # Артефакт есть: без отсечения id дошёл бы до
+                    # f"cost-{run_id}-" и упал на лимите цифр int→str.
+                    artifacts={key: [{"id": 11, "name": "harness-output"}]},
+                    zips={11: make_usage_zip({"usage-1.json": USAGE_RICH})},
+                )
+                cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
+                self.assertEqual(cost["rows"], [])
+                self.assertEqual(cost["errors"], [])
+                self.assertEqual(gh.downloaded, [])
+
+    def test_run_id_at_digit_cap_is_accepted(self) -> None:
+        """20 цифр — ещё id; отсекаем строго длиннее."""
+        run_id = int("9" * 20)
+        gh = self.cost_gh(
+            [dict(RUN_TODAY, id=run_id)],
+            artifacts={run_id: [{"id": 11, "name": "harness-output"}]},
+            zips={11: make_usage_zip({"usage-1.json": USAGE_RICH})},
+        )
+        cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
+        self.assertEqual([row["run_id"] for row in cost["rows"]], [run_id])
+
+    def test_long_run_id_never_reaches_error_text(self) -> None:
+        """F3: ~4.3 КБ цифр id не попадают в errors (id отсечён заранее)."""
+        gh = self.cost_gh([dict(RUN_TODAY, id="9" * 4300)], artifacts_error=True)
+        cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
+        self.assertEqual(cost["errors"], [])
+
+    def test_non_finite_totals_are_normalized(self) -> None:
+        """F4: nan/inf в totals → счётчики 0, без ValueError/OverflowError."""
+        gh = self.cost_gh(
+            [RUN_TODAY],
+            artifacts={501: [{"id": 11, "name": "harness-output"}]},
+            zips={11: make_usage_zip({"usage-1.json": USAGE_RICH})},
+        )
+        report = {
+            "rows": [{
+                "file": "usage-1.json", "route": "test",
+                "api_calls": 3, "input_tokens": 1000, "output_tokens": 200,
+                "estimated_cost_usd": 0.25, "cost_missing": False,
+            }],
+            "totals": {
+                "api_calls": float("nan"), "input_tokens": float("inf"),
+                "output_tokens": float("-inf"),
+                "estimated_cost_usd": 0.25,
+                "cost_unknown_count": float("inf"),
+            },
+        }
+        with mock.patch.object(daily, "usage_aggregate", return_value=report):
+            cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
+        self.assertEqual(cost["api_calls"], 0)
+        self.assertEqual(cost["input_tokens"], 0)
+        self.assertEqual(cost["output_tokens"], 0)
+        self.assertEqual(cost["cost_unknown_count"], 0)
+        self.assertEqual(cost["estimated_cost_usd"], 0.25)
 
     def test_digit_string_run_id_is_accepted(self) -> None:
         gh = self.cost_gh(
@@ -1111,6 +1179,18 @@ class RenderCostTest(unittest.TestCase):
         }, date_iso="2026-12-08")
         self.assertIn("н/д", text)
         self.assertIn("Всего: н/д", text)
+
+    def test_non_finite_unknown_count_renders(self) -> None:
+        """F4: подменённый cost_unknown_count=inf не роняет рендер."""
+        text = render_digest({
+            "cost": {"status": "ok", "rows": [{
+                "run_id": 501, "name": "test-user", "created_at": "2026-12-08T05:00:00Z",
+                "api_calls": 3, "input_tokens": 1000, "output_tokens": 200,
+                "estimated_cost_usd": 0.25, "cost_unknown_count": 0,
+            }], "estimated_cost_usd": 0.25,
+                "cost_unknown_count": float("inf")},
+        }, date_iso="2026-12-08")
+        self.assertIn("Всего: $0.2500", text)
 
     def test_off_and_error_render_nd(self) -> None:
         off = render_digest({"cost": {"status": "off"}}, date_iso="2026-12-08")

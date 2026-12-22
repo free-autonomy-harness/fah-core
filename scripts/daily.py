@@ -121,6 +121,10 @@ AB_ACTIVE_LABEL = "harness:active"
 # артефактов/доступа — в дайджесте честное «н/д», а не ноль.
 COST_WINDOW_HOURS = OUTCOMES_LOOKBACK_HOURS
 COST_RUNS_LIMIT = 5
+# id прогона длиннее 20 цифр — уже не id, а мусор: f-string с таким int
+# упирается в лимит цифр int→str (ValueError, Python 3.11+), а имя временной
+# папки упирается в лимит длины файла (OSError с 4+ КБ цифр в тексте).
+RUN_ID_MAX_DIGITS = 20
 USAGE_ARTIFACT_EXACT = ("harness-output",)
 USAGE_ARTIFACT_CONTAINS = "usage"
 ARTIFACT_DOWNLOAD_TIMEOUT = 120
@@ -532,20 +536,44 @@ def _run_number(value: Any) -> int | None:
 
     Принимаются только ``int`` (не ``bool``) и строки из ASCII-цифр:
     ``1.5`` не превращается в ``1``, ``[1]``/``{...}``/``"abc"``/суррогат
-    не бросают исключение, а пропускают прогон.
+    не бросают исключение, а пропускают прогон. Длиннее
+    ``RUN_ID_MAX_DIGITS`` цифр — не id: такой int нельзя безопасно
+    превратить в строку/имя папки, поэтому прогон пропускается.
     """
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
-        return value
+        return value if abs(value) < 10 ** RUN_ID_MAX_DIGITS else None
     if isinstance(value, str):
         digits = value.strip()
         if digits and digits.isascii() and digits.isdigit():
+            if len(digits) > RUN_ID_MAX_DIGITS:
+                return None
             try:
                 return int(digits)
             except ValueError:  # лимит длины int()-строки (Python 3.11+)
                 return None
     return None
+
+
+def _count(value: Any) -> int:
+    """Счётчик как int; ``nan``/``inf``/мусор → 0 (fail-soft).
+
+    ``int(nan)``/``int(inf)`` бросают ValueError/OverflowError, а totals
+    приходят из разобранных usage-файлов: подменённые значения не должны
+    ронять дайджест. Конечные float усекаются как ``int()``, bool → 0/1.
+    """
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(number):
+        return 0
+    return int(number)
 
 
 def _finite_cost(value: Any) -> float | None:
@@ -598,6 +626,7 @@ def collect_cost(
             "output_tokens": 0,
             "estimated_cost_usd": None,
             "cost_unknown_count": 0,
+            "sum_overflow": False,
             "rows": [],
             "errors": [],
             "detail": "",
@@ -658,9 +687,9 @@ def collect_cost(
             errors.append(f"run {run_id}: {exc}")
             continue
         totals = report.get("totals") or {}
-        run_calls = int(totals.get("api_calls") or 0)
-        run_in = int(totals.get("input_tokens") or 0)
-        run_out = int(totals.get("output_tokens") or 0)
+        run_calls = _count(totals.get("api_calls"))
+        run_in = _count(totals.get("input_tokens"))
+        run_out = _count(totals.get("output_tokens"))
         # aggregate подставляет 0.0, когда цены в usage-файлах нет (тот же
         # приём, что в ab_batch.usage_cost_usd): прогон «с известной ценой»
         # только если в его отчёте есть хоть один usage-файл с ценой.
@@ -669,7 +698,7 @@ def collect_cost(
             for item in (report.get("rows") or [])
         )
         run_cost = _finite_cost(totals.get("estimated_cost_usd")) if run_known else None
-        unknown = int(totals.get("cost_unknown_count") or 0)
+        unknown = _count(totals.get("cost_unknown_count"))
         rows.append({
             "run_id": run_id,
             "name": str(run.get("name") or ""),
@@ -697,9 +726,13 @@ def collect_cost(
     if errors and not rows:
         status = "error"
     # Сумма конечных цен сама может переполниться (1e308 + 1e308 = inf):
-    # не показываем «$inf» как известный итог.
+    # не показываем «$inf» как известный итог. Переполнение считается
+    # «неизвестным», иначе рендер скажет «цены отсутствуют», хотя они есть.
+    sum_overflow = bool(cost_known) and not math.isfinite(cost_sum)
+    if sum_overflow:
+        cost_unknown += 1
     total: float | None = None
-    if cost_known and math.isfinite(cost_sum):
+    if cost_known and not sum_overflow:
         total = round(cost_sum, 6)
     detail = ""
     if status == "no-data" and not errors:
@@ -713,6 +746,7 @@ def collect_cost(
         output_tokens=output_tokens,
         estimated_cost_usd=total,
         cost_unknown_count=cost_unknown,
+        sum_overflow=sum_overflow,
         rows=rows,
         errors=errors,
         detail=detail,
@@ -1165,17 +1199,28 @@ def _cost_section(cost: dict[str, Any]) -> list[str]:
             f"| {_cell(row.get('output_tokens'))} "
             f"| {_cell(f'{run_cost:.4f}' if run_cost is not None else 'н/д')} |"
         )
-    unknown = int(cost.get("cost_unknown_count") or 0)
+    unknown = _count(cost.get("cost_unknown_count"))
     total = cost.get("estimated_cost_usd")
     if total is None:
-        lines.append("Всего: н/д (цена в usage-артефактах отсутствует)")
+        reason = (
+            "сумма цен переполнена"
+            if cost.get("sum_overflow")
+            else "цена в usage-артефактах отсутствует"
+        )
+        lines.append(f"Всего: н/д ({reason})")
     else:
         lines.append(f"Всего: ${total:.4f}")
     if unknown:
-        lines.append(
-            f"({unknown} прогон(ов) без цены в сумму не включены — "
-            "это нижняя граница)"
-        )
+        if cost.get("sum_overflow"):
+            lines.append(
+                f"({unknown}: сумма цен переполнена, часть прогонов "
+                "не включена — это нижняя граница)"
+            )
+        else:
+            lines.append(
+                f"({unknown} прогон(ов) без цены в сумму не включены — "
+                "это нижняя граница)"
+            )
     errors = list(cost.get("errors") or [])
     if errors:
         lines.append(f"Ошибки чтения артефактов: {len(errors)} (см. лог прогона)")
