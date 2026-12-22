@@ -153,6 +153,38 @@ class PublishTest(unittest.TestCase):
             validate_meta(meta, target="sandbox", issue=7)
         self.assertLessEqual(len(str(caught.exception)), MAX_ERROR_TEXT)
 
+    def test_validate_meta_caps_huge_target(self) -> None:
+        # Повторный фаззинг: target внешний, 10MB строка и вложенность 50k.
+        nested: object = "x"
+        for _ in range(50_000):
+            nested = [nested]
+        for value in ("x" * 10_000_000, nested):
+            with self.subTest(kind=type(value).__name__):
+                meta = {
+                    "target": value,
+                    "issue": 7,
+                    "status": "success",
+                    "base_sha": "a" * 40,
+                }
+                with self.assertRaises(HarnessError) as caught:
+                    validate_meta(meta, target="sandbox", issue=7)
+                self.assertLessEqual(len(str(caught.exception)), 1000)
+
+    def test_validate_meta_caps_huge_issue(self) -> None:
+        # 4300 цифр проходят int(), но не должны раздувать mismatch-сообщение.
+        limit = sys.get_int_max_str_digits()
+        if limit and limit < 4300:
+            self.skipTest("int digit limit below the fuzz finding")
+        meta = {
+            "target": "sandbox",
+            "issue": "9" * 4300,
+            "status": "success",
+            "base_sha": "a" * 40,
+        }
+        with self.assertRaises(HarnessError) as caught:
+            validate_meta(meta, target="sandbox", issue=7)
+        self.assertLessEqual(len(str(caught.exception)), 1000)
+
     def test_render_prompt(self) -> None:
         text = render_prompt("{{TITLE}}\n{{BODY}}", {"TITLE": "t", "BODY": "b"})
         self.assertEqual(text, "t\nb")

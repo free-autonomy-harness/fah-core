@@ -476,11 +476,15 @@ def _sanitize_answer(name: str, question: dict[str, Any], answer: Any) -> dict[s
     qtype = question["type"]
     if answer.get("type") != qtype:
         raise DecisionModelError(
-            f"answer {name!r} has type {answer.get('type')!r}, expected {qtype!r}"
+            f"answer {name!r} has type {str(answer.get('type'))[:MAX_ERROR_DETAIL]!r},"
+            f" expected {qtype!r}"
         )
     extra = set(answer) - _ANSWER_FIELDS[qtype]
     if extra:
-        raise DecisionModelError(f"answer {name!r} has unsupported fields: {sorted(extra)}")
+        raise DecisionModelError(
+            f"answer {name!r} has unsupported fields:"
+            f" {str(sorted(extra))[:MAX_ERROR_DETAIL]}"
+        )
     if qtype == "noul":
         return {
             "type": "noul",
@@ -495,7 +499,8 @@ def _sanitize_answer(name: str, question: dict[str, Any], answer: Any) -> dict[s
         choice = answer.get("choice")
         if choice not in options:
             raise DecisionModelError(
-                f"answer {name!r} choice {choice!r} is not one of the options"
+                f"answer {name!r} choice {str(choice)[:MAX_ERROR_DETAIL]!r}"
+                " is not one of the options"
             )
         if set(probabilities) != set(options):
             raise DecisionModelError(

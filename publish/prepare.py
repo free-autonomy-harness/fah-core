@@ -62,8 +62,14 @@ def _attempts_detail(attempts: Any) -> str:
 
 
 def validate_meta(meta: dict[str, Any], *, target: str, issue: int) -> None:
-    if str(meta.get("target")) != target:
-        raise HarnessError(f"meta target {meta.get('target')!r} != {target!r}")
+    meta_target = meta.get("target")
+    try:
+        target_matches = str(meta_target) == target
+    except RecursionError:
+        # Глубокая вложенность внешнего значения: сравнить нечего, это mismatch.
+        target_matches = False
+    if not target_matches:
+        raise HarnessError(f"meta target {_clip(meta_target)} != {_clip(target)}")
     try:
         meta_issue = int(meta.get("issue"))
     except (TypeError, ValueError, OverflowError) as exc:
@@ -72,7 +78,7 @@ def validate_meta(meta: dict[str, Any], *, target: str, issue: int) -> None:
             f"invalid issue in meta: {_clip(meta.get('issue'), 80)}"
         ) from exc
     if meta_issue != issue:
-        raise HarnessError(f"meta issue {meta_issue} != {issue}")
+        raise HarnessError(f"meta issue {_clip(meta_issue)} != {_clip(issue)}")
     status = str(meta.get("status") or "")
     if status not in PUBLISHABLE_STATUSES:
         detail = _attempts_detail(meta.get("attempts"))

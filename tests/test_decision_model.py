@@ -405,6 +405,30 @@ class FailClosedTest(DecisionTestCase):
         with self.assertRaisesRegex(DecisionModelError, "unsupported fields"):
             decide("s", [_noul_question()])
 
+    def test_answer_errors_cap_external_text(self) -> None:
+        # Повторный фаззинг: внешние type/ключ/choice не эхом раздувают текст.
+        huge = "x" * 10_000_000
+        choice_question = {"name": "owner", "type": "choice", "criteria": ["a", "b"]}
+        cases = [
+            (_noul_question(), {"type": huge, "noul": 0.5}),
+            (_noul_question(), {"type": "noul", "noul": 0.5, huge: True}),
+            (
+                choice_question,
+                {
+                    "type": "choice",
+                    "choice": huge,
+                    "probabilities": {"a": 1.0, "b": 0.0},
+                    "confidence": 1.0,
+                },
+            ),
+        ]
+        self.urlopen(*[_response({"answers": {q["name"]: a}}) for q, a in cases])
+        for index, (question, answer) in enumerate(cases):
+            with self.subTest(case=index):
+                with self.assertRaises(DecisionModelError) as caught:
+                    decide("s", [question])
+                self.assertLessEqual(len(str(caught.exception)), 1000)
+
     def test_noul_out_of_range(self) -> None:
         self.urlopen(_response(_noul_payload(1.5)))
         with self.assertRaisesRegex(DecisionModelError, "0..1"):
