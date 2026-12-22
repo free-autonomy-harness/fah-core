@@ -648,13 +648,14 @@ def collect_cost(
         api_calls += run_calls
         input_tokens += run_in
         output_tokens += run_out
-        if run_known:
+        if run_known and run_cost is not None:
             if unknown:
                 # Часть usage-файлов прогона без цены: сумма — нижняя граница.
                 cost_unknown += unknown
-            cost_sum += float(run_cost or 0.0)
+            cost_sum += float(run_cost)
             cost_known += 1
         else:
+            # Нет цены или сумма переполнилась (None): в сумму не включаем.
             cost_unknown += 1
 
     status = "ok" if rows else "no-data"

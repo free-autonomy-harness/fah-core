@@ -929,6 +929,35 @@ class CollectCostTest(unittest.TestCase):
         self.assertEqual(cost["estimated_cost_usd"], 0.25)
         self.assertEqual(cost["cost_unknown_count"], 1)
 
+    def test_known_cost_but_none_total_is_unknown(self) -> None:
+        """aggregate вернул None (переполнение): не маскируем нулём.
+
+        Строка прогона знает цену, но итог агрегата — None: прогон не
+        считается «известным», cost_unknown инкрементируется.
+        """
+        gh = self.cost_gh(
+            [RUN_TODAY],
+            artifacts={501: [{"id": 11, "name": "harness-output"}]},
+            zips={11: make_usage_zip({"usage-1.json": USAGE_RICH})},
+        )
+        report = {
+            "rows": [{
+                "file": "usage-1.json", "route": "test",
+                "api_calls": 3, "input_tokens": 1000, "output_tokens": 200,
+                "estimated_cost_usd": 0.25, "cost_missing": False,
+            }],
+            "totals": {
+                "api_calls": 3, "input_tokens": 1000, "output_tokens": 200,
+                "estimated_cost_usd": None, "cost_unknown_count": 0,
+            },
+        }
+        with mock.patch.object(daily, "usage_aggregate", return_value=report):
+            cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
+        self.assertEqual(cost["status"], "ok")
+        self.assertIsNone(cost["estimated_cost_usd"])
+        self.assertEqual(cost["cost_unknown_count"], 1)
+        self.assertIsNone(cost["rows"][0]["estimated_cost_usd"])
+
     def test_run_without_usage_artifact_is_skipped(self) -> None:
         gh = self.cost_gh(
             [RUN_TODAY],
