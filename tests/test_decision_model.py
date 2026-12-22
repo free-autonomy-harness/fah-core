@@ -596,6 +596,23 @@ class FailClosedTest(DecisionTestCase):
             decision_model._sanitize_answer("u", question, answer)
         self.assertLessEqual(len(str(caught.exception)), 1000)
 
+    def test_deeply_nested_legend_key_is_a_decision_error(self) -> None:
+        # str() глубокого legend-ключа тоже не должен давать трейсбек.
+        deep: object = "leaf"
+        for _ in range(100_000):
+            deep = (deep,)
+        question = {"name": "u", "type": "score", "criteria": ["low", "high"]}
+        answer = {
+            "type": "score",
+            "score": 0.5,
+            "probabilities": {"0": 0.5, "1": 0.5},
+            "confidence": 0.5,
+            "legend": {deep: "x", "1": "ok"},
+        }
+        with self.assertRaises(DecisionModelError) as caught:
+            decision_model._sanitize_answer("u", question, answer)
+        self.assertLessEqual(len(str(caught.exception)), 1000)
+
     def test_response_errors_cap_external_keys(self) -> None:
         # Ключи верхнего уровня и имена неизвестных answer тоже эхом из JSON.
         huge = "x" * 10_000_000
@@ -872,6 +889,17 @@ class HttpErrorBodyLimitsTest(DecisionTestCase):
             + b"b" * 10_000_000
             + b'"}'
         )
+        self.urlopen(_http_error(400, body))
+        with self.assertRaises(DecisionModelError) as caught:
+            decide("s", [_noul_question()])
+        message = str(caught.exception)
+        self.assertIn("***", message)
+        self.assertNotIn(API_KEY[:8], message)
+        self.assertLessEqual(len(message), decision_model.MAX_ERROR_DETAIL + 32)
+
+    def test_400_fallback_detail_is_redacted_before_capping(self) -> None:
+        # Не-JSON тело (fallback): ключ у границы cap не должен оставить префикс.
+        body = b"a" * 290 + API_KEY.encode("utf-8") + b"b" * 10_000
         self.urlopen(_http_error(400, body))
         with self.assertRaises(DecisionModelError) as caught:
             decide("s", [_noul_question()])

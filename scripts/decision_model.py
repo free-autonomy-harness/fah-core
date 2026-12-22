@@ -416,6 +416,14 @@ def _retry_after(exc: urllib.error.HTTPError) -> float | None:
 
 def _http_error_detail(exc: urllib.error.HTTPError, key: str) -> str:
     """Короткий безопасный detail ошибки: error_type/message, без ключа."""
+
+    def text(value: Any) -> str:
+        """str внешнего значения; глубокая вложенность не даёт трейсбек."""
+        try:
+            return str(value)
+        except RecursionError:
+            return "<unprintable>"
+
     try:
         raw = exc.read().decode("utf-8", "replace")
     except Exception:  # noqa: BLE001 - тело ошибки не обязано читаться
@@ -430,13 +438,13 @@ def _http_error_detail(exc: urllib.error.HTTPError, key: str) -> str:
     if isinstance(data, dict):
         inner = data.get("detail")
         if isinstance(inner, dict):
-            error_type = str(inner.get("error_type") or "").strip()
-            message = str(inner.get("message") or "").strip()
+            error_type = text(inner.get("error_type") or "").strip()
+            message = text(inner.get("message") or "").strip()
             detail = ": ".join(part for part in (error_type, message) if part)
         elif inner:
-            detail = str(inner)
+            detail = text(inner)
     if not detail:
-        detail = " ".join(raw.split())[:MAX_ERROR_DETAIL]
+        detail = " ".join(raw.split())
     detail = _redact(detail, key)
     return detail[:MAX_ERROR_DETAIL] or "no detail"
 
@@ -590,7 +598,13 @@ def _sanitize_answer(name: str, question: dict[str, Any], answer: Any) -> dict[s
     if legend is not None:
         if not isinstance(legend, dict) or not legend:
             raise DecisionModelError(f"answer {name!r} legend must be a non-empty object")
-        if {str(key) for key in legend} != set(probabilities):
+        try:
+            legend_keys = {str(key) for key in legend}
+        except RecursionError as exc:
+            raise DecisionModelError(
+                f"answer {name!r} legend key is too deeply nested"
+            ) from exc
+        if legend_keys != set(probabilities):
             raise DecisionModelError(
                 f"answer {name!r} legend keys must match probabilities"
             )

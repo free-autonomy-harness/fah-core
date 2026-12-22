@@ -197,6 +197,21 @@ class PublishTest(unittest.TestCase):
             validate_meta(meta, target="sandbox", issue=7)
         self.assertLessEqual(len(str(caught.exception)), 1000)
 
+    def test_validate_meta_caps_deep_status(self) -> None:
+        # str() глубокого status вне guard давал RecursionError.
+        nested: object = "x"
+        for _ in range(100_000):
+            nested = [nested]
+        meta = {
+            "target": "sandbox",
+            "issue": 7,
+            "status": nested,
+            "base_sha": "a" * 40,
+        }
+        with self.assertRaises(HarnessError) as caught:
+            validate_meta(meta, target="sandbox", issue=7)
+        self.assertLessEqual(len(str(caught.exception)), MAX_ERROR_TEXT)
+
     def test_render_prompt(self) -> None:
         text = render_prompt("{{TITLE}}\n{{BODY}}", {"TITLE": "t", "BODY": "b"})
         self.assertEqual(text, "t\nb")

@@ -79,7 +79,7 @@ def validate_meta(meta: dict[str, Any], *, target: str, issue: int) -> None:
         ) from exc
     if meta_issue != issue:
         raise HarnessError(f"meta issue {_clip(meta_issue)} != {_clip(issue)}")
-    status = str(meta.get("status") or "")
+    status = _clip(meta.get("status") or "")
     if status not in PUBLISHABLE_STATUSES:
         detail = _attempts_detail(meta.get("attempts"))
         reason = _clip(meta.get("error") or detail or "unknown error")
