@@ -25,9 +25,8 @@ from scripts.repo_new import ALIAS_RE, TARGET_LABEL_COLOR  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS_DIR = ROOT / "targets"
 # Дрейф legacy alias'ов после переименования репозиториев: одна канонизация
-# на все пути (`target_alias`, `load_target`). Идемпотентна; ALIAS_DRIFT
-# хроники — то же соответствие (дублирование безвредно, хроника читает
-# историю как есть).
+# на все пути (`target_alias`, `load_target`, хроника). Идемпотентна;
+# хроника импортирует эту же карту, чтобы соответствия не разъехались.
 TARGET_ALIAS_DRIFT = {
     "connection": "integrations",
     "oauth-worker": "oauth-worker-tool",

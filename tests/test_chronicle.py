@@ -381,6 +381,36 @@ class GroupingByRepoTest(unittest.TestCase):
         # пустая секция `core` в файл дня не попадает
         self.assertNotIn("core", [group["alias"] for group in facts["repos"]])
 
+    def test_title_prefix_marker_is_not_a_project(self) -> None:
+        """`[smoke]` — маркер live-smoke, а не alias: фантомной секции быть не должно.
+
+        Issue #303 жил в fah-core без лейбла `target:*`; префикс заголовка
+        создавал в хронике отдельный «проект» smoke (день 2026-12-16).
+        """
+        gh = FakeGitHub(
+            issues=[make_issue(42, "[smoke] FreeLLMAPI runner live smoke for fah-work#28",
+                               ["harness:failed"], closed_at="2026-12-07T12:00:00Z",
+                               state="closed")],
+        )
+        facts = facts_for_day(gh)
+        self.assertNotIn("smoke", [group["alias"] for group in facts["repos"]])
+        # провал остаётся в секции харнеса (core), а не теряется
+        self.assertEqual([item["number"] for item in repo_of(facts, "core")["failures"]], [42])
+
+    def test_unknown_title_prefix_is_not_a_project(self) -> None:
+        """Неизвестный префикс заголовка не создаёт фантомную секцию.
+
+        Проект по префиксу определяется по ``known`` (target-манифесты +
+        ``core``): служебный маркер без target-репо попадает в ``core``.
+        """
+        gh = FakeGitHub(
+            issues=[make_issue(43, "[not-a-target] Служебный маркер", ["harness:failed"],
+                               closed_at="2026-12-07T13:00:00Z", state="closed")],
+        )
+        facts = facts_for_day(gh)
+        self.assertNotIn("not-a-target", [group["alias"] for group in facts["repos"]])
+        self.assertEqual([item["number"] for item in repo_of(facts, "core")["failures"]], [43])
+
 
 class MergeLifecycleTest(unittest.TestCase):
     """P4.6: в жизненном цикле задачи есть merge, а не только PR."""
@@ -558,11 +588,16 @@ DRIFT_TARGETS = TARGETS + [{
     "repo": "o/oauth-worker-tool",
     "live_url": "",
     "founding_issue": 0,
+}, {
+    "alias": "integrations",
+    "repo": "o/fah-connection",
+    "live_url": "",
+    "founding_issue": 0,
 }]
 
 
 class AliasDriftTest(unittest.TestCase):
-    """G8: `oauth-worker` и `oauth-worker-tool` — один проект, не две секции."""
+    """G8: старый alias и новый — один проект, не две секции (oauth-worker, connection)."""
 
     def _facts(
         self,
@@ -575,9 +610,16 @@ class AliasDriftTest(unittest.TestCase):
         )
 
     def test_canonical_alias_map(self) -> None:
-        known = {"oauth-worker-tool", "sandbox"}
+        known = {"oauth-worker-tool", "sandbox", "integrations"}
         self.assertEqual(
             chronicle.canonical_alias("oauth-worker", known), "oauth-worker-tool"
+        )
+        # `connection` — legacy-лейбл по имени репо `fah-connection`; alias листа = integrations.
+        self.assertEqual(
+            chronicle.canonical_alias("connection", known), "integrations"
+        )
+        self.assertEqual(
+            chronicle.canonical_alias("connection", {"sandbox"}), "connection"
         )
         self.assertEqual(
             chronicle.canonical_alias("oauth-worker-tool", known), "oauth-worker-tool"
@@ -602,6 +644,45 @@ class AliasDriftTest(unittest.TestCase):
         group = repo_of(facts, "oauth-worker-tool")
         self.assertEqual(sorted(task["number"] for task in group["tasks"]), [50, 51])
         self.assertEqual(group["repo"], "o/oauth-worker-tool")
+
+    def test_legacy_connection_label_lands_in_integrations(self) -> None:
+        facts = self._facts([
+            make_issue(53, "[integrations] Модульная шина", ["target:connection", "harness:failed"],
+                       closed_at="2026-12-07T11:00:00Z", state="closed"),
+        ])
+        aliases = [group["alias"] for group in facts["repos"]]
+        self.assertNotIn("connection", aliases)
+        group = repo_of(facts, "integrations")
+        self.assertEqual([item["number"] for item in group["failures"]], [53])
+        self.assertEqual(group["repo"], "o/fah-connection")
+
+    def test_legacy_connection_paths_without_label_land_in_integrations(self) -> None:
+        """Регрессия chronicle-маппинга: legacy `connection` без target-лейбла.
+
+        `common.target_alias` канонизирует только лейбл `target:connection`,
+        поэтому здесь проверяются собственные пути хроники: префикс
+        заголовка `[connection]` и поле «Проект» вердикта test-user. Без
+        `TARGET_ALIAS_DRIFT` из common оба создают фантомную секцию
+        `connection` с пустым repo.
+        """
+        verdict = VERDICT_BODY.replace("- Проект: sandbox", "- Проект: connection")
+        facts = self._facts(
+            [make_issue(54, "[connection] Модульная шина", ["harness:failed"],
+                        closed_at="2026-12-07T11:00:00Z", state="closed")],
+            comments={15: [{
+                "body": verdict,
+                "created_at": "2026-12-07T09:00:00Z",
+                "html_url": "https://github.com/o/core/issues/15#c1",
+            }]},
+        )
+        aliases = [group["alias"] for group in facts["repos"]]
+        self.assertNotIn("connection", aliases)
+        group = repo_of(facts, "integrations")
+        self.assertEqual([item["number"] for item in group["failures"]], [54])
+        self.assertEqual(
+            [item["project"] for item in group["verdicts"]], ["connection"]
+        )
+        self.assertEqual(group["repo"], "o/fah-connection")
 
     def test_legacy_title_prefix_is_canonicalized(self) -> None:
         facts = self._facts([
