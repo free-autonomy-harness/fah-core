@@ -151,10 +151,25 @@ def _ensure_utf8(value: Any, where: str = "event") -> None:
 
 
 def _store_path(value: str | Path) -> Path:
-    """Path с проверкой NUL: open() на таком пути даёт сырой ValueError."""
+    """Path, который файловая система сможет закодировать.
+
+    NUL и lone surrogate вне surrogateescape-диапазона дали бы сырой
+    ``ValueError``/``UnicodeEncodeError`` из ``open()``/``lstat()``:
+    ``Path("\\ud800").open()`` не кодируется в UTF-8. Доменная ``EventError``
+    до обращения к диску лучше сырого исключения. ``os.fsencode`` повторяет
+    ровно канон файловой системы: U+DC80..U+DCFF снова становятся исходными
+    байтами и остаются легальным путём.
+    """
     target = Path(value)
-    if "\0" in str(target):
+    text = str(target)
+    if "\0" in text:
         raise EventError(f"event store path contains NUL byte: {target!r}")
+    try:
+        os.fsencode(text)
+    except UnicodeEncodeError as exc:
+        raise EventError(
+            f"event store path cannot be encoded for the filesystem: {target!r}"
+        ) from exc
     return target
 
 
@@ -264,10 +279,13 @@ def append_event(
             raise EventError(f"event.{field} must be a string")
     if event.get("run_id") is not None:
         try:
-            run_id = str(event["run_id"])
+            run_id = str(event["run_id"]).strip()
         except ValueError as exc:  # огромный int: лимит int→str в CPython
             raise EventError("event.run_id must contain only digits") from exc
-        if not run_id.isdigit():
+        # str.isdigit() принимает и не-ASCII цифры ("١٢٣", "²"): id вида
+        # run:١٢٣:t не совпал бы с after_id/dedup по ASCII-записи. Только
+        # ASCII-цифры; strip — тот же канон, что у _event_id.
+        if not (run_id.isascii() and run_id.isdigit()):
             raise EventError("event.run_id must contain only digits")
 
     # secret_values может быть генератором: _redact вызывает redact_text на
@@ -381,7 +399,12 @@ def read_events(
 
     ``after_id`` сравнивается с id записи строго, без ``str()``: int-id 5
     и ``"5"`` — разные id, ровно как в dedup ``append_event``.
+
+    ``limit`` обязан быть int: ``limit="5"`` падал на сравнении, а
+    ``limit=1.5`` проходил проверку ``< 1`` и падал уже на срезе списка.
     """
+    if not isinstance(limit, int):
+        raise EventError(f"limit must be an integer, got {type(limit).__name__}")
     if limit < 1:
         raise EventError("limit must be positive")
     target = _store_path(path)

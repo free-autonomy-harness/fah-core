@@ -744,5 +744,79 @@ class EventStoreReviewResidualsTest(unittest.TestCase):
         self.assertEqual([item["id"] for item in read_events(self.path)], ["dup"])
 
 
+class EventStoreArgumentAndPathResidualsTest(unittest.TestCase):
+    """Остатки фаззинга: путь, ``limit`` и ``run_id`` без сырых исключений.
+
+    1) Путь с lone surrogate вне surrogateescape-диапазона (``"\\ud800"``)
+       не кодируется в UTF-8: ``open()``/``lstat()`` бросали сырой
+       ``UnicodeEncodeError`` вместо доменной ``EventError``. U+DC80..U+DCFF
+       наоборот легально кодируются обратно в исходные байты (``os.fsencode``).
+    2) ``limit`` не-int (``1.5``, ``"5"``) падал сырым ``TypeError``:
+       сравнение со str или срез списка по float.
+    3) ``run_id`` через ``str.isdigit()`` принимал не-ASCII цифры
+       (``"١٢٣"``, ``"²"``), а пробелы вокруг цифр (``" 1"``) отклонял,
+       хотя ``_event_id`` их strip'ает.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "data" / "events.jsonl"
+
+    def test_unencodable_path_is_domain_error(self) -> None:
+        for path in (
+            "\ud800",
+            f"{self.tmp.name}/\ud800/events.jsonl",
+            Path(self.tmp.name) / "\ud800",
+        ):
+            with self.subTest(path=path):
+                with self.assertRaises(EventError) as raised:
+                    read_events(path)
+                self.assertIn("filesystem", str(raised.exception))
+                with self.assertRaises(EventError):
+                    append_event(path, {"type": "t", "title": "x"})
+
+    def test_surrogateescape_path_is_not_rejected(self) -> None:
+        # U+DC80 кодируется обратно в байт 0x80: это легальный путь, его
+        # нельзя отклонять вместе с настоящим lone surrogate.
+        path = Path(self.tmp.name) / "events-\udc80.jsonl"
+        self.assertEqual(read_events(path), [])
+
+    def test_non_int_limit_is_domain_error(self) -> None:
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text("", encoding="utf-8")
+        for limit in (1.5, "5", None, [5]):
+            with self.subTest(limit=limit), self.assertRaises(EventError):
+                read_events(self.path, limit=limit)
+
+    def test_non_ascii_digits_run_id_is_domain_error(self) -> None:
+        for run_id in ("١٢٣", "１２３", "²", "12١", "12.3", "-1", ""):
+            with self.subTest(run_id=run_id), self.assertRaises(EventError):
+                append_event(
+                    self.path, {"type": "t", "title": "x", "run_id": run_id}
+                )
+        self.assertFalse(self.path.exists())
+
+    def test_run_id_is_stripped_before_validation(self) -> None:
+        for index, run_id in enumerate((" 1", "2 ", "\t3\n")):
+            path = Path(self.tmp.name) / f"strip-{index}" / "events.jsonl"
+            record, created = append_event(
+                path, {"type": "t", "title": "x", "run_id": run_id}
+            )
+            self.assertTrue(created)
+            self.assertEqual(record["id"], f"run:{run_id.strip()}:t")
+
+    def test_run_id_dedup_uses_stripped_id(self) -> None:
+        first, created = append_event(
+            self.path, {"type": "t", "title": "x", "run_id": " 1"}
+        )
+        self.assertTrue(created)
+        second, created = append_event(
+            self.path, {"type": "t", "title": "x", "run_id": "1"}
+        )
+        self.assertFalse(created)
+        self.assertEqual(second["id"], first["id"])
+
+
 if __name__ == "__main__":
     unittest.main()
