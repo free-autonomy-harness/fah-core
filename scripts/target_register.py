@@ -337,6 +337,51 @@ def new_target_manifest(
     return manifest
 
 
+# Бюджет разворачивания манифеста. safe_load разрешает YAML-алиасы в общие
+# объекты (DAG), а json.dumps копирует каждый алиас целиком: 393-байтный YAML
+# с ×10 на уровень разворачивается в 58 MB строки на 6 уровнях (сотни MiB RSS,
+# секунды), дальше — OOM. Считаем развёрнутый размер с memo по id: стоимость
+# DAG считается за O(уникальных узлов), даже когда развёрнутый размер
+# экспоненциален. Легитимный манифест (verify-команды, лейблы) на порядки
+# меньше лимита.
+MANIFEST_MAX_NODES = 10_000
+
+
+def _expanded_nodes(value: Any, memo: dict[int, int], active: set[int]) -> int:
+    """Развёрнутый размер значения (алиасы считаются повторно), с memo.
+
+    ``memo`` по id объекта делает обход линейным по уникальным узлам;
+    ``active`` ловит цикл якорей (json.dumps на нём тоже падает).
+    Сумма обрезается на превышении бюджета: точное значение не нужно,
+    а гигантские int'ы экспоненциальной глубины не накапливаются.
+    """
+    if not isinstance(value, (dict, list, tuple)):
+        return 1
+    key = id(value)
+    if key in memo:
+        return memo[key]
+    if key in active:
+        raise HarnessError("цикл из YAML-якорей")
+    active.add(key)
+    total = 1
+    try:
+        if isinstance(value, dict):
+            for item_key, item_value in value.items():
+                total += _expanded_nodes(item_key, memo, active)
+                total += _expanded_nodes(item_value, memo, active)
+                if total > MANIFEST_MAX_NODES:
+                    break
+        else:
+            for item in value:
+                total += _expanded_nodes(item, memo, active)
+                if total > MANIFEST_MAX_NODES:
+                    break
+    finally:
+        active.discard(key)
+    memo[key] = total
+    return total
+
+
 def render_target_manifest(manifest: dict[str, Any]) -> str:
     """YAML-файл манифеста: простой ``key: <json>`` без PyYAML.
 
@@ -345,6 +390,19 @@ def render_target_manifest(manifest: dict[str, Any]) -> str:
     зависимостей. ``alias`` опускается: он выводится из имени файла.
     """
     alias = str(manifest.get("alias") or "")
+    try:
+        nodes = _expanded_nodes(manifest, {}, set())
+    except HarnessError as exc:
+        raise HarnessError(f"target {alias}: {exc}") from exc
+    except RecursionError as exc:
+        raise HarnessError(
+            f"target {alias}: манифест слишком глубоко вложен"
+        ) from exc
+    if nodes > MANIFEST_MAX_NODES:
+        raise HarnessError(
+            f"target {alias}: манифест разворачивается больше чем в "
+            f"{MANIFEST_MAX_NODES} узлов (вероятный alias-bomb)"
+        )
     lines = [
         f"# Target `{alias}`: репозиторий зарегистрирован харнесом автоматически.",
         "# Манифест минимальный: verify/профили дополняются по мере bootstrap.",
@@ -388,10 +446,13 @@ def _read_manifest(path: Path, alias: str) -> dict[str, Any]:
         raise HarnessError(f"target {alias}: не удалось прочитать {path}: {exc}") from exc
     except yaml.YAMLError as exc:
         raise HarnessError(f"target {alias}: invalid YAML in {path}: {exc}") from exc
-    except RecursionError as exc:
-        # Глубокая вложенность YAML: парсер упирается в лимит рекурсии.
+    except (ValueError, RecursionError) as exc:
+        # ValueError покрывает лимит 4300 цифр у int, битый UTF-8 файла
+        # (UnicodeDecodeError) и ошибки конструкторов YAML; RecursionError —
+        # глубокая вложенность: парсер упирается в лимит рекурсии.
         raise HarnessError(
-            f"target {alias}: YAML слишком глубоко вложен в {path}"
+            f"target {alias}: YAML в {path} не разбирается "
+            f"({type(exc).__name__}: {exc})"
         ) from exc
     if not isinstance(data, dict):
         raise HarnessError(f"target {alias}: {path} must be a mapping")

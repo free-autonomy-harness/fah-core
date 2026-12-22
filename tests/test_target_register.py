@@ -12,6 +12,8 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
+import tracemalloc
 import unittest
 from datetime import date
 from pathlib import Path
@@ -711,6 +713,54 @@ class ManifestYamlGuardTest(unittest.TestCase):
             current = nested
         with self.assertRaises(HarnessError):
             target_register.render_target_manifest({"repo": "o/notes", "verify": deep})
+
+    def test_huge_int_is_domain_error(self) -> None:
+        # Лимит 4300 цифр у int: ValueError из конструктора YAML не выходит
+        # наружу, а становится доменной ошибкой.
+        path = self.root / "notes.yml"
+        path.write_text("repo: o/notes\nsize: " + "9" * 5000 + "\n", encoding="utf-8")
+        with self.assertRaises(HarnessError):
+            target_register._read_manifest(path, "notes")
+
+    def test_non_utf8_manifest_is_domain_error(self) -> None:
+        # Битый UTF-8 файла: UnicodeDecodeError (подкласс ValueError) →
+        # доменная ошибка, а не падение.
+        path = self.root / "notes.yml"
+        path.write_bytes(b"repo: o/notes\nname: \xff\xfe broken\n")
+        with self.assertRaises(HarnessError):
+            target_register._read_manifest(path, "notes")
+
+    def test_alias_bomb_is_domain_error_fast_and_small(self) -> None:
+        # YAML-алиасы разворачиваются экспоненциально: 393 байта с ×10 на
+        # уровень дают 58 MB строки и сотни MiB RSS на 6 уровнях. Бюджет
+        # узлов должен отказывать быстро и без аллокаций.
+        lines = ["l0: &l0 [x, x, x, x, x, x, x, x, x, x]"]
+        for level in range(1, 7):
+            refs = ", ".join([f"*l{level - 1}"] * 10)
+            lines.append(f"l{level}: &l{level} [{refs}]")
+        path = self.root / "notes.yml"
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        manifest = target_register._read_manifest(path, "notes")
+        tracemalloc.start()
+        try:
+            started = time.perf_counter()
+            with self.assertRaises(HarnessError):
+                target_register.render_target_manifest(manifest)
+            elapsed = time.perf_counter() - started
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        # Без фикса: секунды и сотни MiB; с фиксом — миллисекунды и доли MiB.
+        self.assertLess(elapsed, 2.0)
+        self.assertLess(peak, 32 * 2**20)
+
+    def test_normal_manifest_still_renders(self) -> None:
+        # Бюджет не мешает обычному манифесту: рендер и обратное чтение.
+        manifest = target_register.new_target_manifest("notes", "o/notes")
+        text = target_register.render_target_manifest(manifest)
+        path = self.root / "notes.yml"
+        path.write_text(text, encoding="utf-8")
+        self.assertEqual(target_register._read_manifest(path, "notes")["repo"], "o/notes")
 
 
 class TriageRegistersTargetTest(unittest.TestCase):
