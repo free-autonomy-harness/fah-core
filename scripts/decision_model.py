@@ -125,14 +125,16 @@ def _number(value: Any) -> float | None:
     """
     if isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)):
-        number = float(value)
-    elif isinstance(value, str):
-        try:
+    try:
+        if isinstance(value, (int, float)):
+            number = float(value)
+        elif isinstance(value, str):
             number = float(value.strip())
-        except ValueError:
+        else:
             return None
-    else:
+    except (OverflowError, ValueError):
+        # int из JSON в пределах лимита цифр не представим во float
+        # (OverflowError); мусорная строка даёт ValueError.
         return None
     return number if math.isfinite(number) else None
 
@@ -262,7 +264,9 @@ def _choice_values(criteria: Any) -> list[str]:
         if not value:
             raise DecisionModelError(f"choice option {index} has no name")
         if value in values:
-            raise DecisionModelError(f"choice option {index} duplicates {value!r}")
+            raise DecisionModelError(
+                f"choice option {index} duplicates {_clip(value)!r}"
+            )
         values.append(value)
     return values
 
@@ -295,7 +299,7 @@ def _validate_questions(questions: Any) -> list[dict[str, Any]]:
         extra = set(item) - _QUESTION_FIELDS
         if extra:
             raise DecisionModelError(
-                f"question {index} has unsupported fields: {sorted(extra)}"
+                f"question {index} has unsupported fields: {_clip(sorted(extra))}"
             )
         name = item.get("name")
         if not isinstance(name, str) or not name.strip():
@@ -345,6 +349,9 @@ def _validate_state(state: Any) -> None:
         raise DecisionModelError("state must be text, an object or an array")
     try:
         json.dumps(state)
+    except RecursionError as exc:
+        # Глубокая вложенность: лимит рекурсии JSON-энкодера, а не TypeError.
+        raise DecisionModelError("state is nested too deeply to encode") from exc
     except (TypeError, ValueError) as exc:
         raise DecisionModelError(f"state is not JSON-serializable: {exc}") from exc
 

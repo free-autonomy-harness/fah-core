@@ -313,6 +313,63 @@ class FailClosedTest(DecisionTestCase):
                 with self.assertRaisesRegex(DecisionModelError, "invalid JSON"):
                     decide("s", [_noul_question()])
 
+    def test_huge_int_answer_numbers_are_decision_errors(self) -> None:
+        # 4300-значный int из 200-OK JSON: float() давал OverflowError.
+        huge = int("9" * 4300)
+        choice_question = {"name": "owner", "type": "choice", "criteria": ["a", "b"]}
+        score_question = {"name": "u", "type": "score", "criteria": ["low", "high"]}
+        cases = [
+            (_noul_question(), {"type": "noul", "noul": huge}),
+            (
+                choice_question,
+                {
+                    "type": "choice",
+                    "choice": "a",
+                    "probabilities": {"a": huge, "b": 0.5},
+                    "confidence": 1.0,
+                },
+            ),
+            (
+                choice_question,
+                {
+                    "type": "choice",
+                    "choice": "a",
+                    "probabilities": {"a": 0.5, "b": 0.5},
+                    "confidence": huge,
+                },
+            ),
+            (
+                score_question,
+                {
+                    "type": "score",
+                    "score": huge,
+                    "probabilities": {"0": 0.5, "1": 0.5},
+                    "confidence": 0.5,
+                },
+            ),
+        ]
+        self.urlopen(*[_response({"answers": {q["name"]: a}}) for q, a in cases])
+        for index, (question, answer) in enumerate(cases):
+            with self.subTest(case=index):
+                with self.assertRaises(DecisionModelError):
+                    decide("s", [question])
+
+    def test_number_rejects_unrepresentable_int(self) -> None:
+        huge = int("9" * 4300)
+        self.assertIsNone(decision_model._number(huge))
+        self.assertIsNone(decision_model._number(-huge))
+        self.assertEqual(decision_model._number(2), 2.0)
+
+    def test_deeply_nested_state_is_a_decision_error(self) -> None:
+        # json.dumps 100k-вложенного state падал RecursionError.
+        deep: object = "leaf"
+        for _ in range(100_000):
+            deep = [deep]
+        fake = self.urlopen(AssertionError("no network expected"))
+        with self.assertRaisesRegex(DecisionModelError, "nested too deeply"):
+            decide(deep, [_noul_question()])
+        fake.assert_not_called()
+
     def test_missing_key_fails_before_http(self) -> None:
         os.environ.pop("SUBQ_API_KEY", None)
         fake = self.urlopen(AssertionError("no network expected"))
@@ -622,6 +679,20 @@ class QuestionValidationTest(DecisionTestCase):
     def test_question_extra_field_is_rejected(self) -> None:
         with self.assertRaisesRegex(DecisionModelError, "unsupported fields"):
             decide("s", [{"name": "q", "type": "noul", "free": "form"}])
+
+    def test_duplicate_choice_option_echo_is_capped(self) -> None:
+        # 10MB option повторялся в тексте ошибки целиком (10 000 029 символов).
+        huge = "x" * 10_000_000
+        with self.assertRaises(DecisionModelError) as caught:
+            decide("s", [{"name": "q", "type": "choice", "criteria": [huge, huge]}])
+        self.assertLessEqual(len(str(caught.exception)), 1000)
+
+    def test_question_extra_field_echo_is_capped(self) -> None:
+        # 10MB имя поля эхом раздувало текст ошибки (10 000 039 символов).
+        huge = "x" * 10_000_000
+        with self.assertRaises(DecisionModelError) as caught:
+            decide("s", [{"name": "q", "type": "noul", huge: True}])
+        self.assertLessEqual(len(str(caught.exception)), 1000)
 
 
 class RetryTest(DecisionTestCase):
