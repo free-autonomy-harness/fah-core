@@ -45,6 +45,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import sys
 import tempfile
@@ -526,6 +527,38 @@ def pick_usage_artifact(artifacts: list[dict[str, Any]]) -> dict[str, Any] | Non
     return None
 
 
+def _run_number(value: Any) -> int | None:
+    """id прогона как целое или None (fail-soft, без усечения).
+
+    Принимаются только ``int`` (не ``bool``) и строки из ASCII-цифр:
+    ``1.5`` не превращается в ``1``, ``[1]``/``{...}``/``"abc"``/суррогат
+    не бросают исключение, а пропускают прогон.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        digits = value.strip()
+        if digits and digits.isascii() and digits.isdigit():
+            try:
+                return int(digits)
+            except ValueError:  # лимит длины int()-строки (Python 3.11+)
+                return None
+    return None
+
+
+def _finite_cost(value: Any) -> float | None:
+    """Цена как конечное число; ``inf``/``nan``/мусор → None (unknown)."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return result if math.isfinite(result) else None
+
+
 def collect_cost(
     gh: Any,
     repo: str,
@@ -602,7 +635,9 @@ def collect_cost(
     cost_sum = 0.0
     cost_known = cost_unknown = 0
     for run in candidates:
-        run_id = int(run.get("id") or 0)
+        run_id = _run_number(run.get("id"))
+        if run_id is None:
+            continue
         try:
             artifacts = gh.list_run_artifacts(repo, run_id)
         except GitHubError as exc:
@@ -633,7 +668,7 @@ def collect_cost(
             isinstance(item, dict) and item.get("estimated_cost_usd") is not None
             for item in (report.get("rows") or [])
         )
-        run_cost = totals.get("estimated_cost_usd") if run_known else None
+        run_cost = _finite_cost(totals.get("estimated_cost_usd")) if run_known else None
         unknown = int(totals.get("cost_unknown_count") or 0)
         rows.append({
             "run_id": run_id,
@@ -655,13 +690,17 @@ def collect_cost(
             cost_sum += float(run_cost)
             cost_known += 1
         else:
-            # Нет цены или сумма переполнилась (None): в сумму не включаем.
+            # Нет цены или итог не конечен (None/inf/nan): не включаем.
             cost_unknown += 1
 
     status = "ok" if rows else "no-data"
     if errors and not rows:
         status = "error"
-    total: float | None = round(cost_sum, 6) if cost_known else None
+    # Сумма конечных цен сама может переполниться (1e308 + 1e308 = inf):
+    # не показываем «$inf» как известный итог.
+    total: float | None = None
+    if cost_known and math.isfinite(cost_sum):
+        total = round(cost_sum, 6)
     detail = ""
     if status == "no-data" and not errors:
         detail = "в окне нет usage-артефактов"

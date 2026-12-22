@@ -958,6 +958,84 @@ class CollectCostTest(unittest.TestCase):
         self.assertEqual(cost["cost_unknown_count"], 1)
         self.assertIsNone(cost["rows"][0]["estimated_cost_usd"])
 
+    def test_overflowing_aggregate_total_is_unknown(self) -> None:
+        """Реальный aggregate: 1e308 + 1e308 = inf → unknown, не «$inf»."""
+        gh = self.cost_gh(
+            [RUN_TODAY],
+            artifacts={501: [{"id": 11, "name": "harness-output"}]},
+            zips={11: make_usage_zip({
+                "usage-1.json": {"api_calls": 1, "estimated_cost_usd": 1e308},
+                "usage-2.json": {"api_calls": 1, "estimated_cost_usd": 1e308},
+            })},
+        )
+        cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
+        self.assertEqual(cost["status"], "ok")
+        self.assertIsNone(cost["estimated_cost_usd"])
+        self.assertEqual(cost["cost_unknown_count"], 1)
+        self.assertIsNone(cost["rows"][0]["estimated_cost_usd"])
+
+    def test_nan_total_is_unknown(self) -> None:
+        """NaN-итог агрегата — тот же класс, что inf: не known."""
+        gh = self.cost_gh(
+            [RUN_TODAY],
+            artifacts={501: [{"id": 11, "name": "harness-output"}]},
+            zips={11: make_usage_zip({"usage-1.json": USAGE_RICH})},
+        )
+        report = {
+            "rows": [{
+                "file": "usage-1.json", "route": "test",
+                "api_calls": 3, "input_tokens": 1000, "output_tokens": 200,
+                "estimated_cost_usd": 0.25, "cost_missing": False,
+            }],
+            "totals": {
+                "api_calls": 3, "input_tokens": 1000, "output_tokens": 200,
+                "estimated_cost_usd": float("nan"), "cost_unknown_count": 0,
+            },
+        }
+        with mock.patch.object(daily, "usage_aggregate", return_value=report):
+            cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
+        self.assertIsNone(cost["estimated_cost_usd"])
+        self.assertEqual(cost["cost_unknown_count"], 1)
+        self.assertIsNone(cost["rows"][0]["estimated_cost_usd"])
+
+    def test_cross_run_sum_overflow_is_unknown(self) -> None:
+        """Сумма конечных итогов прогонов тоже может переполниться."""
+        gh = self.cost_gh(
+            [RUN_TODAY, RUN_YESTERDAY],
+            artifacts={
+                501: [{"id": 11, "name": "harness-output"}],
+                502: [{"id": 12, "name": "harness-output"}],
+            },
+            zips={
+                11: make_usage_zip({"usage-1.json": {"estimated_cost_usd": 1e308}}),
+                12: make_usage_zip({"usage-1.json": {"estimated_cost_usd": 1e308}}),
+            },
+        )
+        cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
+        self.assertIsNone(cost["estimated_cost_usd"])
+
+    def test_bad_run_ids_are_skipped_not_raised(self) -> None:
+        """Мусорный id: fail-soft skip, без ValueError/TypeError и усечения."""
+        for bad in ("abc", "\ud800", [1], {"x": 1}, 1.5, True, "9" * 5000):
+            with self.subTest(run_id=bad):
+                gh = self.cost_gh(
+                    [dict(RUN_TODAY, id=bad)],
+                    artifacts={1: [{"id": 11, "name": "harness-output"}]},
+                    zips={11: make_usage_zip({"usage-1.json": USAGE_RICH})},
+                )
+                cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
+                self.assertEqual(cost["rows"], [])
+                self.assertEqual(gh.downloaded, [])
+
+    def test_digit_string_run_id_is_accepted(self) -> None:
+        gh = self.cost_gh(
+            [dict(RUN_TODAY, id="501")],
+            artifacts={501: [{"id": 11, "name": "harness-output"}]},
+            zips={11: make_usage_zip({"usage-1.json": USAGE_RICH})},
+        )
+        cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
+        self.assertEqual([row["run_id"] for row in cost["rows"]], [501])
+
     def test_run_without_usage_artifact_is_skipped(self) -> None:
         gh = self.cost_gh(
             [RUN_TODAY],
