@@ -1198,6 +1198,7 @@ class KeepPrOnConflictTest(unittest.TestCase):
         from publish import run as publish_run
 
         core = mock.Mock()
+        core.issue_comments.return_value = []
         target = mock.Mock()
         core.get_issue.return_value = {
             "number": 9,

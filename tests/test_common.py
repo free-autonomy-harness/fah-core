@@ -111,6 +111,45 @@ class CommonTest(unittest.TestCase):
         # JSON-блок остался единственным и разбирается как раньше.
         self.assertEqual(extract_marked_json(updated, STATE_MARKER)["iteration"], 2)
 
+    def test_upsert_state_tolerates_infinite_comment_id(self) -> None:
+        """int(Infinity) из JSON API не роняет запись: публикуем новый комментарий."""
+        bot = "free-autonomy-harness-bot[bot]"
+        api = mock.Mock()
+        api.issue_comments.return_value = [
+            {
+                "id": float("inf"),
+                "user": {"login": bot},
+                "body": marked(STATE_MARKER, {"iteration": 1}),
+            }
+        ]
+        action = upsert_state(api, "o/r", 10, {"iteration": 2}, bot_login=bot)
+        self.assertEqual(action, "created")
+        api.update_comment.assert_not_called()
+        api.comment.assert_called_once()
+
+    def test_upsert_state_infinite_comment_id_fails_closed_on_cas(self) -> None:
+        """Compare-and-set с нечитаемым id не затирает чужой комментарий."""
+        bot = "free-autonomy-harness-bot[bot]"
+        api = mock.Mock()
+        api.issue_comments.return_value = [
+            {
+                "id": float("inf"),
+                "user": {"login": bot},
+                "body": marked(STATE_MARKER, {"iteration": 1}),
+            }
+        ]
+        with self.assertRaises(HarnessError):
+            upsert_state(
+                api,
+                "o/r",
+                10,
+                {"iteration": 2},
+                bot_login=bot,
+                expected_comment_id=7,
+            )
+        api.update_comment.assert_not_called()
+        api.comment.assert_not_called()
+
     def test_state_extra_returns_empty_without_marker(self) -> None:
         self.assertEqual(state_extra("просто текст"), "")
         self.assertEqual(state_extra(marked(STATE_MARKER, {"a": 1})), "")

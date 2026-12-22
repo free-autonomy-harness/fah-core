@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 import traceback
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +66,7 @@ from publish.pr import (  # noqa: E402
 )
 from publish.prepare import load_meta, load_patch, validate_meta  # noqa: E402
 from publish.revert import revert_merge  # noqa: E402
+from scripts import progress_check  # noqa: E402
 from scripts.common import (  # noqa: E402
     DEFAULT_BOT_LOGIN,
     GIVE_UP_DETAIL,
@@ -123,6 +124,16 @@ from verify.run import verify  # noqa: E402
 
 FAILURE_VAR = "HARNESS_FAILURES"
 PAUSE_VAR = "HARNESS_PAUSED"
+
+
+class ProgressContradictionError(HarnessError):
+    """Отчёт state/progress противоречит себе: merge запрещён (fail-closed).
+
+    PR и ветка не закрываются: код может быть в порядке, чинить нужно
+    отчёт и решение оператора, а не выбрасывать накопленную работу.
+    """
+
+
 FORCED_MERGE_NOTE = (
     "Внимание: исходный merge выполнен с FORCE_MERGE — premerge gate был обойдён "
     "(свидетельства были неполными, см. merge commit)."
@@ -158,6 +169,34 @@ def forced_merge_evidence(
 
 def log(message: str) -> None:
     print(f"[publish] {message}", flush=True)
+
+
+def _int_or(value: Any, default: int) -> int:
+    """``int`` из внешнего JSON без падения на Infinity/NaN и мусоре.
+
+    ``int(float('inf'))`` бросает OverflowError, а не ValueError: без него
+    исключение из разбора state закрывало PR и удаляло ветку вместо keep_pr.
+    """
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def state_iteration(state: dict[str, Any]) -> int:
+    """Номер итерации для лимита: мусор/Infinity → 1, 0 и False тоже 1.
+
+    Прежнее ``int(state.get("iteration") or 1)`` считало 0 и False первой
+    итерацией; ``or 1`` сохраняет это, а ``_int_or`` убирает OverflowError.
+    """
+    return _int_or(state.get("iteration"), 1) or 1
+
+
+def subagents_calls_count(subagents: Any) -> int:
+    """Вызовы сабагентов для отчёта verify: Infinity/NaN/мусор → 0."""
+    if not isinstance(subagents, dict):
+        return 0
+    return _int_or(subagents.get("calls"), 0)
 
 
 def merge_pr_with_gate(
@@ -352,6 +391,44 @@ def state_finished(state: dict[str, Any] | None) -> bool:
     premerge gate-ом.
     """
     return bool(state and truthy(str(state.get("finished"))))
+
+
+def merge_progress_blockers(
+    core: GitHub,
+    issue_repo: str,
+    issue_number: int,
+    labels: Iterable[str] = (),
+) -> list[str]:
+    """Противоречия progress/state, при которых merge запрещён (D4).
+
+    ``progress_check`` и раньше публиковал противоречия комментарием из
+    health, но merge шёл дальше. Здесь те же живые комментарии issue
+    проверяются жёстким набором правил (``find_merge_blockers``):
+    failed-этап при done-утверждении, ``finished: true`` вместе с
+    ``harness:failed``, «всё готово» с непустым next, невозможные счётчики.
+    Pending/running pr/external/merge не блокируют: их ведёт текущий publish.
+
+    Ошибка чтения комментариев тоже блокирует merge (fail-closed): «не смогли
+    проверить» не равно «противоречий нет». Она оборачивается в
+    ``ProgressContradictionError``, поэтому PR и ветка сохраняются (keep_pr):
+    чинится инфраструктура, а не накопленная работа агента.
+    """
+    bot = env("HARNESS_BOT_LOGIN") or DEFAULT_BOT_LOGIN
+    try:
+        comments = core.issue_comments(issue_repo, issue_number)
+    except HarnessError as exc:
+        raise ProgressContradictionError(
+            f"cannot validate progress/state before merge: {exc}"
+        ) from exc
+    if not isinstance(comments, list):
+        # Ответ не той формы — это не доказательство чистоты отчёта.
+        # Fail-closed, но с сохранением PR: чинится инфраструктура, а не
+        # накопленная работа агента.
+        raise ProgressContradictionError(
+            "cannot validate progress/state before merge: issue comments "
+            f"response is {type(comments).__name__}, not a list"
+        )
+    return progress_check.scan_merge_blockers(comments, labels, bot=bot)
 
 
 def record_failure(
@@ -1543,10 +1620,7 @@ def previous_iteration_of(state: dict[str, Any] | None) -> int | None:
     """
     if state is None:
         return None
-    try:
-        value = int(state.get("iteration") or 0)
-    except (TypeError, ValueError):
-        return 0
+    value = _int_or(state.get("iteration"), 0)
     if value <= 0:
         return 0
     published = any(
@@ -1561,10 +1635,7 @@ def previous_iteration_of(state: dict[str, Any] | None) -> int | None:
 def previous_nochange_streak(state: dict[str, Any] | None) -> int:
     if not state:
         return 0
-    try:
-        return max(0, int(state.get("nochange_streak") or 0))
-    except (TypeError, ValueError):
-        return 0
+    return max(0, _int_or(state.get("nochange_streak"), 0))
 
 
 def next_nochange_streak(
@@ -2601,7 +2672,7 @@ def publish(args: argparse.Namespace) -> int:
             # Любой прогресс кода сбрасывает серию пустых итераций; иначе
             # продолжаем серию из опубликованного ранее state.
             state["nochange_streak"] = previous_streak if state_only else 0
-            iteration = int(state.get("iteration") or 1)
+            iteration = state_iteration(state)
             branch = f"harness/issue-{args.issue}-continue"
             log(f"iterative task: iteration={iteration} finished={state.get('finished')}")
             # План первой итерации должен быть виден в issue сразу, даже если
@@ -3100,7 +3171,7 @@ def publish(args: argparse.Namespace) -> int:
                         f"- Verify: {checks_line or '—'}\n"
                         f"- Files: {files_line}\n"
                         f"- State: iteration {iteration}, finished={state.get('finished') if state else 'n/a'}\n"
-                        f"- Subagents: {int((subagents or {}).get('calls') or 0)}\n"
+                        f"- Subagents: {subagents_calls_count(subagents)}\n"
                         f"- Publish: {publish_url}{done_when_block}"
                     )
                 },
@@ -3312,6 +3383,18 @@ def publish(args: argparse.Namespace) -> int:
                 "Снимите `HARNESS_DRY_RUN`, чтобы разрешить merge.",
             )
             return 0
+
+        # D4: противоречивый отчёт не даёт разрешения на merge. Валидатор
+        # progress_check раньше только комментировал такие отчёты из health;
+        # здесь и kernel-dispatch, и прямой merge блокируются до записи в
+        # main. Pending/running pr/external/merge не считаются блокерами
+        # (их ведёт этот самый publish), failed и ложные утверждения — да.
+        blockers = merge_progress_blockers(core, issue_repo, args.issue, labels)
+        if blockers:
+            raise ProgressContradictionError(
+                "progress/state противоречат друг другу, merge запрещён: "
+                + "; ".join(blockers)
+            )
 
         if guard_report.get("requires_approval"):
             # Trusted kernel-merge — отдельный путь записи в main, поэтому
@@ -3904,7 +3987,7 @@ def publish(args: argparse.Namespace) -> int:
                 iteration=iteration,
                 run_id=str(args.run_id),
             )
-        keep_pr = isinstance(exc, MergeConflictError)
+        keep_pr = isinstance(exc, (MergeConflictError, ProgressContradictionError))
         if keep_pr and getattr(exc, "head", ""):
             head = exc.head
         return record_failure(

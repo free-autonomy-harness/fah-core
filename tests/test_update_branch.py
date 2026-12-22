@@ -179,6 +179,7 @@ class DirtyPrFlowTest(unittest.TestCase):
         from types import SimpleNamespace
 
         core = mock.Mock()
+        core.issue_comments.return_value = []
         target = mock.Mock()
         target.pull_files.return_value = [{"filename": "x.py"}]
         core.get_issue.return_value = {

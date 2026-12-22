@@ -44,11 +44,22 @@ done-утверждением, а закрытие конвейера счита
 Публикация — ``sync_comment``: один комментарий с маркером на issue.
 Повторные прогоны health (каждые 10 минут) не спамят: тело желаемого
 комментария сравнивается дословно, PATCH только при изменениях.
+
+Валидатор двухуровневый. Health использует ``find_contradictions`` как
+fail-soft-отчёт. Publish перед merge/kernel-dispatch вызывает
+``find_merge_blockers``: подмножество противоречий, которые нельзя
+объяснить текущей работой publish (failed-этап при done-утверждении,
+``finished: true`` вместе с ``harness:failed``, «всё готово» с непустым
+``next``, невозможные счётчики), блокирует merge. Pending/running этапов
+pr/external/merge в merge-контексте не блокируют: их прямо сейчас ведёт
+сам publish, а этап patch в progress вообще не переводится в done.
 """
 from __future__ import annotations
 
+import math
 import re
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -96,6 +107,23 @@ _FINISHED_REQUIRED_STAGES = ("patch", "verify", "external")
 # Этапы конвейера после агента: их ведёт харнес (PR, external verify,
 # merge, deploy, итог). finished агента их не закрывает — см. pipeline_finished.
 _PIPELINE_STAGES = ("pr", "external", "merge", "deploy", "done")
+
+# Правила, которые блокируют merge (``find_merge_blockers``), а не только
+# комментируются health'ом. Набор намеренно узкий: в момент merge publish
+# сам ведёт pr/external/merge, а этап patch в progress не переводится в
+# done, поэтому pending/running-правила дали бы ложный блок на каждом
+# штатном merge. Блокируют только утверждения, которые нельзя объяснить
+# текущей работой: уже случившийся failed при done-утверждении,
+# невозможные счётчики, «всё готово» с непустым next и finished вместе с
+# harness:failed.
+MERGE_BLOCKING_RULES = frozenset({
+    "done-vs-failed-stage",
+    "all-done-vs-failed-label",
+    "finished-vs-failed-stage",
+    "summary-vs-next",
+    "finished-vs-failed-label",
+    "impossible-counters",
+})
 
 # done-утверждения в тексте комментария.
 DONE_LABEL = "harness:done"
@@ -188,6 +216,46 @@ def _safe_marked_json(text: str, marker: str) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+def _archive_ranges(text: str) -> list[tuple[int, int]]:
+    """Границы ``<details>``-архивов (с балансом вложенности, как _strip_archive)."""
+    ranges: list[tuple[int, int]] = []
+    depth = 0
+    start = 0
+    for match in _DETAILS_TAG_RE.finditer(text):
+        if match.group(0).startswith("</"):
+            if depth == 0:
+                continue
+            depth -= 1
+            if depth == 0:
+                ranges.append((start, match.end()))
+        else:
+            if depth == 0:
+                start = match.start()
+            depth += 1
+    if depth > 0:
+        ranges.append((start, len(text)))
+    return ranges
+
+
+def _marked_json_outside_archive(text: str, marker: str) -> dict[str, Any] | None:
+    """_safe_marked_json, но маркер внутри <details>-архива не считается.
+
+    Текстовый анализ уже выбрасывает архив (``_strip_archive``); JSON-блок
+    прошлого прогона внутри <details> не должен возвращаться как текущее
+    утверждение. Маркер вне архива разбирается ровно как раньше.
+    """
+    source = str(text or "")
+    ranges = _archive_ranges(source)
+    position = 0
+    while True:
+        index = source.find(marker, position)
+        if index < 0:
+            return None
+        if not any(start <= index < end for start, end in ranges):
+            return _safe_marked_json(source[index:], marker)
+        position = index + len(marker)
+
+
 def _stage_states_from_json(progress: dict[str, Any]) -> dict[str, str]:
     """Состояния этапов текущего прогона из JSON progress-блока.
 
@@ -197,6 +265,10 @@ def _stage_states_from_json(progress: dict[str, Any]) -> dict[str, str]:
     out: dict[str, str] = {}
     for key, _label in PROGRESS_STAGES:
         item = progress.get(key)
+        # Голое строковое значение этапа ("failed") понимаем как state:
+        # молча терять упавший этап нельзя, это скрывает противоречие.
+        if isinstance(item, str):
+            item = {"state": item}
         if not isinstance(item, dict):
             continue
         state = str(item.get("state") or "").strip().lower()
@@ -234,7 +306,10 @@ def agent_finished(state: dict[str, Any] | None) -> bool:
     утверждение об агенте, а не о конвейере: PR/verify/merge/deploy после
     него ведёт харнес (см. ``pipeline_finished``).
     """
-    return truthy(str((state or {}).get("finished")))
+    if not isinstance(state, dict):
+        return False
+    value = _norm(state.get("finished"))
+    return truthy(value) or value == "да"
 
 
 def pipeline_finished(stages: dict[str, str] | None) -> bool:
@@ -251,7 +326,11 @@ def pipeline_finished(stages: dict[str, str] | None) -> bool:
     if not recorded:
         return False
     if any(
-        value in _UNFINISHED_STATES or value == "failed"
+        # Не-строковое значение этапа не доказывает завершение: fail-closed
+        # вместо TypeError на unhashable (list/dict) враждебного входа.
+        not isinstance(value, str)
+        or value in _UNFINISHED_STATES
+        or value == "failed"
         for value in recorded.values()
     ):
         return False
@@ -316,24 +395,119 @@ def _claims_all_done(summary: str) -> bool:
     return False
 
 
-def find_contradictions(text: str) -> list[str]:
-    """Список противоречий в тексте (progress + state + labels); [] — чисто.
+# next, который описывает шаги конвейера (merge/verify/checks/deploy), а не
+# оставшуюся работу агента: по #377 finished с таким next — agent_finished,
+# конвейер ещё ведёт харнес. Такой next не противоречит summary «всё готово».
+_PIPELINE_NEXT_RE = re.compile(
+    r"(?:"
+    r"готов[аоы]?\s+к\s+(?:merge|мерж\w*)|"
+    r"ready\s+(?:to|for)\s+merge|"
+    r"merge[-\s]?ready|"
+    r"(?:merge|мерж\w*)\s*(?:pr\b|пул\w*|pull|#\d+)|"
+    r"(?:merge|мерж\w*)\s*$|"
+    r"(?:merge|мерж\w*)\s+(?:after|после)\s+"
+    r"(?:review|ревью|checks?|провер\w*)|"
+    r"(?:pr|pull request)\s*#?\d*[^\n]{0,20}?(?:merge|мерж\w*)|"
+    r"(?:запустить|дождаться|проверить|ждать)\s+(?:внешн\w*\s+)?"
+    r"(?:провер\w*|checks?|чек\w*|meta-?review|ревью|review)|"
+    r"(?:wait(?:ing)?|await|watch|run|check|verify)\s+(?:for\s+)?(?:the\s+)?"
+    r"(?:external\s+)?(?:checks?|ci|tests?|review|verification|verify)|"
+    r"внешн\w*\s+(?:провер\w*|verify)|"
+    r"(?:депло\w*|deploy\w*)"
+    r")",
+    re.IGNORECASE,
+)
+# Явная работа агента в next отменяет скидку на шаг конвейера: «merge после
+# фикса теста» — это не только merge. Английские формы важны: next часто
+# пишется по-английски («fix before merge»).
+_NEXT_WORK_RE = re.compile(
+    r"(?:фикс|чинить|починить|исправить|поправить|доделать|доработать|"
+    r"написать|дописать|переделать|довести|тест|код\b|"
+    r"\bfix(?:es|ing|ed)?\b|\bdebug\w*|\bimplement\w*|\bpatch(?:ing|ed)?\b|"
+    r"\brefactor\w*|\binvestigat\w*|\bwrit(?:e|ing)\b)",
+    re.IGNORECASE,
+)
+# Действие конвейера, которое может быть отменено негацией.
+_NEXT_ACTION = r"(?:merge|мерж\w*|депло\w*|deploy\w*|verify|провер\w*)"
+_NEXT_NEGATION = (
+    r"(?:не|нет|нельзя|no|not|don'?t|отмен\w*|cancel\w*|стоп|stop|blocked?)"
+)
+# Отрицание/отмена шага конвейера не разрешение: «не merge» и «отменить
+# деплой» противоречат summary «всё готово», а не объясняют его. Негация
+# относится к шагу, только если стоит вплотную к самому действию:
+# «no blockers» или «blockers: none» — не «no merge».
+_NEXT_NEGATED_STEP_RE = re.compile(
+    rf"{_NEXT_NEGATION}\s+(?:\w+\s+){{0,2}}?{_NEXT_ACTION}"
+    rf"|{_NEXT_ACTION}\s+(?:\w+\s+){{0,1}}?{_NEXT_NEGATION}",
+    re.IGNORECASE,
+)
+# Идиомы «всё чисто»: снятие блокеров, а не отмена шага. Вырезаются перед
+# проверкой негации, иначе «Merge PR, no blockers» читалось бы как «no merge».
+_NEXT_CLEARANCE_RE = re.compile(
+    r"(?:"
+    r"\b(?:no|zero|0)\s+(?:\w+\s+){0,2}?(?:blockers?|issues?|problems?|failures?)\b|"
+    r"\bнет\s+(?:\w+\s+){0,2}?блокеров?\b|"
+    r"\bblockers?\s*:\s*(?:none|no|0|нет)\b|"
+    r"\b(?:not|nothing)\s+(?:\w+\s+){0,2}?block(?:ed|ing)\b"
+    r")",
+    re.IGNORECASE,
+)
 
-    Чистая функция: никакого API, никакого I/O — тестируется на строках.
+
+def _next_is_pipeline_step(next_value: str) -> bool:
+    """next описывает шаг конвейера, а не оставшуюся работу агента (#377).
+
+    Отрицание («не merge», «отменить деплой») не даёт разрешения: это
+    по-прежнему противоречие с summary «всё готово». Негация при постороннем
+    слове («no blockers», «blockers: none») шаг не отменяет: это идиома
+    «блокеров нет», и она разрешение, а не запрет.
     """
+    text = _norm(next_value)
+    if _NEXT_NEGATED_STEP_RE.search(_NEXT_CLEARANCE_RE.sub(" ", text)):
+        return False
+    if _NEXT_WORK_RE.search(text):
+        return False
+    if _NEXT_CLEARANCE_RE.search(text):
+        return True
+    return bool(_PIPELINE_NEXT_RE.search(text))
+
+
+@dataclass(frozen=True)
+class _Finding:
+    """Одно противоречие и набор правил, которыми оно объясняется."""
+
+    rules: frozenset[str]
+    message: str
+
+
+def _nonneg_int(value: Any) -> int | None:
+    """Неотрицательное целое из внешнего JSON; мусор и Infinity → None.
+
+    ``int(float('inf'))`` бросает OverflowError, а не ValueError: без него
+    исключение уходило из валидатора в publish, и PR закрывался с удалением
+    ветки вместо keep_pr.
+    """
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if number >= 0 else None
+
+
+def _find(text: str) -> list[_Finding]:
     raw = str(text or "")
     if not raw.strip():
         return []
 
-    progress = _safe_marked_json(raw, PROGRESS_MARKER)
-    state = _safe_marked_json(raw, STATE_MARKER)
+    progress = _marked_json_outside_archive(raw, PROGRESS_MARKER)
+    state = _marked_json_outside_archive(raw, STATE_MARKER)
     # Архив прошлого прогона выбрасываем из текстового анализа: строки
     # «предыдущего прогона» не описывают текущее состояние задачи.
     stripped = _strip_archive(raw)
     norm = _norm(stripped)
     stages = _stage_states(stripped, progress)
 
-    contradictions: list[str] = []
+    findings: list[_Finding] = []
 
     # finished с непустым next = agent_finished, а не закрытие конвейера:
     # внешние шаги (verify/merge) агент по контракту пишет в next.
@@ -360,9 +534,19 @@ def find_contradictions(text: str) -> list[str]:
         names = " / ".join(
             f"«{STAGE_LABEL_RU[key]}» ({stages[key]})" for key in unfinished_stages
         )
-        contradictions.append(
-            "задача объявлена закрытой (" + ", ".join(done_sources)
-            + f"), но этап {names}"
+        # pending/running штатны, пока publish сам ведёт PR/merge; failed —
+        # уже случившийся сбой, его merge-гейт не пропускает.
+        rules = (
+            {"done-vs-failed-stage"}
+            if any(stages[key] == "failed" for key in unfinished_stages)
+            else {"done-vs-unfinished-stage"}
+        )
+        findings.append(
+            _Finding(
+                frozenset(rules),
+                "задача объявлена закрытой (" + ", ".join(done_sources)
+                + f"), но этап {names}",
+            )
         )
 
     failed_stages = sorted(key for key, st in stages.items() if st == "failed")
@@ -373,15 +557,21 @@ def find_contradictions(text: str) -> list[str]:
         st in {"done", "skipped", "give-up"} for st in stages.values()
     )
     if failed_claim and "done" in stages.values() and all_stages_finished:
-        contradictions.append(
-            f"все этапы progress-блока завершены (done/skipped/give-up), "
-            f"но задача помечена `{FAILED_LABEL}`"
+        findings.append(
+            _Finding(
+                frozenset({"all-done-vs-failed-label"}),
+                f"все этапы progress-блока завершены (done/skipped/give-up), "
+                f"но задача помечена `{FAILED_LABEL}`",
+            )
         )
 
     if agent_finished(state) and failed_stages:
         names = ", ".join(f"«{STAGE_LABEL_RU[key]}»" for key in failed_stages)
-        contradictions.append(
-            "state утверждает `finished: true`, но этап " + names + " — failed"
+        findings.append(
+            _Finding(
+                frozenset({"finished-vs-failed-stage"}),
+                "state утверждает `finished: true`, но этап " + names + " — failed",
+            )
         )
 
     # #342: заявка на закрытие конвейера требует завершённых этапов. pr/merge
@@ -406,30 +596,117 @@ def find_contradictions(text: str) -> list[str]:
                 f"«{STAGE_LABEL_RU[key]}» ({stages[key]})" for key in unfinished
             )
             if len(unfinished) == 1:
-                contradictions.append(
+                message = (
                     "state утверждает `finished: true`, но этап "
                     + names
                     + " не завершён"
                 )
             else:
-                contradictions.append(
+                message = (
                     "state утверждает `finished: true`, но этапы "
                     + names
                     + " не завершены"
                 )
+            findings.append(
+                _Finding(frozenset({"finished-vs-unfinished-stage"}), message)
+            )
+
+    # finished вместе с harness:failed — прямое противоречие независимо от
+    # этапов: задача не может быть одновременно завершённой и помеченной
+    # провалившейся (правило 2 требует ещё и все этапы терминальными).
+    # failed-этап при finished уже ловит правило 3 выше — не дублируем.
+    if agent_finished(state) and failed_claim and not failed_stages:
+        findings.append(
+            _Finding(
+                frozenset({"finished-vs-failed-label"}),
+                f"state утверждает `finished: true`, "
+                f"но задача помечена `{FAILED_LABEL}`",
+            )
+        )
 
     if isinstance(state, dict):
         summary = _norm(state.get("summary"))
         next_value = _norm(state.get("next"))
-        if _claims_all_done(summary) and next_value not in NEXT_NOOP:
-            contradictions.append(
-                "summary заявляет «всё готово», но next указывает следующий шаг: "
-                + f"«{str(state.get('next')).strip()[:120]}»"
+        # «Всё готово» + next про merge/verify/деплой не противоречие: по #377
+        # next держит шаги конвейера, которые ведёт харнес (agent_finished).
+        # Противоречие остаётся, если next обещает ещё работу агента.
+        if (
+            _claims_all_done(summary)
+            and next_value not in NEXT_NOOP
+            and not _next_is_pipeline_step(next_value)
+        ):
+            findings.append(
+                _Finding(
+                    frozenset({"summary-vs-next"}),
+                    "summary заявляет «всё готово», но next указывает следующий шаг: "
+                    + f"«{str(state.get('next')).strip()[:120]}»",
+                )
             )
+        # Счётчики, которые не могут быть правдой одновременно: неудачных
+        # сабагентов больше, чем всех вызовов. Это невозможное число, а не
+        # стилистика отчёта.
+        subagents = state.get("subagents")
+        if isinstance(subagents, dict):
+            calls = _nonneg_int(subagents.get("calls"))
+            failed = _nonneg_int(subagents.get("failed"))
+            # Infinity/NaN из json.loads: int() бросает OverflowError (для NaN
+            # хватает ValueError), и раньше это уходило трейсбеком из
+            # валидатора в publish: PR закрывался, ветка удалялась вместо
+            # keep_pr. Неконечный счётчик — тоже невозможное число.
+            nonfinite = [
+                f"{name}={subagents[name]!r}"
+                for name in ("calls", "failed")
+                if isinstance(subagents.get(name), float)
+                and not math.isfinite(subagents[name])
+            ]
+            if nonfinite:
+                findings.append(
+                    _Finding(
+                        frozenset({"impossible-counters"}),
+                        "счётчики сабагентов не конечные числа: "
+                        + ", ".join(nonfinite),
+                    )
+                )
+            elif calls is not None and failed is not None and failed > calls:
+                findings.append(
+                    _Finding(
+                        frozenset({"impossible-counters"}),
+                        "счётчики сабагентов не сходятся: "
+                        f"failed={failed} > calls={calls}",
+                    )
+                )
+    return findings
 
+
+def _messages(findings: Iterable[_Finding]) -> list[str]:
     # Порядок детерминированный и без дублей: тело комментария-отчёта
     # сравнивается дословно, поэтому нестабильный список ломал бы dedupe.
-    return sorted(dict.fromkeys(contradictions))
+    return sorted(dict.fromkeys(finding.message for finding in findings))
+
+
+def find_contradictions(text: str) -> list[str]:
+    """Список противоречий в тексте (progress + state + labels); [] — чисто.
+
+    Чистая функция: никакого API, никакого I/O — тестируется на строках.
+    Это fail-soft-набор для health: сюда входят и противоречия, которые в
+    момент merge объясняются текущей работой publish (см.
+    ``find_merge_blockers``).
+    """
+    return _messages(_find(text))
+
+
+def find_merge_blockers(text: str) -> list[str]:
+    """Противоречия, при которых merge/kernel-dispatch запрещён (D4).
+
+    Подмножество ``find_contradictions`` с явным порогом: только то, что
+    нельзя списать на этапы, которые publish ведёт прямо сейчас
+    (``MERGE_BLOCKING_RULES``). Чистая функция; пустой текст или старый
+    формат без маркеров даёт [] — отсутствие отчёта не выдумывает
+    противоречий, а merge и так отдельно требует ``finished: true``.
+    """
+    return _messages(
+        finding for finding in _find(text) if finding.rules & MERGE_BLOCKING_RULES
+    )
 
 
 def collect_issue_text(
@@ -450,6 +727,21 @@ def collect_issue_text(
     return "\n\n".join(part for part in parts if part.strip())
 
 
+def _issue_text(
+    comments: list[dict[str, Any]],
+    labels: Iterable[str],
+    bot: str,
+) -> str:
+    """Текст последних bot-блоков progress/state + лейблы (без новых GET)."""
+    progress = latest_marked_comment(comments, PROGRESS_MARKER, bot)
+    state = latest_marked_comment(comments, STATE_MARKER, bot)
+    return collect_issue_text(
+        str((progress or {}).get("body") or ""),
+        str((state or {}).get("body") or ""),
+        labels,
+    )
+
+
 def scan_issue(
     comments: list[dict[str, Any]],
     labels: Iterable[str] = (),
@@ -457,14 +749,22 @@ def scan_issue(
     bot: str = "",
 ) -> list[str]:
     """Противоречия по готовому списку комментариев issue (без новых GET)."""
-    progress = latest_marked_comment(comments, PROGRESS_MARKER, bot)
-    state = latest_marked_comment(comments, STATE_MARKER, bot)
-    text = collect_issue_text(
-        str((progress or {}).get("body") or ""),
-        str((state or {}).get("body") or ""),
-        labels,
-    )
-    return find_contradictions(text)
+    return find_contradictions(_issue_text(comments, labels, bot))
+
+
+def scan_merge_blockers(
+    comments: list[dict[str, Any]],
+    labels: Iterable[str] = (),
+    *,
+    bot: str = "",
+) -> list[str]:
+    """Противоречия-блокеры merge по комментариям issue (без новых GET).
+
+    Тот же вход, что у ``scan_issue``, но выход урезан до
+    ``find_merge_blockers``: publish не должен останавливаться на
+    pending/running этапах, которые ведёт сам.
+    """
+    return find_merge_blockers(_issue_text(comments, labels, bot))
 
 
 def render_check_comment(contradictions: Iterable[str] = ()) -> str:
@@ -522,11 +822,15 @@ def sync_comment(
     if existing is not None and str(existing.get("body") or "") == body:
         return "same"
     if existing is not None:
-        try:
-            api.update_comment(repo, int(existing["id"]), body)
-            return "updated" if has_items else "resolved"
-        except HarnessError:
-            pass  # комментарий удалён между GET и PATCH — создадим новый
+        # id приходит из JSON API: кривое значение не должно ронять health
+        # трейсбеком (int(Infinity) → OverflowError).
+        comment_id = _nonneg_int(existing.get("id"))
+        if comment_id is not None:
+            try:
+                api.update_comment(repo, comment_id, body)
+                return "updated" if has_items else "resolved"
+            except HarnessError:
+                pass  # комментарий удалён между GET и PATCH — создадим новый
     if has_items:
         api.comment(repo, number, body)
         return "created"

@@ -73,7 +73,8 @@ def read_failures(api: GitHub, repo: str, issue: int) -> int:
     raw = read_state(api, repo, issue).get(FAILURES_FIELD)
     try:
         return max(0, int(raw or 0))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError — Infinity из json.loads: мусор в счётчике, не сбой.
         return 0
 
 

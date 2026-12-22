@@ -170,7 +170,8 @@ def state_comment(state: dict[str, Any]) -> str:
     if state.get("failures") is not None:
         try:
             failures = int(state.get("failures") or 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            # OverflowError — Infinity из json.loads: мусор в счётчике, не сбой.
             failures = 0
         lines.append(f"- Ошибок подряд в этой задаче: **{failures}**")
     return (
@@ -222,7 +223,9 @@ def normalize_state(
     raw_iteration = state.get("iteration")
     try:
         state["iteration"] = int(float(raw_iteration))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError — Infinity/огромное число из json.loads: это мусор,
+        # а не сбой publish (int(float('inf')) не ValueError).
         if raw_iteration is not None:
             warnings.append(f"iteration {raw_iteration!r} не число — поле удалено")
         state.pop("iteration", None)
@@ -599,6 +602,14 @@ def upsert_issue_summary(api: "GitHub", repo: str, issue: int, state: dict[str, 
         print(f"[summary] cannot update issue body: {exc}", file=sys.stderr)
 
 
+def _comment_id(value: Any) -> int | None:
+    """id комментария из JSON API: Infinity/мусор → None, без трейсбека."""
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def upsert_state(
     api: "GitHub",
     repo: str,
@@ -626,11 +637,10 @@ def upsert_state(
     existing = latest_marked_comment(comments, STATE_MARKER, bot)
     if expected_comment_id is not None:
         actual_id = (
-            int(existing["id"])
-            if existing is not None and existing.get("id") is not None
-            else None
+            _comment_id(existing.get("id")) if existing is not None else None
         )
-        if actual_id != int(expected_comment_id):
+        expected_id = _comment_id(expected_comment_id)
+        if expected_id is None or actual_id != expected_id:
             raise HarnessError(
                 "state comment changed concurrently: "
                 f"expected {expected_comment_id}, latest {actual_id}; retry"
@@ -642,8 +652,12 @@ def upsert_state(
         extra = state_extra(str(existing.get("body") or ""))
         if extra:
             body = body.rstrip() + "\n\n" + extra
+    # id из API может быть нечислом (Infinity из json.loads): PATCH тогда
+    # невозможен, но план не теряем — публикуем новый комментарий.
+    comment_id = _comment_id(existing.get("id")) if existing is not None else None
+    if comment_id is not None:
         try:
-            api.update_comment(repo, int(existing["id"]), body)
+            api.update_comment(repo, comment_id, body)
             action = "updated"
         except HarnessError:
             # Комментарий могли удалить между GET и PATCH: план не теряем.
