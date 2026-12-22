@@ -53,6 +53,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -549,7 +550,7 @@ def _run_number(value: Any) -> int | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
-        return value if abs(value) < 10 ** RUN_ID_MAX_DIGITS else None
+        return value if 0 < value < 10 ** RUN_ID_MAX_DIGITS else None
     if isinstance(value, str):
         digits = value.strip()
         if digits and digits.isascii() and digits.isdigit():
@@ -600,7 +601,10 @@ def _finite_cost(value: Any) -> float | None:
         result = float(value)
     except (TypeError, ValueError, OverflowError):
         return None
-    return result if math.isfinite(result) and result >= 0 else None
+    if not (math.isfinite(result) and result >= 0):
+        return None
+    # -0.0 проходит >= 0, но рендерится как «-0.0000»: канонизируем в 0.0.
+    return 0.0 if result == 0 else result
 
 
 def collect_cost(
@@ -700,11 +704,13 @@ def collect_cost(
                     archive.extractall(out_dir)
                 report = usage_aggregate(out_dir)
         except (
-            GitHubError, zipfile.BadZipFile, OSError, OverflowError, ValueError
+            GitHubError, zipfile.BadZipFile, OSError, OverflowError, ValueError,
+            zlib.error, RuntimeError,
         ) as exc:
             # OverflowError/ValueError — от usage-файлов с гигантскими
             # числами: float(huge) в _int_field и json.loads литерала
-            # длиннее int→str лимита. Прогон пропускается, дайджест живёт.
+            # длиннее int→str лимита; zlib.error/RuntimeError — битый или
+            # зашифрованный член zip-архива. Прогон пропускается, дайджест живёт.
             errors.append(f"run {run_id}: {exc}")
             continue
         totals = report.get("totals") or {}
@@ -1137,7 +1143,10 @@ def _cell(value: Any) -> str:
         and abs(value) > COUNT_MAX
     ):
         value = "…"
-    text = "" if value is None else str(value).strip()
+    try:
+        text = "" if value is None else str(value).strip()
+    except ValueError:  # int→str лимит внутри контейнера, например [10**5000]
+        text = "…"
     text = text.replace("|", "\\|")
     return text or "—"
 
@@ -1188,6 +1197,15 @@ def _recent_outcomes(outcomes: list[dict[str, Any]], *, date_iso: str) -> list[d
     ]
 
 
+def _usd(value: float) -> str:
+    """Цена для таблицы: 4 знака, огромные суммы — экспонентой.
+
+    ``f"{1e300:.4f}"`` разворачивается в 300+ цифр: при ``|value| >= 1e15``
+    переходим на ``:.4e`` (NIT ревью #4). Обычные цены не меняются.
+    """
+    return f"{value:.4e}" if abs(value) >= 10 ** 15 else f"{value:.4f}"
+
+
 def _cost_section(cost: dict[str, Any]) -> list[str]:
     """Markdown секции «Стоимость» (A3+): честно к unknown и пустым данным.
 
@@ -1231,7 +1249,7 @@ def _cost_section(cost: dict[str, Any]) -> list[str]:
             f"| {_cell(row.get('created_at'))[:16]} "
             f"| {_cell(row.get('api_calls'))} | {_cell(row.get('input_tokens'))} "
             f"| {_cell(row.get('output_tokens'))} "
-            f"| {_cell(f'{run_cost:.4f}' if run_cost is not None else 'н/д')} |"
+            f"| {_cell(_usd(run_cost) if run_cost is not None else 'н/д')} |"
         )
     unknown = _count(cost.get("cost_unknown_count"))
     total = _finite_cost(cost.get("estimated_cost_usd"))
@@ -1243,7 +1261,7 @@ def _cost_section(cost: dict[str, Any]) -> list[str]:
         )
         lines.append(f"Всего: н/д ({reason})")
     else:
-        lines.append(f"Всего: ${total:.4f}")
+        lines.append(f"Всего: ${_usd(total)}")
     if unknown:
         if cost.get("sum_overflow"):
             lines.append(

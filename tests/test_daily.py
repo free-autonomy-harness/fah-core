@@ -810,6 +810,35 @@ def make_usage_zip(files: dict[str, dict | str]) -> bytes:
     return buffer.getvalue()
 
 
+def make_corrupt_deflate_zip() -> bytes:
+    """Zip, у которого испорчен deflate-поток члена: extractall → zlib.error."""
+    import struct
+    import zipfile as zf
+
+    buffer = io.BytesIO()
+    with zf.ZipFile(buffer, "w", compression=zf.ZIP_DEFLATED) as archive:
+        archive.writestr("usage-1.json", json.dumps(USAGE_RICH))
+    raw = bytearray(buffer.getvalue())
+    # Локальный заголовок: 30 байт + имя + extra; дальше сжатые данные.
+    *_, name_len, extra_len = struct.unpack("<IHHHHHIIIHH", raw[:30])
+    data_start = 30 + name_len + extra_len
+    raw[data_start:data_start + 4] = b"\xff\xff\xff\xff"  # reserved deflate block
+    return bytes(raw)
+
+
+def make_encrypted_flag_zip() -> bytes:
+    """Zip с флагом шифрования в central directory: extractall → RuntimeError."""
+    import zipfile as zf
+
+    buffer = io.BytesIO()
+    with zf.ZipFile(buffer, "w") as archive:
+        archive.writestr("usage-1.json", json.dumps(USAGE_RICH))
+    raw = bytearray(buffer.getvalue())
+    pos = raw.index(b"PK\x01\x02")  # central directory header
+    raw[pos + 8] |= 0x1  # general purpose flag: bit 0 = encrypted
+    return bytes(raw)
+
+
 class CostGitHub:
     """Фейк для collect_cost: прогоны, артефакты, zip-скачивание."""
 
@@ -1200,6 +1229,40 @@ class CollectCostTest(unittest.TestCase):
         self.assertNotIn("нижняя граница", text)
         json.dumps(cost, allow_nan=False)
 
+    def test_broken_zip_member_is_run_error_not_crash(self) -> None:
+        """NIT: битый deflate/зашифрованный член zip → ошибка прогона, не падение."""
+        cases = {
+            "corrupt-deflate": make_corrupt_deflate_zip(),
+            "encrypted-flag": make_encrypted_flag_zip(),
+        }
+        for label, payload in cases.items():
+            with self.subTest(case=label):
+                gh = self.cost_gh(
+                    [RUN_TODAY],
+                    artifacts={501: [{"id": 11, "name": "harness-output"}]},
+                    zips={11: payload},
+                )
+                cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
+                self.assertEqual(cost["status"], "error")
+                self.assertEqual(cost["rows"], [])
+                self.assertTrue(cost["errors"])
+                text = render_digest({"cost": cost}, date_iso="2026-12-08")
+                self.assertIn("н/д", text)
+                json.dumps(cost, allow_nan=False)
+
+    def test_non_positive_run_id_is_skipped(self) -> None:
+        """NIT: 0/отрицательный id не id прогона: skip без скачивания."""
+        for bad in (0, -5):
+            with self.subTest(run_id=bad):
+                gh = self.cost_gh(
+                    [dict(RUN_TODAY, id=bad)],
+                    artifacts={bad: [{"id": 11, "name": "harness-output"}]},
+                    zips={11: make_usage_zip({"usage-1.json": USAGE_RICH})},
+                )
+                cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
+                self.assertEqual(cost["rows"], [])
+                self.assertEqual(gh.downloaded, [])
+
     def test_digit_string_run_id_is_accepted(self) -> None:
         gh = self.cost_gh(
             [dict(RUN_TODAY, id="501")],
@@ -1323,6 +1386,46 @@ class RenderCostTest(unittest.TestCase):
         }, date_iso="2026-12-08")
         self.assertIn("## Стоимость", text)
         self.assertIn("Всего: н/д", text)
+
+    def test_negative_zero_cost_is_canonicalized(self) -> None:
+        """NIT: -0.0 проходит >= 0, но рендерится «-0.0000»; канонизируем в 0.0."""
+        self.assertEqual(repr(daily._finite_cost(-0.0)), "0.0")
+        text = render_digest({
+            "cost": {
+                "status": "ok",
+                "rows": [{
+                    "run_id": 501, "name": "test-user",
+                    "created_at": "2026-12-08T05:00:00Z", "api_calls": 1,
+                    "input_tokens": 10, "output_tokens": 5,
+                    "estimated_cost_usd": -0.0, "cost_unknown_count": 0,
+                }],
+                "estimated_cost_usd": -0.0, "cost_unknown_count": 0,
+            },
+        }, date_iso="2026-12-08")
+        self.assertIn("$0.0000", text)
+        self.assertNotIn("-0.0000", text)
+
+    def test_huge_finite_cost_renders_exponent_not_300_digits(self) -> None:
+        """NIT #4: 1e300 рендерится экспонентой, а не 300+ цифрами."""
+        text = render_digest({
+            "cost": {
+                "status": "ok",
+                "rows": [{
+                    "run_id": 501, "name": "test-user",
+                    "created_at": "2026-12-08T05:00:00Z", "api_calls": 1,
+                    "input_tokens": 10, "output_tokens": 5,
+                    "estimated_cost_usd": 1e300, "cost_unknown_count": 0,
+                }],
+                "estimated_cost_usd": 1e300, "cost_unknown_count": 0,
+            },
+        }, date_iso="2026-12-08")
+        self.assertIn("1.0000e+300", text)
+        self.assertNotIn("0" * 100, text)
+
+    def test_cell_container_with_huge_int_is_fail_soft(self) -> None:
+        """NIT: str([10**5000]) упирается в int→str лимит; _cell не падает."""
+        self.assertEqual(daily._cell([10 ** 5000]), "…")
+        self.assertEqual(daily._cell([1, 2]), "[1, 2]")
 
 
 class NormalizeRunIdTest(unittest.TestCase):
