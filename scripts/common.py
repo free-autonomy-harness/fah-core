@@ -1538,20 +1538,40 @@ def truthy(value: str | None) -> bool:
     return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+SECRET_ENV_SUFFIXES = ("_TOKEN", "_KEY", "_SECRET", "_PRIVATE_KEY")
+SECRET_ENV_NAMES = frozenset({"GH_TOKEN", "GITHUB_TOKEN", "APP_PRIVATE_KEY"})
+_ENV_INDEX_SUFFIX = re.compile(r"_\d+$")
+
+
+def secret_env_base(name: str) -> str | None:
+    """Base-имя секрета для env-переменной или None, если это не секрет.
+
+    Индексированные имена провайдерских ключей (`NVIDIA_API_KEY_2`,
+    `SUBQ_API_KEY_2`: 1 ключ = 1 слот) распознаются по base-имени без
+    числового суффикса. Верхней границы у суффикса нет: любой `_<числа>`
+    маскируется fail-closed, чтобы будущий `_17` не утёк в лог молча.
+    """
+    upper = name.upper()
+    if upper in SECRET_ENV_NAMES or upper.endswith(SECRET_ENV_SUFFIXES):
+        return upper
+    base = _ENV_INDEX_SUFFIX.sub("", upper)
+    if base != upper and (
+        base in SECRET_ENV_NAMES or base.endswith(SECRET_ENV_SUFFIXES)
+    ):
+        return base
+    return None
+
+
 def redact_secrets(text: str) -> str:
     """Вырезать значения секретов перед публикацией в issue/PR (всё публично)."""
-    out = text
-    seen: set[str] = set()
+    values: dict[str, None] = {}
     for name, value in os.environ.items():
-        upper = name.upper()
-        if not (
-            upper.endswith(("_TOKEN", "_KEY", "_SECRET", "_PRIVATE_KEY"))
-            or upper in {"GH_TOKEN", "GITHUB_TOKEN", "APP_PRIVATE_KEY"}
-        ):
+        if secret_env_base(name) is None or not value or len(value) < 8:
             continue
-        if not value or len(value) < 8 or value in seen:
-            continue
-        seen.add(value)
+        values[value] = None
+    out = text
+    # longest-first: короткое значение-подстрока длинного не оставит хвост.
+    for value in sorted(values, key=len, reverse=True):
         out = out.replace(value, "***")
     return out
 
