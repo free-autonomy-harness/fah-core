@@ -108,7 +108,9 @@ def append_event(
             for line in handle:
                 try:
                     existing = json.loads(line)
-                except json.JSONDecodeError:
+                except (ValueError, RecursionError):
+                    # JSONDecodeError входит в ValueError; лимит int-строки и
+                    # глубокая вложенность тоже означают битую строку.
                     continue
                 if isinstance(existing, dict) and str(existing.get("id")) == record["id"]:
                     return existing, False
@@ -139,7 +141,8 @@ def read_events(
         for line in handle:
             try:
                 item = json.loads(line)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
+                # см. append_event: битая строка пропускается, а не валит чтение.
                 continue
             if not isinstance(item, dict) or item.get("schema") != SCHEMA or not item.get("id"):
                 continue
