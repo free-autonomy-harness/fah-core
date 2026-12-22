@@ -532,6 +532,26 @@ class RedactSecretsTest(unittest.TestCase):
         text = "port-8080-value tokens-limit-value batch-size-value"
         self.assertEqual(self.redact(text, env), text)
 
+    def test_numeric_suffix_has_no_upper_bound(self) -> None:
+        # `_1` (нижняя граница), `_17` (за верхней границей allowlist) и `_01`
+        # (ведущий ноль) — всё числовой суффикс поверх секретного base-имени.
+        env = {
+            "DEMO_API_KEY_1": "aaaaaaaa1",
+            "DEMO_API_KEY_17": "bbbbbbbb17",
+            "DEMO_API_KEY_01": "cccccccc01",
+        }
+        text = "one=aaaaaaaa1 seventeen=bbbbbbbb17 zeroone=cccccccc01"
+        out = self.redact(text, env)
+        for value in env.values():
+            self.assertNotIn(value, out)
+        self.assertEqual(out.count("***"), 3)
+
+    def test_non_numeric_suffix_is_not_matched(self) -> None:
+        # Прежнее поведение зафиксировано явно: `_x` не числовой суффикс.
+        env = {"DEMO_API_KEY_x": "ddddddddx"}
+        text = "x=ddddddddx"
+        self.assertEqual(self.redact(text, env), text)
+
     def test_longest_secret_is_replaced_first(self) -> None:
         env = {"DEMO_API_KEY": "aaaaaaaa", "DEMO_API_KEY_2": "aaaaaaaa1234"}
         self.assertEqual(self.redact("value=aaaaaaaa1234", env), "value=***")
