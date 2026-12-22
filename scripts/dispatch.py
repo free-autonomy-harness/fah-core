@@ -2551,7 +2551,10 @@ def parse_triage_response(raw: str) -> dict[str, Any] | None:
     """
     try:
         data = json.loads(str(raw or ""))
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
+        # JSONDecodeError входит в ValueError. Лимит CPython на int-строку
+        # (4300 цифр) и глубокая вложенность тоже не должны обходить
+        # контракт fail-closed «любое отклонение → None».
         return None
     if not isinstance(data, dict):
         return None
