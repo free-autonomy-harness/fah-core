@@ -17,7 +17,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Collection, Mapping
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -201,9 +201,9 @@ def key_slot(issue: int, slots: int) -> int:
     """Токен ёмкости для issue: issue % N, где 0 → N.
 
     Это номер токена 1..capacity, а не индекс ключа: реальный индекс
-    ``NVIDIA_API_KEY_<N>`` для токена даёт ``nvidia_key_indices``. В
-    SubQ-режиме номер слота уходит в work тем же ``key_slot``; подстановка
-    ``SUBQ_API_KEY_<N>`` на стороне work — зависимость T117.
+    ``NVIDIA_API_KEY_<N>`` для токена даёт ``nvidia_key_indices``. SubQ-слоты
+    этим плотным диапазоном НЕ адресуются: слот принадлежит каноническому
+    индексу ключа, поэтому выбор идёт по ``subq_slot_for_issue``.
     """
     if slots < 1:
         return 1
@@ -253,6 +253,20 @@ def _subq_key_index(name: str) -> int | None:
     if not 2 <= index <= SUBQ_MAX_KEY_INDEX:
         return None
     return index
+
+
+def _subq_name_for_index(index: int) -> str | None:
+    """Каноническое env-имя SubQ-ключа по индексу (обратно ``_subq_key_index``).
+
+    Индекс 1 = ``SUBQ_API_KEY``, 2..16 = ``SUBQ_API_KEY_<N>``; вне allowlist
+    → None. Имя возвращается даже для ненастроенного ключа: вызывающий сам
+    решает fail-closed по пустому значению.
+    """
+    if index == 1:
+        return SUBQ_API_KEY_ENV
+    if 2 <= index <= SUBQ_MAX_KEY_INDEX:
+        return f"{SUBQ_API_KEY_ENV}_{index}"
+    return None
 
 
 def subq_configured_key_names(env: Mapping[str, str] | None = None) -> list[str]:
@@ -464,9 +478,11 @@ def dispatch_slot_capacity(
     (providers.<name>.limit / HARNESS_KEY_LIMIT_<PROVIDER>). NVIDIA: 1
     параллельный прогон на ключ (concurrency-группа work по key_slot,
     fah-work/.github/workflows/agent.yml:89), SubQ: 5 задач/ключ (значение
-    живёт в fah.config.yml, не в коде) — слот уходит в work как key_slot и в
-    SubQ-режиме; подстановка SUBQ_API_KEY_<N> по слоту на стороне work —
-    зависимость T117, до неё per-key occupancy обеспечивает core.
+    живёт в fah.config.yml, не в коде). SubQ-слот нумеруется КАНОНИЧЕСКИ:
+    блок индекса i занимает (i-1)*limit+1..i*limit (subq_slot_numbers), и
+    тот же номер уходит в work как key_slot. Поэтому при дыре в нумерации
+    (пустой ключ 1) максимальный номер слота больше этой ёмкости — это
+    штатно, потребитель обязан брать номера из subq_slot_numbers.
 
     Маршрут тот же, что в main (subq_route_active): при живом SubQ-ключе
     ёмкость считается только по SubQ-ключам. NVIDIA-слоты в этом режиме не
@@ -482,7 +498,8 @@ def dispatch_slot_capacity(
     """
     source = os.environ if env is None else env
     nvidia_live = len(nvidia_key_names(source))
-    subq_live = len(subq_configured_key_names(source))
+    subq_names = subq_configured_key_names(source)
+    subq_live = len(subq_names)
     if not subq_live:
         # Живые ключи проверяются по непустому значению В МОМЕНТ выбора:
         # в GitHub Actions env-имя секрета есть всегда (пустая строка при
@@ -505,6 +522,19 @@ def dispatch_slot_capacity(
             else ""
         )
         log(f"capacity: subq keys={subq_live} × limit={limit} = {capacity}{note}")
+        live_indices = sorted(
+            index
+            for index in (_subq_key_index(name) for name in subq_names)
+            if index is not None
+        )
+        if live_indices and live_indices[-1] != len(live_indices):
+            # Дыра в нумерации (например, пустой ключ 1 при живом _2): блоки
+            # пропущенных индексов остаются fail-closed, ordinal-подмены нет.
+            log(
+                f"SubQ slot grid: живые индексы {live_indices}, "
+                f"канонические слоты до {live_indices[-1] * limit}: "
+                "пустые блоки fail-closed (без подмены)"
+            )
         return max(0, capacity)
     if nvidia_live:
         # Формула — в nvidia_key_indices: >1 живого ключа → по слоту на ключ
@@ -524,36 +554,87 @@ def dispatch_slot_capacity(
 
 
 def subq_key_for_slot(slot: int, env: Mapping[str, str] | None = None) -> str | None:
-    """Имя SubQ-ключа для слота k с учётом лимита на ключ.
+    """Имя SubQ-ключа для слота k по КАНОНИЧЕСКОМУ индексу.
 
-    Ключи перечисляются по ЖИВЫМ именам (``SUBQ_API_KEY``,
-    ``SUBQ_API_KEY_2``, ...), поэтому «слот 1» = первый живой ключ (ordinal),
-    а не обязательно ``SUBQ_API_KEY``: при пустом ``SUBQ_API_KEY`` и живом
-    ``SUBQ_API_KEY_2`` слот 1 закреплён за ``SUBQ_API_KEY_2``.
+    Слот принадлежит индексу ``(slot - 1) // limit + 1`` (канон
+    MULTI_KEY_SUPPORT; та же формула в work/scripts/key_slots.py
+    ``resolve_key_for_slot``): слоты 1..limit → ``SUBQ_API_KEY`` (Q4),
+    limit+1..2*limit → ``SUBQ_API_KEY_2`` (Q5), 3*limit+1.. → ``_3`` (Q6)…
 
-    Слоты идут БЛОКАМИ по ``providers.subq.limit``: слоты 1..limit → первый
-    живой ключ, limit+1..2*limit → второй, и так далее по живым ключам.
-    Поэтому каждый ключ получает ровно свой лимит слотов и не больше. Слот
-    вне ``1..len(keys)*limit`` → None (fail-closed, как в work/key_slots.py).
-
-    Если выбранный ключ отсутствует/пуст (env изменился между перечислением и
-    выбором), возвращается None: fail-closed, без подмены чужим ключом.
+    Ordinal-подмена запрещена: при пустом ``SUBQ_API_KEY`` и живом
+    ``SUBQ_API_KEY_2`` слот 1 остаётся за ПУСТЫМ ключом 1 и возвращает None с
+    логом, а не сдвигается на ``_2``. Слот вне allowlist 1..16 → None;
+    слот < 1 и лимит < 1 → None. Пустой блок всегда fail-closed.
     """
     source = os.environ if env is None else env
-    names = subq_key_names(source)
-    if not names or slot < 1:
+    if slot < 1:
         return None
     limit = provider_key_limit("subq", source)
-    if limit < 1 or slot > len(names) * limit:
+    if limit < 1:
         return None
-    name = names[(slot - 1) // limit]
+    index = (slot - 1) // limit + 1
+    name = _subq_name_for_index(index)
+    if name is None:
+        log(
+            f"SubQ slot {slot} → индекс {index}: вне allowlist "
+            f"1..{SUBQ_MAX_KEY_INDEX}, fail-closed"
+        )
+        return None
     if not (source.get(name) or "").strip():
+        log(
+            f"SubQ slot {slot} → {name}: ключ не настроен, "
+            "fail-closed (без подмены другим ключом)"
+        )
         return None
     return name
 
 
+def subq_slot_numbers(env: Mapping[str, str] | None = None) -> list[int]:
+    """Канонические номера слотов ЖИВЫХ SubQ-ключей по возрастанию.
+
+    Блок индекса i занимает ``(i-1)*limit+1 .. i*limit``. При живом только
+    ``SUBQ_API_KEY_2`` это 6..10, а не плотные 1..5: плотный диапазон
+    адресовал бы пустой ключ 1 и все задачи откладывались бы fail-closed.
+    Ёмкость при этом = Σ лимитов живых ключей (``dispatch_slot_capacity``),
+    поэтому номер слота может быть больше ёмкости — это штатно, как в
+    work/scripts/key_slots.py ``canonical_slot_numbers``. Пустой список =
+    живых ключей нет (или лимит не задан).
+    """
+    source = os.environ if env is None else env
+    limit = provider_key_limit("subq", source)
+    if limit < 1:
+        return []
+    slots: list[int] = []
+    for name in subq_configured_key_names(source):
+        index = _subq_key_index(name)
+        if index is None:
+            continue
+        start = (index - 1) * limit + 1
+        slots.extend(range(start, start + limit))
+    return slots
+
+
+def subq_slot_for_issue(
+    issue: int, env: Mapping[str, str] | None = None
+) -> int | None:
+    """Канонический слот issue: тот же выбор, что в work/key_slots.py.
+
+    ``slots[(issue - 1) % len(slots)]`` по каноническим номерам живых ключей
+    (work: ``candidates[(issue - 1) % len(candidates)]``). Один и тот же
+    issue получает один и тот же ключ в core и в work. Нет живых слотов или
+    issue < 1 → None (fail-closed).
+    """
+    issue = int(issue)
+    if issue < 1:
+        return None
+    slots = subq_slot_numbers(env)
+    if not slots:
+        return None
+    return slots[(issue - 1) % len(slots)]
+
+
 def active_subq_key_slot(
-    api: GitHub, repo: str, issue: int, slots: int
+    api: GitHub, repo: str, issue: int, valid_slots: Collection[int]
 ) -> int | None:
     """Слот, с которым active-issue реально стартовала (progress), иначе None.
 
@@ -562,6 +643,10 @@ def active_subq_key_slot(
     соседнего ключа осталась бы недосчитанной. Progress хранит выданный
     ``key_slot`` при dispatch; для старых прогонов без него остаётся текущий
     mapping (задокументированный трейдофф).
+
+    ``valid_slots`` — канонические номера слотов (``subq_slot_numbers``):
+    ёмкость НЕ является верхней границей номера, слот 6 при ёмкости 5
+    валиден, если настроен ключ 2.
     """
     try:
         comments = api.issue_comments(repo, issue)
@@ -573,7 +658,7 @@ def active_subq_key_slot(
         slot = int(raw)
     except (TypeError, ValueError):
         return None
-    if slot < 1 or slot > slots:
+    if slot not in set(valid_slots):
         return None
     return slot
 
@@ -5115,14 +5200,20 @@ def main() -> int:
         # посчитался бы на чужом ключе. Для старых прогонов без записанного
         # слота остаётся текущий mapping (трейдофф до их завершения).
         subq_limit = provider_key_limit("subq")
+        # Канонические номера слотов живых ключей (блоки по лимиту, дыры
+        # fail-closed): ёмкость может быть меньше максимального номера.
+        subq_slots = subq_slot_numbers()
         occupied_by_key: dict[str, int] = {}
         used_slots: set[int] = set()
         for item in active:
             active_number = int(item["number"])
-            active_slot = (
-                active_subq_key_slot(api, core_repo, active_number, slots)
-                or key_slot(active_number, slots)
-            )
+            active_slot = active_subq_key_slot(
+                api, core_repo, active_number, subq_slots
+            ) or subq_slot_for_issue(active_number)
+            if active_slot is None:
+                # Живых слотов нет (лимит 0) — ключ active не определить;
+                # len(active) всё равно уменьшит free ниже.
+                continue
             used_slots.add(active_slot)
             active_key = subq_key_for_slot(active_slot)
             if active_key:
@@ -5335,13 +5426,18 @@ def main() -> int:
         key_index: int | None = None
         work_key_slot: str | None = None
         if subq:
-            # SubQ: слот = токен параллелизма и адрес ключа (блоки по
-            # лимиту). core передаёт key_slot в work тем же механизмом, что
-            # NVIDIA, но подстановка SUBQ_API_KEY_<N> на стороне work —
-            # зависимость T117: пока HARNESS_KEY_SLOTS в work = "1",
-            # agent.yml отбрасывает key_slot > коридора, поэтому per-key
-            # occupancy пока держится только на стороне core.
-            slot = key_slot(number, slots)
+            # SubQ: слот = токен параллелизма и КАНОНИЧЕСКИЙ адрес ключа
+            # (блоки по лимиту, дыры fail-closed). Номер слота уходит в work
+            # как key_slot; work резолвит индекс тем же каноном
+            # (slot-1)//limit+1 (T117: fah-work#59; канон закреплён в
+            # fah-work#70) и сам fail-closed, если ключ блока не настроен.
+            slot = subq_slot_for_issue(number)
+            if slot is None:
+                log(
+                    f"issue #{number}: нет канонического SubQ-слота "
+                    "(лимит 0?), deferred (fail-closed)"
+                )
+                continue
             subq_key = subq_key_for_slot(slot)
             if not subq_key:
                 log(f"issue #{number}: SubQ key for slot {slot} missing, deferred (fail-closed)")
@@ -5646,11 +5742,10 @@ def main() -> int:
                         "verify_json": verify_payload(manifest),
                         # P5.1: слот ключа уходит в work всегда: NVIDIA-режим
                         # передаёт РЕАЛЬНЫЙ индекс NVIDIA_API_KEY_<N>
-                        # (nvidia_key_indices), SubQ-режим — номер слота.
-                        # Work-side подстановка SUBQ_API_KEY_<N> по слоту —
-                        # зависимость T117; до неё work при
-                        # HARNESS_KEY_SLOTS="1" отбрасывает key_slot > 1 и
-                        # маршрут второго ключа не замкнут end-to-end.
+                        # (nvidia_key_indices), SubQ-режим — КАНОНИЧЕСКИЙ
+                        # номер слота (блоки по лимиту). Work резолвит
+                        # SubQ-индекс тем же каноном (slot-1)//limit+1 и
+                        # fail-closed, если ключ блока не настроен (T117).
                         # Значения ключей не передаются.
                         **({"key_slot": work_key_slot} if work_key_slot is not None else {}),
                         # FreeLLMAPI opt-in: маркер `llm: freellmapi` в теле issue.

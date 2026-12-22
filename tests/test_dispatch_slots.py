@@ -6,7 +6,10 @@
   HARNESS_KEY_SLOTS (по умолчанию 1) остаётся fallback-коридором без ключей;
   один active = один занятый слот; занятость SubQ считается ПО КЛЮЧАМ;
 - за один запуск dispatch поднимает не больше свободных слотов;
-- слот issue = issue % N (0 → N), тот же, что в work/scripts/key_slots.py;
+- SubQ-слот канонический: блок индекса i = (i-1)*limit+1..i*limit; issue
+  выбирает из ЖИВЫХ канонических номеров ((issue-1) % len), как в
+  work/scripts/key_slots.py; пустой ключ блока не подменяется чужим;
+- NVIDIA-слот issue = issue % N (0 → N), тот же, что в work/scripts/key_slots.py;
 - watchdog снимает застрявшие active пачкой (все слоты, не только первый).
 """
 from __future__ import annotations
@@ -453,18 +456,83 @@ class KeyCapacityUnitTest(unittest.TestCase):
             dispatch.dispatch_slot_capacity(env=env, config=config), 10
         )
 
-    def test_first_slot_is_first_live_key_not_base_name(self) -> None:
-        # Пустой SUBQ_API_KEY + живой _2: «слот 1» = первый ЖИВОЙ ключ (ordinal),
-        # а не обязательно базовое имя.
+    def test_canonical_slot_numbers_follow_key_indices(self) -> None:
+        # Слот принадлежит каноническому индексу: блок i = (i-1)*limit+1..i*limit.
+        self.assertEqual(
+            dispatch.subq_slot_numbers(
+                {"SUBQ_API_KEY_2": "k2", "HARNESS_KEY_LIMIT_SUBQ": "5"}
+            ),
+            [6, 7, 8, 9, 10],
+        )
+        self.assertEqual(
+            dispatch.subq_slot_numbers(
+                {
+                    "SUBQ_API_KEY": "k1",
+                    "SUBQ_API_KEY_2": "k2",
+                    "HARNESS_KEY_LIMIT_SUBQ": "2",
+                }
+            ),
+            [1, 2, 3, 4],
+        )
+        # Мусорные имена не превращаются в слоты; без ключей слотов нет.
+        self.assertEqual(
+            dispatch.subq_slot_numbers(
+                {"SUBQ_API_KEY_1": "x", "SUBQ_API_KEY_02": "y", "SUBQ_API_KEY_17": "z"}
+            ),
+            [],
+        )
+        self.assertEqual(dispatch.subq_slot_numbers({}), [])
+
+    def test_issue_slot_selection_matches_work_canonical(self) -> None:
+        # work/key_slots.py: candidates[(issue - 1) % len(candidates)] по живым
+        # каноническим номерам — core и work выбирают один и тот же ключ.
+        only_second = {"SUBQ_API_KEY_2": "k2", "HARNESS_KEY_LIMIT_SUBQ": "5"}
+        slots = [6, 7, 8, 9, 10]
+        self.assertEqual(
+            [
+                dispatch.subq_slot_for_issue(issue, only_second)
+                for issue in range(1, 11)
+            ],
+            slots + slots,
+        )
+        self.assertIsNone(dispatch.subq_slot_for_issue(1, {}))
+        self.assertIsNone(dispatch.subq_slot_for_issue(0, only_second))
+
+    def test_capacity_uses_live_limits_even_when_base_key_missing(self) -> None:
+        # Ёмкость = Σ лимитов живых ключей (5), хотя слоты живого ключа 2 —
+        # 6..10: номер слота не обязан быть <= ёмкости (как в work).
+        env = {"SUBQ_API_KEY": "", "SUBQ_API_KEY_2": "k2"}
+        out = io.StringIO()
+        with redirect_stdout(out):
+            capacity = dispatch.dispatch_slot_capacity(env=env)
+        self.assertEqual(capacity, 5)
+        log = out.getvalue()
+        self.assertIn("keys=1 × limit=5 = 5", log)
+        self.assertIn("SubQ slot grid", log)
+        self.assertIn("до 10", log)
+        self.assertNotIn("k2", log)
+
+    def test_empty_base_key_does_not_shift_slots_to_second_key(self) -> None:
+        # Пустой SUBQ_API_KEY + живой _2: ordinal-подмена ЗАПРЕЩЕНА каноном.
+        # Слот 1 принадлежит индексу 1 (SUBQ_API_KEY) и fail-closed; живой _2
+        # занимает свой канонический блок 6..10.
         env = {
             "SUBQ_API_KEY": "",
             "SUBQ_API_KEY_2": "k2",
             "HARNESS_KEY_LIMIT_SUBQ": "5",
         }
-        self.assertEqual(dispatch.subq_key_names(env), ["SUBQ_API_KEY_2"])
-        self.assertEqual(dispatch.subq_key_for_slot(1, env), "SUBQ_API_KEY_2")
-        self.assertEqual(dispatch.subq_key_for_slot(5, env), "SUBQ_API_KEY_2")
-        self.assertIsNone(dispatch.subq_key_for_slot(6, env))
+        out = io.StringIO()
+        with redirect_stdout(out):
+            mapped = [dispatch.subq_key_for_slot(slot, env) for slot in range(1, 12)]
+        self.assertEqual(
+            mapped, [None] * 5 + ["SUBQ_API_KEY_2"] * 5 + [None]
+        )
+        log = out.getvalue()
+        # Причина отказа видна в логе, значение ключа _2 в него не попадает.
+        self.assertIn("SUBQ_API_KEY", log)
+        self.assertIn("fail-closed", log)
+        self.assertIn("без подмены", log)
+        self.assertNotIn("k2", log)
 
     def test_key_values_never_leak(self) -> None:
         env = {"SUBQ_API_KEY": "secret-one", "SUBQ_API_KEY_2": "secret-two"}
@@ -857,6 +925,35 @@ class DispatchSlotsTest(unittest.TestCase):
             self.assertRegex(inputs["key_slot"], r"^[1-9][0-9]?$")
             self.assertNotIn("test-subq-key", str(inputs))
 
+    def test_empty_base_key_dispatches_second_key_on_canonical_slots(self) -> None:
+        # Пустой SUBQ_API_KEY + живой _2: задачи получают канонические слоты
+        # 6..10 (блок ключа 2), а не плотные 1..5 (мёртвый блок 1). Иначе
+        # живого ключа не достиг бы никто.
+        api = self._api(
+            {
+                "harness:task": [
+                    make_issue(n, ["harness:task", "target:sandbox"])
+                    for n in range(1, 7)
+                ]
+            }
+        )
+        code, out = self._run_dispatch(
+            api,
+            None,
+            subq=True,
+            extra_env={"SUBQ_API_KEY": "", "SUBQ_API_KEY_2": "test-subq-key-2"},
+        )
+        self.assertEqual(code, 0)
+        inputs = [call.args[3] for call in api.dispatch_workflow.call_args_list]
+        self.assertEqual(len(inputs), 5)
+        self.assertEqual(
+            sorted(item["key_slot"] for item in inputs), ["10", "6", "7", "8", "9"]
+        )
+        # Слот уходит в work как канонический номер, значения ключей скрыты.
+        self.assertEqual(dispatched_subq_keys(out), ["SUBQ_API_KEY_2"] * 5)
+        self.assertIn("slots=5", out)
+        self.assertNotIn("test-subq-key", out)
+
     def test_two_subq_keys_never_exceed_per_key_limit(self) -> None:
         # 12 pending при 2 ключах × лимит 5: стартуют 10, и каждый ключ
         # получает ровно 5 задач — ни один не перегружен.
@@ -925,13 +1022,19 @@ class DispatchSlotsTest(unittest.TestCase):
                 ),
             }
 
-        api = self._api({}, {7: [progress("2")], 8: [progress("мусор")]})
-        self.assertEqual(dispatch.active_subq_key_slot(api, "o/r", 7, 10), 2)
+        api = self._api({}, {7: [progress("8")], 8: [progress("мусор")]})
+        valid = [6, 7, 8, 9, 10]
+        self.assertEqual(dispatch.active_subq_key_slot(api, "o/r", 7, valid), 8)
         # Старый прогон без записанного слота или мусор → None (fallback).
-        self.assertIsNone(dispatch.active_subq_key_slot(api, "o/r", 8, 10))
-        self.assertIsNone(dispatch.active_subq_key_slot(api, "o/r", 9, 10))
-        # Слот вне текущей ёмкости не принимаем.
-        self.assertIsNone(dispatch.active_subq_key_slot(api, "o/r", 7, 1))
+        self.assertIsNone(dispatch.active_subq_key_slot(api, "o/r", 8, valid))
+        self.assertIsNone(dispatch.active_subq_key_slot(api, "o/r", 9, valid))
+        # Слот мёртвого блока не принимаем (ключ 1 не настроен).
+        self.assertIsNone(dispatch.active_subq_key_slot(api, "o/r", 7, [1, 2, 3, 4, 5]))
+        # Верхняя граница — канонический номер, а не ёмкость: слот 8 валиден
+        # при ёмкости 5 (жив только ключ 2).
+        self.assertEqual(
+            dispatch.active_subq_key_slot(api, "o/r", 7, [6, 7, 8, 9, 10]), 8
+        )
 
     def test_active_occupancy_uses_persisted_key_not_recomputed(self) -> None:
         # Issue 7 при текущих 10 слотах пересчиталась бы в слот 7 (ключ 2),
