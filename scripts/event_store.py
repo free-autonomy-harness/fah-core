@@ -141,23 +141,49 @@ def append_event(
     if unknown:
         raise EventError(f"unknown event fields: {', '.join(unknown)}")
     for field in _REQUIRED:
-        if not str(event.get(field) or "").strip():
+        value = event.get(field)
+        if not isinstance(value, str):
+            # .strip() ниже: не-str дал бы сырой AttributeError.
+            raise EventError(f"event.{field} must be a string")
+        if not value.strip():
             raise EventError(f"event.{field} must be non-empty")
     if event.get("schema") not in (None, SCHEMA):
         raise EventError(f"event.schema must be {SCHEMA}")
-    if event.get("run_id") is not None and not str(event["run_id"]).isdigit():
-        raise EventError("event.run_id must contain only digits")
+    if event.get("run_id") is not None:
+        try:
+            run_id = str(event["run_id"])
+        except ValueError as exc:  # огромный int: лимит int→str в CPython
+            raise EventError("event.run_id must contain only digits") from exc
+        if not run_id.isdigit():
+            raise EventError("event.run_id must contain only digits")
 
     try:
         record = _redact(dict(event), secret_values)
         _ensure_utf8(record)
+    except EventError:
+        raise
     except RecursionError as exc:
         raise EventError("event is nested too deeply") from exc
+    except (ValueError, TypeError) as exc:
+        # Например, str() огромного int-ключа словаря внутри detail.
+        raise EventError(f"event is not JSON serializable: {exc}") from exc
     record["schema"] = SCHEMA
     record["type"] = record["type"].strip()
     record["title"] = record["title"].strip()
-    record["id"] = str(record.get("id") or _event_id(record))
-    record["received_at"] = str(record.get("received_at") or utcnow())
+    try:
+        record["id"] = str(record.get("id") or _event_id(record))
+        record["received_at"] = str(record.get("received_at") or utcnow())
+        payload = (
+            json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+        ).encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise EventError(f"event is not UTF-8 encodable: {exc}") from exc
+    except RecursionError as exc:
+        raise EventError("event is nested too deeply") from exc
+    except (ValueError, TypeError, AttributeError) as exc:
+        # Огромный int в событии (лимит int→str), set/object() и прочие
+        # не-JSON значения: доменная EventError вместо сырых ошибок.
+        raise EventError(f"event is not JSON serializable: {exc}") from exc
 
     target = Path(path)
     try:
@@ -189,12 +215,6 @@ def append_event(
                 ):
                     return existing, False
             handle.seek(0, os.SEEK_END)
-            try:
-                payload = (
-                    json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
-                ).encode("utf-8")
-            except (UnicodeEncodeError, RecursionError) as exc:
-                raise EventError(f"event is not UTF-8 encodable: {exc}") from exc
             if tail and tail != b"\n":
                 # Файл без завершающего перевода строки: иначе новая запись
                 # склеится с последней строкой и обе станут нечитаемыми.

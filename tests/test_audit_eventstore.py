@@ -6,6 +6,8 @@
 отбрасывает первую запись, а неоткрываемый путь даёт доменную EventError.
 read_events на отсутствующий файл отдаёт `[]`, а на битый симлинк, каталог
 или файл без прав — EventError (а не сырой OSError и не молчаливый `[]`).
+Несериализуемые значения в самом событии (огромный int, set/object(),
+не-str type/title) тоже дают доменную EventError и не создают файл.
 """
 from __future__ import annotations
 
@@ -44,6 +46,81 @@ class EventStoreJsonLimitsTest(unittest.TestCase):
         )
         self.assertTrue(created)
         self.assertEqual([item["id"] for item in read_events(self.path)], [record["id"]])
+
+
+class EventStoreWriteSideValuesTest(unittest.TestCase):
+    """Несериализуемые значения в самом событии → доменная EventError.
+
+    Огромный int (лимит int→str в ``json.dumps``), ``set``/``object()`` и
+    не-str ``type``/``title`` раньше давали сырые ValueError/TypeError/
+    AttributeError; при наличии ``id`` файл успевал создаться пустым до
+    падения сериализации.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "data" / "events.jsonl"
+
+    def test_huge_int_in_event_is_domain_error(self) -> None:
+        cases = {
+            "field": {"type": "daily_digest", "title": "ok", "detail": 10**5000},
+            "field with id": {
+                "type": "daily_digest",
+                "title": "ok",
+                "id": "fixed",
+                "detail": 10**5000,
+            },
+            "id": {"type": "daily_digest", "title": "ok", "id": 10**5000},
+            "run_id": {"type": "daily_digest", "title": "ok", "run_id": 10**5000},
+        }
+        for name, event in cases.items():
+            with self.subTest(case=name), self.assertRaises(EventError):
+                append_event(self.path, event)
+        self.assertFalse(self.path.exists())
+
+    def test_non_json_value_in_event_is_domain_error(self) -> None:
+        cases = {
+            "set": {"type": "daily_digest", "title": "ok", "detail": {1, 2}},
+            "object": {"type": "daily_digest", "title": "ok", "detail": object()},
+            "object with id": {
+                "type": "daily_digest",
+                "title": "ok",
+                "id": "fixed",
+                "detail": object(),
+            },
+        }
+        for name, event in cases.items():
+            with self.subTest(case=name), self.assertRaises(EventError):
+                append_event(self.path, event)
+        self.assertFalse(self.path.exists())
+
+    def test_non_string_type_and_title_are_domain_error(self) -> None:
+        for field in ("type", "title"):
+            for value in (5, None, ["x"]):
+                event = {"type": "daily_digest", "title": "ok", field: value}
+                with self.subTest(field=field, value=value), self.assertRaises(
+                    EventError
+                ):
+                    append_event(self.path, event)
+        self.assertFalse(self.path.exists())
+
+    def test_invalid_event_does_not_touch_existing_store(self) -> None:
+        record, created = append_event(
+            self.path, {"type": "daily_digest", "title": "first"}
+        )
+        self.assertTrue(created)
+        before = self.path.read_bytes()
+        cases = (
+            {"type": "daily_digest", "title": "ok", "detail": 10**5000},
+            {"type": "daily_digest", "title": "ok", "detail": {1, 2}},
+            {"type": 5, "title": "ok"},
+        )
+        for event in cases:
+            with self.assertRaises(EventError):
+                append_event(self.path, event)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(read_events(self.path), [record])
 
 
 class EventStoreDedupTest(unittest.TestCase):
