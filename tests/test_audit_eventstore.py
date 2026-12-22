@@ -1,15 +1,25 @@
-"""Строка event-store с int >4300 цифр не должна ломать чтение и запись.
+"""Битые строки event-store не должны ломать чтение и запись.
 
-Контракт: битые строки пропускаются. ValueError от лимита CPython на
-int-строку раньше вылетал из read_events и из dedup-скана append_event.
+Контракт: битые строки (огромный int, битый UTF-8, мусорный хвост)
+пропускаются, а не валят read_events и dedup-скан append_event. Append не
+склеивает новую запись с последней строкой без `\\n`, BOM в начале файла не
+отбрасывает первую запись, а неоткрываемый путь даёт доменную EventError.
 """
 from __future__ import annotations
 
+import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.event_store import append_event, read_events
+from scripts.event_store import SCHEMA, EventError, append_event, read_events
+
+
+def _line(event_id: str) -> bytes:
+    return (
+        json.dumps({"schema": SCHEMA, "id": event_id, "type": "t", "title": "x"}) + "\n"
+    ).encode("utf-8")
 
 
 class EventStoreJsonLimitsTest(unittest.TestCase):
@@ -32,6 +42,106 @@ class EventStoreJsonLimitsTest(unittest.TestCase):
         )
         self.assertTrue(created)
         self.assertEqual([item["id"] for item in read_events(self.path)], [record["id"]])
+
+
+class EventStoreCorruptBytesTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "data" / "events.jsonl"
+        self.path.parent.mkdir(parents=True)
+
+    def test_read_skips_invalid_utf8_bytes(self) -> None:
+        self.path.write_bytes(
+            b"\xff\xfe broken at start\n"
+            + _line("valid-1")
+            + b"\x80 broken in middle\n"
+            + _line("valid-2")
+            + b"\xff broken at end"
+        )
+        self.assertEqual(
+            [item["id"] for item in read_events(self.path)], ["valid-1", "valid-2"]
+        )
+
+    def test_append_dedup_scan_skips_invalid_utf8_bytes(self) -> None:
+        first, created = append_event(
+            self.path, {"type": "daily_digest", "title": "First", "run_id": "1"}
+        )
+        self.assertTrue(created)
+        with self.path.open("ab") as handle:
+            handle.write(b"\xff\xfe broken\n")
+        existing, created = append_event(
+            self.path, {"type": "daily_digest", "title": "First", "run_id": "1"}
+        )
+        self.assertFalse(created)
+        self.assertEqual(existing["id"], first["id"])
+        second, created = append_event(
+            self.path, {"type": "daily_digest", "title": "Second", "run_id": "2"}
+        )
+        self.assertTrue(created)
+        self.assertEqual(
+            [item["id"] for item in read_events(self.path)],
+            [first["id"], second["id"]],
+        )
+
+    def test_append_after_line_without_trailing_newline(self) -> None:
+        first, _ = append_event(
+            self.path, {"type": "daily_digest", "title": "First", "run_id": "1"}
+        )
+        data = self.path.read_bytes()
+        self.assertTrue(data.endswith(b"\n"))
+        self.path.write_bytes(data[:-1])
+        second, created = append_event(
+            self.path, {"type": "daily_digest", "title": "Second", "run_id": "2"}
+        )
+        self.assertTrue(created)
+        self.assertEqual(
+            [item["id"] for item in read_events(self.path)],
+            [first["id"], second["id"]],
+        )
+
+    def test_append_after_garbage_tail_without_trailing_newline(self) -> None:
+        first, _ = append_event(
+            self.path, {"type": "daily_digest", "title": "First", "run_id": "1"}
+        )
+        with self.path.open("ab") as handle:
+            handle.write(b'{"broken":')
+        second, created = append_event(
+            self.path, {"type": "daily_digest", "title": "Second", "run_id": "2"}
+        )
+        self.assertTrue(created)
+        self.assertEqual(
+            [item["id"] for item in read_events(self.path)],
+            [first["id"], second["id"]],
+        )
+
+    def test_append_to_empty_file_starts_without_blank_line(self) -> None:
+        record, created = append_event(
+            self.path, {"type": "daily_digest", "title": "Daily"}
+        )
+        self.assertTrue(created)
+        self.assertEqual(read_events(self.path), [record])
+        self.assertFalse(self.path.read_bytes().startswith(b"\n"))
+
+    def test_bom_at_start_is_ignored(self) -> None:
+        record, _ = append_event(
+            self.path, {"type": "daily_digest", "title": "Bom", "run_id": "7"}
+        )
+        self.path.write_bytes(b"\xef\xbb\xbf" + self.path.read_bytes())
+        self.assertEqual([item["id"] for item in read_events(self.path)], [record["id"]])
+        existing, created = append_event(
+            self.path, {"type": "daily_digest", "title": "Bom", "run_id": "7"}
+        )
+        self.assertFalse(created)
+        self.assertEqual(existing["id"], record["id"])
+
+    def test_append_broken_symlink_is_domain_error(self) -> None:
+        os.symlink(self.path.parent / "no-such-dir" / "target.jsonl", self.path)
+        with self.assertRaises(EventError) as raised:
+            append_event(self.path, {"type": "daily_digest", "title": "Daily"})
+        message = str(raised.exception)
+        self.assertIn(str(self.path), message)
+        self.assertIn("symlink", message)
 
 
 if __name__ == "__main__":

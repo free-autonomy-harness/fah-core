@@ -55,6 +55,36 @@ def _redact(value: Any, secret_values: Iterable[str]) -> Any:
     return value
 
 
+def _decode_line(raw: bytes, *, first: bool = False) -> str:
+    """Декодировать строку файла, не падая на битых байтах.
+
+    Битые последовательности заменяются на U+FFFD: такая строка не пройдёт
+    ``json.loads`` и будет пропущена как любая другая битая строка. BOM в
+    начале файла отбрасывается, чтобы первая валидная запись не терялась.
+    """
+    try:
+        line = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        line = raw.decode("utf-8", errors="replace")
+    if first and line.startswith("\ufeff"):
+        line = line[1:]
+    return line
+
+
+def _open_store(target: Path, mode: str):
+    """Открыть event-store или поднять доменную ошибку вместо OSError."""
+    try:
+        return target.open(mode)
+    except OSError as exc:
+        if target.is_symlink() and not target.exists():
+            raise EventError(
+                f"event store path is a broken symlink: {target}"
+            ) from exc
+        raise EventError(
+            f"cannot open event store {target}: {exc.strerror or exc}"
+        ) from exc
+
+
 def _event_id(event: dict[str, Any]) -> str:
     run_id = str(event.get("run_id") or "").strip()
     if run_id:
@@ -100,12 +130,20 @@ def append_event(
     record["received_at"] = str(record.get("received_at") or utcnow())
 
     target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with target.open("a+", encoding="utf-8") as handle:
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise EventError(
+            f"cannot prepare event store {target}: {exc.strerror or exc}"
+        ) from exc
+    with _open_store(target, "a+b") as handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         try:
             handle.seek(0)
-            for line in handle:
+            tail = b""
+            for index, raw in enumerate(handle):
+                tail = raw[-1:]
+                line = _decode_line(raw, first=index == 0)
                 try:
                     existing = json.loads(line)
                 except (ValueError, RecursionError):
@@ -115,7 +153,14 @@ def append_event(
                 if isinstance(existing, dict) and str(existing.get("id")) == record["id"]:
                     return existing, False
             handle.seek(0, os.SEEK_END)
-            handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+            payload = (
+                json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+            ).encode("utf-8")
+            if tail and tail != b"\n":
+                # Файл без завершающего перевода строки: иначе новая запись
+                # склеится с последней строкой и обе станут нечитаемыми.
+                payload = b"\n" + payload
+            handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
         finally:
@@ -137,10 +182,10 @@ def read_events(
         return []
     events: list[dict[str, Any]] = []
     found_after = not after_id
-    with target.open("r", encoding="utf-8") as handle:
-        for line in handle:
+    with target.open("rb") as handle:
+        for index, raw in enumerate(handle):
             try:
-                item = json.loads(line)
+                item = json.loads(_decode_line(raw, first=index == 0))
             except (ValueError, RecursionError):
                 # см. append_event: битая строка пропускается, а не валит чтение.
                 continue
