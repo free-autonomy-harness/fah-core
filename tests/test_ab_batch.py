@@ -1451,6 +1451,40 @@ class CollectMetricsJsonLimitsTest(unittest.TestCase):
         )
         self.assertEqual(metrics["cost_usd"], ab_batch.COST_UNKNOWN)
 
+    def test_collect_metrics_cost_sum_overflow_is_unknown(self):
+        # Две конечные цены 1e308: сумма переполняется в inf, но в cost_usd
+        # попадает unknown, а не inf.
+        metrics = self._collect_artifact(
+            {
+                "meta.json": make_meta(),
+                "usage-a.json": json.dumps({"estimated_cost_usd": 1e308}),
+                "usage-b.json": json.dumps({"estimated_cost_usd": 1e308}),
+            }
+        )
+        self.assertEqual(metrics["cost_usd"], ab_batch.COST_UNKNOWN)
+
+    def test_collect_metrics_keeps_single_huge_cost(self):
+        # Одиночная конечная 1e308 остаётся известной стоимостью.
+        metrics = self._collect_artifact(
+            {
+                "meta.json": make_meta(),
+                "usage.json": json.dumps({"estimated_cost_usd": 1e308}),
+            }
+        )
+        self.assertEqual(metrics["cost_usd"], 1e308)
+
+    def test_collect_metrics_non_finite_cost_is_unknown(self):
+        # NaN/Infinity из json.loads: цена не known.
+        for token in ("Infinity", "-Infinity", "NaN"):
+            with self.subTest(token=token):
+                metrics = self._collect_artifact(
+                    {
+                        "meta.json": make_meta(),
+                        "usage.json": '{"estimated_cost_usd": ' + token + "}",
+                    }
+                )
+                self.assertEqual(metrics["cost_usd"], ab_batch.COST_UNKNOWN)
+
     def test_collect_metrics_drops_duration_sum_overflow(self):
         # Каждое значение finite, но сумма переполняется в inf.
         metrics = self._collect_artifact(
@@ -1483,6 +1517,47 @@ class CollectMetricsJsonLimitsTest(unittest.TestCase):
             layout={"meta.json": make_meta(), "memory.json": "unreadable"}
         )
         self.assertIsNone(metrics["lessons"])
+
+
+class UsageCostUsdTests(unittest.TestCase):
+    """usage_cost_usd: нефинитный итог не пропускается как стоимость."""
+
+    def _report(self, tmp, total, rows_cost=1.0):
+        path = Path(tmp) / "usage.json"
+        path.write_text(json.dumps({"estimated_cost_usd": rows_cost}), encoding="utf-8")
+        return {
+            "rows": [{"file": str(path), "estimated_cost_usd": rows_cost}],
+            "totals": {"estimated_cost_usd": total, "cost_unknown_count": 0},
+        }
+
+    def test_non_finite_total_is_unknown(self):
+        # Старый/чужой отчёт с inf или NaN в totals: не пропускаем наружу.
+        with tempfile.TemporaryDirectory() as tmp:
+            for total in (float("inf"), float("-inf"), float("nan"), None, "garbage"):
+                with self.subTest(total=total):
+                    self.assertEqual(
+                        ab_batch.usage_cost_usd(self._report(tmp, total)),
+                        ab_batch.COST_UNKNOWN,
+                    )
+
+    def test_finite_total_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for total, expected in ((0.25, 0.25), (0.0, 0.0), (1e308, 1e308)):
+                with self.subTest(total=total):
+                    self.assertEqual(
+                        ab_batch.usage_cost_usd(self._report(tmp, total)), expected
+                    )
+
+    def test_non_finite_file_cost_is_not_known(self):
+        # usage_file_has_cost не считает NaN/Infinity ценой файла.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "usage.json"
+            path.write_text('{"estimated_cost_usd": Infinity}', encoding="utf-8")
+            report = {
+                "rows": [{"file": str(path)}],
+                "totals": {"estimated_cost_usd": 0.0},
+            }
+            self.assertEqual(ab_batch.usage_cost_usd(report), ab_batch.COST_UNKNOWN)
 
 
 class ProbeArtifactsRetentionTest(unittest.TestCase):

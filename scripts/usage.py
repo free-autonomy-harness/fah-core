@@ -66,6 +66,14 @@ def _cost(data: dict[str, Any]) -> float | None:
 
 
 def aggregate(directory: Path) -> dict[str, Any]:
+    """Собрать usage*.json каталога в rows и totals.
+
+    ``totals["estimated_cost_usd"]`` — float, пока сумма конечна, и None,
+    если сумма конечных цен переполнилась в ±inf: нефинитный итог в отчёт
+    не пишется. ``cost_unknown_count`` считает файлы с неизвестной ценой и
+    файлы, чей вклад не вошёл в итог из-за переполнения (итог тогда —
+    не число, а unknown).
+    """
     rows: list[dict[str, Any]] = []
     totals: dict[str, Any] = {
         "api_calls": 0,
@@ -95,8 +103,16 @@ def aggregate(directory: Path) -> dict[str, Any]:
         totals["output_tokens"] += row["output_tokens"]
         if cost is None:
             totals["cost_unknown_count"] += 1
+            continue
+        current = totals["estimated_cost_usd"]
+        candidate = None if current is None else current + cost
+        if candidate is not None and math.isfinite(candidate):
+            totals["estimated_cost_usd"] = candidate
         else:
-            totals["estimated_cost_usd"] += cost
+            # Каждая цена конечна, но сумма переполнилась в ±inf: итог
+            # неизвестен (None), вклад файла помечается unknown.
+            totals["estimated_cost_usd"] = None
+            totals["cost_unknown_count"] += 1
     return {"rows": rows, "totals": totals}
 
 

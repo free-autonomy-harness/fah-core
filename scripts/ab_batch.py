@@ -197,9 +197,13 @@ def usage_file_has_cost(path: object) -> bool:
         if value is None or isinstance(value, bool):
             continue
         try:
-            float(value)
+            number = float(value)
         except (TypeError, ValueError, OverflowError):
             # OverflowError — огромный int из JSON (309+ цифр): это мусор.
+            continue
+        if not math.isfinite(number):
+            # NaN/Infinity из json.loads: aggregate такую цену тоже не берёт
+            # (row cost = None), поэтому known-ценой она не считается.
             continue
         return True
     return False
@@ -211,7 +215,8 @@ def usage_cost_usd(report: dict[str, Any]) -> float | str:
     ``usage.aggregate`` подставляет 0.0, когда цены в usage-файле нет, поэтому
     одних rows/totals недостаточно: total known только если цена есть в каждом
     usage-файле (иначе это нижняя граница, а не стоимость). Явный 0.0 остаётся
-    known-ценой.
+    known-ценой. Нефинитный totals (переполнение суммы, старый отчёт с inf/NaN)
+    тоже COST_UNKNOWN: бесконечность — не стоимость.
     """
     rows = report.get("rows") or []
     if not rows:
@@ -222,7 +227,18 @@ def usage_cost_usd(report: dict[str, Any]) -> float | str:
     ):
         return COST_UNKNOWN
     totals = report.get("totals") or {}
-    return round(float(totals.get("estimated_cost_usd") or 0.0), 6)
+    total = totals.get("estimated_cost_usd")
+    if total is None or isinstance(total, bool):
+        return COST_UNKNOWN
+    try:
+        value = float(total)
+    except (TypeError, ValueError, OverflowError):
+        return COST_UNKNOWN
+    if not math.isfinite(value):
+        # Переполнение суммы конечных цен (или старый отчёт с inf/NaN):
+        # не пропускаем нефинитную стоимость наружу.
+        return COST_UNKNOWN
+    return round(value, 6)
 
 
 def ensure_llm_marker(body: str, llm: str) -> str:
