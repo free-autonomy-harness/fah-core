@@ -608,6 +608,37 @@ class MainOwnedNewsAllowlistTest(unittest.TestCase):
             base, main, b'{"updated_at": "\xff"}'
         ))
 
+    def test_deeply_nested_json_is_refused_not_raised(self) -> None:
+        # Валидный JSON глубже лимита рекурсии парсера: json.loads бросает
+        # RecursionError. Это невалидный снимок (fail-closed отказ), а не
+        # падение merge трейсбеком.
+        deep = "[" * 200_000 + "]" * 200_000
+        base = {"updated_at": "t0", "sources": ["a"], "items": [{"id": 1}]}
+        main = {"updated_at": "t2", "sources": ["a"], "items": [{"id": 1}]}
+        self.assertFalse(can_discard_pr_news_snapshot(base, main, deep))
+        self.assertFalse(can_discard_pr_news_snapshot(deep, main, base))
+
+    @staticmethod
+    def _nested_payload(depth: int, leaf: str = "0") -> str:
+        return '{"k": ' * depth + leaf + "}" * depth
+
+    def test_parseable_but_deep_json_is_refused_not_raised(self) -> None:
+        # Валидный JSON, который json.loads ещё принимает, но глубже лимита
+        # рекурсии json.dumps/сравнения в identity: отказ, не RecursionError.
+        payload = self._nested_payload(30_000)
+        base = '{"updated_at": "t0", "items": [{"payload": ' + payload + "}]}"
+        main = '{"updated_at": "t1", "items": [{"payload": ' + payload + "}]}"
+        pr = '{"updated_at": "t2", "items": [{"payload": ' + payload + "}]}"
+        self.assertFalse(can_discard_pr_news_snapshot(base, main, pr))
+
+    def test_normal_nested_json_still_works(self) -> None:
+        # Контроль: обычная глубина не превращается в отказ.
+        payload = self._nested_payload(10)
+        base = '{"updated_at": "t0", "items": [{"payload": ' + payload + "}]}"
+        main = '{"updated_at": "t1", "items": [{"payload": ' + payload + "}]}"
+        pr = '{"updated_at": "t2", "items": [{"payload": ' + payload + "}]}"
+        self.assertTrue(can_discard_pr_news_snapshot(base, main, pr))
+
 
 class MainOwnedNewsRebaseTest(unittest.TestCase):
     """Настоящий git по сценариям main-owned data/news.json."""
@@ -906,6 +937,49 @@ class MainOwnedNewsRebaseTest(unittest.TestCase):
         audit = stderr.getvalue()
         self.assertIn("news data/news.json: refuse PR snapshot", audit)
         self.assertIn("dropped entries without 50-cap rotation", audit)
+        self.assertEqual(self._origin_ref(sc, sc.branch), sc.pr_before)
+        self.assertEqual(self._origin_ref(sc, "main"), sc.main_ref)
+
+    def test_deeply_nested_news_snapshot_is_refused_not_raised(self) -> None:
+        # PR-снимок news.json глубже лимита рекурсии парсера: RecursionError
+        # обязан стать отказом (rebase не пушится), а не трейсбеком.
+        deep = "[" * 200_000 + "]" * 200_000 + "\n"
+        sc = self._build(
+            base_files={
+                "data/news.json": self._news_text("t0", ["a"], [{"id": 1}]),
+                "app.js": "console.log(1)\n",
+            },
+            pr_files={
+                "data/news.json": deep,
+                "app.js": "console.log(2)\n",
+            },
+            main_files={
+                "data/news.json": self._news_text("t2", ["a"], [{"id": 1}])
+            },
+        )
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertIsNone(rebase_pr_branch(sc.work, sc.branch, "main", ""))
+        self.assertEqual(self._origin_ref(sc, sc.branch), sc.pr_before)
+        self.assertEqual(self._origin_ref(sc, "main"), sc.main_ref)
+
+    def test_deeply_nested_regenerable_json_is_refused_not_raised(self) -> None:
+        # Generic regenerable data/*.json глубже лимита рекурсии: json.loads
+        # проходит, но merge_json_three_way рекурсивен. Отказ (rebase не
+        # пушится), а не трейсбек.
+        depth = 1500
+
+        def deep(leaf: str) -> str:
+            return '{"k": ' * depth + leaf + "}" * depth + "\n"
+
+        sc = self._build(
+            base_files={"data/feed.json": deep("0"), "app.js": "console.log(1)\n"},
+            pr_files={"data/feed.json": deep("1"), "app.js": "console.log(2)\n"},
+            main_files={"data/feed.json": deep("2")},
+        )
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertIsNone(rebase_pr_branch(sc.work, sc.branch, "main", ""))
         self.assertEqual(self._origin_ref(sc, sc.branch), sc.pr_before)
         self.assertEqual(self._origin_ref(sc, "main"), sc.main_ref)
 

@@ -53,6 +53,11 @@ _NEWS_VOLATILE_KEYS: frozenset[str] = frozenset({
 # (решение владельца R3 по T46). К sources лимит не применяется: у них
 # нет 50-cap, поэтому пропажа source объясняется только удалением в main.
 NEWS_LIST_LIMIT = 50
+# Явный предел вложенности news-снимка: валидный JSON может быть глубже
+# лимита рекурсии парсера, json.dumps и сравнения. Реальные снимки
+# генератора плоские (dict → items → item → поля), 128 — с большим запасом;
+# глубже — отказ (fail-closed), а не RecursionError в недрах merge.
+NEWS_SNAPSHOT_MAX_DEPTH = 128
 # Глубина истории для локального rebase: shallow clone publish не содержит
 # merge-base, а тянуть всю историю target'а незачем.
 REBASE_FETCH_DEPTH = 200
@@ -161,7 +166,9 @@ def _is_volatile_news_key(key: Any) -> bool:
 def _canonical_json(value: Any) -> str:
     try:
         return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
+        # Глубже лимита рекурсии dumps падает: repr итеративен и остаётся
+        # детерминированным ключом identity для таких значений.
         return repr(value)
 
 
@@ -208,11 +215,29 @@ def _equal_modulo_volatile(pr_value: Any, known_value: Any) -> bool:
     return pr_value == known_value
 
 
+def _json_too_deep(value: Any, limit: int = NEWS_SNAPSHOT_MAX_DEPTH) -> bool:
+    """Глубже ``limit``? Обход итеративный: не зависит от лимита рекурсии."""
+    stack: list[tuple[Any, int]] = [(value, 1)]
+    while stack:
+        current, depth = stack.pop()
+        if isinstance(current, dict):
+            children: list[Any] = list(current.values())
+        elif isinstance(current, list):
+            children = current
+        else:
+            continue
+        if children and depth >= limit:
+            return True
+        stack.extend((child, depth + 1) for child in children)
+    return False
+
+
 def _coerce_news_snapshot(value: Any) -> tuple[Any, bool]:
     """Привести снимок (parsed/text/bytes/None/_MISSING) к значению.
 
     Возвращает (значение, valid); None и _MISSING означают «файла нет».
-    Некорректный JSON — (значение-заглушка, False), вызывающий отказывает.
+    Некорректный JSON (в том числе глубже лимита вложенности) —
+    (значение-заглушка, False), вызывающий отказывает.
     """
     if value is None or value is _MISSING:
         return _MISSING, True
@@ -226,10 +251,11 @@ def _coerce_news_snapshot(value: Any) -> tuple[Any, bool]:
             )
             if not text.strip():
                 return _MISSING, False
-            return json.loads(text), True
-        except (json.JSONDecodeError, UnicodeDecodeError):
+            parsed = json.loads(text)
+        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
             return _MISSING, False
-    return value, True
+        return (_MISSING, False) if _json_too_deep(parsed) else (parsed, True)
+    return (_MISSING, False) if _json_too_deep(value) else (value, True)
 
 
 def _news_list_is_known(
@@ -335,7 +361,18 @@ def _news_snapshot_decision(base: Any, main: Any, pr: Any) -> tuple[bool, str]:
 
     Причина короткая и без содержимого новостей: она идёт в stderr-аудит
     (discard/keep/refuse), а не в лог с текстами ленты.
+
+    Fail-closed: валидный JSON глубже лимита рекурсии может упасть уже
+    после json.loads (json.dumps в identity, сравнение, Counter).
+    RecursionError здесь — такой же невалидный снимок, как JSONDecodeError.
     """
+    try:
+        return _news_snapshot_decision_inner(base, main, pr)
+    except RecursionError:
+        return False, "json nesting too deep"
+
+
+def _news_snapshot_decision_inner(base: Any, main: Any, pr: Any) -> tuple[bool, str]:
     base_value, base_ok = _coerce_news_snapshot(base)
     main_value, main_ok = _coerce_news_snapshot(main)
     pr_value, pr_ok = _coerce_news_snapshot(pr)
@@ -539,7 +576,7 @@ def resolve_generated_conflicts(
                 pr_value = (
                     json.loads(pr_text) if pr_text is not None else _MISSING
                 )
-            except (json.JSONDecodeError, TypeError):
+            except (json.JSONDecodeError, TypeError, RecursionError):
                 return False
             discard, reason = _news_snapshot_decision(
                 base_value, main_value, pr_value
@@ -561,14 +598,18 @@ def resolve_generated_conflicts(
             base_value = json.loads(base_text) if base_text is not None else _MISSING
             main_value = json.loads(main_text)
             pr_value = json.loads(pr_text) if pr_text is not None else _MISSING
-        except (json.JSONDecodeError, TypeError):
+        except (json.JSONDecodeError, TypeError, RecursionError):
             return False
-        merged, conflicts = merge_json_three_way(base_value, main_value, pr_value)
-        if conflicts or merged is _MISSING:
+        try:
+            merged, conflicts = merge_json_three_way(base_value, main_value, pr_value)
+            if conflicts or merged is _MISSING:
+                return False
+            merged_text = json.dumps(merged, indent=2, ensure_ascii=False) + "\n"
+        except RecursionError:
+            # Валидный, но глубже лимита рекурсии JSON: merge/dumps рекурсивны.
+            # Это неразрешимый файл, а не падение merge (fail-closed).
             return False
-        planned.append(
-            (path, json.dumps(merged, indent=2, ensure_ascii=False) + "\n")
-        )
+        planned.append((path, merged_text))
     for path, text in planned:
         target = repo_dir / path
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -607,7 +648,7 @@ def _apply_main_owned_news_after_rebase(
             base_value = json.loads(base_text) if base_text is not None else _MISSING
             main_value = json.loads(main_text)
             pr_value = json.loads(pr_text) if pr_text is not None else _MISSING
-        except (json.JSONDecodeError, TypeError):
+        except (json.JSONDecodeError, TypeError, RecursionError):
             _audit_news_decision(path, "refuse", "invalid json snapshot")
             return False
         discard, reason = _news_snapshot_decision(
