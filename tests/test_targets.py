@@ -22,20 +22,48 @@ class TargetsTest(unittest.TestCase):
                 self.assertTrue(check["name"])
                 self.assertTrue(check["run"])
 
-    def test_no_target_manifest_points_to_verify_or_manage_settings(self) -> None:
+    def test_immune_repo_targets_only_under_their_own_alias(self) -> None:
         # Вторая линия защиты: авторитетные проверки живут в immune-репо,
         # потому что core/tests не входят в kernel_paths.
+        # Решение владельца B (2026-12-22): review-fix должен уметь чинить PR
+        # в гейт-репо, поэтому манифесты для них разрешены (fah-core#402/#404)
+        # -- ровно под именем самого репозитория, без общего allow-all.
+        # Вторая линия защиты перенесена на слой токенов fah-work
+        # repo_scope.py: дефолтный immune-list сохранён, узкое исключение
+        # только для review-fix/pr-fix (fah-work#103). core/tests-and-kernel
+        # путь по-прежнему проходит kernel-гейт.
         immune_repos = {
-            "free-autonomy-harness/fah-verify",
-            "free-autonomy-harness/fah-manage-settings",
+            "free-autonomy-harness/fah-verify": "fah-verify",
+            "free-autonomy-harness/fah-manage-settings": "fah-manage-settings",
         }
         for path in sorted(TARGETS_DIR.glob("*.yml")):
             manifest = load_target(path.stem)
-            self.assertNotIn(
-                str(manifest["repo"]).lower(),
-                immune_repos,
-                f"{path.name} points the agent at an immune repository",
-            )
+            repo = str(manifest["repo"]).lower()
+            if repo not in immune_repos:
+                continue
+            with self.subTest(manifest=path.name):
+                # Указать на immune-репо можно только штатной регистрацией:
+                # имя файла и alias совпадают с именем репозитория.
+                self.assertEqual(
+                    immune_repos[repo],
+                    path.stem,
+                    f"{path.name} points the agent at an immune repository",
+                )
+                self.assertEqual(
+                    immune_repos[repo],
+                    manifest["alias"],
+                    f"{path.name}: alias must match the immune repository name",
+                )
+        # Обратная сторона: имя гейт-target'а не может вести в чужой репо
+        # (иначе review-fix ходил бы в подменённый репозиторий).
+        for repo, alias in immune_repos.items():
+            if (TARGETS_DIR / f"{alias}.yml").exists():
+                with self.subTest(alias=alias):
+                    self.assertEqual(
+                        str(load_target(alias)["repo"]).lower(),
+                        repo,
+                        f"target {alias!r} must point at {repo!r}",
+                    )
 
     def test_sandbox_manifest(self) -> None:
         manifest = load_target("sandbox")
