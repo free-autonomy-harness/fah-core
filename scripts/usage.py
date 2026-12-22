@@ -28,11 +28,15 @@ def _safe_float(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        result = float(value)
+        try:
+            result = float(value)
+        except (OverflowError, ValueError, TypeError):
+            # OverflowError — int из 309+ цифр не влезает в float.
+            return None
     elif isinstance(value, str):
         try:
             result = float(value.strip())
-        except ValueError:
+        except (OverflowError, ValueError):
             return None
     else:
         return None

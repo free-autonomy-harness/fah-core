@@ -65,6 +65,7 @@ import base64
 import functools
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -197,7 +198,8 @@ def usage_file_has_cost(path: object) -> bool:
             continue
         try:
             float(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            # OverflowError — огромный int из JSON (309+ цифр): это мусор.
             continue
         return True
     return False
@@ -1188,9 +1190,18 @@ class Batch:
             route_time = 0.0
             for attempt in attempts:
                 try:
-                    route_time += float(attempt.get("duration_s") or 0)
-                except (TypeError, ValueError):
+                    duration = float(attempt.get("duration_s") or 0)
+                except (TypeError, ValueError, OverflowError):
+                    # OverflowError — int из 309+ цифр не влезает в float.
                     continue
+                if not math.isfinite(duration) or duration < 0:
+                    # NaN/Infinity из json.loads или отрицательное время:
+                    # мусор, в wall_s его не пишем.
+                    continue
+                route_time += duration
+            if not math.isfinite(route_time):
+                # Сумма конечных значений переполнилась в inf.
+                route_time = 0.0
             metrics["wall_s"] = round(route_time, 1) if route_time else None
             metrics["meta_status"] = meta.get("status")
             try:

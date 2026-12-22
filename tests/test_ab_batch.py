@@ -1416,6 +1416,61 @@ class CollectMetricsJsonLimitsTest(unittest.TestCase):
         )
         self.assertIsNone(metrics["lessons"])
 
+    def test_collect_metrics_survives_huge_duration_int(self):
+        # int из 309/400 цифр не влезает в float: OverflowError не должен
+        # уходить наружу, duration считается unknown.
+        for digits in (309, 400):
+            with self.subTest(digits=digits):
+                metrics = self._collect_artifact(
+                    {"meta.json": json.dumps({"attempts": [
+                        {"kind": "route", "duration_s": int("9" * digits)},
+                    ]})}
+                )
+                self.assertEqual(metrics["attempts"], 1)
+                self.assertIsNone(metrics["wall_s"])
+
+    def test_collect_metrics_ignores_non_finite_or_negative_duration(self):
+        # NaN/Infinity из json.loads и отрицательное время не пишем в wall_s.
+        for duration in (float("nan"), float("inf"), float("-inf"), -1):
+            with self.subTest(duration=duration):
+                metrics = self._collect_artifact(
+                    {"meta.json": json.dumps({"attempts": [
+                        {"kind": "route", "duration_s": duration},
+                    ]})}
+                )
+                self.assertIsNone(metrics["wall_s"])
+
+    def test_collect_metrics_survives_huge_cost_int(self):
+        # usage_file_has_cost: float() на int из 400 цифр → OverflowError,
+        # стоимость считается unknown, сбор метрик не падает.
+        metrics = self._collect_artifact(
+            {
+                "meta.json": make_meta(),
+                "usage.json": json.dumps({"estimated_cost_usd": int("9" * 400)}),
+            }
+        )
+        self.assertEqual(metrics["cost_usd"], ab_batch.COST_UNKNOWN)
+
+    def test_collect_metrics_drops_duration_sum_overflow(self):
+        # Каждое значение finite, но сумма переполняется в inf.
+        metrics = self._collect_artifact(
+            {"meta.json": json.dumps({"attempts": [
+                {"kind": "route", "duration_s": 1e308},
+                {"kind": "route", "duration_s": 1e308},
+            ]})}
+        )
+        self.assertIsNone(metrics["wall_s"])
+
+    def test_collect_metrics_keeps_valid_duration_among_garbage(self):
+        metrics = self._collect_artifact(
+            {"meta.json": json.dumps({"attempts": [
+                {"kind": "route", "duration_s": int("9" * 400)},
+                {"kind": "route", "duration_s": -5},
+                {"kind": "route", "duration_s": 2.5},
+            ]})}
+        )
+        self.assertEqual(metrics["wall_s"], 2.5)
+
     @unittest.skipIf(os.geteuid() == 0, "root читает файл без прав")
     def test_collect_metrics_survives_unreadable_meta(self):
         metrics = self._collect_artifact(layout={"meta.json": "unreadable"})

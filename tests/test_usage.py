@@ -36,6 +36,12 @@ class SafeFloatTests(unittest.TestCase):
         self.assertIsNone(usage._safe_float(float("inf")))
         self.assertIsNone(usage._safe_float("-inf"))
 
+    def test_huge_int_is_unknown(self):
+        # int из 309+ цифр не влезает в float: OverflowError → None.
+        for digits in (309, 400):
+            with self.subTest(digits=digits):
+                self.assertIsNone(usage._safe_float(int("9" * digits)))
+
     def test_valid_numbers(self):
         cases = [
             (0, 0.0),
@@ -133,6 +139,19 @@ class AggregateTests(unittest.TestCase):
         self.assertTrue(row["cost_missing"])
         self.assertEqual(report["totals"]["estimated_cost_usd"], 0.0)
         self.assertEqual(report["totals"]["cost_unknown_count"], 1)
+
+    def test_huge_int_api_calls_does_not_crash(self):
+        # int из 309+ цифр в usage-файле: aggregate не падает, поле → 0.
+        for digits in (309, 400):
+            with self.subTest(digits=digits):
+                with tempfile.TemporaryDirectory() as tmp:
+                    write_usage(
+                        Path(tmp), "usage.json",
+                        {"route": "glm", "api_calls": int("9" * digits)},
+                    )
+                    report = self.aggregate(tmp)
+                self.assertEqual(report["rows"][0]["api_calls"], 0)
+                self.assertEqual(report["totals"]["api_calls"], 0)
 
     def test_missing_cost_is_unknown(self):
         with tempfile.TemporaryDirectory() as tmp:
