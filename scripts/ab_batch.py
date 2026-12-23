@@ -908,15 +908,49 @@ def disabled_routes(chain: list[str] | tuple[str, ...], pinned: str) -> str:
 
 
 # ---------------------------------------------------------------- report
+REPORT_TEXT_MAX = 500
+
+
+def safe_text(value: object, limit: int = REPORT_TEXT_MAX) -> str:
+    """Безопасный текст значения из JSON: не падает и не раздувается.
+
+    ``str()`` может бросить ValueError (int из 4300+ цифр) или RecursionError
+    (глубокая вложенность) — оба случая дают короткую заглушку. Результат
+    всегда усечён до ``limit``.
+    """
+    try:
+        text = value if isinstance(value, str) else str(value)
+    except (ValueError, RecursionError) as exc:
+        return f"<{type(value).__name__}: {type(exc).__name__}>"[:limit]
+    return text[:limit]
+
+
+def _empty_report(warning: str | None = None) -> dict[str, Any]:
+    """Пустой отчёт; warning сохранится при следующем write_report."""
+    report: dict[str, Any] = {"version": 1, "pairs": []}
+    if warning:
+        report["warnings"] = [warning]
+    return report
+
+
 def load_report(path: Path) -> dict[str, Any]:
+    """Отчёт прошлого прогона; нечитаемый отчёт пропускается, не роняя батч."""
     if not path.exists():
         return {"version": 1, "pairs": []}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {"version": 1, "pairs": []}
+    except (OSError, ValueError, RecursionError) as exc:
+        # ValueError покрывает JSONDecodeError/UnicodeDecodeError и лимит
+        # 4300 цифр у int; RecursionError — глубокая вложенность.
+        return _empty_report(
+            f"отчёт {path}: не читается ({type(exc).__name__}: {safe_text(exc, 200)})"
+        )
     if not isinstance(data, dict) or not isinstance(data.get("pairs"), list):
-        return {"version": 1, "pairs": []}
+        return _empty_report(f"отчёт {path}: нет объекта с парами")
+    version = data.get("version")
+    if isinstance(version, bool) or not isinstance(version, int):
+        # bool не число (как в соседних гардах): True не версия 1.
+        data["version"] = 1
     return data
 
 
@@ -1233,7 +1267,8 @@ class Batch:
             if PROVIDER_ERROR_RE.search(blob):
                 metrics["provider_error"] = True
             if meta.get("error"):
-                metrics["error"] = str(meta["error"])[:500]
+                # Глубокое/огромное значение не должно ронять сбор метрик.
+                metrics["error"] = safe_text(meta["error"])
         memory_path = dest / "memory.json"
         if memory_path.exists():
             memory: Any = None
@@ -1244,9 +1279,10 @@ class Batch:
             except (ValueError, RecursionError):
                 # Битый memory.json не должен ронять сбор метрик.
                 pass
-            except OSError:
-                # Каталог вместо файла или нет прав на чтение.
-                pass
+            except OSError as exc:
+                # Каталог вместо файла или нет прав на чтение: как у meta.json,
+                # фиксируем явную ошибку артефакта, а не глушим её.
+                metrics["error"] = f"artifact: memory.json: {exc.strerror or exc}"
             if isinstance(memory, dict):
                 lesson_ids = memory.get("lesson_ids")
                 if isinstance(lesson_ids, list):
