@@ -24,17 +24,26 @@ _REF_RE = re.compile(r"""(?:href|src)\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
 
 def entry_pages(root: Path) -> list[Path]:
     """HTML-страницы в корне репозитория (входные страницы сайта)."""
-    if not root.is_dir():
-        return []
     try:
+        if not root.is_dir():
+            return []
         entries = list(root.iterdir())
     except OSError:
-        # Корень нечитаем (права, битый mount): страниц не видно. Трейсбек
+        # Корень (или его предок) нечитаем: страниц не видно. Трейсбек
         # PermissionError не должен валить весь verify вместо отчёта.
         return []
-    return sorted(
-        path for path in entries if path.is_file() and path.suffix.lower() in HTML_SUFFIXES
-    )
+    pages: list[Path] = []
+    for path in entries:
+        if path.suffix.lower() not in HTML_SUFFIXES:
+            continue
+        try:
+            if path.is_file():
+                pages.append(path)
+        except OSError:
+            # stat запрещён (нет +x на корне): не отбрасываем молча —
+            # _read_page пометит страницу unreadable (fail-closed).
+            pages.append(path)
+    return sorted(pages)
 
 
 def _read(path: Path) -> str:
@@ -104,7 +113,13 @@ def _local_target(page: Path, ref: str, root: Path) -> Path | None:
         candidate.relative_to(root)
     except ValueError:
         return Path("/\0outside-repository")
-    if candidate.is_dir():
+    try:
+        is_dir = candidate.is_dir()
+    except OSError:
+        # stat запрещён/имя слишком длинное: не валим verify, exists() ниже
+        # пометит ссылку битой (fail-closed).
+        is_dir = False
+    if is_dir:
         candidate = candidate / "index.html"
     return candidate
 
