@@ -64,7 +64,12 @@ from publish.pr import (  # noqa: E402
     status_marker,
     wait_for_checks,
 )
-from publish.prepare import load_meta, load_patch, validate_meta  # noqa: E402
+from publish.prepare import (  # noqa: E402
+    MAX_ERROR_TEXT,
+    load_meta,
+    load_patch,
+    validate_meta,
+)
 from publish.revert import revert_merge  # noqa: E402
 from scripts import progress_check  # noqa: E402
 from scripts.common import (  # noqa: E402
@@ -124,6 +129,12 @@ from verify.run import verify  # noqa: E402
 
 FAILURE_VAR = "HARNESS_FAILURES"
 PAUSE_VAR = "HARNESS_PAUSED"
+# state уходит в state_comment с indent=2: глубже cap не сериализуем.
+MAX_STATE_DEPTH = 100
+# HARNESS_SUBAGENTS уходит в каждый git-субпроцесс: execve отклоняет одну
+# env-строку от 128 KiB (E2BIG, MAX_ARG_STRLEN), поэтому держим JSON вдвое
+# короче с запасом на остальной env.
+MAX_SUBAGENTS_ENV_BYTES = 64 * 1024
 
 
 class ProgressContradictionError(HarnessError):
@@ -1437,6 +1448,84 @@ def dispatch_kernel_merge(
     return True
 
 
+def _json_too_deep(value: Any, limit: int = MAX_STATE_DEPTH) -> bool:
+    """Итеративно: превышает ли JSON-значение depth-limit (без str/repr).
+
+    ``str()``/``repr()`` глубокого значения стоит сотни миллисекунд до
+    RecursionError, поэтому глубину проверяем до печати.
+    """
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > limit:
+            return True
+        if isinstance(node, dict):
+            stack.extend((child, depth + 1) for child in node.values())
+        elif isinstance(node, (list, tuple)):
+            stack.extend((child, depth + 1) for child in node)
+    return False
+
+
+def _check_json_depth(
+    value: Any, label: str = "harness state", limit: int = MAX_STATE_DEPTH
+) -> None:
+    """Итеративно проверить вложенность внешнего JSON-значения до дампа.
+
+    ``state_comment`` сериализует state с ``indent=2``: размер вывода
+    квадратичен по глубине (глубина 40000 → гигабайты), а на Python 3.12
+    рекурсивный энкодер ещё и падает RecursionError. common.py держат другие
+    PR, поэтому guard стоит на стороне вызывающего. Обход итеративный: на
+    том же входе рекурсивная проверка упала бы сама.
+    """
+    if _json_too_deep(value, limit):
+        raise HarnessError(
+            f"{label} is nested too deeply (limit {limit}); "
+            "refusing to serialize it"
+        )
+
+
+def _check_state_depth(value: Any, limit: int = MAX_STATE_DEPTH) -> None:
+    _check_json_depth(value, label="harness state", limit=limit)
+
+
+def _subagents_env_value(subagents: Any) -> str:
+    """JSON для HARNESS_SUBAGENTS: только dict, depth-guard и size-cap.
+
+    meta.json пишет агент: 40000-вложенный subagents проходит load_meta и
+    validate_meta, а json.dumps на нём падает RecursionError, чьё сообщение
+    содержит repr объекта (сотни килобайт). Guard итеративный, а сообщение
+    об ошибке короткое и без исходного исключения.
+
+    Size-cap: значение уходит в каждый git-субпроцесс через git_env(), а
+    execve отклоняет одну env-строку от 128 KiB (E2BIG). Плоский 10MB dict
+    проходит depth-guard (глубина 1), поэтому длину JSON в utf-8 ограничиваем
+    MAX_SUBAGENTS_ENV_BYTES. Превышение — HarnessError, как и depth-guard:
+    publish() превращает её в record_failure, а невалидный env не создаётся.
+    """
+    if not isinstance(subagents, dict):
+        return "{}"
+    _check_json_depth(subagents, label="artifact subagents")
+    try:
+        serialized = json.dumps(subagents)
+    except RecursionError:
+        raise HarnessError(
+            "artifact subagents is nested too deeply to serialize"
+        ) from None
+    except ValueError:
+        # int длиннее 4300 цифр: str() бросает ValueError ещё до записи
+        # результата; исходное сообщение не пробрасываем.
+        raise HarnessError(
+            "artifact subagents contains a value too large to serialize"
+        ) from None
+    size = len(serialized.encode("utf-8"))
+    if size > MAX_SUBAGENTS_ENV_BYTES:
+        raise HarnessError(
+            "artifact subagents is too large for the environment "
+            f"({size} bytes > {MAX_SUBAGENTS_ENV_BYTES}); refusing to export it"
+        )
+    return serialized
+
+
 def post_state(
     core: GitHub,
     repo: str,
@@ -1459,7 +1548,9 @@ def post_state(
         return
     try:
         posted_subagents = json.loads(os.environ.get("HARNESS_SUBAGENTS") or "{}")
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
+        # Битый env: ValueError (включая JSONDecodeError и лимит цифр int)
+        # или RecursionError на глубокой вложенности. Не роняем state-post.
         posted_subagents = {}
     if not isinstance(posted_subagents, dict):
         posted_subagents = {}
@@ -1476,11 +1567,17 @@ def post_state(
         "publish_run_url": env("PUBLISH_RUN_URL") or None,
     }
     try:
+        # Глубокий state нельзя отдавать state_comment: json.dumps(indent=2)
+        # квадратичен по глубине, а на Python 3.12 ещё и рекурсивен.
+        _check_state_depth(posted_state)
         # Тот же upsert, что dispatch/state: один state-комментарий и живая
         # summary в теле issue, без отдельной расходящейся реализации PATCH.
         upsert_state(core, repo, issue, posted_state)
     except HarnessError as exc:
         log(f"cannot post harness state: {exc}")
+    except RecursionError:
+        # Defense-in-depth: common.py держат другие PR, его дамп не обёрнут.
+        log("cannot post harness state: state is nested too deeply to serialize")
 
 
 def transition_to_continue(core: GitHub, repo: str, issue: int) -> bool:
@@ -2269,6 +2366,42 @@ def recheck_updated_head(
 AGENT_REPORT_MAX_CHARS = 4000
 
 
+def _evidence_text(value: Any, label: str) -> str:
+    """str() внешнего значения для evidence: глубина не должна ронять publish.
+
+    ``transcript``/``summary`` пишет агент: на 100k-вложенном JSON ``str``
+    падает RecursionError ещё до обрезки. Возвращаем короткий маркер вместо
+    исходного текста, чтобы evidence-блок не терял остальные части.
+    """
+    if _json_too_deep(value):
+        return f"<{label}: слишком глубокая вложенность, текст не показан>"
+    try:
+        return str(value or "").strip()
+    except ValueError:
+        return f"<{label}: число слишком длинное, текст не показан>"
+    except RecursionError:
+        return f"<{label}: слишком глубокая вложенность, текст не показан>"
+
+
+# Ярлык источника evidence (route/exit) — одна короткая строка, не полотно.
+MAX_EVIDENCE_LABEL = 80
+
+
+def _evidence_label(value: Any, label: str) -> str:
+    """Короткий скаляр для строки-источника evidence: длина и глубина не злят."""
+    if _json_too_deep(value):
+        return f"<{label}: слишком глубокая вложенность>"
+    try:
+        text = str(value)
+    except ValueError:
+        return f"<{label}: слишком длинное число>"
+    except RecursionError:
+        return f"<{label}: слишком глубокая вложенность>"
+    if len(text) > MAX_EVIDENCE_LABEL:
+        return text[: MAX_EVIDENCE_LABEL - 1] + "…"
+    return text
+
+
 def agent_evidence_parts(
     meta: dict[str, Any], state: dict[str, Any] | None, artifact_dir: Path
 ) -> tuple[list[str], list[str]]:
@@ -2280,15 +2413,22 @@ def agent_evidence_parts(
     """
     parts: list[str] = []
     sources: list[str] = []
-    attempts = [a for a in (meta.get("attempts") or []) if isinstance(a, dict)]
+    raw_attempts = meta.get("attempts")
+    # meta.json внешний: скаляр в attempts иначе даёт TypeError на итерации.
+    attempts = (
+        [a for a in raw_attempts if isinstance(a, dict)]
+        if isinstance(raw_attempts, list)
+        else []
+    )
     for attempt in reversed(attempts):
         if attempt.get("kind") not in (None, "route"):
             continue
-        text = str(attempt.get("transcript") or "").strip()
+        text = _evidence_text(attempt.get("transcript"), "transcript")
         if text:
+            route = _evidence_label(attempt.get("route") or "?", "route")
+            exit_code = _evidence_label(attempt.get("exit"), "exit")
             sources.append(
-                f"transcript route `{attempt.get('route') or '?'}` "
-                f"(exit {attempt.get('exit')}) из meta.json"
+                f"transcript route `{route}` (exit {exit_code}) из meta.json"
             )
             parts.append(text)
             break
@@ -2301,7 +2441,7 @@ def agent_evidence_parts(
                 parts.append(answer)
     except OSError:
         pass
-    summary = str((state or {}).get("summary") or "").strip()
+    summary = _evidence_text((state or {}).get("summary"), "summary")
     if summary:
         sources.append("summary из harness-state.json")
         parts.append(summary)
@@ -2620,16 +2760,32 @@ def publish(args: argparse.Namespace) -> int:
         )
 
     # Счётчик сабагентов из артефакта должен дойти и до state-комментария.
+    # subagents — внешний JSON: depth-guard и короткая ошибка до json.dumps,
+    # иначе 40000-вложенный объект роняет publish неотловленным RecursionError.
     subagents = meta.get("subagents")
-    os.environ["HARNESS_SUBAGENTS"] = json.dumps(subagents if isinstance(subagents, dict) else {})
+    try:
+        os.environ["HARNESS_SUBAGENTS"] = _subagents_env_value(subagents)
+    except HarnessError as exc:
+        return record_failure(
+            core,
+            issue_repo,
+            args.issue,
+            str(exc),
+            run_url=run_url,
+            target_api=target_api,
+            target_repo=target_repo,
+        )
     base_sha = str(meta["base_sha"])
     route = meta.get("route")
     # partial: маршруты не закончили задачу, но правки сохранены. Такой PR
     # публикуется, но не мержатся — иначе недоделанная работа попадёт в main.
     partial = str(meta.get("status") or "") == "partial"
+    # route уже нормализован validate_meta (str/None), но он внешний: капнем
+    # в лог, чтобы не печатать мегабайты.
+    route_text = route[:MAX_ERROR_TEXT] if isinstance(route, str) else "unknown"
     log(
         f"issue #{args.issue} target={args.target} base={base_sha[:12]} "
-        f"route={route}{' partial' if partial else ''}"
+        f"route={route_text}{' partial' if partial else ''}"
     )
     # Live re-read после снимка на входе: give-up мог появиться, пока
     # грузились meta/patch. Snapshot-проверка наверху не покрывает этот лаг.

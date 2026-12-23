@@ -68,6 +68,23 @@ MAX_ATTEMPTS = 3
 BACKOFF_SECONDS = (1.0, 2.0)
 MAX_RETRY_AFTER = 60.0
 PROBABILITY_TOLERANCE = 0.01
+# Тело HTTP-ошибки внешнего API не ограничено по размеру, а текст исключения
+# уходит в логи и комментарии: detail режем после редакции ключа.
+MAX_ERROR_DETAIL = 300
+# Тело HTTP-ошибки читаем не целиком: detail всё равно режется до
+# MAX_ERROR_DETAIL, а 10GB-тело не должно съесть память до обрезки.
+MAX_ERROR_BODY = 64 * 1024
+# Успешный ответ тоже внешний: без cap `response.read()` соберёт 10GB в
+# память ещё до json.loads. Реальный ответ модели — сотни KiB, 8 MiB с
+# запасом; всё, что больше, отклоняем без парсинга.
+MAX_RESPONSE_BODY = 8 * 1024 * 1024
+# Явный cap вложенности внешних JSON-значений (state, criteria): глубже него
+# json-энкодер не вызывается вовсе. Рекурсивный энкодер падает RecursionError,
+# а итеративный (Python 3.14) всё равно квадратичен по памяти с indent.
+MAX_JSON_DEPTH = 100
+# Payload оборачивает state/questions в объект и список: несколько уровней
+# сверх cap самого значения. Отдельный cap payload — defense-in-depth.
+_PAYLOAD_MAX_DEPTH = MAX_JSON_DEPTH + 8
 
 QUESTION_TYPES = frozenset({"noul", "choice", "score"})
 _QUESTION_FIELDS = frozenset({"name", "type", "instructions", "criteria"})
@@ -97,6 +114,55 @@ def _redact(text: str, secret: str) -> str:
     return out
 
 
+def _too_deep(value: Any, limit: int = MAX_JSON_DEPTH) -> bool:
+    """Итеративно: превышает ли JSON-значение depth-limit.
+
+    Обход без рекурсии и без str()/repr(): на 100k-вложенном значении
+    ``str()`` тратит сотни миллисекунд до RecursionError, а проверка
+    глубины должна быть дешёвой и сама не падать на этом же входе.
+    """
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > limit:
+            return True
+        if isinstance(node, dict):
+            stack.extend((child, depth + 1) for child in node.values())
+        elif isinstance(node, (list, tuple)):
+            stack.extend((child, depth + 1) for child in node)
+    return False
+
+
+def _clip(value: Any, limit: int = MAX_ERROR_DETAIL) -> str:
+    """Короткий безопасный текст внешнего значения для сообщения об ошибке.
+
+    ``str`` глубокой вложенной структуры падает RecursionError, а гигантская
+    строка раздувает исключение, которое уходит в логи и комментарии.
+    Глубина проверяется итеративно ДО ``str()``: на 100k-вложенности сам
+    ``str()`` стоит сотни миллисекунд, хотя результат всё равно отброшен.
+    """
+    if _too_deep(value):
+        return "<unprintable>"
+    try:
+        text = str(value)
+    except (TypeError, ValueError, RecursionError):
+        return "<unprintable>"
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3] + "..."
+
+
+def _check_depth(value: Any, what: str, limit: int = MAX_JSON_DEPTH) -> None:
+    """Итеративно проверить вложенность JSON-значения до сериализации.
+
+    Рекурсивный обход здесь недопустим: проверяем ровно тот вход, на котором
+    падает json-энкодер, и сами не должны упасть на нём же. Глубже ``limit``
+    значение не отдаётся ни json.dumps, ни HTTP-запросу.
+    """
+    if _too_deep(value, limit):
+        raise DecisionModelError(f"{what} is nested too deeply (limit {limit})")
+
+
 def _number(value: Any) -> float | None:
     """Число из JSON или числовой env-строки; None для мусора, bool и NaN/inf.
 
@@ -107,14 +173,16 @@ def _number(value: Any) -> float | None:
     """
     if isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)):
-        number = float(value)
-    elif isinstance(value, str):
-        try:
+    try:
+        if isinstance(value, (int, float)):
+            number = float(value)
+        elif isinstance(value, str):
             number = float(value.strip())
-        except ValueError:
+        else:
             return None
-    else:
+    except (OverflowError, ValueError):
+        # int из JSON в пределах лимита цифр не представим во float
+        # (OverflowError); мусорная строка даёт ValueError.
         return None
     return number if math.isfinite(number) else None
 
@@ -244,7 +312,9 @@ def _choice_values(criteria: Any) -> list[str]:
         if not value:
             raise DecisionModelError(f"choice option {index} has no name")
         if value in values:
-            raise DecisionModelError(f"choice option {index} duplicates {value!r}")
+            raise DecisionModelError(
+                f"choice option {index} duplicates {_clip(value)!r}"
+            )
         values.append(value)
     return values
 
@@ -277,7 +347,7 @@ def _validate_questions(questions: Any) -> list[dict[str, Any]]:
         extra = set(item) - _QUESTION_FIELDS
         if extra:
             raise DecisionModelError(
-                f"question {index} has unsupported fields: {sorted(extra)}"
+                f"question {index} has unsupported fields: {_clip(sorted(extra))}"
             )
         name = item.get("name")
         if not isinstance(name, str) or not name.strip():
@@ -295,6 +365,12 @@ def _validate_questions(questions: Any) -> list[dict[str, Any]]:
             raise DecisionModelError(
                 f"question {name!r} type must be one of {sorted(QUESTION_TYPES)}"
             )
+        # criteria уходит в payload как есть: глубина проверяется до любого
+        # json.dumps и до type-specific разбора (100k-вложенность иначе
+        # доходила до дампа и падала RecursionError вне except).
+        criteria = item.get("criteria")
+        if criteria is not None:
+            _check_depth(criteria, f"question {name!r} criteria")
         question: dict[str, Any] = {"name": name, "type": qtype}
         instructions = item.get("instructions")
         if instructions is not None:
@@ -304,7 +380,6 @@ def _validate_questions(questions: Any) -> list[dict[str, Any]]:
                 )
             if instructions.strip():
                 question["instructions"] = instructions
-        criteria = item.get("criteria")
         if qtype == "noul":
             if criteria is not None:
                 if not isinstance(criteria, dict):
@@ -325,8 +400,12 @@ def _validate_questions(questions: Any) -> list[dict[str, Any]]:
 def _validate_state(state: Any) -> None:
     if not isinstance(state, (str, dict, list)):
         raise DecisionModelError("state must be text, an object or an array")
+    _check_depth(state, "state")
     try:
         json.dumps(state)
+    except RecursionError as exc:
+        # Глубокая вложенность: лимит рекурсии JSON-энкодера, а не TypeError.
+        raise DecisionModelError("state is nested too deeply to encode") from exc
     except (TypeError, ValueError) as exc:
         raise DecisionModelError(f"state is not JSON-serializable: {exc}") from exc
 
@@ -358,26 +437,37 @@ def _retry_after(exc: urllib.error.HTTPError) -> float | None:
 
 def _http_error_detail(exc: urllib.error.HTTPError, key: str) -> str:
     """Короткий безопасный detail ошибки: error_type/message, без ключа."""
+
+    def text(value: Any) -> str:
+        """str внешнего значения; глубокая вложенность не даёт трейсбек."""
+        try:
+            return str(value)
+        except RecursionError:
+            return "<unprintable>"
+
     try:
-        raw = exc.read().decode("utf-8", "replace")
+        raw = exc.read(MAX_ERROR_BODY).decode("utf-8", "replace")
     except Exception:  # noqa: BLE001 - тело ошибки не обязано читаться
         raw = ""
     detail = ""
     try:
         data = json.loads(raw)
-    except (json.JSONDecodeError, TypeError):
+    except (TypeError, ValueError, RecursionError):
+        # ValueError покрывает JSONDecodeError и лимит 4300 цифр у int;
+        # RecursionError — глубокая вложенность.
         data = None
     if isinstance(data, dict):
         inner = data.get("detail")
         if isinstance(inner, dict):
-            error_type = str(inner.get("error_type") or "").strip()
-            message = str(inner.get("message") or "").strip()
+            error_type = text(inner.get("error_type") or "").strip()
+            message = text(inner.get("message") or "").strip()
             detail = ": ".join(part for part in (error_type, message) if part)
         elif inner:
-            detail = str(inner)
+            detail = text(inner)
     if not detail:
-        detail = " ".join(raw.split())[:300]
-    return _redact(detail, key) or "no detail"
+        detail = " ".join(raw.split())
+    detail = _redact(detail, key)
+    return detail[:MAX_ERROR_DETAIL] or "no detail"
 
 
 def _post_json(
@@ -387,8 +477,17 @@ def _post_json(
     budget: float,
 ) -> dict[str, Any]:
     """POST с ограниченными ретраями 429/5xx в пределах общего budget."""
+    # Defense-in-depth: decide() уже проверил state/criteria, но payload
+    # собирается здесь и не должен уйти в json.dumps глубже cap.
+    _check_depth(payload, "decision request", limit=_PAYLOAD_MAX_DEPTH)
     try:
         body = json.dumps(payload).encode("utf-8")
+    except RecursionError as exc:
+        # Итеративный энкодер 3.14 не падает, но 3.12 рекурсивен: ловим и
+        # здесь, чтобы ни один путь не дал трейсбек.
+        raise DecisionModelError(
+            "decision request is nested too deeply to encode"
+        ) from exc
     except (TypeError, ValueError) as exc:
         raise DecisionModelError(f"decision request is not JSON-serializable: {exc}") from exc
     headers = {
@@ -406,7 +505,8 @@ def _post_json(
         request = urllib.request.Request(url, data=body, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(request, timeout=remaining) as response:
-                raw = response.read()
+                # Читаем не больше cap+1: превышение отличимо от ровно cap.
+                raw = response.read(MAX_RESPONSE_BODY + 1)
         except urllib.error.HTTPError as exc:
             detail = _http_error_detail(exc, key)
             retryable = exc.code == 429 or 500 <= exc.code <= 599
@@ -429,11 +529,18 @@ def _post_json(
                 raise last_error from exc
             _sleep(backoff)
             continue
+        if len(raw) > MAX_RESPONSE_BODY:
+            # Тело больше cap: не парсим и не эхо'им его в сообщение.
+            raise DecisionModelError(
+                f"SubQ API response is too large (limit {MAX_RESPONSE_BODY} bytes)"
+            )
         if not raw:
             raise DecisionModelError("SubQ API returned an empty body")
         try:
             data = json.loads(raw.decode("utf-8", "replace"))
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        except (ValueError, RecursionError) as exc:
+            # ValueError покрывает JSONDecodeError/UnicodeDecodeError и лимит
+            # 4300 цифр у int; RecursionError — глубокая вложенность.
             raise DecisionModelError(f"SubQ API returned invalid JSON: {exc}") from exc
         if not isinstance(data, dict):
             raise DecisionModelError("SubQ API returned a non-object payload")
@@ -452,7 +559,7 @@ def _validate_probabilities(value: Any, name: str) -> dict[str, float]:
         if not isinstance(option, str) or not option:
             raise DecisionModelError(f"answer {name!r} has a non-string probability key")
         out[option] = _require_probability(
-            probability, f"answer {name!r} probability {option!r}"
+            probability, f"answer {name!r} probability {_clip(option)}"
         )
     total = sum(out.values())
     if abs(total - 1.0) > PROBABILITY_TOLERANCE:
@@ -468,11 +575,15 @@ def _sanitize_answer(name: str, question: dict[str, Any], answer: Any) -> dict[s
     qtype = question["type"]
     if answer.get("type") != qtype:
         raise DecisionModelError(
-            f"answer {name!r} has type {answer.get('type')!r}, expected {qtype!r}"
+            f"answer {name!r} has type {_clip(answer.get('type'))},"
+            f" expected {qtype!r}"
         )
     extra = set(answer) - _ANSWER_FIELDS[qtype]
     if extra:
-        raise DecisionModelError(f"answer {name!r} has unsupported fields: {sorted(extra)}")
+        raise DecisionModelError(
+            f"answer {name!r} has unsupported fields:"
+            f" {str(sorted(extra))[:MAX_ERROR_DETAIL]}"
+        )
     if qtype == "noul":
         return {
             "type": "noul",
@@ -487,7 +598,8 @@ def _sanitize_answer(name: str, question: dict[str, Any], answer: Any) -> dict[s
         choice = answer.get("choice")
         if choice not in options:
             raise DecisionModelError(
-                f"answer {name!r} choice {choice!r} is not one of the options"
+                f"answer {name!r} choice {_clip(choice)}"
+                " is not one of the options"
             )
         if set(probabilities) != set(options):
             raise DecisionModelError(
@@ -513,11 +625,22 @@ def _sanitize_answer(name: str, question: dict[str, Any], answer: Any) -> dict[s
     if legend is not None:
         if not isinstance(legend, dict) or not legend:
             raise DecisionModelError(f"answer {name!r} legend must be a non-empty object")
-        if {str(key) for key in legend} != set(probabilities):
+        try:
+            legend_keys = {str(key) for key in legend}
+        except RecursionError as exc:
+            raise DecisionModelError(
+                f"answer {name!r} legend key is too deeply nested"
+            ) from exc
+        if legend_keys != set(probabilities):
             raise DecisionModelError(
                 f"answer {name!r} legend keys must match probabilities"
             )
-        legend = {str(key): str(value) for key, value in legend.items()}
+        try:
+            legend = {str(key): str(value) for key, value in legend.items()}
+        except RecursionError as exc:
+            raise DecisionModelError(
+                f"answer {name!r} legend value is too deeply nested"
+            ) from exc
     return {
         "type": "score",
         "score": score,
@@ -532,7 +655,9 @@ def _sanitize_answers(
 ) -> dict[str, Any]:
     extra = set(data) - _RESPONSE_FIELDS
     if extra:
-        raise DecisionModelError(f"SubQ response has unexpected fields: {sorted(extra)}")
+        raise DecisionModelError(
+            f"SubQ response has unexpected fields: {_clip(sorted(extra))}"
+        )
     if "model" in data and not isinstance(data["model"], str):
         raise DecisionModelError("SubQ response model must be a string")
     if "usage" in data and not isinstance(data["usage"], dict):
@@ -544,11 +669,13 @@ def _sanitize_answers(
     unknown = set(answers) - set(expected)
     if unknown:
         raise DecisionModelError(
-            f"SubQ response answers unknown questions: {sorted(unknown)}"
+            f"SubQ response answers unknown questions: {_clip(sorted(unknown))}"
         )
     missing = set(expected) - set(answers)
     if missing:
-        raise DecisionModelError(f"SubQ response misses answers: {sorted(missing)}")
+        raise DecisionModelError(
+            f"SubQ response misses answers: {_clip(sorted(missing))}"
+        )
     return {
         name: _sanitize_answer(name, question, answers[name])
         for name, question in expected.items()

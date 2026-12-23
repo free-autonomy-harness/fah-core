@@ -48,6 +48,10 @@ from typing import Any
 
 API = "https://api.github.com"
 USER_AGENT = "free-autonomy-harness"
+# Тело HTTP-ошибки внешнего API не ограничено: RepoError хранит его целиком
+# (в сообщение попадают первые 600 символов), поэтому читаем не больше
+# 64 KiB — гигабайтное тело не должно съесть память до редакции токена.
+MAX_ERROR_BODY = 64 * 1024
 
 REPO_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,38}$")
 # Единственный канонический формат target alias: lowercase slug без пробелов.
@@ -122,9 +126,12 @@ class GitHub:
             with urllib.request.urlopen(req, timeout=60) as resp:
                 payload = resp.read()
         except urllib.error.HTTPError as exc:
-            raise RepoError.api(
-                exc.code, exc.read().decode("utf-8", "replace"), url
-            ) from exc
+            # Тело ошибки читаем с cap: оно внешнее и может быть любого размера.
+            body = exc.read(MAX_ERROR_BODY).decode("utf-8", "replace")
+            if self.token:
+                # Тело ответа внешнее: токен не должен попасть в текст ошибки.
+                body = body.replace(self.token, "***")
+            raise RepoError.api(exc.code, body, url) from exc
         except urllib.error.URLError as exc:
             raise RepoError(f"GitHub API network error for {url}: {exc.reason}", url=url) from exc
         except TimeoutError as exc:
@@ -139,7 +146,9 @@ class GitHub:
             return None
         try:
             return json.loads(payload)
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
+            # ValueError покрывает JSONDecodeError и лимит 4300 цифр у int;
+            # RecursionError — глубокая вложенность. Ответ API внешний.
             raise RepoError(f"invalid JSON from {url}: {payload[:200]!r}", url=url) from exc
 
     def get(self, path: str) -> Any:

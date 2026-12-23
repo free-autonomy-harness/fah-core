@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,8 +11,25 @@ from unittest import mock
 
 from publish.apply import apply_patch, commit_all, has_staged_changes, take_state
 from publish.pr import find_open_pr, pr_body, wait_for_checks
-from publish.prepare import load_meta, load_patch, validate_meta
-from publish.run import external_verify_enabled, post_state
+from publish.prepare import (
+    MAX_ERROR_TEXT,
+    _clip as meta_clip,
+    _too_long,
+    load_meta,
+    load_patch,
+    validate_meta,
+)
+from publish.run import (
+    MAX_STATE_DEPTH,
+    MAX_SUBAGENTS_ENV_BYTES,
+    _check_state_depth,
+    _evidence_label,
+    _evidence_text,
+    _subagents_env_value,
+    agent_evidence_parts,
+    external_verify_enabled,
+    post_state,
+)
 from scripts.health import heartbeat
 from scripts.common import (
     HarnessError,
@@ -32,6 +50,25 @@ def git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
         capture_output=True,
         check=True,
     )
+
+
+def _nested(levels: int) -> object:
+    value: object = "leaf"
+    for _ in range(levels):
+        value = {"a": value}
+    return value
+
+
+class _StrProbe:
+    """Значение, чей str/repr фиксирует вызов: depth-guard не должен звать str()."""
+
+    called = False
+
+    def __repr__(self) -> str:
+        type(self).called = True
+        return "probe"
+
+    __str__ = __repr__
 
 
 class PublishTest(unittest.TestCase):
@@ -91,6 +128,448 @@ class PublishTest(unittest.TestCase):
         (artifact / "meta.json").write_text("{broken", encoding="utf-8")
         with self.assertRaises(HarnessError):
             load_meta(artifact)
+
+    def test_meta_json_limits_fail_closed(self) -> None:
+        # Артефакт внешний: int > 4300 цифр и глубокая вложенность.
+        artifact = Path(self.tmp.name) / "artifact-limits"
+        artifact.mkdir()
+        payloads = ['{"a": ' * 100000 + "1" + "}" * 100000]
+        if sys.get_int_max_str_digits():
+            payloads.append('{"n": ' + "9" * 5000 + "}")
+        for raw in payloads:
+            with self.subTest(size=len(raw)):
+                (artifact / "meta.json").write_text(raw, encoding="utf-8")
+                with self.assertRaises(HarnessError):
+                    load_meta(artifact)
+
+    def test_validate_meta_rejects_non_finite_issue(self) -> None:
+        # JSON 1e999 парсится как inf: int(inf) бросает OverflowError.
+        meta = {
+            "target": "sandbox",
+            "issue": 1e999,
+            "status": "success",
+            "base_sha": "a" * 40,
+        }
+        with self.assertRaises(HarnessError) as caught:
+            validate_meta(meta, target="sandbox", issue=7)
+        self.assertIn("invalid issue", str(caught.exception))
+
+    def test_validate_meta_tolerates_malformed_attempts(self) -> None:
+        for attempts in ([1, 2, 3, 4], {"a": 1}, "abcd", 3):
+            with self.subTest(attempts=attempts):
+                meta = {
+                    "target": "sandbox",
+                    "issue": 7,
+                    "status": "failed",
+                    "attempts": attempts,
+                }
+                with self.assertRaises(HarnessError) as caught:
+                    validate_meta(meta, target="sandbox", issue=7)
+                self.assertIn("agent failed", str(caught.exception))
+
+    def test_validate_meta_keeps_attempts_detail(self) -> None:
+        meta = {
+            "target": "sandbox",
+            "issue": 7,
+            "status": "failed",
+            "attempts": [{"route": "glm", "error": "boom"}],
+        }
+        with self.assertRaises(HarnessError) as caught:
+            validate_meta(meta, target="sandbox", issue=7)
+        self.assertIn("glm: boom", str(caught.exception))
+
+    def test_validate_meta_caps_huge_error(self) -> None:
+        meta = {
+            "target": "sandbox",
+            "issue": 7,
+            "status": "failed",
+            "error": "x" * 10_000_000,
+        }
+        with self.assertRaises(HarnessError) as caught:
+            validate_meta(meta, target="sandbox", issue=7)
+        self.assertLessEqual(len(str(caught.exception)), MAX_ERROR_TEXT)
+
+    def test_validate_meta_caps_huge_target(self) -> None:
+        # Повторный фаззинг: target внешний, 10MB строка и вложенность 50k.
+        nested: object = "x"
+        for _ in range(50_000):
+            nested = [nested]
+        for value in ("x" * 10_000_000, nested):
+            with self.subTest(kind=type(value).__name__):
+                meta = {
+                    "target": value,
+                    "issue": 7,
+                    "status": "success",
+                    "base_sha": "a" * 40,
+                }
+                with self.assertRaises(HarnessError) as caught:
+                    validate_meta(meta, target="sandbox", issue=7)
+                self.assertLessEqual(len(str(caught.exception)), 1000)
+
+    def test_validate_meta_target_does_not_str_deep_value(self) -> None:
+        # Сравнение target делает str() до guard'а: глубина проверяется первой.
+        _StrProbe.called = False
+        meta = {
+            "target": {"probe": _StrProbe(), "deep": _nested(100_000)},
+            "issue": 7,
+            "status": "success",
+            "base_sha": "a" * 40,
+        }
+        with self.assertRaises(HarnessError) as caught:
+            validate_meta(meta, target="sandbox", issue=7)
+        self.assertIn("meta target", str(caught.exception))
+        self.assertFalse(_StrProbe.called)
+
+    def test_validate_meta_caps_huge_int_target(self) -> None:
+        # Повторный фаззинг: int > 4300 цифр в target → str() бросает
+        # ValueError, а ловился только RecursionError.
+        limit = sys.get_int_max_str_digits()
+        if not limit or limit > 4300:
+            self.skipTest("int digit limit does not trigger on 10**4300")
+        meta = {
+            "target": 10**4300,
+            "issue": 7,
+            "status": "success",
+            "base_sha": "a" * 40,
+        }
+        with self.assertRaises(HarnessError) as caught:
+            validate_meta(meta, target="sandbox", issue=7)
+        self.assertIn("meta target", str(caught.exception))
+        self.assertLessEqual(len(str(caught.exception)), MAX_ERROR_TEXT)
+
+    def test_validate_meta_caps_huge_issue(self) -> None:
+        # 4300 цифр проходят int(), но не должны раздувать mismatch-сообщение.
+        limit = sys.get_int_max_str_digits()
+        if limit and limit < 4300:
+            self.skipTest("int digit limit below the fuzz finding")
+        meta = {
+            "target": "sandbox",
+            "issue": "9" * 4300,
+            "status": "success",
+            "base_sha": "a" * 40,
+        }
+        with self.assertRaises(HarnessError) as caught:
+            validate_meta(meta, target="sandbox", issue=7)
+        self.assertLessEqual(len(str(caught.exception)), 1000)
+
+    def test_validate_meta_caps_deep_status(self) -> None:
+        # str() глубокого status вне guard давал RecursionError.
+        nested: object = "x"
+        for _ in range(100_000):
+            nested = [nested]
+        meta = {
+            "target": "sandbox",
+            "issue": 7,
+            "status": nested,
+            "base_sha": "a" * 40,
+        }
+        with self.assertRaises(HarnessError) as caught:
+            validate_meta(meta, target="sandbox", issue=7)
+        self.assertLessEqual(len(str(caught.exception)), MAX_ERROR_TEXT)
+
+    def test_validate_meta_rejects_deep_base_sha(self) -> None:
+        # base_sha уходит в str()/clone_target: 100k вложенности не SHA.
+        nested: object = "x"
+        for _ in range(100_000):
+            nested = [nested]
+        meta = {
+            "target": "sandbox",
+            "issue": 7,
+            "status": "success",
+            "base_sha": nested,
+        }
+        with self.assertRaises(HarnessError) as caught:
+            validate_meta(meta, target="sandbox", issue=7)
+        self.assertIn("invalid base_sha", str(caught.exception))
+        self.assertLessEqual(len(str(caught.exception)), MAX_ERROR_TEXT)
+
+    def test_validate_meta_caps_base_sha_in_utf8_bytes(self) -> None:
+        # base_sha уходит компонентом ref: лимит git'а 255 БАЙТ, а не
+        # символов. 255 четырёхбайтовых символов (~1KB) проходили cap.
+        meta = {
+            "target": "sandbox",
+            "issue": 7,
+            "status": "success",
+            "base_sha": "😀" * 255,
+        }
+        self.assertGreater(len(meta["base_sha"].encode("utf-8")), 255)
+        with self.assertRaises(HarnessError) as caught:
+            validate_meta(meta, target="sandbox", issue=7)
+        self.assertIn("base_sha too long", str(caught.exception))
+        self.assertLessEqual(len(str(caught.exception)), MAX_ERROR_TEXT)
+        # Валидный ASCII SHA (40 байт) проходит.
+        validate_meta({**meta, "base_sha": "a" * 40}, target="sandbox", issue=7)
+
+    def test_validate_meta_rejects_refspec_base_sha(self) -> None:
+        # ':' делает аргумент git fetch refspec'ом: локальный ref в clone.
+        base = {"target": "sandbox", "issue": 7, "status": "success"}
+        for bad in (
+            "main:refs/heads/evil",
+            "refs/heads/main:refs/heads/evil",
+            "main~1",
+            "main^{commit}",
+            "main..x",
+            "main//x",
+            "/main",
+            "main/",
+            ".main",
+            "main.lock",
+            "майн",
+            "main branch",
+            "main\x00branch",
+        ):
+            with self.subTest(base_sha=bad):
+                with self.assertRaises(HarnessError) as caught:
+                    validate_meta({**base, "base_sha": bad}, target="sandbox", issue=7)
+                self.assertIn("invalid base_sha", str(caught.exception))
+                self.assertLessEqual(len(str(caught.exception)), MAX_ERROR_TEXT)
+
+    def test_validate_meta_accepts_sha_and_ref_base(self) -> None:
+        base = {"target": "sandbox", "issue": 7, "status": "success"}
+        for good in (
+            "a" * 40,
+            "4bb10a8",
+            "main",
+            "refs/heads/main",
+            "origin/main",
+            "v1.2.3",
+            "A1_b-2",
+        ):
+            with self.subTest(base_sha=good):
+                validate_meta({**base, "base_sha": good}, target="sandbox", issue=7)
+
+    def test_meta_clip_does_not_str_deep_values(self) -> None:
+        # str() 100k-вложенности стоит сотни миллисекунд до RecursionError.
+        value: object = {"probe": _StrProbe(), "deep": _nested(100_000)}
+        _StrProbe.called = False
+        self.assertEqual(meta_clip(value), "<unprintable>")
+        self.assertFalse(_StrProbe.called)
+        _StrProbe.called = False
+        self.assertTrue(_too_long(value, 255))
+        self.assertFalse(_StrProbe.called)
+        # Обычные скаляры не меняются.
+        self.assertEqual(meta_clip("boom"), "boom")
+        self.assertFalse(_too_long("a" * 40, 255))
+
+    def test_evidence_helpers_do_not_str_deep_values(self) -> None:
+        value: object = {"probe": _StrProbe(), "deep": _nested(100_000)}
+        for helper, label in ((_evidence_label, "route"), (_evidence_text, "transcript")):
+            with self.subTest(helper=helper.__name__):
+                _StrProbe.called = False
+                text = helper(value, label)
+                self.assertIn("глубокая", text)
+                self.assertFalse(_StrProbe.called)
+        self.assertEqual(_evidence_label("glm-5.3", "route"), "glm-5.3")
+        self.assertEqual(_evidence_text("hello", "transcript"), "hello")
+
+    def test_validate_meta_rejects_garbage_route(self) -> None:
+        # route печатается f-string'ом в лог: не-str тип отклоняем до лога.
+        for route in ([], {}, 3, _nested(100_000)):
+            with self.subTest(kind=type(route).__name__):
+                meta = {
+                    "target": "sandbox",
+                    "issue": 7,
+                    "status": "success",
+                    "base_sha": "a" * 40,
+                    "route": route,
+                }
+                with self.assertRaises(HarnessError) as caught:
+                    validate_meta(meta, target="sandbox", issue=7)
+                self.assertIn("invalid route", str(caught.exception))
+                self.assertLessEqual(len(str(caught.exception)), MAX_ERROR_TEXT)
+
+    def test_validate_meta_rejects_deep_model(self) -> None:
+        # model уходит в f-string pr_body: 100k вложенности не должен давать
+        # RecursionError вместо доменной ошибки.
+        for model in (3, _nested(100_000)):
+            with self.subTest(kind=type(model).__name__):
+                meta = {
+                    "target": "sandbox",
+                    "issue": 7,
+                    "status": "success",
+                    "base_sha": "a" * 40,
+                    "model": model,
+                }
+                with self.assertRaises(HarnessError) as caught:
+                    validate_meta(meta, target="sandbox", issue=7)
+                self.assertIn("invalid model", str(caught.exception))
+                self.assertLessEqual(len(str(caught.exception)), MAX_ERROR_TEXT)
+        # Строковый model и его отсутствие валидны.
+        meta = {
+            "target": "sandbox",
+            "issue": 7,
+            "status": "success",
+            "base_sha": "a" * 40,
+            "model": "glm-5.3-flash-cloudflare",
+        }
+        validate_meta(meta, target="sandbox", issue=7)
+        validate_meta({**meta, "model": None}, target="sandbox", issue=7)
+
+    def test_validate_meta_caps_huge_model_base_sha_route(self) -> None:
+        # 10MB строки проходили type-check: base_sha уходил аргументом в git
+        # (OSError E2BIG мимо run()), model/route эхались в лог и тело PR.
+        huge = "x" * 10_000_000
+        for field in ("model", "base_sha", "route"):
+            with self.subTest(field=field):
+                meta = {
+                    "target": "sandbox",
+                    "issue": 7,
+                    "status": "success",
+                    "base_sha": "a" * 40,
+                    field: huge,
+                }
+                with self.assertRaises(HarnessError) as caught:
+                    validate_meta(meta, target="sandbox", issue=7)
+                self.assertIn(field, str(caught.exception))
+                self.assertLessEqual(len(str(caught.exception)), 300)
+
+    def test_agent_evidence_survives_deep_transcript_and_summary(self) -> None:
+        # str() глубокого transcript/summary вне guard ронял publish
+        # RecursionError'ом (pre-existing).
+        artifact = Path(self.tmp.name) / "artifact-evidence"
+        artifact.mkdir()
+        deep = _nested(100_000)
+        parts, sources = agent_evidence_parts(
+            {"attempts": [{"kind": "route", "route": "r", "exit": 1, "transcript": deep}]},
+            {"summary": deep},
+            artifact,
+        )
+        joined = "\n".join(parts)
+        self.assertIn("transcript", joined)
+        self.assertIn("summary", joined)
+        self.assertLessEqual(len(joined), 1000)
+        self.assertEqual(len(sources), 2)
+        # Обычные значения проходят без изменений.
+        parts, sources = agent_evidence_parts(
+            {"attempts": [{"kind": "route", "route": "r", "exit": 0, "transcript": "hello"}]},
+            {"summary": "done"},
+            artifact,
+        )
+        self.assertEqual(parts, ["hello", "done"])
+        self.assertEqual(len(sources), 2)
+
+    def test_agent_evidence_survives_huge_int_transcript_and_summary(self) -> None:
+        # Повторный фаззинг: int > 4300 цифр → str() бросает ValueError,
+        # а ловился только RecursionError.
+        limit = sys.get_int_max_str_digits()
+        if not limit or limit > 4300:
+            self.skipTest("int digit limit does not trigger on 10**4300")
+        artifact = Path(self.tmp.name) / "artifact-evidence-int"
+        artifact.mkdir()
+        huge = 10**4300
+        parts, sources = agent_evidence_parts(
+            {
+                "attempts": [
+                    {"kind": "route", "route": huge, "exit": huge, "transcript": huge}
+                ]
+            },
+            {"summary": huge},
+            artifact,
+        )
+        self.assertEqual(len(parts), 2)
+        self.assertEqual(len(sources), 2)
+        self.assertIn("transcript", parts[0])
+        self.assertIn("summary", parts[1])
+        for text in parts + sources:
+            self.assertLessEqual(len(text), 300)
+
+    def test_agent_evidence_caps_deep_and_huge_route_and_exit(self) -> None:
+        # route/exit печатались f-string'ом вне guard: 100k вложенности давал
+        # RecursionError, а 10MB строка раздувала строку-источник.
+        artifact = Path(self.tmp.name) / "artifact-evidence-route"
+        artifact.mkdir()
+        for kind, route, exit_code in (
+            ("deep", _nested(100_000), _nested(100_000)),
+            ("huge", "r" * 10_000_000, "e" * 10_000_000),
+        ):
+            with self.subTest(kind=kind):
+                parts, sources = agent_evidence_parts(
+                    {
+                        "attempts": [
+                            {
+                                "kind": "route",
+                                "route": route,
+                                "exit": exit_code,
+                                "transcript": "hello",
+                            }
+                        ]
+                    },
+                    None,
+                    artifact,
+                )
+                self.assertEqual(parts, ["hello"])
+                self.assertEqual(len(sources), 1)
+                self.assertLessEqual(len(sources[0]), 300)
+        # Обычные значения не меняются.
+        _parts, sources = agent_evidence_parts(
+            {"attempts": [{"kind": "route", "route": "r", "exit": 1, "transcript": "hello"}]},
+            None,
+            artifact,
+        )
+        self.assertEqual(sources, ["transcript route `r` (exit 1) из meta.json"])
+
+    def test_40000_deep_subagents_meta_is_a_short_harness_error(self) -> None:
+        # meta.json пишет агент: 40000-вложенный subagents проходит
+        # load_meta+validate_meta, затем json.dumps падал RecursionError,
+        # чьё сообщение содержит repr объекта (сотни килобайт).
+        raw = (
+            '{"target": "sandbox", "issue": 7, "status": "success", '
+            '"base_sha": "' + "a" * 40 + '", "subagents": '
+            + '{"a": ' * 40_000 + "0" + "}" * 40_000 + "}"
+        )
+        artifact = Path(self.tmp.name) / "artifact-subagents"
+        artifact.mkdir()
+        (artifact / "meta.json").write_text(raw, encoding="utf-8")
+        try:
+            meta = load_meta(artifact)
+        except HarnessError:
+            self.skipTest("json.loads of 40000 levels is recursive on this Python")
+        validate_meta(meta, target="sandbox", issue=7)
+        with self.assertRaises(HarnessError) as caught:
+            _subagents_env_value(meta["subagents"])
+        message = str(caught.exception)
+        self.assertIn("nested too deeply", message)
+        self.assertLessEqual(len(message), MAX_ERROR_TEXT)
+
+    def test_subagents_env_value_serializes_plain_dict(self) -> None:
+        self.assertEqual(_subagents_env_value({"calls": 2}), '{"calls": 2}')
+        self.assertEqual(_subagents_env_value("not-a-dict"), "{}")
+        self.assertEqual(_subagents_env_value(None), "{}")
+
+    def test_flat_10mb_subagents_is_rejected_before_spawn(self) -> None:
+        # Плоский dict проходит depth-guard (глубина 1), но 10MB env-строка
+        # в git_env() → OSError E2BIG на spawn. Size-cap не создаёт её вовсе.
+        with self.assertRaisesRegex(HarnessError, "too large for the environment"):
+            _subagents_env_value({"x": "a" * (10 * 1024 * 1024)})
+        # env без невалидного значения спавнится нормально.
+        subprocess.run(["true"], env={"PATH": os.environ.get("PATH", "")}, check=True)
+
+    def test_subagents_env_size_cap_boundary(self) -> None:
+        # Cap включительный по utf-8 байтам: ровно MAX проходит, +1 байт нет.
+        overhead = len('{"k": ""}')
+        exact = MAX_SUBAGENTS_ENV_BYTES - overhead
+        value = _subagents_env_value({"k": "a" * exact})
+        self.assertEqual(len(value.encode("utf-8")), MAX_SUBAGENTS_ENV_BYTES)
+        with self.assertRaisesRegex(HarnessError, "too large for the environment"):
+            _subagents_env_value({"k": "a" * (exact + 1)})
+
+    def test_subagents_env_rejects_sizes_near_execve_limit(self) -> None:
+        # 131000 байт ещё проходят execve, 132000 уже E2BIG; cap 64 KiB
+        # отсекает оба до spawn.
+        for size in (131_000, 132_000):
+            with self.subTest(size=size):
+                with self.assertRaisesRegex(
+                    HarnessError, "too large for the environment"
+                ):
+                    _subagents_env_value({"k": "a" * (size - 9)})
+
+    def test_huge_int_subagents_is_a_short_harness_error(self) -> None:
+        # json.dumps на int > 4300 цифр бросает ValueError, не HarnessError.
+        if not sys.get_int_max_str_digits():
+            self.skipTest("int conversion limit disabled on this Python")
+        with self.assertRaisesRegex(HarnessError, "too large to serialize") as caught:
+            _subagents_env_value({"n": 10**4999})
+        self.assertLessEqual(len(str(caught.exception)), MAX_ERROR_TEXT)
 
     def test_render_prompt(self) -> None:
         text = render_prompt("{{TITLE}}\n{{BODY}}", {"TITLE": "t", "BODY": "b"})
@@ -421,6 +900,69 @@ class PublishTest(unittest.TestCase):
         core.update_comment.assert_called_once()
         self.assertEqual(core.comment.call_count, 1)
 
+    def test_post_state_survives_json_limits_in_env(self) -> None:
+        # HARNESS_SUBAGENTS — внешний env: битый JSON не должен ронять state.
+        core = mock.Mock()
+        core.get_issue.return_value = {"number": 3, "labels": []}
+        core.issue_comments.return_value = []
+        payloads = ['{"a": ' * 100000 + "1" + "}" * 100000]
+        if sys.get_int_max_str_digits():
+            payloads.append('{"n": ' + "9" * 5000 + "}")
+        for raw in payloads:
+            with self.subTest(size=len(raw)):
+                with mock.patch.dict(os.environ, {"HARNESS_SUBAGENTS": raw}):
+                    post_state(core, "org/fah-core", 3, {}, 1)
+                body = core.comment.call_args.args[2]
+                self.assertNotIn("99999", body)
+
+    def test_state_depth_guard_boundary(self) -> None:
+        # Cap включительный: ровно MAX_STATE_DEPTH уровней проходят, +1 — нет.
+        _check_state_depth(_nested(MAX_STATE_DEPTH))
+        with self.assertRaisesRegex(HarnessError, "nested too deeply"):
+            _check_state_depth(_nested(MAX_STATE_DEPTH + 1))
+
+    def test_state_depth_guard_rejects_40000_levels(self) -> None:
+        # json.dumps(indent=2) на такой глубине квадратичен: 3.2 GB вывода.
+        with self.assertRaisesRegex(HarnessError, "nested too deeply"):
+            _check_state_depth({"subagents": _nested(40_000)})
+
+    def test_post_state_skips_too_deep_subagents_env(self) -> None:
+        # HARNESS_SUBAGENTS внешний: парсится json.loads, но дамп state должен
+        # быть отсечён guard'ом, а не упасть RecursionError/MemoryError.
+        core = mock.Mock()
+        core.get_issue.return_value = {"number": 3, "labels": []}
+        core.issue_comments.return_value = []
+        raw = json.dumps(_nested(200))
+        with mock.patch.dict(os.environ, {"HARNESS_SUBAGENTS": raw}), \
+                mock.patch("publish.run.upsert_state") as upsert, \
+                mock.patch("publish.run.log") as log:
+            post_state(core, "org/fah-core", 3, {}, 1)
+        upsert.assert_not_called()
+        core.comment.assert_not_called()
+        self.assertTrue(
+            any("nested too deeply" in str(call.args[0]) for call in log.call_args_list)
+        )
+
+    def test_40000_deep_subagents_env_is_a_harness_error(self) -> None:
+        # На Python 3.14 json.loads итеративен и разбирает 40000 уровней;
+        # именно после этого старый код уходил в дамп на 3.2 GB.
+        raw = '{"a": ' * 40_000 + "0" + "}" * 40_000
+        try:
+            parsed = json.loads(raw)
+        except RecursionError:
+            self.skipTest("json.loads of 40000 levels is recursive on this Python")
+        with self.assertRaisesRegex(HarnessError, "nested too deeply"):
+            _check_state_depth({"subagents": parsed})
+
+        core = mock.Mock()
+        core.get_issue.return_value = {"number": 3, "labels": []}
+        core.issue_comments.return_value = []
+        with mock.patch.dict(os.environ, {"HARNESS_SUBAGENTS": raw}), \
+                mock.patch("publish.run.upsert_state") as upsert:
+            post_state(core, "org/fah-core", 3, {}, 1)
+        upsert.assert_not_called()
+        core.comment.assert_not_called()
+
     def test_has_staged_changes(self) -> None:
         self.assertFalse(has_staged_changes(self.repo))
         (self.repo / "NEW.md").write_text("new\n", encoding="utf-8")
@@ -446,6 +988,19 @@ class PublishTest(unittest.TestCase):
         status = git(self.repo, "status", "--porcelain").stdout
         self.assertIn("README.md", status)
         self.assertNotIn("harness-state.json", status)
+
+    def test_take_state_rejects_invalid_and_deep_json(self) -> None:
+        # read_json не ловил ValueError (битый JSON, int > 4300 цифр) и
+        # RecursionError (глубокая вложенность): take_state обязан отдать
+        # доменную ошибку, а не сырое исключение.
+        path = self.repo / "harness-state.json"
+        for raw in ("{broken", "[" * 100_000 + "]" * 100_000):
+            with self.subTest(size=len(raw)):
+                path.write_text(raw, encoding="utf-8")
+                with self.assertRaises(HarnessError) as caught:
+                    take_state(self.repo)
+                self.assertIn("invalid harness-state.json", str(caught.exception))
+                self.assertTrue(path.exists())
 
     def test_find_open_pr_ignores_other_base(self) -> None:
         api = mock.Mock()

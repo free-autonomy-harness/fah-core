@@ -77,7 +77,9 @@ class GitHub:
             return None
         try:
             return json.loads(body)
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
+            # ValueError покрывает JSONDecodeError и лимит 4300 цифр у int;
+            # RecursionError — глубокая вложенность. Ответ API внешний.
             raise SubissueError(f"GitHub API invalid JSON from {url}") from exc
 
     # ----------------------------------------------------------------- issues

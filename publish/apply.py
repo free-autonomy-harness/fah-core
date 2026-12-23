@@ -56,7 +56,12 @@ def take_state(repo_dir: Path) -> dict[str, Any] | None:
     path = repo_dir / "harness-state.json"
     if not path.exists():
         return None
-    state = read_json(path)
+    try:
+        state = read_json(path)
+    except (ValueError, RecursionError) as exc:
+        # ValueError: битый JSON или int > 4300 цифр; RecursionError: глубокая
+        # вложенность. harness-state.json пишет агент: это доменная ошибка.
+        raise HarnessError(f"invalid harness-state.json: {exc}") from exc
     if not isinstance(state, dict):
         raise HarnessError("harness-state.json must be an object")
     git(repo_dir, "rm", "-f", "--cached", "harness-state.json")

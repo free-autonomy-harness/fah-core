@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import sys
 import unittest
 import urllib.error
 from unittest import mock
@@ -238,6 +239,19 @@ class GitHubHttpTest(unittest.TestCase):
         with mock.patch("urllib.request.urlopen", return_value=resp):
             children = gh.list_sub_issues("o/r", 7)
         self.assertEqual(children, [{"id": 1, "state": "open"}])
+
+    def test_json_limits_become_subissue_error(self) -> None:
+        # Ответ API не доверенный: int > 4300 цифр и глубокая вложенность.
+        gh = GitHub(token="t0k")
+        payloads = [('{"a": ' * 100000 + "1" + "}" * 100000).encode()]
+        if sys.get_int_max_str_digits():
+            payloads.append(('{"n": ' + "9" * 5000 + "}").encode())
+        for raw in payloads:
+            with self.subTest(size=len(raw)):
+                resp = _mock_response(raw)
+                with mock.patch("urllib.request.urlopen", return_value=resp):
+                    with self.assertRaisesRegex(SubissueError, "invalid JSON"):
+                        gh.get_issue("o/r", 7)
 
     def test_http_error_becomes_subissue_error(self) -> None:
         gh = GitHub(token="t0k")

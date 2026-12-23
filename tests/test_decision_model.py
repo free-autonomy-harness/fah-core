@@ -10,6 +10,8 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 import urllib.error
@@ -50,6 +52,8 @@ def _http_error(
 ) -> urllib.error.HTTPError:
     if isinstance(body, dict):
         raw = json.dumps(body).encode("utf-8")
+    elif isinstance(body, bytes):
+        raw = body
     else:
         raw = str(body or "").encode("utf-8")
     return urllib.error.HTTPError(
@@ -67,6 +71,32 @@ def _noul_payload(value: float = 0.8, name: str = "gate") -> dict:
         "answers": {name: {"type": "noul", "noul": value}},
         "usage": {"input_tokens": 12, "output_tokens": 0},
     }
+
+
+def _deep_list(levels: int) -> object:
+    value: object = "leaf"
+    for _ in range(levels):
+        value = [value]
+    return value
+
+
+def _deep_dict(levels: int) -> object:
+    value: object = "leaf"
+    for _ in range(levels):
+        value = {"a": value}
+    return value
+
+
+class _StrProbe:
+    """Значение, чей str/repr фиксирует вызов: depth-guard не должен звать str()."""
+
+    called = False
+
+    def __repr__(self) -> str:
+        type(self).called = True
+        return "probe"
+
+    __str__ = __repr__
 
 
 class DecisionTestCase(unittest.TestCase):
@@ -299,6 +329,122 @@ class ConfigTest(DecisionTestCase):
 
 
 class FailClosedTest(DecisionTestCase):
+    def test_response_with_json_limits_fails_closed(self) -> None:
+        # Ответ модели внешний: int > 4300 цифр и глубокая вложенность.
+        payloads = [('{"a": ' * 100000 + "1" + "}" * 100000).encode()]
+        if sys.get_int_max_str_digits():
+            payloads.append(('{"n": ' + "9" * 5000 + "}").encode())
+        self.urlopen(*[_raw_response(raw) for raw in payloads])
+        for raw in payloads:
+            with self.subTest(size=len(raw)):
+                with self.assertRaisesRegex(DecisionModelError, "invalid JSON"):
+                    decide("s", [_noul_question()])
+
+    def test_huge_int_answer_numbers_are_decision_errors(self) -> None:
+        # 4300-значный int из 200-OK JSON: float() давал OverflowError.
+        huge = int("9" * 4300)
+        choice_question = {"name": "owner", "type": "choice", "criteria": ["a", "b"]}
+        score_question = {"name": "u", "type": "score", "criteria": ["low", "high"]}
+        cases = [
+            (_noul_question(), {"type": "noul", "noul": huge}),
+            (
+                choice_question,
+                {
+                    "type": "choice",
+                    "choice": "a",
+                    "probabilities": {"a": huge, "b": 0.5},
+                    "confidence": 1.0,
+                },
+            ),
+            (
+                choice_question,
+                {
+                    "type": "choice",
+                    "choice": "a",
+                    "probabilities": {"a": 0.5, "b": 0.5},
+                    "confidence": huge,
+                },
+            ),
+            (
+                score_question,
+                {
+                    "type": "score",
+                    "score": huge,
+                    "probabilities": {"0": 0.5, "1": 0.5},
+                    "confidence": 0.5,
+                },
+            ),
+        ]
+        self.urlopen(*[_response({"answers": {q["name"]: a}}) for q, a in cases])
+        for index, (question, answer) in enumerate(cases):
+            with self.subTest(case=index):
+                with self.assertRaises(DecisionModelError):
+                    decide("s", [question])
+
+    def test_number_rejects_unrepresentable_int(self) -> None:
+        huge = int("9" * 4300)
+        self.assertIsNone(decision_model._number(huge))
+        self.assertIsNone(decision_model._number(-huge))
+        self.assertEqual(decision_model._number(2), 2.0)
+
+    def test_deeply_nested_state_is_a_decision_error(self) -> None:
+        # json.dumps 100k-вложенного state падал RecursionError.
+        deep: object = "leaf"
+        for _ in range(100_000):
+            deep = [deep]
+        fake = self.urlopen(AssertionError("no network expected"))
+        with self.assertRaisesRegex(DecisionModelError, "nested too deeply"):
+            decide(deep, [_noul_question()])
+        fake.assert_not_called()
+
+    def test_deeply_nested_criteria_is_a_decision_error(self) -> None:
+        # criteria не проверялся на глубину: 100k-вложенность доходила до
+        # json.dumps(payload), который ловил только TypeError/ValueError.
+        cases = {
+            "noul": lambda: {
+                "name": "gate", "type": "noul", "criteria": _deep_dict(100_000)
+            },
+            "choice": lambda: {
+                "name": "gate", "type": "choice", "criteria": _deep_list(100_000)
+            },
+            "score": lambda: {
+                "name": "gate", "type": "score", "criteria": _deep_list(100_000)
+            },
+        }
+        fake = self.urlopen(AssertionError("no network expected"))
+        for qtype, build in cases.items():
+            with self.subTest(type=qtype):
+                with self.assertRaisesRegex(DecisionModelError, "nested too deeply"):
+                    decide("s", [build()])
+        fake.assert_not_called()
+
+    def test_depth_check_boundary(self) -> None:
+        # Cap включительный: ровно MAX_JSON_DEPTH уровней проходят, +1 — нет.
+        at_limit = _deep_list(decision_model.MAX_JSON_DEPTH)
+        decision_model._check_depth(at_limit, "state")
+        with self.assertRaisesRegex(DecisionModelError, "nested too deeply"):
+            decision_model._check_depth([at_limit], "state")
+
+    def test_depth_at_limit_reaches_http(self) -> None:
+        # Payload оборачивает state/questions: валидная граница не должна
+        # отвергаться defense-in-depth проверкой в _post_json.
+        cases = {
+            "state": (_deep_list(decision_model.MAX_JSON_DEPTH), [_noul_question()]),
+            "criteria": (
+                "s",
+                [{
+                    "name": "gate",
+                    "type": "noul",
+                    "criteria": _deep_dict(decision_model.MAX_JSON_DEPTH),
+                }],
+            ),
+        }
+        fake = self.urlopen(*[_response(_noul_payload()) for _ in cases])
+        for label, (state, questions) in cases.items():
+            with self.subTest(case=label):
+                self.assertEqual(decide(state, questions)["gate"]["type"], "noul")
+        self.assertEqual(fake.call_count, len(cases))
+
     def test_missing_key_fails_before_http(self) -> None:
         os.environ.pop("SUBQ_API_KEY", None)
         fake = self.urlopen(AssertionError("no network expected"))
@@ -390,6 +536,108 @@ class FailClosedTest(DecisionTestCase):
         self.urlopen(_response(payload))
         with self.assertRaisesRegex(DecisionModelError, "unsupported fields"):
             decide("s", [_noul_question()])
+
+    def test_answer_errors_cap_external_text(self) -> None:
+        # Повторный фаззинг: внешние type/ключ/choice не эхом раздувают текст.
+        huge = "x" * 10_000_000
+        choice_question = {"name": "owner", "type": "choice", "criteria": ["a", "b"]}
+        cases = [
+            (_noul_question(), {"type": huge, "noul": 0.5}),
+            (_noul_question(), {"type": "noul", "noul": 0.5, huge: True}),
+            (
+                choice_question,
+                {
+                    "type": "choice",
+                    "choice": huge,
+                    "probabilities": {"a": 1.0, "b": 0.0},
+                    "confidence": 1.0,
+                },
+            ),
+        ]
+        self.urlopen(*[_response({"answers": {q["name"]: a}}) for q, a in cases])
+        for index, (question, answer) in enumerate(cases):
+            with self.subTest(case=index):
+                with self.assertRaises(DecisionModelError) as caught:
+                    decide("s", [question])
+                self.assertLessEqual(len(str(caught.exception)), 1000)
+
+    def test_probability_error_caps_huge_option(self) -> None:
+        # option из probabilities повторялся в label без cap (10MB -> 10MB текст).
+        huge = "x" * 10_000_000
+        question = {"name": "owner", "type": "choice", "criteria": ["a", "b"]}
+        payload = {
+            "answers": {
+                "owner": {
+                    "type": "choice",
+                    "choice": "a",
+                    "probabilities": {huge: "not-a-number"},
+                    "confidence": 1.0,
+                }
+            }
+        }
+        self.urlopen(_response(payload))
+        with self.assertRaises(DecisionModelError) as caught:
+            decide("s", [question])
+        self.assertLessEqual(len(str(caught.exception)), 1000)
+
+    def test_deeply_nested_answer_value_is_a_decision_error(self) -> None:
+        # str() глубокого значения падал RecursionError вместо DecisionModelError.
+        deep: object = "leaf"
+        for _ in range(100_000):
+            deep = [deep]
+        with self.assertRaises(DecisionModelError) as caught:
+            decision_model._sanitize_answer(
+                "gate", _noul_question(), {"type": deep, "noul": 0.5}
+            )
+        self.assertLessEqual(len(str(caught.exception)), 1000)
+
+    def test_deeply_nested_legend_value_is_a_decision_error(self) -> None:
+        # str() глубокого legend-значения тоже не должен давать трейсбек.
+        deep: object = "leaf"
+        for _ in range(100_000):
+            deep = [deep]
+        question = {"name": "u", "type": "score", "criteria": ["low", "high"]}
+        answer = {
+            "type": "score",
+            "score": 0.5,
+            "probabilities": {"0": 0.5, "1": 0.5},
+            "confidence": 0.5,
+            "legend": {"0": deep, "1": "ok"},
+        }
+        with self.assertRaises(DecisionModelError) as caught:
+            decision_model._sanitize_answer("u", question, answer)
+        self.assertLessEqual(len(str(caught.exception)), 1000)
+
+    def test_deeply_nested_legend_key_is_a_decision_error(self) -> None:
+        # str() глубокого legend-ключа тоже не должен давать трейсбек.
+        deep: object = "leaf"
+        for _ in range(100_000):
+            deep = (deep,)
+        question = {"name": "u", "type": "score", "criteria": ["low", "high"]}
+        answer = {
+            "type": "score",
+            "score": 0.5,
+            "probabilities": {"0": 0.5, "1": 0.5},
+            "confidence": 0.5,
+            "legend": {deep: "x", "1": "ok"},
+        }
+        with self.assertRaises(DecisionModelError) as caught:
+            decision_model._sanitize_answer("u", question, answer)
+        self.assertLessEqual(len(str(caught.exception)), 1000)
+
+    def test_response_errors_cap_external_keys(self) -> None:
+        # Ключи верхнего уровня и имена неизвестных answer тоже эхом из JSON.
+        huge = "x" * 10_000_000
+        payloads = [
+            {"answers": {}, huge: True},
+            {"answers": {huge: {"type": "noul", "noul": 0.5}}},
+        ]
+        self.urlopen(*[_response(payload) for payload in payloads])
+        for index in range(len(payloads)):
+            with self.subTest(case=index):
+                with self.assertRaises(DecisionModelError) as caught:
+                    decide("s", [_noul_question()])
+                self.assertLessEqual(len(str(caught.exception)), 1000)
 
     def test_noul_out_of_range(self) -> None:
         self.urlopen(_response(_noul_payload(1.5)))
@@ -524,6 +772,20 @@ class QuestionValidationTest(DecisionTestCase):
         with self.assertRaisesRegex(DecisionModelError, "unsupported fields"):
             decide("s", [{"name": "q", "type": "noul", "free": "form"}])
 
+    def test_duplicate_choice_option_echo_is_capped(self) -> None:
+        # 10MB option повторялся в тексте ошибки целиком (10 000 029 символов).
+        huge = "x" * 10_000_000
+        with self.assertRaises(DecisionModelError) as caught:
+            decide("s", [{"name": "q", "type": "choice", "criteria": [huge, huge]}])
+        self.assertLessEqual(len(str(caught.exception)), 1000)
+
+    def test_question_extra_field_echo_is_capped(self) -> None:
+        # 10MB имя поля эхом раздувало текст ошибки (10 000 039 символов).
+        huge = "x" * 10_000_000
+        with self.assertRaises(DecisionModelError) as caught:
+            decide("s", [{"name": "q", "type": "noul", huge: True}])
+        self.assertLessEqual(len(str(caught.exception)), 1000)
+
 
 class RetryTest(DecisionTestCase):
     def test_429_with_retry_after_retries_once(self) -> None:
@@ -587,6 +849,189 @@ class RetryTest(DecisionTestCase):
         with self.assertRaisesRegex(DecisionModelError, "unavailable"):
             decide("s", [_noul_question()])
         self.assertEqual(fake.call_count, decision_model.MAX_ATTEMPTS)
+
+
+class HttpErrorBodyLimitsTest(DecisionTestCase):
+    """Тело HTTP-ошибки с гигантским int или глубокой вложенностью не роняет клиент."""
+
+    def _decide_with_500(self, raw: bytes) -> DecisionModelError:
+        self.urlopen(*[_http_error(500, raw) for _ in range(decision_model.MAX_ATTEMPTS)])
+        with self.assertRaises(DecisionModelError) as caught:
+            decide("s", [_noul_question()])
+        return caught.exception
+
+    def test_500_with_huge_int_body_is_a_decision_error(self) -> None:
+        exc = self._decide_with_500(b'{"detail": ' + b"9" * 5000 + b"}")
+        self.assertIn("500", str(exc))
+
+    def test_500_with_deeply_nested_body_is_a_decision_error(self) -> None:
+        exc = self._decide_with_500(b"[" * 20_000 + b"]" * 20_000)
+        self.assertIn("500", str(exc))
+
+    def test_400_with_huge_int_body_is_not_retried(self) -> None:
+        fake = self.urlopen(_http_error(400, b'{"detail": ' + b"9" * 5000 + b"}"))
+        with self.assertRaises(DecisionModelError):
+            decide("s", [_noul_question()])
+        self.assertEqual(fake.call_count, 1)
+
+    def test_400_with_10mb_json_detail_is_capped(self) -> None:
+        # JSON-строку detail json.loads принимает целиком: cap нужен после парсинга.
+        self.urlopen(_http_error(400, b'{"detail": "' + b"x" * 10_000_000 + b'"}'))
+        with self.assertRaises(DecisionModelError) as caught:
+            decide("s", [_noul_question()])
+        self.assertLessEqual(
+            len(str(caught.exception)), decision_model.MAX_ERROR_DETAIL + 32
+        )
+
+    def test_400_with_4300_digit_int_detail_is_capped(self) -> None:
+        # Ровно на лимите int-цифр JSON ещё парсится, detail = str(гигантского int).
+        self.urlopen(_http_error(400, b'{"detail": ' + b"9" * 4300 + b"}"))
+        with self.assertRaises(DecisionModelError) as caught:
+            decide("s", [_noul_question()])
+        self.assertLessEqual(
+            len(str(caught.exception)), decision_model.MAX_ERROR_DETAIL + 32
+        )
+
+    def test_400_detail_is_redacted_before_capping(self) -> None:
+        # Ключ стоит у границы cap: обрезка до редакции оставила бы его префикс.
+        body = (
+            b'{"detail": "'
+            + b"a" * 250
+            + API_KEY.encode("utf-8")
+            + b"b" * 10_000_000
+            + b'"}'
+        )
+        self.urlopen(_http_error(400, body))
+        with self.assertRaises(DecisionModelError) as caught:
+            decide("s", [_noul_question()])
+        message = str(caught.exception)
+        self.assertIn("***", message)
+        self.assertNotIn(API_KEY[:8], message)
+        self.assertLessEqual(len(message), decision_model.MAX_ERROR_DETAIL + 32)
+
+    def test_400_fallback_detail_is_redacted_before_capping(self) -> None:
+        # Не-JSON тело (fallback): ключ у границы cap не должен оставить префикс.
+        body = b"a" * 290 + API_KEY.encode("utf-8") + b"b" * 10_000
+        self.urlopen(_http_error(400, body))
+        with self.assertRaises(DecisionModelError) as caught:
+            decide("s", [_noul_question()])
+        message = str(caught.exception)
+        self.assertIn("***", message)
+        self.assertNotIn(API_KEY[:8], message)
+        self.assertLessEqual(len(message), decision_model.MAX_ERROR_DETAIL + 32)
+
+
+class ResponseBodyLimitsTest(DecisionTestCase):
+    """Успешный ответ внешнего API тоже читается с cap, а не целиком."""
+
+    def test_success_body_is_read_with_cap(self) -> None:
+        response = _response(_noul_payload())
+        self.urlopen(response)
+        decide("s", [_noul_question()])
+        response.read.assert_called_once_with(decision_model.MAX_RESPONSE_BODY + 1)
+
+    def test_oversized_success_body_is_rejected_before_parse(self) -> None:
+        # Тело больше cap: не парсим (иначе была бы ошибка invalid JSON).
+        raw = b"x" * (decision_model.MAX_RESPONSE_BODY + 1)
+        self.urlopen(_raw_response(raw))
+        with self.assertRaisesRegex(DecisionModelError, "too large"):
+            decide("s", [_noul_question()])
+
+    def test_body_at_cap_is_parsed(self) -> None:
+        prefix, suffix = b'{"k": "', b'"}'
+        fill = decision_model.MAX_RESPONSE_BODY - len(prefix) - len(suffix)
+        raw = prefix + b"a" * fill + suffix
+        self.assertEqual(len(raw), decision_model.MAX_RESPONSE_BODY)
+        self.urlopen(_raw_response(raw))
+        data = decision_model._post_json(
+            "https://api.subq.ai/v1/systemone", {}, "key", 5
+        )
+        self.assertEqual(data, {"k": "a" * fill})
+
+    def test_oversized_body_is_not_echoed(self) -> None:
+        raw = b'{"secret": "' + b"x" * decision_model.MAX_RESPONSE_BODY + b'"}'
+        self.urlopen(_raw_response(raw))
+        with self.assertRaises(DecisionModelError) as caught:
+            decide("s", [_noul_question()])
+        self.assertNotIn("secret", str(caught.exception))
+        self.assertLessEqual(
+            len(str(caught.exception)), decision_model.MAX_ERROR_DETAIL + 64
+        )
+
+
+class StrCostTest(unittest.TestCase):
+    """Depth-guard стоит ДО str(): глубокое значение не тратит секунды."""
+
+    def test_clip_of_deep_value_does_not_call_str(self) -> None:
+        _StrProbe.called = False
+        value: object = {"probe": _StrProbe(), "deep": _deep_list(100_000)}
+        self.assertEqual(decision_model._clip(value), "<unprintable>")
+        self.assertFalse(_StrProbe.called)
+
+    def test_clip_of_shallow_value_is_unchanged(self) -> None:
+        self.assertEqual(decision_model._clip(["a", 1]), "['a', 1]")
+
+
+class MemoryBudgetTest(DecisionTestCase):
+    """Глубокий вход даёт доменную ошибку, а не гигабайтный пик памяти.
+
+    Считаем maxrss в отдельном процессе: ru_maxrss текущего теста был бы
+    максимумом по всей сессии и не поймал бы рост этого кейса.
+    """
+
+    MAXRSS_KIB = 300 * 1024
+
+    def _child_maxrss(self, body: str) -> int:
+        script = (
+            "import resource\n"
+            "import urllib.request\n"
+            "from pathlib import Path\n"
+            "from scripts import decision_model\n"
+            "decision_model.CONFIG_PATH = Path('/nonexistent-fah-config.yml')\n"
+            "def _no_network(*args, **kwargs):\n"
+            "    raise AssertionError('no network expected')\n"
+            "urllib.request.urlopen = _no_network\n"
+            "from scripts.decision_model import decide, DecisionModelError\n"
+            + body
+            + "\nprint(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)\n"
+        )
+        process = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(process.returncode, 0, process.stderr)
+        return int(process.stdout.strip().splitlines()[-1])
+
+    def test_deep_criteria_stays_within_memory_budget(self) -> None:
+        maxrss = self._child_maxrss(
+            "deep = 'leaf'\n"
+            "for _ in range(100_000):\n"
+            "    deep = {'a': deep}\n"
+            "try:\n"
+            "    decide('s', [{'name': 'q', 'type': 'noul', 'criteria': deep}])\n"
+            "except DecisionModelError:\n"
+            "    pass\n"
+            "else:\n"
+            "    raise SystemExit('expected DecisionModelError')\n"
+        )
+        self.assertLess(maxrss, self.MAXRSS_KIB)
+
+    def test_deep_state_stays_within_memory_budget(self) -> None:
+        maxrss = self._child_maxrss(
+            "deep = 'leaf'\n"
+            "for _ in range(100_000):\n"
+            "    deep = [deep]\n"
+            "try:\n"
+            "    decide(deep, [{'name': 'q', 'type': 'noul'}])\n"
+            "except DecisionModelError:\n"
+            "    pass\n"
+            "else:\n"
+            "    raise SystemExit('expected DecisionModelError')\n"
+        )
+        self.assertLess(maxrss, self.MAXRSS_KIB)
 
 
 class SecretLeakTest(DecisionTestCase):
