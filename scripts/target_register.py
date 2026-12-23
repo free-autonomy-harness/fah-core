@@ -34,10 +34,21 @@ variable-моста. После merge файл ``targets/<alias>.yml`` прио�
 Fail-closed: мост без файла манифеста (target ещё не мигрирован) не
 удаляется, ошибки API только логируются и не ломают регистрацию.
 
+Переименование репозитория (решение владельца: alias и лейблы stable):
+``reconcile-renames`` сканирует ``targets/*.yml``, резолвит фактическое имя
+через ``GET /repos/<repo>`` (GitHub отвечает redirect'ом на новое имя) и
+готовит правку ТОЛЬКО поля ``repo:`` в существующем манифесте. Имя файла,
+alias и лейблы ``target:<alias>`` не меняются. Чужой owner по умолчанию
+отказ (``--allow-owner`` снимает); ошибка API или неоднозначный ответ —
+fail-closed: ничего не меняем. Мост ``HARNESS_TARGET_<ALIAS>``, смотрящий на
+старое имя, приводится к новому (после merge его удалит штатный reconcile).
+
 CLI::
 
     python3 scripts/target_register.py cleanup --repo owner/name --alias foo
     python3 scripts/target_register.py reconcile --repo owner/name [--json]
+    python3 scripts/target_register.py reconcile-renames --repo owner/name \\
+        [--json] [--dry-run] [--alias foo] [--allow-owner]
     python3 scripts/target_register.py ensure-target --alias foo --repo owner/name
     python3 scripts/target_register.py ensure-umbrella --core-repo owner/core \\
         --alias foo --repo owner/name
@@ -49,6 +60,7 @@ import json
 import math
 import re
 import sys
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
@@ -251,6 +263,390 @@ def reconcile(
             continue
         report.deleted.append(name)
     return report
+
+
+# ------------------------------------------- rename репозитория (alias stable)
+# Owner-шаги при переименовании репозитория: конкретные значения (repo, url,
+# scope) оператор подставляет сам -- в отчёте и теле PR они не печатаются.
+OWNER_RENAME_STEPS = (
+    "token scopes: проверить, что у GitHub App/токена есть доступ к репозиторию под новым именем",
+    "`repositories:`: обновить списки репозиториев (настройки App и конфигурация харнеса)",
+    "Pages: обновить `url`/`base_path`, если репозиторий публикует Pages",
+)
+
+# Top-level `repo:` строка манифеста: при rename меняется только её значение.
+_REPO_LINE_RE = re.compile(
+    r"^repo[ \t]*:[ \t]*(?P<value>[^\r\n#]*?)(?P<tail>[ \t]*(?:#[^\r\n]*)?)(?P<eol>\r?\n|$)",
+    re.MULTILINE,
+)
+
+
+def _yaml_scalar(value: str) -> tuple[str, str]:
+    """(кавычка, значение) простого YAML-скаляра: стиль кавычек сохраняем."""
+    text = str(value).strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in {"'", '"'}:
+        return text[0], text[1:-1]
+    return "", text
+
+
+def rewrite_manifest_repo(text: str, old_repo: str, new_repo: str) -> str:
+    """Точечно заменить значение top-level ``repo:`` в тексте манифеста.
+
+    Не YAML-dump: остальные поля, их порядок, комментарии и форматирование
+    остаются байт-в-байт. Fail-closed: строки нет или её значение не равно
+    ``old_repo`` -- HarnessError (чужой/неожиданный repo не переписываем).
+    """
+    match = _REPO_LINE_RE.search(text)
+    if match is None:
+        raise HarnessError("manifest has no top-level repo: line")
+    quote, value = _yaml_scalar(match.group("value"))
+    if value != old_repo:
+        raise HarnessError(
+            f"manifest repo line is {value!r}, expected {old_repo!r}"
+        )
+    token = f"{quote}{new_repo}{quote}" if quote else new_repo
+    return text[: match.start("value")] + token + text[match.end("value") :]
+
+
+def canonical_repo_name(api: Any, repo: str) -> str:
+    """Актуальный ``owner/name`` репозитория: ``GET /repos/<repo>`` разрешает rename.
+
+    GitHub отвечает 301 на старое имя, и клиент приходит на новое (same-host
+    redirect сохраняет Authorization в ``common.CrossHostRedirectHandler``).
+    Возвращаем ``full_name`` ответа. Любая неоднозначность (нет full_name,
+    не owner/name, ответ с чужого хоста) -- HarnessError: вызывающий обязан
+    ничего не менять.
+    """
+    data = api.get_repo(repo)
+    if not isinstance(data, dict):
+        raise HarnessError(
+            f"target repo {repo}: неожиданный ответ API ({type(data).__name__}) "
+            "-- rename не подтверждён, ничего не меняю"
+        )
+    full = str(data.get("full_name") or "").strip()
+    if not full:
+        raise HarnessError(
+            f"target repo {repo}: API не вернул full_name -- не могу отличить "
+            "rename от ошибки, ничего не меняю"
+        )
+    if not REPO_RE.fullmatch(full):
+        raise HarnessError(f"target repo {repo}: API вернул не owner/name: {full!r}")
+    # Редирект rename обязан остаться на том же API-хосте: cross-host redirect
+    # теряет Authorization, а ответу с произвольного хоста доверять нельзя.
+    api_url = str(data.get("url") or "")
+    api_host = urllib.parse.urlsplit(str(getattr(api, "api", "") or "")).netloc
+    if api_url and api_host:
+        host = urllib.parse.urlsplit(api_url).netloc
+        if host and host != api_host:
+            raise HarnessError(
+                f"target repo {repo}: API ответил с хоста {host!r}, ожидался "
+                f"{api_host!r} -- не следую на произвольный хост"
+            )
+    return full
+
+
+def _same_value(left: Any, right: Any) -> bool:
+    """Равенство манифестов с NaN == NaN (иначе `.nan` ломает сравнение)."""
+    if isinstance(left, float) and isinstance(right, float):
+        if math.isnan(left) and math.isnan(right):
+            return True
+        return left == right
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            _same_value(left[key], right[key]) for key in left
+        )
+    if isinstance(left, (list, tuple)):
+        return len(left) == len(right) and all(
+            _same_value(a, b) for a, b in zip(left, right)
+        )
+    return left == right
+
+
+def plan_manifest_rename(path: Path, new_repo: str) -> dict[str, Any]:
+    """Подготовить правку ``repo:`` без записи (fail-closed проверки).
+
+    Возвращает ``alias/path/old_repo/new_repo/text/manifest``. После
+    точечной замены YAML читается заново и сравнивается с исходным: должны
+    совпасть ВСЕ поля, кроме ``repo`` (alias и прочее не меняются).
+    """
+    import yaml
+
+    alias = path.stem
+    before = _read_manifest(path, alias)
+    _check_finite(before, alias)
+    _check_manifest_budget(before, alias)
+    declared = str(before.get("alias") or "")
+    if declared != alias:
+        raise HarnessError(
+            f"target {alias}: манифест {path.name} объявляет alias {declared!r} "
+            "-- alias при rename не меняется, нужна проверка оператором"
+        )
+    old_repo = str(before.get("repo") or "").strip()
+    if not REPO_RE.fullmatch(old_repo):
+        raise HarnessError(f"target {alias}: invalid repo {old_repo!r} in {path.name}")
+    text = path.read_text(encoding="utf-8")
+    new_text = rewrite_manifest_repo(text, old_repo, new_repo)
+    try:
+        after = yaml.safe_load(new_text) or {}
+    except (yaml.YAMLError, ValueError, RecursionError) as exc:
+        raise HarnessError(
+            f"target {alias}: после замены repo YAML не читается: {exc}"
+        ) from exc
+    if not isinstance(after, dict):
+        raise HarnessError(f"target {alias}: после замены repo манифест не mapping")
+    after.setdefault("alias", alias)
+    expected = dict(before)
+    expected["repo"] = new_repo
+    if not _same_value(after, expected):
+        raise HarnessError(
+            f"target {alias}: после замены repo изменились другие поля -- отказ"
+        )
+    try:
+        # Тот же строгий JSON уйдёт в variable-мост: проверяем ДО записи файла,
+        # чтобы TypeError/NaN не всплыл уже после изменения targets/<alias>.yml.
+        json.dumps(after, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise HarnessError(
+            f"target {alias}: манифест не сериализуется в строгий JSON: {exc}"
+        ) from exc
+    return {
+        "alias": alias,
+        "path": str(path),
+        "path_ref": path,
+        "old_repo": old_repo,
+        "new_repo": new_repo,
+        "text": new_text,
+        "manifest": after,
+    }
+
+
+def update_bridge_for_rename(
+    api: Any,
+    repo: str,
+    alias: str,
+    old_repo: str,
+    new_repo: str,
+    manifest: dict[str, Any],
+    *,
+    dry_run: bool = False,
+) -> str:
+    """Привести мост ``HARNESS_TARGET_<ALIAS>`` к новому repo после rename.
+
+    Возвращает ``updated``/``current``/``absent``/``kept``/``read-error``/
+    ``write-error``. Обновляется только мост, который называет этот alias и
+    смотрит на ``old_repo``: чужой мост (коллизия нормализации имени) и
+    нечитаемое значение не трогаем. Если файла манифеста нет вовсе, мост
+    удаляет штатный ``reconcile``/``cleanup`` -- здесь он не нужен.
+    """
+    name = target_variable_name(alias)
+    try:
+        raw = api.get_variable(repo, name)
+    except (GitHubError, HarnessError) as exc:
+        log(f"warning: {name}: значение не прочитано ({exc}) -- оставляю")
+        return "read-error"
+    if raw is None:
+        return "absent"
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        data = None
+    if not isinstance(data, dict) or str(data.get("alias") or "") != alias:
+        log(f"keep {name}: мост не этого alias'а")
+        return "kept"
+    current = str(data.get("repo") or "")
+    if current == new_repo:
+        return "current"
+    if current != old_repo:
+        log(f"keep {name}: мост смотрит на {current!r}, а не на {old_repo!r}")
+        return "kept"
+    if dry_run:
+        return "updated"
+    payload = dict(manifest)
+    payload.setdefault("alias", alias)
+    payload["repo"] = new_repo
+    try:
+        api.set_variable(repo, name, json.dumps(payload, ensure_ascii=False))
+    except (GitHubError, HarnessError) as exc:
+        log(f"warning: {name} не обновлена в {repo}: {exc}")
+        return "write-error"
+    log(f"{name} обновлена в {repo}: мост указывает на новый repo")
+    return "updated"
+
+
+@dataclass
+class RenameReport:
+    """Итог reconcile-renames: что нашли, что изменили и что осталось."""
+
+    aliases: list[str] = field(default_factory=list)
+    renamed: list[dict[str, Any]] = field(default_factory=list)
+    unchanged: list[str] = field(default_factory=list)
+    refused: list[dict[str, Any]] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    bridges_updated: list[str] = field(default_factory=list)
+    bridges_kept: list[str] = field(default_factory=list)
+    dry_run: bool = False
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "aliases": self.aliases,
+            "renamed": [
+                {
+                    key: item[key]
+                    for key in ("alias", "path", "old_repo", "new_repo", "applied")
+                }
+                for item in self.renamed
+            ],
+            "unchanged": self.unchanged,
+            "refused": self.refused,
+            "errors": self.errors,
+            "bridges_updated": self.bridges_updated,
+            "bridges_kept": self.bridges_kept,
+            "dry_run": self.dry_run,
+            "owner_steps": list(OWNER_RENAME_STEPS),
+        }
+
+
+def reconcile_renames(
+    api: Any,
+    targets_dir: str | Path | None = None,
+    *,
+    alias: str | None = None,
+    dry_run: bool = False,
+    allow_owner: bool = False,
+    bridge_repo: str = "",
+) -> RenameReport:
+    """Найти переименованные репозитории и обновить только ``repo:``.
+
+    Имя файла, alias и лейблы ``target:<alias>`` не меняются: манифест
+    принадлежит alias'у, ``repo`` -- лишь его текущий адрес. Идемпотентно:
+    после правки повторный прогон видит ``full_name == repo`` и ничего не
+    делает. Fail-closed: ошибка/неоднозначность API или отказ по owner'у --
+    не пишем ничего (даже для других target'ов), чтобы оператор увидел
+    проблему целиком. ``dry_run`` ничего не пишет, но детект выполняет
+    (GET-запросы read-only). ``bridge_repo`` (owner/name core) включает
+    гигиену variable-моста.
+    """
+    directory = Path(targets_dir) if targets_dir is not None else TARGETS_DIR
+    paths = sorted(directory.glob("*.yml"))
+    wanted = str(alias or "").strip()
+    if wanted:
+        if not ALIAS_RE.fullmatch(wanted):
+            raise HarnessError(f"invalid target alias {wanted!r}")
+        paths = [path for path in paths if path.stem == wanted]
+        if not paths:
+            raise HarnessError(
+                f"target {wanted}: {directory / (wanted + '.yml')} не найден"
+            )
+    report = RenameReport(aliases=[path.stem for path in paths], dry_run=dry_run)
+    plans: list[dict[str, Any]] = []
+    for path in paths:
+        try:
+            before = _read_manifest(path, path.stem)
+            _check_finite(before, path.stem)
+            _check_manifest_budget(before, path.stem)
+        except HarnessError as exc:
+            report.errors.append(str(exc))
+            continue
+        repo = str(before.get("repo") or "").strip()
+        if not REPO_RE.fullmatch(repo):
+            report.errors.append(
+                f"target {path.stem}: invalid repo {repo!r} in {path.name}"
+            )
+            continue
+        try:
+            actual = canonical_repo_name(api, repo)
+        except (GitHubError, HarnessError) as exc:
+            report.errors.append(f"target {path.stem}: {exc}")
+            continue
+        if actual == repo:
+            report.unchanged.append(path.stem)
+            continue
+        old_owner = repo.split("/", 1)[0]
+        new_owner = actual.split("/", 1)[0]
+        if old_owner.lower() != new_owner.lower() and not allow_owner:
+            report.refused.append(
+                {
+                    "alias": path.stem,
+                    "old_repo": repo,
+                    "new_repo": actual,
+                    "reason": (
+                        f"owner сменился {old_owner} -> {new_owner}; "
+                        "нужен явный --allow-owner (transfer)"
+                    ),
+                }
+            )
+            continue
+        try:
+            plans.append(plan_manifest_rename(path, actual))
+        except HarnessError as exc:
+            report.errors.append(str(exc))
+    if report.errors or report.refused:
+        # Fail-closed: при любой ошибке/отказе не пишем ничего.
+        return report
+    for plan in plans:
+        if not dry_run:
+            plan["path_ref"].write_text(plan["text"], encoding="utf-8")
+        report.renamed.append(
+            {
+                "alias": plan["alias"],
+                "path": plan["path"],
+                "old_repo": plan["old_repo"],
+                "new_repo": plan["new_repo"],
+                "applied": not dry_run,
+                "manifest": plan["manifest"],
+            }
+        )
+    if bridge_repo:
+        for item in report.renamed:
+            name = target_variable_name(item["alias"])
+            status = update_bridge_for_rename(
+                api,
+                bridge_repo,
+                item["alias"],
+                item["old_repo"],
+                item["new_repo"],
+                item["manifest"],
+                dry_run=dry_run,
+            )
+            if status == "updated":
+                report.bridges_updated.append(name)
+            elif status in {"kept", "read-error", "write-error"}:
+                report.bridges_kept.append(name)
+            if status == "read-error":
+                report.errors.append(f"{name}: значение моста не прочитано")
+    return report
+
+
+def print_rename_report(report: RenameReport) -> None:
+    """Человекочитаемый отчёт reconcile-renames (stdout -- результат)."""
+    print(
+        "target-register reconcile-renames: "
+        f"targets={len(report.aliases)} renamed={len(report.renamed)} "
+        f"unchanged={len(report.unchanged)} refused={len(report.refused)} "
+        f"errors={len(report.errors)} "
+        f"bridges-updated={','.join(report.bridges_updated) or '-'} "
+        f"bridges-kept={','.join(report.bridges_kept) or '-'} "
+        f"dry-run={'true' if report.dry_run else 'false'}"
+    )
+    for item in report.renamed:
+        state = "planned" if report.dry_run else "applied"
+        print(
+            f"rename {item['alias']}: {item['old_repo']} -> {item['new_repo']} "
+            f"({item['path']}, {state})"
+        )
+    for item in report.refused:
+        print(
+            f"refuse {item['alias']}: {item['old_repo']} -> {item['new_repo']} "
+            f"({item['reason']})"
+        )
+    for error in report.errors:
+        print(f"error: {error}", file=sys.stderr)
+    if report.renamed:
+        print("owner steps (значения не печатаются):")
+        for step in OWNER_RENAME_STEPS:
+            print(f"- {step}")
 
 
 # ------------------------------------------------------------- auto-registration
@@ -872,6 +1268,22 @@ def main(argv: list[str] | None = None) -> int:
     rec.add_argument("--targets-dir", default=str(TARGETS_DIR))
     rec.add_argument("--json", action="store_true")
 
+    ren = sub.add_parser(
+        "reconcile-renames",
+        help="обновить только repo: в манифестах после переименования репозитория",
+    )
+    ren.add_argument("--repo", required=True, help="owner/name репо core (variable-мост)")
+    ren.add_argument("--targets-dir", default=str(TARGETS_DIR))
+    ren.add_argument("--alias", default="", help="один target (по умолчанию все)")
+    ren.add_argument("--json", action="store_true")
+    ren.add_argument("--json-out", default="", help="куда сохранить JSON отчёта")
+    ren.add_argument("--dry-run", action="store_true", help="ничего не писать")
+    ren.add_argument(
+        "--allow-owner",
+        action="store_true",
+        help="разрешить смену owner'а (transfer); по умолчанию отказ",
+    )
+
     target = sub.add_parser(
         "ensure-target", help="создать targets/<alias>.yml, если его ещё нет"
     )
@@ -918,6 +1330,31 @@ def main(argv: list[str] | None = None) -> int:
         # Ошибки list/read (report.error) роняют job; ошибки отдельных DELETE
         # остаются fail-soft и видны в remaining.
         return 1 if report.error else 0
+    if args.command == "reconcile-renames":
+        try:
+            report = reconcile_renames(
+                GitHub(),
+                args.targets_dir,
+                alias=args.alias or None,
+                dry_run=args.dry_run,
+                allow_owner=args.allow_owner,
+                bridge_repo=args.repo,
+            )
+        except (GitHubError, HarnessError) as exc:
+            log(f"reconcile-renames failed: {exc}")
+            return 1
+        payload = report.as_dict()
+        if args.json_out:
+            Path(args.json_out).write_text(
+                json.dumps(payload, ensure_ascii=False, sort_keys=True),
+                encoding="utf-8",
+            )
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+        else:
+            print_rename_report(report)
+        # Ошибки детекта/отказы по owner'у -- ненулевой exit (fail-closed).
+        return 1 if (report.errors or report.refused) else 0
     if args.command == "ensure-target":
         status, manifest = ensure_target(
             args.repo, args.alias, gh=GitHub(), branch=args.branch
