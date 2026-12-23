@@ -1173,7 +1173,7 @@ def _issue_lines(
     lines: list[str] = []
     for item in shown:
         if isinstance(item, dict):
-            number = int(item.get("number") or 0)
+            number = _count(item.get("number"))
             title = str(item.get("title") or "").strip()
             lines.append(f"- #{number} {title}" if number else f"- {title}")
         else:
@@ -1205,12 +1205,20 @@ def _recent_outcomes(outcomes: list[dict[str, Any]], *, date_iso: str) -> list[d
 
 
 def _usd(value: float) -> str:
-    """Цена для таблицы: 4 знака, огромные суммы — экспонентой.
+    """Цена для таблицы: 4 знака, огромные суммы — экспонентой; мусор → «н/д».
 
     ``f"{1e300:.4f}"`` разворачивается в 300+ цифр: при ``|value| >= 1e15``
     переходим на ``:.4e`` (NIT ревью #4). Обычные цены не меняются.
+    ``nan``/``inf`` не печатаем как «nan»/«inf», а слишком большой int
+    (``float(10**5000)`` переполняется) не роняем: честное «н/д».
     """
-    return f"{value:.4e}" if abs(value) >= 10 ** 15 else f"{value:.4f}"
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return "н/д"
+    if not math.isfinite(number):
+        return "н/д"
+    return f"{number:.4e}" if abs(number) >= 10 ** 15 else f"{number:.4f}"
 
 
 def _cost_section(cost: dict[str, Any]) -> list[str]:
@@ -1295,19 +1303,19 @@ def _canary_section(canary: dict[str, Any]) -> list[str]:
     Пустые данные — не «всё ок», а явная строка «новых 0, закрыто 0».
     """
     lines = ["## Канареечный вопрос недели"]
-    canary = canary or {}
+    canary = canary if isinstance(canary, dict) else {}
     if str(canary.get("status") or "") == "error":
         lines.append(f"нет данных ({canary.get('error') or 'ошибка API'})")
         return lines
-    additions = int(canary.get("additions") or 0)
-    closed = int(canary.get("closed") or 0)
+    additions = _count(canary.get("additions"))
+    closed = _count(canary.get("closed"))
     lines.append(
-        f"Окно {int(canary.get('window_days') or 0)} дн "
+        f"Окно {_count(canary.get('window_days'))} дн "
         f"(с {canary.get('since') or '—'}): новых задач {additions}, "
         f"закрыто {closed} "
-        f"(done {int(canary.get('closed_done') or 0)} / "
-        f"failed {int(canary.get('closed_failed') or 0)}), "
-        f"в backlog сейчас {int(canary.get('backlog_now') or 0)}."
+        f"(done {_count(canary.get('closed_done'))} / "
+        f"failed {_count(canary.get('closed_failed'))}), "
+        f"в backlog сейчас {_count(canary.get('backlog_now'))}."
     )
     if bool(canary.get("growing")):
         lines.append(
@@ -1339,10 +1347,11 @@ def render_digest(digest: dict[str, Any], *, date_iso: str) -> str:
     lines: list[str] = [f"# Дневной дайджест {date_iso}"]
 
     backlog = digest.get("backlog") or {}
+    backlog = backlog if isinstance(backlog, dict) else {}
     backlog_items = list(backlog.get("items") or [])
     if not backlog_items:
         backlog_items = [{"title": str(title)} for title in (backlog.get("titles") or [])]
-    count = int(backlog.get("count") or 0)
+    count = _count(backlog.get("count"))
     lines += ["", "## Очередь"]
     if count or backlog_items:
         total = count or len(backlog_items)
@@ -1390,7 +1399,8 @@ def render_digest(digest: dict[str, Any], *, date_iso: str) -> str:
     else:
         lines.append("—")
 
-    runs = (digest.get("runs") or [])[:RUNS_RENDER_LIMIT]
+    raw_runs = digest.get("runs") or []
+    runs = list(raw_runs)[:RUNS_RENDER_LIMIT] if isinstance(raw_runs, (list, tuple)) else []
     lines += ["", "## Последние прогоны"]
     if runs:
         lines += [
@@ -1398,6 +1408,8 @@ def render_digest(digest: dict[str, Any], *, date_iso: str) -> str:
             "|---|---|---|---|---|---|",
         ]
         for run in runs:
+            if not isinstance(run, dict):
+                continue
             lines.append(
                 f"| {_cell(run.get('project'))} | {_cell(run.get('id'))} "
                 f"| {_cell(run.get('name'))} | {_cell(run.get('status'))} "
@@ -1560,9 +1572,11 @@ def integration_event_id(event_type: str, url: str = "", run_id: str = "") -> st
     title/detail, считаются одним и тем же событием (id их не различает);
     при пустом run_id это относится и к разным запускам с одним type/url.
     Входные строки только хешируются, поэтому секреты в id не попадают.
+    run_id нормализуется ``_normalize_run_id``: id совпадает с payload,
+    а огромный int (``10**5000``) не бросает ValueError на int→str.
     """
     canonical = json.dumps(
-        {"run_id": str(run_id), "type": str(event_type), "url": str(url)},
+        {"run_id": _normalize_run_id(run_id), "type": str(event_type), "url": str(url)},
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),

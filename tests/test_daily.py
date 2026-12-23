@@ -1253,5 +1253,51 @@ class DailyWorkflowWiringTest(unittest.TestCase):
             self.assertNotIn(stale, text)
 
 
+class DailyFuzzHardeningTest(unittest.TestCase):
+    """Info-находки фаззинга PR #374: мусорные значения не роняют daily."""
+
+    def test_usd_non_finite_and_huge_are_unknown(self) -> None:
+        """nan/inf/10**5000 -> «н/д»: без «nan»/«inf» и без OverflowError."""
+        for value in (float("nan"), float("inf"), float("-inf"), 10 ** 5000, "abc", None):
+            with self.subTest(kind=type(value).__name__):
+                self.assertEqual(daily._usd(value), "н/д")
+        # Обычные и большие конечные цены рендерятся как раньше.
+        self.assertEqual(daily._usd(0.25), "0.2500")
+        self.assertEqual(daily._usd(1e300), "1.0000e+300")
+
+    def test_integration_event_id_huge_run_id_does_not_raise(self) -> None:
+        """Огромный run_id не бросает int→str ValueError и равен пустому."""
+        empty = daily.integration_event_id("daily_digest", "u", "")
+        for value in (10 ** 5000, -(10 ** 5000), "9" * 5000):
+            with self.subTest(kind=type(value).__name__):
+                event_id = daily.integration_event_id("daily_digest", "u", value)
+                self.assertTrue(event_id.startswith("sha256:"))
+                self.assertEqual(event_id, empty)
+        payload = daily.integration_payload("daily_digest", "t", run_id=10 ** 5000)
+        self.assertNotIn("run_id", payload)
+        self.assertTrue(payload["id"])
+
+    def test_render_survives_garbage_fields(self) -> None:
+        """backlog.count/canary.additions/active_issues[].number/runs[] не падают."""
+        huge = 10 ** 5000
+        digest = {
+            "backlog": {"count": huge},
+            "active_issues": [
+                {"number": float("inf"), "title": "x"},
+                {"number": "abc"},
+            ],
+            "runs": [{"created_at": huge}, 10 ** 5000],
+            "canary": {"additions": float("inf")},
+        }
+        text = render_digest(digest, date_iso="2026-12-08")
+        self.assertIn("## Очередь", text)
+        self.assertIn("## Канареечный вопрос недели", text)
+        # Не-dict контейнеры тоже не роняют рендер.
+        text = render_digest(
+            {"backlog": [1], "runs": {"a": 1}, "canary": [1]}, date_iso="2026-12-08"
+        )
+        self.assertIn("# Дневной дайджест 2026-12-08", text)
+
+
 if __name__ == "__main__":
     unittest.main()
