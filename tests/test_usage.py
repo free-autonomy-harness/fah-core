@@ -153,6 +153,32 @@ class AggregateTests(unittest.TestCase):
                 self.assertEqual(report["rows"][0]["api_calls"], 0)
                 self.assertEqual(report["totals"]["api_calls"], 0)
 
+    def test_negative_api_calls_is_zero_not_negative(self):
+        # Счётчик вызовов не бывает отрицательным: -5 невалиден, как мусор,
+        # и не попадает ни в row, ни в totals.
+        with tempfile.TemporaryDirectory() as tmp:
+            write_usage(Path(tmp), "usage-a.json", {"api_calls": -5})
+            write_usage(Path(tmp), "usage-b.json", {"api_calls": 2})
+            report = self.aggregate(tmp)
+        rows = {Path(row["file"]).name: row for row in report["rows"]}
+        self.assertEqual(rows["usage-a.json"]["api_calls"], 0)
+        self.assertEqual(rows["usage-b.json"]["api_calls"], 2)
+        self.assertEqual(report["totals"]["api_calls"], 2)
+
+    def test_negative_token_falls_back_to_next_field(self):
+        # Отрицательный токен-счётчик не побеждает валидный fallback.
+        with tempfile.TemporaryDirectory() as tmp:
+            write_usage(
+                Path(tmp), "usage-a.json",
+                {"input_tokens": -5, "prompt_tokens": 7, "output_tokens": -3},
+            )
+            report = self.aggregate(tmp)
+        row = report["rows"][0]
+        self.assertEqual(row["input_tokens"], 7)
+        self.assertEqual(row["output_tokens"], 0)
+        self.assertEqual(report["totals"]["input_tokens"], 7)
+        self.assertEqual(report["totals"]["output_tokens"], 0)
+
     def test_missing_cost_is_unknown(self):
         with tempfile.TemporaryDirectory() as tmp:
             write_usage(Path(tmp), "usage.json", {"api_calls": 2, "input_tokens": 5})
@@ -231,7 +257,8 @@ class AggregateTests(unittest.TestCase):
 
     def test_cost_sum_overflow_is_unknown_not_inf(self):
         # Две конечные цены 1e308 в сумме дают inf: итог не представим → None
-        # (inf в отчёт не попадает), вклад файла учтён в cost_unknown_count.
+        # (inf в отчёт не попадает). Переполнение выбрасывает всю сумму,
+        # поэтому оба вклада — unknown, а не только второй файл.
         with tempfile.TemporaryDirectory() as tmp:
             write_usage(Path(tmp), "usage-a.json", {"estimated_cost_usd": 1e308})
             write_usage(Path(tmp), "usage-b.json", {"estimated_cost_usd": 1e308})
@@ -239,7 +266,7 @@ class AggregateTests(unittest.TestCase):
         totals = report["totals"]
         self.assertIsNone(totals["estimated_cost_usd"])
         self.assertEqual([row["estimated_cost_usd"] for row in report["rows"]], [1e308, 1e308])
-        self.assertEqual(totals["cost_unknown_count"], 1)
+        self.assertEqual(totals["cost_unknown_count"], 2)
 
     def test_negative_cost_is_not_summed(self):
         # Отрицательные цены не входят в сумму: итог не уходит в минус.
@@ -251,14 +278,15 @@ class AggregateTests(unittest.TestCase):
         self.assertEqual(report["totals"]["cost_unknown_count"], 2)
 
     def test_cost_after_overflow_stays_unknown(self):
-        # После переполнения итог не «восстанавливается» частичной суммой.
+        # После переполнения итог не «восстанавливается» частичной суммой:
+        # a и b выброшены переполнением, c тоже не вошёл в итог.
         with tempfile.TemporaryDirectory() as tmp:
             write_usage(Path(tmp), "usage-a.json", {"estimated_cost_usd": 1e308})
             write_usage(Path(tmp), "usage-b.json", {"estimated_cost_usd": 1e308})
             write_usage(Path(tmp), "usage-c.json", {"estimated_cost_usd": 0.5})
             report = self.aggregate(tmp)
         self.assertIsNone(report["totals"]["estimated_cost_usd"])
-        self.assertEqual(report["totals"]["cost_unknown_count"], 2)
+        self.assertEqual(report["totals"]["cost_unknown_count"], 3)
 
     def test_non_finite_cost_input_is_unknown(self):
         # NaN/Infinity из json.loads: цена файла unknown, в сумму не идёт.

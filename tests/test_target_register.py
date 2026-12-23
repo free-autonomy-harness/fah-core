@@ -754,6 +754,19 @@ class ManifestYamlGuardTest(unittest.TestCase):
         self.assertLess(elapsed, 2.0)
         self.assertLess(peak, 32 * 2**20)
 
+    def test_yaml_nan_inf_render_is_domain_error(self) -> None:
+        # YAML `.nan`/`.inf` → float nan/inf. json.dumps по умолчанию пишет
+        # NaN/Infinity (JSON-расширение), и YAML читает их обратно строкой —
+        # не round-trip. Строгий JSON отказывает доменной ошибкой.
+        payloads = ("x: .nan", "y: .inf", "z: -.inf", "nested: [1, .nan]")
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                path = self.root / "notes.yml"
+                path.write_text(f"repo: o/notes\n{payload}\n", encoding="utf-8")
+                manifest = target_register._read_manifest(path, "notes")
+                with self.assertRaises(HarnessError):
+                    target_register.render_target_manifest(manifest)
+
     def test_normal_manifest_still_renders(self) -> None:
         # Бюджет не мешает обычному манифесту: рендер и обратное чтение.
         manifest = target_register.new_target_manifest("notes", "o/notes")
@@ -761,6 +774,41 @@ class ManifestYamlGuardTest(unittest.TestCase):
         path = self.root / "notes.yml"
         path.write_text(text, encoding="utf-8")
         self.assertEqual(target_register._read_manifest(path, "notes")["repo"], "o/notes")
+
+
+class EnsureTargetFilesystemTest(unittest.TestCase):
+    """ensure_target: аномалии targets/<alias>.yml → доменная ошибка."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_broken_symlink_is_domain_error_and_target_not_written(self) -> None:
+        # Битый симлинк: exists() идёт по нему и даёт False, а write_text
+        # создал бы файл в цели симлинка (вне targets/) и вернул «created».
+        directory = self.root / "targets"
+        directory.mkdir()
+        outside = self.root / "outside.yml"
+        link = directory / "notes.yml"
+        link.symlink_to(outside)
+        with self.assertRaises(HarnessError):
+            target_register.ensure_target("o/notes", "notes", targets_dir=directory)
+        self.assertFalse(outside.exists())
+        self.assertTrue(link.is_symlink())
+
+    def test_valid_symlink_manifest_is_read(self) -> None:
+        # Не переблокировать: живой симлинк на манифест читается как обычно.
+        directory = self.root / "targets"
+        directory.mkdir()
+        real = self.root / "real-notes.yml"
+        real.write_text('repo: "o/notes"\nbranch: "main"\n', encoding="utf-8")
+        (directory / "notes.yml").symlink_to(real)
+        status, manifest = target_register.ensure_target(
+            "o/notes", "notes", targets_dir=directory
+        )
+        self.assertEqual(status, "exists")
+        self.assertEqual(manifest["repo"], "o/notes")
 
 
 class TriageRegistersTargetTest(unittest.TestCase):

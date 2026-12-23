@@ -411,11 +411,15 @@ def render_target_manifest(manifest: dict[str, Any]) -> str:
         if key == "alias":
             continue
         try:
-            encoded = json.dumps(value, ensure_ascii=False)
+            # allow_nan=False: YAML `.nan`/`.inf` дают float nan/inf, а
+            # json.dumps по умолчанию пишет NaN/Infinity — JSON-расширение,
+            # которое YAML обратно читает строкой (не round-trip). Строгий
+            # JSON вместо этого отказывает доменной ошибкой.
+            encoded = json.dumps(value, ensure_ascii=False, allow_nan=False)
         except (TypeError, RecursionError, ValueError) as exc:
             # YAML-дата (TypeError), слишком глубокая вложенность
-            # (RecursionError) или цикл из YAML-якорей (ValueError) —
-            # доменная ошибка манифеста, а не падение рендера.
+            # (RecursionError), цикл из YAML-якорей или нефинитный float
+            # (ValueError) — доменная ошибка манифеста, а не падение рендера.
             raise HarnessError(
                 f"target {alias}: не удалось сериализовать поле {key!r}: {exc}"
             ) from exc
@@ -502,6 +506,13 @@ def ensure_target(
     _validate(alias, repo)
     directory = Path(targets_dir) if targets_dir is not None else TARGETS_DIR
     path = directory / f"{alias}.yml"
+    if path.is_symlink() and not path.exists():
+        # exists() идёт по симлинку: у битого он False, и write_text ниже
+        # создал бы файл в цели симлинка (вне targets/) как «created».
+        # Fail-closed: битый манифест-симлинк не чиним молча.
+        raise HarnessError(
+            f"target {alias}: {path} — битый симлинк; манифест не пишется в его цель"
+        )
     if path.exists():
         manifest = _read_manifest(path, alias)
         _verify_manifest(manifest, alias, repo, branch)
