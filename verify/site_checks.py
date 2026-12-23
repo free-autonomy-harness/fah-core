@@ -100,7 +100,7 @@ def _local_target(page: Path, ref: str, root: Path) -> Path | None:
         # NUL/непредставимое имя: resolve падает, exists() ниже вернёт False.
         candidate = page.parent / target
     try:
-        candidate.relative_to(root.resolve())
+        candidate.relative_to(root)
     except ValueError:
         return Path("/\0outside-repository")
     if candidate.is_dir():

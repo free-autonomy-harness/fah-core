@@ -8,7 +8,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from verify.site_checks import entry_pages, link_problems, main, structure_problems
+from verify.site_checks import (
+    _local_target,
+    entry_pages,
+    link_problems,
+    main,
+    structure_problems,
+)
 
 
 class EntryPagesTests(unittest.TestCase):
@@ -262,6 +268,14 @@ class LinkProblemsTests(unittest.TestCase):
                 )
             finally:
                 os.chdir(prev_cwd)
+
+    def test_local_target_direct_call_with_relative_root_is_guarded(self) -> None:
+        # root нормализует link_problems; прямой вызов с relative root не падает,
+        # а упирается в guard relative_to -> sentinel.
+        self.assertEqual(
+            _local_target(Path("index.html"), "about.html", Path(".")),
+            Path("/\0outside-repository"),
+        )
 
     def test_nul_in_root_returns_empty_instead_of_raising(self) -> None:
         # Регрессия: root.resolve() на пути с NUL падал ValueError'ом.
