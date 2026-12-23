@@ -57,6 +57,13 @@ MAX_ERROR_BODY = 64 * 1024
 MAX_ERROR_URL = 300
 # reason/timeout/текст HTTPException тоже внешние: та же редакция токена и cap.
 MAX_ERROR_REASON = 300
+# Имя репо, шаблон и full_name в тексте ошибки тоже caller-controlled
+# (2MB имя → 2MB сообщение): тот же cap, что у URL.
+MAX_ERROR_FIELD = 300
+# Сниппет невалидного JSON: repr(200 байт) раздувается до 800 символов
+# (\xNN escapes). Вместе с capped URL и префиксом сообщение должно
+# оставаться ≤1000 символов.
+MAX_ERROR_SNIPPET = 500
 
 
 def _clip(text: str, limit: int) -> str:
@@ -202,7 +209,10 @@ class GitHub:
             if self.token:
                 # Обрезок тела внешний: токен не должен попасть в текст ошибки.
                 snippet = snippet.replace(self.token, "***")
-            raise RepoError(f"invalid JSON from {shown_url}: {snippet}", url=shown_url) from exc
+            snippet = _clip(snippet, MAX_ERROR_SNIPPET)
+            raise RepoError(
+                f"invalid JSON from {shown_url}: {snippet}", url=shown_url
+            ) from exc
 
     def get(self, path: str) -> Any:
         return self.request("GET", path)
@@ -275,7 +285,8 @@ class GitHub:
         expected = str(homepage or "").strip()
         if not expected:
             raise RepoError(
-                f"ensure_homepage {full_name}: пустой homepage — "
+                f"ensure_homepage {_clip(str(full_name), MAX_ERROR_FIELD)}: "
+                "пустой homepage — "
                 "Pages URL неизвестен (owner пуст), ставить нечего"
             )
         current = str((self.get_repo(full_name) or {}).get("homepage") or "").strip()
@@ -307,7 +318,8 @@ class GitHub:
         current = self.get(f"/repos/{full_name}/pages") or {}
         if str(current.get("build_type") or "") == "workflow":
             raise RepoError(
-                f"Pages для {full_name} уже на workflow-сборке: branch-деплой "
+                f"Pages для {_clip(str(full_name), MAX_ERROR_FIELD)} уже на "
+                f"workflow-сборке: branch-деплой "
                 f"({branch}{path}) включить нельзя — отключите workflow Pages "
                 "или выберите другой репозиторий/имя"
             )
@@ -842,14 +854,16 @@ def plan_repo_bootstrap(
     """
     if template not in (TEMPLATE_VITE, TEMPLATE_LEAF):
         raise RepoError(
-            f"unsupported template {template!r}: expected "
+            f"unsupported template {_clip(repr(template), MAX_ERROR_FIELD)}: "
+            f"expected "
             f"'{TEMPLATE_VITE}' or '{TEMPLATE_LEAF}' (#228: template обязателен "
             "и валидируется до плана)"
         )
     name = validate_repo_name(name)
     if template not in ("vite", TEMPLATE_LEAF):
         raise RepoError(
-            f"invalid template {template!r}: ожидается 'vite' или 'leaf'"
+            f"invalid template {_clip(repr(template), MAX_ERROR_FIELD)}: "
+            "ожидается 'vite' или 'leaf'"
         )
     if template == TEMPLATE_LEAF:
         leaf_alias = str(alias or "").strip()
@@ -938,7 +952,8 @@ def validate_repo_name(name: str) -> str:
     cleaned = str(name or "").strip()
     if not REPO_NAME_RE.fullmatch(cleaned):
         raise RepoError(
-            f"invalid repo name {name!r}: ожидается lowercase "
+            f"invalid repo name {_clip(repr(name), MAX_ERROR_FIELD)}: "
+            "ожидается lowercase "
             "^[a-z0-9][a-z0-9._-]{1,38}$"
         )
     return cleaned

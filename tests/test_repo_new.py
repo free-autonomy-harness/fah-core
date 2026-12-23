@@ -257,6 +257,94 @@ class InvalidUrlErrorMessageTest(unittest.TestCase):
                 self.assertIn("protocol error", message)
 
 
+class CallerStringErrorMessageTest(unittest.TestCase):
+    """Caller-строки в тексте ошибки обрезаны: 2MB вход → короткое сообщение."""
+
+    HUGE = "a" * 2_000_000
+
+    def test_huge_repo_name_message_is_capped(self) -> None:
+        with self.assertRaises(RepoError) as caught:
+            validate_repo_name(self.HUGE)
+        message = str(caught.exception)
+        self.assertLessEqual(len(message), 1000)
+        self.assertIn("invalid repo name", message)
+
+    def test_huge_template_message_is_capped(self) -> None:
+        with self.assertRaises(RepoError) as caught:
+            plan_repo_bootstrap(
+                "app-vite", org="acme", alias="vite-app", template=self.HUGE
+            )
+        message = str(caught.exception)
+        self.assertLessEqual(len(message), 1000)
+        self.assertIn("unsupported template", message)
+
+    def test_huge_full_name_in_ensure_homepage_is_capped(self) -> None:
+        gh = GitHub(token="t0k")
+        with self.assertRaises(RepoError) as caught:
+            gh.ensure_homepage(self.HUGE, "")
+        message = str(caught.exception)
+        self.assertLessEqual(len(message), 1000)
+        self.assertIn("пустой homepage", message)
+
+    def test_huge_full_name_in_pages_workflow_message_is_capped(self) -> None:
+        gh = GitHub(token="t0k")
+        err = urllib.error.HTTPError(
+            "https://api.github.com/x", 409, "Conflict", {}, io.BytesIO(b"{}")
+        )
+        current = _mock_response(b'{"build_type": "workflow"}')
+        with mock.patch("urllib.request.urlopen", side_effect=[err, current]):
+            with self.assertRaises(RepoError) as caught:
+                gh.enable_pages_from_branch(self.HUGE)
+        message = str(caught.exception)
+        self.assertLessEqual(len(message), 1000)
+        self.assertIn("workflow-сборке", message)
+
+    def test_binary_invalid_json_with_huge_path_is_capped(self) -> None:
+        # Худший случай сниппета: 200 байт по 4 символа (\xNN) + 10MB path.
+        gh = GitHub(token="t0k")
+        resp = _mock_response(b"\xff" * 10_000_000)
+        with mock.patch("urllib.request.urlopen", return_value=resp):
+            with self.assertRaises(RepoError) as caught:
+                gh.request("GET", "/x/" + "a" * 10_000_000)
+        message = str(caught.exception)
+        self.assertLessEqual(len(message), 1000)
+        self.assertIn("invalid JSON", message)
+
+    def test_normal_messages_unchanged(self) -> None:
+        with self.assertRaises(RepoError) as caught:
+            validate_repo_name("Bad!")
+        self.assertEqual(
+            str(caught.exception),
+            "invalid repo name 'Bad!': ожидается lowercase "
+            "^[a-z0-9][a-z0-9._-]{1,38}$",
+        )
+        with self.assertRaises(RepoError) as caught:
+            plan_repo_bootstrap(
+                "app-vite", org="acme", alias="vite-app", template="bogus"
+            )
+        self.assertEqual(
+            str(caught.exception),
+            "unsupported template 'bogus': expected 'vite' or 'leaf' "
+            "(#228: template обязателен и валидируется до плана)",
+        )
+        gh = GitHub(token="t0k")
+        with self.assertRaises(RepoError) as caught:
+            gh.ensure_homepage("acme/app", "")
+        self.assertEqual(
+            str(caught.exception),
+            "ensure_homepage acme/app: пустой homepage — Pages URL неизвестен "
+            "(owner пуст), ставить нечего",
+        )
+        resp = _mock_response(b"not json")
+        with mock.patch("urllib.request.urlopen", return_value=resp):
+            with self.assertRaises(RepoError) as caught:
+                gh.request("GET", "/x")
+        self.assertEqual(
+            str(caught.exception),
+            "invalid JSON from https://api.github.com/x: b'not json'",
+        )
+
+
 class ReasonRedactionTest(unittest.TestCase):
     """reason/timeout/HTTPException-текст внешний: токен редактируется."""
 
