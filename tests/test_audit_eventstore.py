@@ -963,6 +963,26 @@ class EventStoreSecretValuesMaterializationTest(unittest.TestCase):
         self.assertEqual(record["detail"], "***d")
         self.assertEqual(redact_text("abcd", "abc"), "***d")
 
+    def test_redact_text_materializes_stateful_str_once(self) -> None:
+        class StatefulSecret:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def __str__(self) -> str:
+                self.calls += 1
+                return "SUPERSECRET" if self.calls == 1 else "benign"
+
+        secret = StatefulSecret()
+        # Прямой вызов: append_event материализует секреты заранее и не
+        # проверил бы повторный str() внутри redact_text.
+        self.assertEqual(redact_text("SUPERSECRET", [secret]), "***")
+        self.assertEqual(secret.calls, 1)
+
+    def test_redact_text_ignores_empty_secret(self) -> None:
+        # Пустая строка как «секрет» дала бы "***a***b***c***" через
+        # str.replace("", "***"): она обязана отбрасываться.
+        self.assertEqual(redact_text("abc", [""]), "abc")
+
 
 if __name__ == "__main__":
     unittest.main()
