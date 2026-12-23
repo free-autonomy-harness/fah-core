@@ -1269,6 +1269,19 @@ class CollectCostTest(unittest.TestCase):
                 self.assertEqual(cost["rows"], [])
                 self.assertEqual(gh.downloaded, [])
 
+    def test_zero_string_run_id_is_not_an_id(self) -> None:
+        """NIT: "0"/"00" — тот же не-id, что int 0, а не прогон 0."""
+        for bad in ("0", "00"):
+            with self.subTest(run_id=bad):
+                gh = self.cost_gh(
+                    [dict(RUN_TODAY, id=bad)],
+                    artifacts={0: [{"id": 11, "name": "harness-output"}]},
+                    zips={11: make_usage_zip({"usage-1.json": USAGE_RICH})},
+                )
+                cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
+                self.assertEqual(cost["rows"], [])
+                self.assertEqual(gh.downloaded, [])
+
     def test_digit_string_run_id_is_accepted(self) -> None:
         gh = self.cost_gh(
             [dict(RUN_TODAY, id="501")],

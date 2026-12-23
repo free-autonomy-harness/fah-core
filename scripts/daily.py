@@ -557,9 +557,11 @@ def _run_number(value: Any) -> int | None:
             if len(digits) > RUN_ID_MAX_DIGITS:
                 return None
             try:
-                return int(digits)
+                number = int(digits)
             except ValueError:  # лимит длины int()-строки (Python 3.11+)
                 return None
+            # "0"/"00" — не id прогона: тот же контракт, что у int-ветки.
+            return number if number > 0 else None
     return None
 
 
@@ -676,7 +678,10 @@ def collect_cost(
         candidates.append(run)
     candidates.sort(key=lambda run: str(run.get("created_at") or ""), reverse=True)
     window_total = len(candidates)
-    candidates = candidates[: max(0, int(max_runs))]
+    # Прогоны с невалидным id в цикле пропускаются: не считаем их сканированными.
+    candidates = [
+        run for run in candidates if _run_number(run.get("id")) is not None
+    ][: max(0, int(max_runs))]
 
     rows: list[dict[str, Any]] = []
     errors: list[str] = []
@@ -1143,6 +1148,8 @@ def _cell(value: Any) -> str:
         and abs(value) > COUNT_MAX
     ):
         value = "…"
+    if isinstance(value, float) and not math.isfinite(value):
+        value = "…"
     try:
         text = "" if value is None else str(value).strip()
     except ValueError:  # int→str лимит внутри контейнера, например [10**5000]
@@ -1242,7 +1249,8 @@ def _cost_section(cost: dict[str, Any]) -> list[str]:
         "|---|---|---|---|---|---|---|",
     ]
     for row in rows:
-        row = row if isinstance(row, dict) else {}
+        if not isinstance(row, dict):
+            continue
         run_cost = _finite_cost(row.get("estimated_cost_usd"))
         lines.append(
             f"| {_cell(row.get('run_id'))} | {_cell(row.get('name'))} "
@@ -1548,7 +1556,9 @@ def integration_event_id(event_type: str, url: str = "", run_id: str = "") -> st
     """Детерминированный id события: sha256 от (run_id, type, url).
 
     Один и тот же прогон+тип+url всегда даёт тот же id (повторный
-    dispatch дедуплицируется шиной по id), другое событие — другой id.
+    dispatch дедуплицируется шиной по id). События, различающиеся только
+    title/detail, считаются одним и тем же событием (id их не различает);
+    при пустом run_id это относится и к разным запускам с одним type/url.
     Входные строки только хешируются, поэтому секреты в id не попадают.
     """
     canonical = json.dumps(
