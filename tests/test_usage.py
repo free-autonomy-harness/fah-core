@@ -413,6 +413,21 @@ class RenderTests(unittest.TestCase):
         self.assertIn("unknown", output)
         self.assertNotIn("inf", output.lower())
 
+    def test_json_output_overflow_is_null_not_inf(self):
+        # Две цены 1e308 переполняют сумму: в JSON итог null, а не Infinity.
+        with tempfile.TemporaryDirectory() as tmp:
+            write_usage(Path(tmp), "usage-a.json", {"estimated_cost_usd": 1e308})
+            write_usage(Path(tmp), "usage-b.json", {"estimated_cost_usd": 1e308})
+            output = self.render(Path(tmp), "--json")
+        self.assertNotIn("Infinity", output)
+        self.assertNotIn("-Infinity", output)
+        report = json.loads(output)
+        self.assertIsNone(report["totals"]["estimated_cost_usd"])
+        self.assertEqual(report["totals"]["cost_unknown_count"], 2)
+        self.assertEqual(
+            [row["estimated_cost_usd"] for row in report["rows"]], [1e308, 1e308]
+        )
+
     def test_json_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             write_usage(Path(tmp), "usage-a.json", {"estimated_cost_usd": 0.5})
