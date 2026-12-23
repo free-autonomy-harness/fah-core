@@ -71,6 +71,9 @@ PROBABILITY_TOLERANCE = 0.01
 # Тело HTTP-ошибки внешнего API не ограничено по размеру, а текст исключения
 # уходит в логи и комментарии: detail режем после редакции ключа.
 MAX_ERROR_DETAIL = 300
+# Тело HTTP-ошибки читаем не целиком: detail всё равно режется до
+# MAX_ERROR_DETAIL, а 10GB-тело не должно съесть память до обрезки.
+MAX_ERROR_BODY = 64 * 1024
 # Явный cap вложенности внешних JSON-значений (state, criteria): глубже него
 # json-энкодер не вызывается вовсе. Рекурсивный энкодер падает RecursionError,
 # а итеративный (Python 3.14) всё равно квадратичен по памяти с indent.
@@ -425,7 +428,7 @@ def _http_error_detail(exc: urllib.error.HTTPError, key: str) -> str:
             return "<unprintable>"
 
     try:
-        raw = exc.read().decode("utf-8", "replace")
+        raw = exc.read(MAX_ERROR_BODY).decode("utf-8", "replace")
     except Exception:  # noqa: BLE001 - тело ошибки не обязано читаться
         raw = ""
     detail = ""

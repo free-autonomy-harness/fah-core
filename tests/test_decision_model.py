@@ -884,7 +884,7 @@ class HttpErrorBodyLimitsTest(DecisionTestCase):
         # Ключ стоит у границы cap: обрезка до редакции оставила бы его префикс.
         body = (
             b'{"detail": "'
-            + b"a" * 290
+            + b"a" * 250
             + API_KEY.encode("utf-8")
             + b"b" * 10_000_000
             + b'"}'

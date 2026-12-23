@@ -2398,7 +2398,13 @@ def agent_evidence_parts(
     """
     parts: list[str] = []
     sources: list[str] = []
-    attempts = [a for a in (meta.get("attempts") or []) if isinstance(a, dict)]
+    raw_attempts = meta.get("attempts")
+    # meta.json внешний: скаляр в attempts иначе даёт TypeError на итерации.
+    attempts = (
+        [a for a in raw_attempts if isinstance(a, dict)]
+        if isinstance(raw_attempts, list)
+        else []
+    )
     for attempt in reversed(attempts):
         if attempt.get("kind") not in (None, "route"):
             continue

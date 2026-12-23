@@ -116,6 +116,15 @@ def validate_meta(meta: dict[str, Any], *, target: str, issue: int) -> None:
             f"base_sha too long in meta: {_clip(base_sha, 80)} "
             f"(max {MAX_BASE_SHA_LEN} bytes)"
         )
+    # base_sha уходит refspec'ом в `git fetch origin <base_sha>` и в путь
+    # GitHub API: значение с ведущим "-" git разбирает как опцию (проверено:
+    # --upload-pack), а пробелы/управляющие символы ломают URL. SHA/ref их не
+    # содержит, поэтому fail-closed до git/API.
+    sha_text = str(base_sha)
+    if sha_text.startswith("-") or any(
+        ch.isspace() or ord(ch) < 32 for ch in sha_text
+    ):
+        raise HarnessError(f"invalid base_sha in meta: {_clip(base_sha, 80)}")
     route = meta.get("route")
     if route is not None and not isinstance(route, str):
         raise HarnessError(f"invalid route in meta: {_clip(route, 80)}")
