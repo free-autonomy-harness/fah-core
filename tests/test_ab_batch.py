@@ -367,6 +367,71 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(defaults["seed"], 42)
 
 
+class LoadReportTest(unittest.TestCase):
+    """Отчёт прошлого прогона: битый файл пропускается с warning, не роняя батч."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "ab_batch_report.json"
+
+    def _load_bytes(self, payload: bytes) -> dict:
+        self.path.write_bytes(payload)
+        return ab_batch.load_report(self.path)
+
+    def _load_text(self, payload: str) -> dict:
+        return self._load_bytes(payload.encode("utf-8"))
+
+    def _assert_skipped(self, report: dict) -> None:
+        self.assertEqual(report["pairs"], [])
+        self.assertEqual(report["version"], 1)
+        self.assertTrue(
+            any("не читается" in w or "нет объекта" in w
+                for w in report.get("warnings") or []),
+            report.get("warnings"),
+        )
+
+    def test_missing_report_is_empty_without_warning(self):
+        self.assertEqual(
+            ab_batch.load_report(self.path), {"version": 1, "pairs": []}
+        )
+
+    def test_valid_report_is_returned_unchanged(self):
+        data = {
+            "version": 1,
+            "pairs": [{"pair": "pair11", "status": "done"}],
+            "new_pairs": {},
+        }
+        self.assertEqual(self._load_text(json.dumps(data)), data)
+
+    def test_bool_version_is_not_a_number(self):
+        # bool не число (как в соседних гардах): True не версия 1.
+        report = self._load_text('{"version": true, "pairs": []}')
+        self.assertEqual(report["version"], 1)
+        self.assertNotIn("warnings", report)
+
+    def test_deep_report_is_skipped(self):
+        # Глубокая вложенность: json.loads бросает RecursionError.
+        self._assert_skipped(self._load_text("[" * 200000 + "]" * 200000))
+
+    def test_huge_int_report_is_skipped(self):
+        # Лимит 4300 цифр у int: json.loads бросает ValueError.
+        self._assert_skipped(self._load_text('{"n": ' + "1" * 5000 + "}"))
+
+    def test_broken_utf8_report_is_skipped(self):
+        # UnicodeDecodeError (подкласс ValueError) при чтении файла.
+        self._assert_skipped(self._load_bytes(b'{"pairs": "\xff"}'))
+
+    def test_directory_report_is_skipped(self):
+        self.path.mkdir()
+        self._assert_skipped(ab_batch.load_report(self.path))
+
+    def test_shape_mismatch_is_skipped(self):
+        for payload in ("null", "[]", "5", '{"pairs": 5}', '{"pairs": "x"}'):
+            with self.subTest(payload=payload):
+                self._assert_skipped(self._load_text(payload))
+
+
 class FindPrTest(unittest.TestCase):
     """PR многошаговой A/B-ноги живёт на continue-ветке, не только run-id."""
 
@@ -1432,6 +1497,34 @@ class CollectMetricsJsonLimitsTest(unittest.TestCase):
             layout={"meta.json": make_meta(), "memory.json": "dir"}
         )
         self.assertIsNone(metrics["lessons"])
+        # OSError не глушится: явная ошибка артефакта, как у meta.json.
+        self.assertTrue(metrics["error"].startswith("artifact: memory.json:"))
+
+    def test_collect_metrics_bounds_deep_meta_error(self):
+        # Глубокий (но парсибельный) error-объект: текст ошибки усечён,
+        # сбор метрик не падает и не раздувает отчёт.
+        deep = "0"
+        for _ in range(400):
+            deep = '{"a": ' + deep + "}"
+        metrics = self._collect_artifact({"meta.json": '{"error": ' + deep + "}"})
+        self.assertIsInstance(metrics["error"], str)
+        self.assertEqual(len(metrics["error"]), ab_batch.REPORT_TEXT_MAX)
+
+    def test_safe_text_survives_unrepresentable_values(self):
+        # str() на огромном int (ValueError) и глубокой структуре
+        # (RecursionError) не уходит наружу; результат всегда усечён.
+        huge = 10 ** 5000  # без str-конвертации: лимит 4300 цифр не срабатывает
+        deep: list = []
+        node = deep
+        for _ in range(50000):
+            child: list = []
+            node.append(child)
+            node = child
+        for value in (huge, deep, "x" * 5000, True, None):
+            with self.subTest(kind=type(value).__name__):
+                text = ab_batch.safe_text(value)
+                self.assertIsInstance(text, str)
+                self.assertLessEqual(len(text), ab_batch.REPORT_TEXT_MAX)
 
     def test_collect_metrics_survives_huge_duration_int(self):
         # int из 309/400 цифр не влезает в float: OverflowError не должен
@@ -1557,6 +1650,7 @@ class CollectMetricsJsonLimitsTest(unittest.TestCase):
             layout={"meta.json": make_meta(), "memory.json": "unreadable"}
         )
         self.assertIsNone(metrics["lessons"])
+        self.assertTrue(metrics["error"].startswith("artifact: memory.json:"))
 
 
 class UsageFileHasCostTest(unittest.TestCase):
