@@ -8,9 +8,11 @@ node-зависимостей у него нет. Профили разведе�
 """
 from __future__ import annotations
 
+import codecs
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,6 +22,7 @@ from scripts.common import HarnessError, TARGETS_DIR, load_target
 from verify.profiles import (
     APP,
     BOT,
+    MAX_TIMEOUT_SECONDS,
     NODE_APP,
     PYTHON,
     SITE,
@@ -236,6 +239,238 @@ class ProfilesAndMetadataTest(unittest.TestCase):
             ["node-app", "node-vite"],
         )
         self.assertEqual(manifest_profiles({}), [])
+
+    def test_manifest_profiles_normalizes_scalar_and_non_iterable(self) -> None:
+        # Скаляр `profiles: static-site` не должен разбираться на символы,
+        # а неитерируемое значение — ронять построение проверок трейсбеком.
+        self.assertEqual(manifest_profiles({"profiles": "static-site"}), ["static-site"])
+        self.assertEqual(manifest_profiles({"profiles": 5}), ["5"])
+        self.assertEqual(manifest_profiles({"profiles": None}), [])
+
+    def test_node_app_profile_rejects_non_mapping_dependencies(self) -> None:
+        for field in ("dependencies", "devDependencies"):
+            with self.subTest(field=field):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    (root / "package.json").write_text(
+                        json.dumps({field: ["vite"], "scripts": {}}), encoding="utf-8"
+                    )
+                    checks = node_app_checks(root, {})
+                    self.assertEqual([item["name"] for item in checks], ["node-app:package-json"])
+                    self.assertTrue(checks[0]["fail_guard"])
+                    self.assertIn(f"{field} must be a JSON object", checks[0]["run"])
+
+    def test_detect_profile_rejects_non_mapping_dependencies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "package.json").write_text(
+                json.dumps({"dependencies": []}), encoding="utf-8"
+            )
+            with self.assertRaisesRegex(HarnessError, "dependencies must be a JSON object"):
+                detect_profile(root)
+
+    def test_expand_profiles_bad_package_json_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "package.json").write_text(
+                json.dumps({"dependencies": ["vite"]}), encoding="utf-8"
+            )
+            checks = expand_profiles(root, {})
+            self.assertEqual([item["name"] for item in checks], ["mode:auto-detect"])
+            self.assertTrue(checks[0]["fail_guard"])
+
+    def _assert_package_bytes_fail_closed(self, root: Path, payload: bytes) -> None:
+        """Битые байты package.json: везде HarnessError/fail_check, без трейсбека."""
+        (root / "package.json").write_bytes(payload)
+        with self.assertRaises(HarnessError):
+            detect_profile(root)
+        checks = node_app_checks(root, {})
+        self.assertEqual([item["name"] for item in checks], ["node-app:package-json"])
+        self.assertTrue(checks[0]["fail_guard"])
+        expanded = expand_profiles(root, {})
+        self.assertEqual([item["name"] for item in expanded], ["mode:auto-detect"])
+        self.assertTrue(expanded[0]["fail_guard"])
+
+    def test_bad_package_json_bytes_fail_closed_without_traceback(self) -> None:
+        # Фаззинг PR #390: UnicodeDecodeError (BOM UTF-16/32, latin-1, битые
+        # multibyte/overlong), ValueError лимита цифр int и RecursionError
+        # глубокой вложенности не должны выходить трейсбеком мимо HarnessError.
+        payloads = {
+            "utf16le_bom": codecs.BOM_UTF16_LE + '{"dependencies": {}}'.encode("utf-16-le"),
+            "utf16be_bom": codecs.BOM_UTF16_BE + '{"dependencies": {}}'.encode("utf-16-be"),
+            "utf32le_bom": codecs.BOM_UTF32_LE + '{"dependencies": {}}'.encode("utf-32-le"),
+            "latin1_byte": b'{"a": "\xff"}',
+            "bad_continuation": b'{"a": "\xc3\x28"}',
+            "truncated_multibyte": b'{"a": "\xe2\x82"}',
+            "overlong_encoding": b'{"a": "\xc0\xaf"}',
+            "deep_object_100k": b'{"a": ' * 100000 + b"1" + b"}" * 100000,
+        }
+        if sys.version_info >= (3, 11):
+            # CPython >= 3.11 отвергает int-строки длиннее 4300 цифр.
+            payloads["int_4301_digits"] = b'{"x": ' + b"1" * 4301 + b"}"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.html").write_text("<html><body></body></html>", encoding="utf-8")
+            for label, payload in payloads.items():
+                with self.subTest(label=label):
+                    self._assert_package_bytes_fail_closed(root, payload)
+
+    def test_deeply_nested_package_json_message_is_stable(self) -> None:
+        # Сообщение RecursionError содержит нестабильный объём стека, поэтому
+        # наружу отдаётся стабильный текст.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "package.json").write_bytes(b"[" * 100000 + b"]" * 100000)
+            with self.assertRaisesRegex(HarnessError, "nested too deeply"):
+                detect_profile(root)
+            checks = node_app_checks(root, {})
+            self.assertEqual([item["name"] for item in checks], ["node-app:package-json"])
+            self.assertIn("nested too deeply", checks[0]["run"])
+
+    def test_unreadable_package_json_oserror_cases_stay_fail_closed(self) -> None:
+        # OSError-кейсы (каталог, симлинк, chmod 000, отсутствие файла) не
+        # должны регрессировать в трейсбек.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.html").write_text("<html><body></body></html>", encoding="utf-8")
+            pkg = root / "package.json"
+
+            # Каталог вместо package.json.
+            pkg.mkdir()
+            checks = node_app_checks(root, {})
+            self.assertEqual([item["name"] for item in checks], ["node-app:package-json"])
+            self.assertTrue(checks[0]["fail_guard"])
+            self.assertIn("not found", checks[0]["run"])
+            pkg.rmdir()
+
+            # Симлинк на /dev/null (не регулярный файл).
+            if os.name == "posix":
+                os.symlink("/dev/null", pkg)
+                checks = node_app_checks(root, {})
+                self.assertEqual([item["name"] for item in checks], ["node-app:package-json"])
+                self.assertTrue(checks[0]["fail_guard"])
+                pkg.unlink()
+
+            # Нет файла вовсе.
+            checks = node_app_checks(root, {})
+            self.assertEqual([item["name"] for item in checks], ["node-app:package-json"])
+            self.assertTrue(checks[0]["fail_guard"])
+
+            # chmod 000: PermissionError (OSError) при чтении. Под root файл
+            # всё равно читается, поэтому кейс только для непривилегированного.
+            if os.name == "posix" and os.geteuid() != 0:
+                pkg.write_text("{}", encoding="utf-8")
+                pkg.chmod(0o000)
+                try:
+                    checks = node_app_checks(root, {})
+                    expanded = expand_profiles(root, {})
+                finally:
+                    pkg.chmod(0o600)
+                self.assertEqual([item["name"] for item in checks], ["node-app:package-json"])
+                self.assertTrue(checks[0]["fail_guard"])
+                self.assertIn("invalid package.json", checks[0]["run"])
+                self.assertEqual([item["name"] for item in expanded], ["mode:auto-detect"])
+                self.assertTrue(expanded[0]["fail_guard"])
+
+    def test_expand_profiles_non_iterable_profiles_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            checks = expand_profiles(Path(tmp), {"profiles": 5})
+            self.assertEqual([item["name"] for item in checks], ["mode:unknown"])
+            self.assertTrue(checks[0]["fail_guard"])
+
+    def test_expand_profiles_non_mapping_options_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifests = (
+                {"profile": "static-site", "profile_options": {"site": "x"}},
+                {"profile": "static-site", "profile_options": [1]},
+            )
+            for manifest in manifests:
+                with self.subTest(manifest=manifest):
+                    checks = expand_profiles(root, manifest)
+                    self.assertEqual(len(checks), 1)
+                    self.assertTrue(checks[0]["fail_guard"])
+
+    def test_expand_profiles_invalid_timeouts_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.html").write_text("<html><body></body></html>", encoding="utf-8")
+            for timeouts in (
+                "abc",
+                {"structure": "abc"},
+                {"structure": 0},
+                {"structure": -5},
+                {"structure": float("inf")},
+                {"structure": float("-inf")},
+                {"structure": float("nan")},
+                {"structure": True},
+                {"structure": None},
+                # Огромный int: subprocess.run упал бы OverflowError'ом.
+                {"structure": 10**400},
+                # Выше предела job-таймаута CI.
+                {"structure": MAX_TIMEOUT_SECONDS + 1},
+            ):
+                with self.subTest(timeouts=timeouts):
+                    checks = expand_profiles(
+                        root,
+                        {
+                            "profile": "static-site",
+                            "profile_options": {"site": {"timeouts": timeouts}},
+                        },
+                    )
+                    self.assertEqual(len(checks), 1)
+                    self.assertTrue(checks[0]["fail_guard"])
+                    self.assertIn("timeout", checks[0]["run"])
+
+    def test_expand_profiles_valid_timeouts_are_applied(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.html").write_text("<html><body></body></html>", encoding="utf-8")
+            checks = expand_profiles(
+                root,
+                {
+                    "profile": "static-site",
+                    "profile_options": {"site": {"timeouts": {"structure": 10}}},
+                },
+            )
+            by_name = {item["name"]: item for item in checks}
+            self.assertEqual(by_name["static-site:structure"]["timeout_seconds"], 10)
+            self.assertEqual(by_name["static-site:links"]["timeout_seconds"], 120)
+
+    def test_expand_profiles_max_timeout_is_accepted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.html").write_text("<html><body></body></html>", encoding="utf-8")
+            checks = expand_profiles(
+                root,
+                {
+                    "profile": "static-site",
+                    "profile_options": {
+                        "site": {"timeouts": {"structure": MAX_TIMEOUT_SECONDS}}
+                    },
+                },
+            )
+            by_name = {item["name"]: item for item in checks}
+            self.assertEqual(
+                by_name["static-site:structure"]["timeout_seconds"], MAX_TIMEOUT_SECONDS
+            )
+            self.assertNotIn("fail_guard", by_name["static-site:structure"])
+
+    def test_expand_profiles_explicit_static_site_with_broken_package_json_fails_closed(
+        self,
+    ) -> None:
+        # profile_conflict зовёт detect_profile: нечитаемый package.json бросает
+        # HarnessError и должен стать падающей проверкой, а не трейсбеком.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.html").write_text("<html><body></body></html>", encoding="utf-8")
+            (root / "package.json").write_text(
+                json.dumps({"dependencies": ["vite"]}), encoding="utf-8"
+            )
+            checks = expand_profiles(root, {"profile": STATIC_SITE})
+            self.assertEqual(len(checks), 1)
+            self.assertTrue(checks[0]["fail_guard"])
+            self.assertIn("dependencies must be a JSON object", checks[0]["run"])
 
     def test_pr_body_and_refresh_have_current_iteration(self) -> None:
         body = pr_body(
