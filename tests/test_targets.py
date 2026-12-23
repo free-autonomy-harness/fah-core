@@ -193,6 +193,37 @@ class TargetsTest(unittest.TestCase):
             self.assertGreaterEqual(check["timeout_seconds"], 60)
             self.assertTrue(check["run"].strip())
 
+    def test_fah_proxy_manifest(self) -> None:
+        # fah-proxy: Cloudflare Worker (TypeScript) для org variables/secrets,
+        # PROXY_V1 leaf. Не Vite node-app: mode/profile не задаются, иначе
+        # node_app_checks потребует vite/coverage/build fail-closed; набор
+        # проверок повторяет CI репо (npm ci / typecheck / vitest).
+        manifest = load_target("fah-proxy")
+        self.assertEqual(manifest["alias"], "fah-proxy")
+        # Guard #406: stem манифеста = имя репозитория.
+        self.assertEqual(manifest["alias"], manifest["repo"].rsplit("/", 1)[1])
+        self.assertEqual(manifest["repo"], "free-autonomy-harness/fah-proxy")
+        self.assertEqual(manifest["branch"], "main")
+        self.assertEqual(manifest["mode"], "")
+        self.assertEqual(manifest["profile"], "")
+        self.assertEqual(manifest["profiles"], [])
+        self.assertNotIn("deployment", manifest)
+        self.assertTrue(manifest["require_native_ci"])
+        self.assertTrue(manifest["require_external_verify"])
+        # Без правок зависимостей: allow-deps не выдаём, только allow-tests.
+        self.assertEqual(manifest["auto_labels"], ["allow-tests"])
+        self.assertNotIn("allow-deps", manifest["auto_labels"])
+        verify = {check["name"]: check for check in manifest["verify"]}
+        self.assertEqual(
+            list(verify), ["install-deps", "typecheck", "unit-tests"]
+        )
+        self.assertEqual(verify["install-deps"]["run"], "npm ci")
+        self.assertEqual(verify["typecheck"]["run"], "npm run typecheck")
+        self.assertEqual(verify["unit-tests"]["run"], "npm test")
+        for check in manifest["verify"]:
+            self.assertGreaterEqual(check["timeout_seconds"], 60)
+            self.assertTrue(check["run"].strip())
+
     def test_leaf_python_manifests(self) -> None:
         """Docs/shell — python targets, а не автодетект node-app по умолчанию."""
         expected_commands = {

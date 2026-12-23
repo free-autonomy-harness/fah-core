@@ -1,0 +1,18 @@
+# Target `fah-proxy`: owner-only Cloudflare Worker прокси org variables/secrets
+# (PROXY_V1 leaf, issue fah-core#354). Не Vite node-app: mode/profile не задаются,
+# проверки повторяют CI репозитория (npm ci / typecheck / vitest).
+repo: "free-autonomy-harness/fah-proxy"
+branch: "main"
+require_native_ci: true
+require_external_verify: true
+auto_labels: ["allow-tests"]
+verify:
+  - name: install-deps
+    run: npm ci
+    timeout_seconds: 600
+  - name: typecheck
+    run: npm run typecheck
+    timeout_seconds: 120
+  - name: unit-tests
+    run: npm test
+    timeout_seconds: 180
