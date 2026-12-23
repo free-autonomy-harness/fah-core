@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import stat
 import sys
 from pathlib import Path
 
@@ -25,7 +26,9 @@ _REF_RE = re.compile(r"""(?:href|src)\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
 def entry_pages(root: Path) -> list[Path]:
     """HTML-страницы в корне репозитория (входные страницы сайта)."""
     try:
-        if not root.is_dir():
+        # is_dir() на 3.14 глотает EACCES и отдаёт False: stat() явный, чтобы
+        # ошибку доступа не принять за «не директория» (stat не глотает).
+        if not stat.S_ISDIR(root.stat().st_mode):
             return []
         entries = list(root.iterdir())
     except OSError:
@@ -37,12 +40,17 @@ def entry_pages(root: Path) -> list[Path]:
         if path.suffix.lower() not in HTML_SUFFIXES:
             continue
         try:
-            if path.is_file():
+            # is_file() на 3.14 глотает EACCES и отдаёт False: страница молча
+            # выпадала из проверки (fail-open). stat() кидает OSError.
+            if stat.S_ISREG(path.stat().st_mode):
                 pages.append(path)
-        except OSError:
+        except PermissionError:
             # stat запрещён (нет +x на корне): не отбрасываем молча —
             # _read_page пометит страницу unreadable (fail-closed).
             pages.append(path)
+        except OSError:
+            # ELOOP/гонка с удалением: не страница (как is_file() и раньше).
+            continue
     return sorted(pages)
 
 

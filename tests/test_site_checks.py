@@ -65,6 +65,34 @@ class UnreadableRootTests(unittest.TestCase):
 
 
 @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root обходит биты прав")
+class RootWithoutSearchBitTests(unittest.TestCase):
+    def test_page_in_root_without_search_bit_reported_unreadable(self) -> None:
+        # Регрессия фаззинга 3.14: is_file() глотает EACCES (корень r без +x
+        # читается, но entry не статуется) и отдаёт False -> страница молча
+        # выпадала из проверки, link_problems возвращал [] (fail-open).
+        # stat-based guard отдаёт её в _read_page -> unreadable file.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            root.mkdir()
+            (root / "index.html").write_text(
+                '<html><body><a href="missing.html">x</a></body></html>',
+                encoding="utf-8",
+            )
+            root.chmod(0o444)
+            try:
+                self.assertEqual(
+                    link_problems(root),
+                    ["index.html: unreadable file"],
+                )
+                self.assertEqual(
+                    structure_problems(root, strict=True),
+                    ["index.html: unreadable file"],
+                )
+            finally:
+                root.chmod(0o755)
+
+
+@unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root обходит биты прав")
 class UnreadablePageTests(unittest.TestCase):
     def test_unreadable_page_reported_without_crash(self) -> None:
         # Регрессия фаззинга: chmod 000 на странице (корень читаем) давал
