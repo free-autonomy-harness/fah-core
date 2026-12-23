@@ -678,9 +678,10 @@ class CollectCostRobustnessTest(unittest.TestCase):
     def test_real_usage_json_huge_int_is_fail_soft(self) -> None:
         """F5: реальный usage-json с гигантским числом не роняет collect_cost.
 
-        400-значный int: json.loads ок, но float(huge) в _int_field бросает
-        OverflowError; 5001-значный литерал падает уже в json.loads
-        (int→str лимит, ValueError). Оба ловятся как ошибка прогона.
+        400-значный int не влезает в float, 5001-значный литерал упирается в
+        int→str лимит json.loads: usage.aggregate отсекает оба на уровне
+        файла/поля (unknown, не 0). collect_cost при этом жив, цена прогона
+        неизвестна (None), а не $0.
         """
         cases = {
             "float-overflow": {"api_calls": int("9" * 400)},
@@ -694,9 +695,12 @@ class CollectCostRobustnessTest(unittest.TestCase):
                     zips={11: make_usage_zip({"usage-1.json": payload})},
                 )
                 cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
-                self.assertEqual(cost["status"], "error")
-                self.assertEqual(cost["rows"], [])
-                self.assertTrue(cost["errors"])
+                # Прогон жив в дайджесте, но цена честно неизвестна.
+                self.assertEqual(cost["status"], "ok")
+                self.assertEqual(len(cost["rows"]), 1)
+                self.assertIsNone(cost["estimated_cost_usd"])
+                self.assertEqual(cost["cost_unknown_count"], 1)
+                self.assertEqual(cost["errors"], [])
                 text = render_digest({"cost": cost}, date_iso="2026-12-08")
                 self.assertIn("н/д", text)
                 json.dumps(cost, allow_nan=False)
