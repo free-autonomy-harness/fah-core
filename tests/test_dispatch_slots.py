@@ -655,23 +655,19 @@ class KeyCapacityUnitTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 dispatch.SubqSlotGrid(bad, 5)
 
-    def test_grid_equality_is_by_value_and_transitive(self) -> None:
-        # Одна последовательность значений из разных структур: grid-grid
-        # обязан совпадать так же, как grid-list, иначе == нетранзитивен
-        # между тремя представлениями одного списка.
+    def test_grid_equality_with_sequence_is_by_value(self) -> None:
+        # С Sequence (list) сетка сравнивается по значениям: grid == list и
+        # list == grid. Между собой сетки сравниваются структурно (ниже),
+        # поэтому одинаковый список из разных структур не делает их равными.
         one_key = dispatch.SubqSlotGrid([1], 2)  # [1, 2]
-        two_keys = dispatch.SubqSlotGrid([1, 2], 1)  # [1, 2]
         as_list = [1, 2]
-        self.assertEqual(one_key, two_keys)
-        self.assertEqual(two_keys, one_key)
         self.assertEqual(one_key, as_list)
-        self.assertEqual(two_keys, as_list)
         self.assertEqual(as_list, one_key)
         self.assertNotEqual(one_key, dispatch.SubqSlotGrid([2], 2))
         self.assertNotEqual(one_key, [1, 2, 3])
         self.assertNotEqual(one_key, "12")  # str не участвует в Sequence-контракте
         self.assertNotEqual(one_key, 12)  # не Sequence → NotImplemented → False
-        # Пустые сетки без структуры равны друг другу и [].
+        # Пустые сетки без слотов равны друг другу и [].
         self.assertEqual(dispatch.SubqSlotGrid([], 0), dispatch.SubqSlotGrid([], 5))
         self.assertEqual(dispatch.SubqSlotGrid([], 0), [])
         # Гигантские сетки: len() бросает OverflowError, а == считает total.
@@ -680,6 +676,35 @@ class KeyCapacityUnitTest(unittest.TestCase):
         with self.assertRaises(OverflowError):
             len(huge_a)
         self.assertNotEqual(huge_a, huge_b)
+
+    def test_grid_equality_between_grids_is_structural_and_limit_independent(
+        self,
+    ) -> None:
+        # Находка повторного фаззинга: grid-grid с равным total обходил
+        # элементы и на лимите ~10^18 фактически не завершался. Теперь
+        # сравниваются total и канонические indices, без итерации.
+        class NoIter(dispatch.SubqSlotGrid):
+            __slots__ = ()
+
+            def __iter__(self):  # pragma: no cover - вызов = регресс
+                raise AssertionError("grid-grid equality must not iterate")
+
+        huge_a = NoIter([1, 16], 10**18)
+        huge_b = NoIter([1, 16], 10**18)
+        huge_c = NoIter([1, 15], 10**18)
+        self.assertEqual(huge_a, huge_b)
+        self.assertNotEqual(huge_a, huge_c)
+        # Разные структуры при равном total: [1..10] и [1..5, 6..10].
+        sparse = dispatch.SubqSlotGrid([1], 10)
+        split = dispatch.SubqSlotGrid([1, 2], 5)
+        self.assertEqual(sparse.total, split.total)
+        self.assertNotEqual(sparse, split)
+        # Одинаковая структура с лимитом за sys.maxsize: len() переполняется,
+        # а равенство по-прежнему O(1) и без итерации.
+        over = NoIter([1], sys.maxsize + 1)
+        with self.assertRaises(OverflowError):
+            len(over)
+        self.assertEqual(over, NoIter([1], sys.maxsize + 1))
 
     def test_non_str_key_values_fail_closed_without_crash(self) -> None:
         # Значение env может быть не строкой: перечисление такие имена

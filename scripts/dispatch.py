@@ -610,7 +610,10 @@ class SubqSlotGrid(Sequence[int]):
     OverflowError, поэтому внутренний код использует ``total`` (и ``bool``).
     Оговорка: срез (``grid[a:b]``) по контракту list материализует список —
     на гигантской сетке полный срез съест память, поэтому внутренний код
-    берёт отдельные номера, а не срезы.
+    берёт отдельные номера, а не срезы. Равенство двух сеток структурное и
+    не зависит от лимита: сравниваются ``total`` и канонические ``indices``
+    (поэлементный обход сеток с лимитом ~10^18 не завершился бы); равенство
+    с обычной Sequence (list) по-прежнему поэлементное, по значениям.
 
     Индексы валидируются в конструкторе: принимаются только канонические
     int 1..SUBQ_MAX_KEY_INDEX, всё остальное (0, отрицательные, bool,
@@ -709,14 +712,18 @@ class SubqSlotGrid(Sequence[int]):
             yield self[index]
 
     def __eq__(self, other: object) -> bool:
+        """Grid-grid — O(1) от лимита (total + канонические indices).
+
+        Поэлементный обход двух сеток был бы O(total): при лимите ~10^18
+        сравнение фактически не завершается. total = len(indices) * limit,
+        поэтому при равных indices равный total означает и равный limit.
+        Для прочих Sequence семантика прежняя — поэлементное равенство
+        значений (с ними сетка сравнивается как обычная последовательность).
+        """
         if isinstance(other, SubqSlotGrid):
-            # Равенство по ЗНАЧЕНИЯМ, не по структуре: SubqSlotGrid([1], 2) и
-            # SubqSlotGrid([1, 2], 1) оба == [1, 2] и обязаны быть == друг
-            # другу (транзитивность с list). total, не len(): сетка больше
-            # sys.maxsize не должна бросать OverflowError на сравнении.
-            return self._total() == other._total() and all(
-                left == right for left, right in zip(self, other)
-            )
+            # total, не len(): сетка больше sys.maxsize не должна бросать
+            # OverflowError на сравнении.
+            return self._total() == other._total() and self._indices == other._indices
         if isinstance(other, Sequence) and not isinstance(other, (str, bytes)):
             return self._total() == len(other) and all(
                 left == right for left, right in zip(self, other)
