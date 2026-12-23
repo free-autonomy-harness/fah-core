@@ -89,7 +89,8 @@ class StreamAnchorTest(unittest.TestCase):
 
     def test_anchor_is_pinned_exactly(self) -> None:
         # Единственный ожидаемый литерал схемы: pin против дрейфа копий.
-        # Значения сверены live (fah-verify main, fah-manage-settings#58).
+        # Значения сверены live (fah-verify main review.streams,
+        # fah-manage-settings main de2d7767 = merge #199).
         self.assertEqual(
             STREAM_ANCHOR,
             {
@@ -100,23 +101,42 @@ class StreamAnchorTest(unittest.TestCase):
                 "streams": [
                     {
                         "stream": 1,
-                        "models": [
-                            "minimaxai/minimax-m3.1-flash",
-                            "z-ai/glm-5.3-flash",
-                        ],
+                        "models": ["nvidia/nemotron-3.5-super-vl-120b-a12b"],
                     },
                     {
                         "stream": 2,
-                        "models": [
-                            "thinkingmachines/inkling-2-small",
-                            "mistralai/mistral-large-4-1t-a52b",
-                        ],
+                        "models": ["nvidia/nemotron-3.5-super-vl-120b-a12b"],
                     },
-                    {"stream": 3, "models": ["moonshotai/kimi-k3.1-pro"]},
-                    {"stream": 4, "models": ["z-ai/glm-5.3-flash"]},
+                    {
+                        "stream": 3,
+                        "models": ["nvidia/nemotron-3.5-super-vl-120b-a12b"],
+                    },
+                    {
+                        "stream": 4,
+                        "models": ["nvidia/nemotron-3.5-super-vl-120b-a12b"],
+                    },
+                    {"stream": 5, "models": ["freellmapi/auto"]},
+                    {
+                        "stream": 6,
+                        "models": ["nvidia/nemotron-3.5-super-vl-120b-a12b"],
+                    },
                 ],
             },
         )
+
+    def test_anchor_mirrors_verify_streams_1_6(self) -> None:
+        # Guard: 6 потоков, 1-4 и 6 Nemotron, 5 freellmapi/auto. Новый
+        # поток/смена модели в fah-verify без обновления якоря = drift,
+        # который иначе всплыл бы только fail-closed на живой lease.
+        self.assertEqual(STREAM_IDS, (1, 2, 3, 4, 5, 6))
+        models = {
+            entry["stream"]: entry["models"] for entry in STREAM_ANCHOR["streams"]
+        }
+        for stream in (1, 2, 3, 4, 6):
+            self.assertEqual(
+                models[stream], ["nvidia/nemotron-3.5-super-vl-120b-a12b"]
+            )
+        self.assertEqual(models[5], ["freellmapi/auto"])
 
     def test_derived_constants_come_from_anchor(self) -> None:
         self.assertEqual(LEASE_ANCHOR_SHA, STREAM_ANCHOR["anchor_sha"])
@@ -129,7 +149,10 @@ class StreamAnchorTest(unittest.TestCase):
         )
 
     def test_garbage_anchor_fails_closed(self) -> None:
-        valid_stream = {"stream": 1, "models": ["minimaxai/minimax-m3.1-flash"]}
+        valid_stream = {
+            "stream": 1,
+            "models": ["nvidia/nemotron-3.5-super-vl-120b-a12b"],
+        }
         cases = [
             None,
             "not-a-dict",
@@ -157,7 +180,7 @@ class StreamAnchorTest(unittest.TestCase):
                 **STREAM_ANCHOR,
                 "streams": [
                     valid_stream,
-                    {"stream": 1, "models": ["z-ai/glm-5.3-flash"]},
+                    {"stream": 1, "models": ["freellmapi/auto"]},
                 ],
             },
         ]
@@ -235,8 +258,10 @@ class ListBusyStreamsTest(unittest.TestCase):
         self.assertEqual(list_busy_review_streams(RawVerifyGH(runs), "o/fah-verify"), [])
 
     def test_unknown_stream_is_explicit_anchor_drift_error(self) -> None:
+        # 1-6 известны якорю; 7 = drift (новый поток в fah-verify без
+        # обновления якоря) обязан быть явной ошибкой, не тихим выбором.
         with self.assertRaises(ReviewStreamPayloadError):
-            list_busy_review_streams(RawVerifyGH([_lease_row(100, 5)]), "o/fah-verify")
+            list_busy_review_streams(RawVerifyGH([_lease_row(100, 7)]), "o/fah-verify")
 
     def test_started_at_is_used_for_live_payload(self) -> None:
         # Live check-runs API не отдаёт created_at у check run: TTL считается
@@ -325,12 +350,16 @@ class ListBusyStreamsTest(unittest.TestCase):
 class SelectReviewStreamTest(unittest.TestCase):
     def test_no_active_leases_picks_stream1(self) -> None:
         gh = FakeVerifyGH([])
-        self.assertEqual(select_review_stream(gh, "o/fah-verify"), (1, [], "2,3,4"))
+        self.assertEqual(
+            select_review_stream(gh, "o/fah-verify"), (1, [], "2,3,4,5,6")
+        )
 
     def test_lowest_free_by_actual_busy_ids(self) -> None:
         # Заняты 1 и 3 → свободный lowest = 2 (не по счётчику прогонов).
         gh = FakeVerifyGH([_lease_row(100, 1), _lease_row(101, 3)])
-        self.assertEqual(select_review_stream(gh, "o/fah-verify"), (2, [1, 3], "1,3,4"))
+        self.assertEqual(
+            select_review_stream(gh, "o/fah-verify"), (2, [1, 3], "1,3,4,5,6")
+        )
 
     def test_exhaustion_is_not_masked(self) -> None:
         # Канон UVA-12: все потоки заняты — dispatcher не маскирует:
@@ -341,10 +370,13 @@ class SelectReviewStreamTest(unittest.TestCase):
                 _lease_row(101, 2),
                 _lease_row(102, 3),
                 _lease_row(103, 4),
+                _lease_row(104, 5),
+                _lease_row(105, 6),
             ]
         )
         self.assertEqual(
-            select_review_stream(gh, "o/fah-verify"), (None, [1, 2, 3, 4], None)
+            select_review_stream(gh, "o/fah-verify"),
+            (None, [1, 2, 3, 4, 5, 6], None),
         )
 
     def test_api_error_fails_soft_without_stream(self) -> None:
@@ -362,10 +394,10 @@ class SelectReviewStreamTest(unittest.TestCase):
 class StreamPayloadFieldsTest(unittest.TestCase):
     def test_fields_when_selected(self) -> None:
         self.assertEqual(
-            stream_payload_fields(2, [1], "1,3,4"),
+            stream_payload_fields(2, [1], "1,3,4,5,6"),
             {
                 "stream": 2,
-                "fallback_streams": "1,3,4",
+                "fallback_streams": "1,3,4,5,6",
                 "assumed_busy": "1",
             },
         )
@@ -438,7 +470,7 @@ class DispatchKernelMergeStreamTest(unittest.TestCase):
         payload = verify.payloads[0]["client_payload"]
         self.assertEqual(payload["stream"], 2)
         self.assertEqual(payload["assumed_busy"], "1")
-        self.assertEqual(payload["fallback_streams"], "1,3,4")
+        self.assertEqual(payload["fallback_streams"], "1,3,4,5,6")
         self.assertEqual(payload["head_sha"], "a" * 40)
 
     def test_payload_has_no_stream_fields_when_selection_fails(self) -> None:
@@ -516,9 +548,9 @@ class HarnessEditStreamTest(unittest.TestCase):
             )
         self.assertEqual(status, "dispatched")
         payload = verify.payloads[0]["client_payload"]
-        # Нет активных lease → поток 1 (minimax → glm).
+        # Нет активных lease → поток 1 (Nemotron).
         self.assertEqual(payload["stream"], 1)
-        self.assertEqual(payload["fallback_streams"], "2,3,4")
+        self.assertEqual(payload["fallback_streams"], "2,3,4,5,6")
 
     def test_garbage_payload_is_reported_not_raised(self) -> None:
         # Мусорный payload не обрывает run_edit: HarnessError-контракт
@@ -602,7 +634,7 @@ class PremergeGateStreamTest(unittest.TestCase):
         payload = verify.payloads[0]["client_payload"]
         self.assertEqual(payload["stream"], 2)
         self.assertEqual(payload["assumed_busy"], "1")
-        self.assertEqual(payload["fallback_streams"], "1,3,4")
+        self.assertEqual(payload["fallback_streams"], "1,3,4,5,6")
         self.assertEqual(payload["head_sha"], self.HEAD)
 
     def test_payload_has_no_stream_fields_on_api_error(self) -> None:
