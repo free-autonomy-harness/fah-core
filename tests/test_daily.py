@@ -1007,6 +1007,12 @@ class CollectCostTest(unittest.TestCase):
         self.assertIsNone(cost["estimated_cost_usd"])
         self.assertEqual(cost["cost_unknown_count"], 1)
         self.assertIsNone(cost["rows"][0]["estimated_cost_usd"])
+        text = render_digest({"cost": cost}, date_iso="2026-12-08")
+        # Ни строка прогона, ни итог не показывают «$0.0000»/«$inf».
+        self.assertIn("| н/д |", text)
+        self.assertIn("Всего: н/д", text)
+        self.assertNotIn("$0.0000", text)
+        self.assertNotIn("$inf", text)
 
     def test_nan_total_is_unknown(self) -> None:
         """NaN-итог агрегата — тот же класс, что inf: не known."""
