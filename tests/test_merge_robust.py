@@ -32,6 +32,7 @@ from publish.merge import (  # noqa: E402
     merge_pr,
     rebase_pr_branch,
 )
+from publish import merge as merge_module  # noqa: E402
 from publish.pr import ensure_up_to_date_branch  # noqa: E402
 from scripts.common import GitHubError, HarnessError  # noqa: E402
 
@@ -514,9 +515,10 @@ class MainOwnedNewsAllowlistTest(unittest.TestCase):
                 )
 
     def test_deletion_semantics_respect_50_cap_rotation(self) -> None:
-        # R3 (T46): пропажа item объяснима только ротацией 50-cap (снимок на
-        # лимите и пропал ровно хвост). У sources лимита нет: любая пропажа,
-        # которую main не удалял, — ручная дельта (fail-closed).
+        # R3 (T46): пропажа элемента объяснима только ротацией 50-cap (снимок
+        # на лимите и пропал ровно хвост). Лимит 50 общий для items и sources:
+        # любая не-хвостовая пропажа, которую main не удалял, — ручная дельта
+        # (fail-closed).
 
         def items(ids: list[int]) -> list[dict]:
             return [{"id": i, "title": f"item-{i}"} for i in ids]
@@ -559,14 +561,50 @@ class MainOwnedNewsAllowlistTest(unittest.TestCase):
                 [0, *base_items[1:]], base_sources
             ),
             "incomplete counter": snapshot(base_items[:-1], base_sources),
-            # sources без 50-cap: пропажа даже хвостового source при снимке
-            # ровно на 50 НЕ объяснима ротацией.
+            # Не-хвостовая пропажа source при снимке ровно на 50 не
+            # объяснима ротацией: лимит есть, но пропадать обязан хвост.
             "middle source dropped": snapshot(
                 base_items, [0, *base_sources[:24], *base_sources[25:]]
             ),
             "incomplete source counter": snapshot(
                 base_items, base_sources[:-1]
             ),
+        }
+        for name, pr_snapshot in refused.items():
+            with self.subTest(name=name):
+                self.assertFalse(
+                    can_discard_pr_news_snapshot(base, main, pr_snapshot)
+                )
+
+    def test_sources_rotation_respects_50_cap(self) -> None:
+        # Тот же лимит 50 применяется к sources: хвостовая пропажа при
+        # снимке ровно на лимите — ротация, а не ручная дельта.
+        base_sources = [f"src-{i}" for i in range(1, 51)]
+        items = [{"id": i, "title": f"item-{i}"} for i in range(1, 51)]
+        base = {"updated_at": "t0", "sources": base_sources, "items": items}
+        main = {
+            "updated_at": "t2",
+            "sources": ["src-0", *base_sources],
+            "items": items,
+        }
+
+        def snapshot(source_ids: list[int]) -> dict:
+            return {
+                "updated_at": "t1",
+                "sources": [f"src-{i}" for i in source_ids],
+                "items": items,
+            }
+
+        # Снимок ровно на 50: добавлен src-0, пропал только хвост src-50.
+        self.assertTrue(can_discard_pr_news_snapshot(
+            base, main, snapshot([0, *range(1, 50)])
+        ))
+        refused = {
+            "head dropped": snapshot([0, *range(2, 51)]),
+            "middle dropped": snapshot(
+                [0, *range(1, 25), *range(26, 51)]
+            ),
+            "below cap": snapshot(range(1, 50)),
         }
         for name, pr_snapshot in refused.items():
             with self.subTest(name=name):
@@ -638,6 +676,162 @@ class MainOwnedNewsAllowlistTest(unittest.TestCase):
         main = '{"updated_at": "t1", "items": [{"payload": ' + payload + "}]}"
         pr = '{"updated_at": "t2", "items": [{"payload": ' + payload + "}]}"
         self.assertTrue(can_discard_pr_news_snapshot(base, main, pr))
+
+
+class NewsKnownPoolIndexTest(unittest.TestCase):
+    """Identity known-пула считается один раз; семантика сравнения та же."""
+
+    @staticmethod
+    def _snapshot(updated_at: str, **lists: list) -> dict:
+        return {"updated_at": updated_at, **lists}
+
+    def test_duplicate_identity_across_base_and_main(self) -> None:
+        # Одна identity встречается и в base, и в main с разным содержимым:
+        # PR-элемент обязан находить подходящую копию в любом из снимков.
+        base = self._snapshot("t0", items=[{"id": 1, "title": "old"}])
+        main = self._snapshot("t2", items=[{"id": 1, "title": "new"}])
+        self.assertTrue(can_discard_pr_news_snapshot(
+            base, main, self._snapshot("t1", items=[{"id": 1, "title": "new"}]),
+        ))
+        self.assertFalse(can_discard_pr_news_snapshot(
+            base, main, self._snapshot("t1", items=[{"id": 1, "title": "other"}]),
+        ))
+
+    def test_volatile_key_difference_matches_known_copy(self) -> None:
+        item = {"id": 1, "title": "one"}
+        base = self._snapshot("t0", items=[item])
+        main = self._snapshot("t0", items=[item])
+        pr = self._snapshot("t1", items=[{**item, "updated_at": "t9"}])
+        self.assertTrue(can_discard_pr_news_snapshot(base, main, pr))
+
+    def test_head_and_tail_order_does_not_matter(self) -> None:
+        # Голова/хвост: known-пул и PR в обратном порядке — снимок объясним.
+        items = [{"id": i, "title": f"item-{i}"} for i in range(1, 51)]
+        base = self._snapshot("t0", items=items)
+        main = self._snapshot("t2", items=items)
+        pr = self._snapshot("t1", items=list(reversed(items)))
+        self.assertTrue(can_discard_pr_news_snapshot(base, main, pr))
+        # Неизвестная голова при полном хвосте — ручная дельта, не ротация.
+        unknown_head = [{"id": 99, "title": "manual"}, *items[1:]]
+        self.assertFalse(can_discard_pr_news_snapshot(
+            base, main, self._snapshot("t1", items=unknown_head),
+        ))
+
+    def test_main_deletion_explains_missing_pr_copy(self) -> None:
+        kept = {"id": 2, "title": "kept"}
+        deleted = {"id": 1, "title": "deleted"}
+        base = self._snapshot("t0", items=[deleted, kept])
+        main = self._snapshot("t2", items=[kept])  # main тоже удалил deleted
+        pr = self._snapshot("t1", items=[kept])
+        self.assertTrue(can_discard_pr_news_snapshot(base, main, pr))
+        # Без удаления в main пропажа головы при длине < лимита — дельта PR.
+        self.assertFalse(can_discard_pr_news_snapshot(
+            base, self._snapshot("t2", items=[deleted, kept]), pr,
+        ))
+
+    def test_non_dict_sources_keep_equality_semantics(self) -> None:
+        # sources: строки и нехешируемые элементы; identity-индекс, внутри
+        # группы по-прежнему точное ==. Группа identity может быть уже ==
+        # (например, [1] == [1.0], но канонический JSON различает их), тогда
+        # отказ строже старого перебора — это fail-closed направление.
+        base = self._snapshot("t0", sources=["a", "a", [1, 2]])
+        main = self._snapshot("t2", sources=["b", [1, 2]])
+        pr = self._snapshot("t1", sources=[[1, 2], "a", "b", "a"])
+        self.assertTrue(can_discard_pr_news_snapshot(base, main, pr))
+        self.assertFalse(can_discard_pr_news_snapshot(
+            base, main, self._snapshot("t1", sources=[["a"]]),
+        ))
+
+    def test_unhashable_identity_field_is_indexed(self) -> None:
+        item = {"id": [1, 2], "title": "one"}
+        base = self._snapshot("t0", items=[item])
+        main = self._snapshot("t2", items=[])
+        self.assertTrue(can_discard_pr_news_snapshot(
+            base, main, self._snapshot("t1", items=[item]),
+        ))
+        self.assertFalse(can_discard_pr_news_snapshot(
+            base, main,
+            self._snapshot("t1", items=[{"id": [1, 2], "title": "two"}]),
+        ))
+
+    def test_unfreezable_projection_falls_back_to_linear(self) -> None:
+        # Проекцию known нельзя заморозить (set) → для этой identity
+        # остаётся линейный перебор ведра; PR-значение, равное known по ==,
+        # обязано найтись, а неравное — по-прежнему отказ.
+        known = {"id": 1, "x": {1}}
+        base = self._snapshot("t0", items=[known])
+        main = self._snapshot("t2", items=[])
+        self.assertTrue(can_discard_pr_news_snapshot(
+            base, main,
+            self._snapshot("t1", items=[{"id": 1, "x": frozenset({1})}]),
+        ))
+        self.assertFalse(can_discard_pr_news_snapshot(
+            base, main, self._snapshot("t1", items=[{"id": 1, "x": {2}}]),
+        ))
+
+    def test_known_pool_identity_is_linear_not_quadratic(self) -> None:
+        # Регрессия перф-находки: identity known-пула не пересчитывается на
+        # каждый PR-элемент (было O(|pr|·|known|)).
+        n = 2000
+        items = [{"id": i, "title": f"item-{i}"} for i in range(n)]
+        base = self._snapshot("t0", items=items, sources=[])
+        main = self._snapshot("t2", items=items, sources=[])
+        pr = self._snapshot("t1", items=list(reversed(items)), sources=[])
+        real_identity = merge_module._news_item_identity
+        calls = 0
+
+        def counting_identity(value):
+            nonlocal calls
+            calls += 1
+            return real_identity(value)
+
+        with mock.patch.object(
+            merge_module, "_news_item_identity", counting_identity
+        ):
+            self.assertTrue(can_discard_pr_news_snapshot(base, main, pr))
+        # Линейно: индекс 2n + проверка PR n + ротация ~3n = ~6n (12k при
+        # n=2000). Квадратичный вариант дал бы ~n·2n = 8M вызовов; порог 12n
+        # держит двукратный запас.
+        self.assertLessEqual(calls, 12 * n)
+
+    def test_same_identity_entries_do_not_scan_whole_bucket(self) -> None:
+        # Все записи делят identity: без вторичного индекса по проекции
+        # каждый PR-элемент перебирал бы всё ведро (O(|pr|·|known|)).
+        n = 1000
+        base = self._snapshot(
+            "t0", items=[{"id": 1, "title": f"base-{i}"} for i in range(n)],
+        )
+        main = self._snapshot(
+            "t2", items=[{"id": 1, "title": f"main-{i}"} for i in range(n)],
+        )
+        pr = self._snapshot(
+            "t1", items=[{"id": 1, "title": f"main-{n - 1}"} for _ in range(n)],
+        )
+        real_equal = merge_module._equal_modulo_volatile
+        calls = 0
+
+        def counting_equal(pr_value, known_value):
+            nonlocal calls
+            calls += 1
+            return real_equal(pr_value, known_value)
+
+        with mock.patch.object(
+            merge_module, "_equal_modulo_volatile", counting_equal
+        ):
+            self.assertTrue(can_discard_pr_news_snapshot(base, main, pr))
+        # Один кандидат на элемент; линейный перебор ведра дал бы ~n·2n.
+        self.assertLessEqual(calls, 5 * n)
+
+    def test_dropped_field_is_refused_on_linear_fallback(self) -> None:
+        # Проекция known не замораживается (set) → линейный fallback;
+        # _equal_modulo_volatile обязан заметить пропавшее non-volatile поле.
+        known = {"id": 1, "x": {1}, "title": "one"}
+        base = self._snapshot("t0", items=[known])
+        main = self._snapshot("t2", items=[])
+        self.assertFalse(can_discard_pr_news_snapshot(
+            base, main,
+            self._snapshot("t1", items=[{"id": 1, "x": frozenset({1})}]),
+        ))
 
 
 class MainOwnedNewsRebaseTest(unittest.TestCase):
@@ -913,32 +1107,51 @@ class MainOwnedNewsRebaseTest(unittest.TestCase):
                 self.assertEqual(self._origin_ref(sc, "main"), sc.main_ref)
 
     def test_refusal_reason_is_audited(self) -> None:
-        # stderr-аудит несёт новую причину отказа (не содержимое ленты).
+        # stderr-аудит несёт новую причину отказа (не содержимое ленты) для
+        # обоих списков: items и sources судятся одинаково.
         base_items = [{"id": i, "title": f"item-{i}"} for i in range(1, 4)]
-        sc = self._build(
-            base_files={
-                "data/news.json": self._news_text("t0", ["a"], base_items),
-                "app.js": "console.log(1)\n",
-            },
-            pr_files={
-                # Удаление головы списка короче лимита 50 не объяснимо.
-                "data/news.json": self._news_text("t1", ["a"], base_items[1:]),
-                "app.js": "console.log(2)\n",
-            },
-            main_files={
-                "data/news.json": self._news_text(
-                    "t2", ["a"], [*base_items, {"id": 4, "title": "four"}]
+        variants = {
+            # Удаление головы items короче лимита 50 не объяснимо.
+            "items": self._news_text("t1", ["a"], base_items[1:]),
+            # Пропажа source, которую main не удалял, тоже не объяснима.
+            "sources": self._news_text("t1", [], base_items),
+        }
+        for key, pr_news in variants.items():
+            with self.subTest(key=key):
+                sc = self._build(
+                    base_files={
+                        "data/news.json": self._news_text(
+                            "t0", ["a"], base_items
+                        ),
+                        "app.js": "console.log(1)\n",
+                    },
+                    pr_files={
+                        "data/news.json": pr_news,
+                        "app.js": "console.log(2)\n",
+                    },
+                    main_files={
+                        "data/news.json": self._news_text(
+                            "t2", ["a", "b"],
+                            [*base_items, {"id": 4, "title": "four"}],
+                        )
+                    },
                 )
-            },
-        )
-        stderr = io.StringIO()
-        with contextlib.redirect_stderr(stderr):
-            self.assertIsNone(rebase_pr_branch(sc.work, sc.branch, "main", ""))
-        audit = stderr.getvalue()
-        self.assertIn("news data/news.json: refuse PR snapshot", audit)
-        self.assertIn("dropped entries without 50-cap rotation", audit)
-        self.assertEqual(self._origin_ref(sc, sc.branch), sc.pr_before)
-        self.assertEqual(self._origin_ref(sc, "main"), sc.main_ref)
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    self.assertIsNone(
+                        rebase_pr_branch(sc.work, sc.branch, "main", "")
+                    )
+                audit = stderr.getvalue()
+                self.assertIn(
+                    "news data/news.json: refuse PR snapshot", audit
+                )
+                self.assertIn(
+                    f"{key} dropped entries without 50-cap rotation", audit
+                )
+                self.assertEqual(
+                    self._origin_ref(sc, sc.branch), sc.pr_before
+                )
+                self.assertEqual(self._origin_ref(sc, "main"), sc.main_ref)
 
     def test_deeply_nested_news_snapshot_is_refused_not_raised(self) -> None:
         # PR-снимок news.json глубже лимита рекурсии парсера: RecursionError
