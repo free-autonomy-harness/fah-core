@@ -924,6 +924,95 @@ class FirstPrReadTest(unittest.TestCase):
         self.assertEqual(ctx.exception.classification, "api_error")
 
 
+class LateMergeableHeadSyncTest(unittest.TestCase):
+    """§3.4: поздний mergeable-поллинг не возвращает API head без сверки."""
+
+    class Api:
+        """get_pull: очередь (head, mergeable_state); get: compare relation."""
+
+        def __init__(self, reads: list[tuple[str, str]], *, relation: str = "ahead"):
+            self.reads = list(reads)
+            self.relation = relation
+            self.get_calls = 0
+            self.compare_calls: list[str] = []
+
+        def get_pull(self, repo, number):
+            self.get_calls += 1
+            head, state = (
+                self.reads.pop(0) if len(self.reads) > 1 else self.reads[0]
+            )
+            return {**pull(number, head), "mergeable_state": state}
+
+        def get(self, path):
+            self.compare_calls.append(path)
+            return {"status": self.relation}
+
+    def test_foreign_api_head_after_mergeable_poll_is_caught(self) -> None:
+        # Поллинг mergeable_state отдаёт чужой head, remote tip остался на
+        # вызванном SHA: возврат TIP был бы гонкой exact-SHA.  Сверка обязана
+        # классифицировать stale_api и упасть transient, ничего не записав.
+        api = self.Api([(PUSHED, "unknown"), (TIP, "unknown")])
+        remote = mock.Mock(return_value=PUSHED)
+        with mock.patch("publish.pr.time.sleep"), self.assertRaises(
+            HeadSyncError
+        ) as ctx:
+            ensure_up_to_date_branch(
+                api,
+                "o/target",
+                pull(24, PUSHED),
+                head=PUSHED,
+                timeout=0.05,
+                poll=0,
+                ls_remote=remote,
+            )
+        exc = ctx.exception
+        self.assertIsInstance(exc, TransientHeadError)
+        self.assertEqual(exc.classification, "stale_api")
+        self.assertEqual(exc.api_head, TIP)
+        self.assertEqual(exc.remote_tip, PUSHED)
+        self.assertGreaterEqual(remote.call_count, 1)
+        self.assertGreater(api.get_calls, 2)
+
+    def test_matching_remote_tip_returns_resolved_head(self) -> None:
+        # API тоже показывает TIP и remote tip = TIP: сверка доказывает
+        # fast-forward через compare и возвращает уже разрешённый TIP.
+        api = self.Api([(PUSHED, "unknown"), (TIP, "clean")], relation="ahead")
+        remote = mock.Mock(return_value=TIP)
+        with mock.patch("publish.pr.time.sleep"):
+            head, fresh = ensure_up_to_date_branch(
+                api,
+                "o/target",
+                pull(24, PUSHED),
+                head=PUSHED,
+                timeout=1,
+                poll=0,
+                ls_remote=remote,
+            )
+        self.assertEqual(head, TIP)
+        self.assertEqual(fresh["head"]["sha"], TIP)
+        self.assertTrue(api.compare_calls, "ancestry доказывается compare")
+        self.assertGreaterEqual(remote.call_count, 2)
+
+    def test_unchanged_late_head_returns_without_remote_read(self) -> None:
+        # Обычный путь (API head не менялся) не должен платить лишним
+        # ls-remote: сверка нужна только противоречащему head.
+        api = self.Api([(PUSHED, "unknown"), (PUSHED, "clean")])
+        remote = mock.Mock(return_value=PUSHED)
+        with mock.patch("publish.pr.time.sleep"):
+            head, fresh = ensure_up_to_date_branch(
+                api,
+                "o/target",
+                pull(24, PUSHED),
+                head=PUSHED,
+                timeout=1,
+                poll=0,
+                ls_remote=remote,
+            )
+        self.assertEqual(head, PUSHED)
+        self.assertEqual(fresh["head"]["sha"], PUSHED)
+        remote.assert_not_called()
+
+
 class MergeAlreadyMergedTest(unittest.TestCase):
     """Нить 3: уже смерженный PR в merge_pr = успех, а не transient pr_closed."""
 

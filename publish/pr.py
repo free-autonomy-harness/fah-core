@@ -703,6 +703,47 @@ def _fresh_pr(pr: dict[str, Any], current: Any) -> dict[str, Any]:
     return pr
 
 
+def _verified_polled_head(
+    api: GitHub,
+    repo: str,
+    current: dict[str, Any],
+    *,
+    head: str,
+    branch: str,
+    timeout: float,
+    poll: float,
+    ls_remote: Callable[[GitHub, str, str], str] | None,
+) -> tuple[str, dict[str, Any]]:
+    """Return a mergeable-poll head only after the remote tip agrees with it.
+
+    ``current`` is a *later* ``GET /pulls`` read than the one the caller was
+    synchronized to.  It may show the pre-push SHA again (PR cache) or a
+    concurrent push, so returning it blindly would re-open the exact-SHA race
+    (spec EXACT_SHA_RACE §2/§3.4).  An unchanged head is returned as-is; any
+    other head goes through the same fail-closed/transient taxonomy as every
+    other sync path (:func:`resolve_authoritative_head`).
+    """
+    api_head = pull_head_sha(current)
+    if not api_head or api_head == head:
+        return head, current
+    print(
+        f"[pr] PR #{current.get('number', '?')} mergeable poll: "
+        f"api={api_head[:12]} != head={head[:12]}; verifying remote tip",
+        file=sys.stderr,
+    )
+    resolved, fresh, _ = resolve_authoritative_head(
+        api,
+        repo,
+        current,
+        pushed_sha=head,
+        branch=branch,
+        timeout=timeout,
+        poll=poll,
+        ls_remote=ls_remote,
+    )
+    return resolved, fresh
+
+
 def ensure_up_to_date_branch(
     api: GitHub,
     repo: str,
@@ -790,9 +831,27 @@ def ensure_up_to_date_branch(
             file=sys.stderr,
         )
         if not force:
-            return pull_head_sha(current) or head, current
+            return _verified_polled_head(
+                api,
+                repo,
+                current,
+                head=head,
+                branch=branch,
+                timeout=timeout,
+                poll=poll,
+                ls_remote=ls_remote,
+            )
     elif state not in ("dirty", "behind") and not force:
-        return pull_head_sha(current) or head, current
+        return _verified_polled_head(
+            api,
+            repo,
+            current,
+            head=head,
+            branch=branch,
+            timeout=timeout,
+            poll=poll,
+            ls_remote=ls_remote,
+        )
     head_sha = pull_head_sha(current) or head
     print(
         f"[pr] PR #{number} mergeable_state={state or 'unknown'}; "
