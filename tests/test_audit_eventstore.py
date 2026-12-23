@@ -20,7 +20,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from scripts.event_store import SCHEMA, EventError, append_event, read_events
+from scripts.event_store import (
+    SCHEMA,
+    EventError,
+    append_event,
+    read_events,
+    redact_text,
+)
 
 
 def _line(event_id: str) -> bytes:
@@ -895,6 +901,67 @@ class EventStoreFinalReviewNitsTest(unittest.TestCase):
         self.assertEqual(
             [item["id"] for item in read_events(self.path, after_id="")], expected
         )
+
+
+class EventStoreSecretValuesMaterializationTest(unittest.TestCase):
+    """Ниты фаззинга PR #418: ``secret_values`` материализуется один раз.
+
+    1) Stateful ``__str__`` перевычислялся на каждом строковом поле: позднее
+       значение могло утечь в запись неотредактированным.
+    2) ``__str__``, бросающий ``RuntimeError``, давал сырое исключение из
+       ``append_event`` вместо доменной ``EventError``.
+    3) ``secret_values``-строка трактовалась как итератор символов:
+       редактировались отдельные буквы, а не секрет целиком.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "data" / "events.jsonl"
+
+    def test_stateful_str_is_materialized_once(self) -> None:
+        class StatefulSecret:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def __str__(self) -> str:
+                self.calls += 1
+                return "SUPERSECRET" if self.calls == 1 else "benign"
+
+        secret = StatefulSecret()
+        record, _ = append_event(
+            self.path,
+            {"type": "t", "title": "SUPERSECRET", "detail": "SUPERSECRET"},
+            secret_values=[secret],
+        )
+        self.assertEqual(secret.calls, 1)
+        self.assertEqual([record["title"], record["detail"]], ["***", "***"])
+        self.assertNotIn("SUPERSECRET", self.path.read_text(encoding="utf-8"))
+
+    def test_raising_str_is_domain_error(self) -> None:
+        class BrokenSecret:
+            def __str__(self) -> str:
+                raise RuntimeError("boom")
+
+        with self.assertRaises(EventError) as raised:
+            append_event(
+                self.path,
+                {"type": "t", "title": "x"},
+                secret_values=[BrokenSecret()],
+            )
+        self.assertIn("boom", str(raised.exception))
+        self.assertFalse(self.path.exists())
+
+    def test_string_secret_values_is_one_secret(self) -> None:
+        record, _ = append_event(
+            self.path,
+            {"type": "t", "title": "abc", "detail": "abcd"},
+            secret_values="abc",
+        )
+        # Посимвольно было бы "*********" и "*********d": строка — один секрет.
+        self.assertEqual(record["title"], "***")
+        self.assertEqual(record["detail"], "***d")
+        self.assertEqual(redact_text("abcd", "abc"), "***d")
 
 
 if __name__ == "__main__":

@@ -53,6 +53,9 @@ def utcnow() -> str:
 def redact_text(value: str, secret_values: Iterable[str] = ()) -> str:
     """Удалить секреты из текста без изменения безопасной части события."""
     text = str(value)
+    if isinstance(secret_values, str):
+        # Строка — один секрет, а не итератор символов.
+        secret_values = (secret_values,)
     # Полный детерминированный порядок: длинные секреты первыми, при равной
     # длине — лексикографически. `key=len, reverse=True` оставлял равные по
     # длине пересекающиеся секреты в порядке итерации set, то есть от
@@ -311,10 +314,16 @@ def append_event(
 
     # secret_values может быть генератором: _redact вызывает redact_text на
     # каждом строковом поле, и без материализации он исчерпался бы на первом.
-    # Ошибка самого генератора (RuntimeError и т.п.) — невалидный вход, а не
-    # сырое исключение из append_event: оборачиваем в доменную EventError.
+    # str() каждого секрета вызывается ровно один раз здесь: stateful
+    # __str__ иначе перевычислялся бы на каждом поле и его позднее значение
+    # могло утечь в запись неотредактированным. Обычная строка — один
+    # секрет, а не итератор символов.
+    # Ошибка итератора или __str__ (RuntimeError и т.п.) — невалидный вход,
+    # а не сырое исключение из append_event: оборачиваем в доменную EventError.
     try:
-        secret_values = tuple(secret_values)
+        if isinstance(secret_values, str):
+            secret_values = (secret_values,)
+        secret_values = tuple(str(item) for item in secret_values)
     except EventError:
         raise
     except Exception as exc:
