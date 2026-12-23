@@ -73,6 +73,27 @@ def _clip(text: str, limit: int) -> str:
     return text[:limit] + f"...[{len(text) - limit} chars clipped]"
 
 
+# Минимальный хвостовой префикс секрета, который считаем утечкой: короткие
+# совпадения (1-3 символа) слишком вероятны в обычном тексте.
+MIN_SECRET_TAIL = 4
+
+
+def _mask_secret_tail(text: str, secret: str) -> str:
+    """Замаскировать хвост text, если это префикс секрета (токен разрезан cap'ом).
+
+    Тело ответа читается с лимитом MAX_ERROR_BODY: токен на границе может
+    выжить частично (например, первые 8 символов). Полное вхождение к этому
+    моменту уже заменено; здесь добиваем именно хвостовой огрызок.
+    """
+    if not secret:
+        return text
+    limit = min(len(secret) - 1, len(text))
+    for size in range(limit, MIN_SECRET_TAIL - 1, -1):
+        if text.endswith(secret[:size]):
+            return text[:-size] + "***"
+    return text
+
+
 REPO_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,38}$")
 # Единственный канонический формат target alias: lowercase slug без пробелов.
 # Его же импортирует scripts/common.py (load_target) и target_register.py.
@@ -173,6 +194,9 @@ class GitHub:
             if self.token:
                 # Тело ответа внешнее: токен не должен попасть в текст ошибки.
                 body = body.replace(self.token, "***")
+                # Cap мог разрезать токен на границе чтения: хвостовой
+                # префикс секрета тоже не показываем.
+                body = _mask_secret_tail(body, self.token)
             raise RepoError.api(exc.code, body, shown_url) from exc
         except urllib.error.URLError as exc:
             # reason внешний: редактируем токен и обрезаем, как URL.
@@ -320,7 +344,9 @@ class GitHub:
             raise RepoError(
                 f"Pages для {_clip(str(full_name), MAX_ERROR_FIELD)} уже на "
                 f"workflow-сборке: branch-деплой "
-                f"({branch}{path}) включить нельзя — отключите workflow Pages "
+                f"({_clip(str(branch), MAX_ERROR_FIELD)}"
+                f"{_clip(str(path), MAX_ERROR_FIELD)}) включить нельзя — "
+                "отключите workflow Pages "
                 "или выберите другой репозиторий/имя"
             )
         source = current.get("source") or {}
@@ -868,10 +894,14 @@ def plan_repo_bootstrap(
     if template == TEMPLATE_LEAF:
         leaf_alias = str(alias or "").strip()
         if leaf_alias and not ALIAS_RE.fullmatch(leaf_alias):
-            raise RepoError(f"invalid target alias {alias!r}")
+            raise RepoError(
+                f"invalid target alias {_clip(repr(alias), MAX_ERROR_FIELD)}"
+            )
         return _leaf_plan(name, org=org, alias=leaf_alias or name)
     if not ALIAS_RE.fullmatch(str(alias or "")):
-        raise RepoError(f"invalid target alias {alias!r}")
+        raise RepoError(
+            f"invalid target alias {_clip(repr(alias), MAX_ERROR_FIELD)}"
+        )
     full_name = f"{org}/{name}" if org else name
     issue_repo = str(issue_repo or "").strip() or (
         f"{org}/fah-core" if org else "fah-core"

@@ -145,6 +145,57 @@ class HttpErrorBodyLimitsTest(unittest.TestCase):
         read.assert_called_once_with(repo_new.MAX_ERROR_BODY)
 
 
+class HttpErrorBodyBoundaryTokenTest(unittest.TestCase):
+    """Токен, разрезанный cap'ом тела, не оставляет хвостового префикса ≥4."""
+
+    # 39 символов, как у реального ghp_-токена из фаззинга (8/39 выживало).
+    TOKEN = "ghp_" + "0123456789abcdefghijklmnopqrstuvwxy"
+
+    @staticmethod
+    def _http_error(body: bytes) -> urllib.error.HTTPError:
+        return urllib.error.HTTPError(
+            "https://api.github.com/x", 500, "error", {}, io.BytesIO(body)
+        )
+
+    def _body_with_prefix(self, size: int) -> str:
+        # Токен начинается ровно за cap'ом так, что выживают первые size
+        # символов; дальше тело продолжается, но уже не читается.
+        body = (
+            b"x" * (repo_new.MAX_ERROR_BODY - size)
+            + self.TOKEN[:size].encode()
+            + b"y" * 100
+        )
+        gh = GitHub(token=self.TOKEN)
+        with mock.patch("urllib.request.urlopen", side_effect=self._http_error(body)):
+            with self.assertRaises(RepoError) as caught:
+                gh.request("GET", "/x")
+        return caught.exception.body
+
+    def test_cut_token_prefix_of_at_least_four_is_masked(self) -> None:
+        for size in (4, 8, len(self.TOKEN) - 1):
+            with self.subTest(size=size):
+                body = self._body_with_prefix(size)
+                self.assertNotIn(self.TOKEN[:size], body)
+                self.assertNotIn(self.TOKEN, body)
+                self.assertTrue(body.endswith("***"))
+
+    def test_three_char_tail_is_not_masked(self) -> None:
+        # Порог 4: трёхсимвольный огрызок секретом не считаем.
+        body = self._body_with_prefix(3)
+        self.assertTrue(body.endswith(self.TOKEN[:3]))
+
+    def test_full_token_is_still_redacted(self) -> None:
+        gh = GitHub(token=self.TOKEN)
+        with mock.patch(
+            "urllib.request.urlopen",
+            side_effect=self._http_error(f"boom {self.TOKEN} boom".encode()),
+        ):
+            with self.assertRaises(RepoError) as caught:
+                gh.request("GET", "/x")
+        self.assertNotIn(self.TOKEN, caught.exception.body)
+        self.assertIn("***", caught.exception.body)
+
+
 class ErrorBodyReadFailureTest(unittest.TestCase):
     """Тело HTTP-ошибки может не дочитаться: наружу только RepoError."""
 
@@ -299,6 +350,44 @@ class CallerStringErrorMessageTest(unittest.TestCase):
         self.assertLessEqual(len(message), 1000)
         self.assertIn("workflow-сборке", message)
 
+    def test_huge_branch_and_path_in_pages_workflow_message_are_capped(self) -> None:
+        gh = GitHub(token="t0k")
+        err = urllib.error.HTTPError(
+            "https://api.github.com/x", 409, "Conflict", {}, io.BytesIO(b"{}")
+        )
+        current = _mock_response(b'{"build_type": "workflow"}')
+        with mock.patch("urllib.request.urlopen", side_effect=[err, current]):
+            with self.assertRaises(RepoError) as caught:
+                gh.enable_pages_from_branch("acme/app", self.HUGE, self.HUGE)
+        message = str(caught.exception)
+        self.assertLessEqual(len(message), 1000)
+        self.assertIn("workflow-сборке", message)
+
+    def test_normal_branch_and_path_in_pages_workflow_message_unchanged(self) -> None:
+        gh = GitHub(token="t0k")
+        err = urllib.error.HTTPError(
+            "https://api.github.com/x", 409, "Conflict", {}, io.BytesIO(b"{}")
+        )
+        current = _mock_response(b'{"build_type": "workflow"}')
+        with mock.patch("urllib.request.urlopen", side_effect=[err, current]):
+            with self.assertRaises(RepoError) as caught:
+                gh.enable_pages_from_branch("acme/app", "main", "/docs")
+        self.assertIn("(main/docs)", str(caught.exception))
+
+    def test_huge_alias_message_is_capped(self) -> None:
+        for template in ("vite", "leaf"):
+            with self.subTest(template=template):
+                with self.assertRaises(RepoError) as caught:
+                    plan_repo_bootstrap(
+                        "app-vite",
+                        org="acme",
+                        alias=self.HUGE + "!",
+                        template=template,
+                    )
+                message = str(caught.exception)
+                self.assertLessEqual(len(message), 1000)
+                self.assertIn("invalid target alias", message)
+
     def test_binary_invalid_json_with_huge_path_is_capped(self) -> None:
         # Худший случай сниппета: 200 байт по 4 символа (\xNN) + 10MB path.
         gh = GitHub(token="t0k")
@@ -327,6 +416,15 @@ class CallerStringErrorMessageTest(unittest.TestCase):
             "unsupported template 'bogus': expected 'vite' or 'leaf' "
             "(#228: template обязателен и валидируется до плана)",
         )
+        for template in ("vite", "leaf"):
+            with self.subTest(template=template):
+                with self.assertRaises(RepoError) as caught:
+                    plan_repo_bootstrap(
+                        "app-vite", org="acme", alias="Bad Alias", template=template
+                    )
+                self.assertEqual(
+                    str(caught.exception), "invalid target alias 'Bad Alias'"
+                )
         gh = GitHub(token="t0k")
         with self.assertRaises(RepoError) as caught:
             gh.ensure_homepage("acme/app", "")
