@@ -25,9 +25,8 @@ from scripts.repo_new import ALIAS_RE, TARGET_LABEL_COLOR  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS_DIR = ROOT / "targets"
 # Дрейф legacy alias'ов после переименования репозиториев: одна канонизация
-# на все пути (`target_alias`, `load_target`). Идемпотентна; ALIAS_DRIFT
-# хроники — то же соответствие (дублирование безвредно, хроника читает
-# историю как есть).
+# на все пути (`target_alias`, `load_target`, хроника). Идемпотентна;
+# хроника импортирует эту же карту, чтобы соответствия не разъехались.
 TARGET_ALIAS_DRIFT = {
     "connection": "integrations",
     "oauth-worker": "oauth-worker-tool",
@@ -170,7 +169,8 @@ def state_comment(state: dict[str, Any]) -> str:
     if state.get("failures") is not None:
         try:
             failures = int(state.get("failures") or 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            # OverflowError — Infinity из json.loads: мусор в счётчике, не сбой.
             failures = 0
         lines.append(f"- Ошибок подряд в этой задаче: **{failures}**")
     return (
@@ -222,7 +222,9 @@ def normalize_state(
     raw_iteration = state.get("iteration")
     try:
         state["iteration"] = int(float(raw_iteration))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError — Infinity/огромное число из json.loads: это мусор,
+        # а не сбой publish (int(float('inf')) не ValueError).
         if raw_iteration is not None:
             warnings.append(f"iteration {raw_iteration!r} не число — поле удалено")
         state.pop("iteration", None)
@@ -599,6 +601,14 @@ def upsert_issue_summary(api: "GitHub", repo: str, issue: int, state: dict[str, 
         print(f"[summary] cannot update issue body: {exc}", file=sys.stderr)
 
 
+def _comment_id(value: Any) -> int | None:
+    """id комментария из JSON API: Infinity/мусор → None, без трейсбека."""
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def upsert_state(
     api: "GitHub",
     repo: str,
@@ -626,11 +636,10 @@ def upsert_state(
     existing = latest_marked_comment(comments, STATE_MARKER, bot)
     if expected_comment_id is not None:
         actual_id = (
-            int(existing["id"])
-            if existing is not None and existing.get("id") is not None
-            else None
+            _comment_id(existing.get("id")) if existing is not None else None
         )
-        if actual_id != int(expected_comment_id):
+        expected_id = _comment_id(expected_comment_id)
+        if expected_id is None or actual_id != expected_id:
             raise HarnessError(
                 "state comment changed concurrently: "
                 f"expected {expected_comment_id}, latest {actual_id}; retry"
@@ -642,8 +651,12 @@ def upsert_state(
         extra = state_extra(str(existing.get("body") or ""))
         if extra:
             body = body.rstrip() + "\n\n" + extra
+    # id из API может быть нечислом (Infinity из json.loads): PATCH тогда
+    # невозможен, но план не теряем — публикуем новый комментарий.
+    comment_id = _comment_id(existing.get("id")) if existing is not None else None
+    if comment_id is not None:
         try:
-            api.update_comment(repo, int(existing["id"]), body)
+            api.update_comment(repo, comment_id, body)
             action = "updated"
         except HarnessError:
             # Комментарий могли удалить между GET и PATCH: план не теряем.
@@ -1525,20 +1538,40 @@ def truthy(value: str | None) -> bool:
     return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+SECRET_ENV_SUFFIXES = ("_TOKEN", "_KEY", "_SECRET", "_PRIVATE_KEY")
+SECRET_ENV_NAMES = frozenset({"GH_TOKEN", "GITHUB_TOKEN", "APP_PRIVATE_KEY"})
+_ENV_INDEX_SUFFIX = re.compile(r"_\d+$")
+
+
+def secret_env_base(name: str) -> str | None:
+    """Base-имя секрета для env-переменной или None, если это не секрет.
+
+    Индексированные имена провайдерских ключей (`NVIDIA_API_KEY_2`,
+    `SUBQ_API_KEY_2`: 1 ключ = 1 слот) распознаются по base-имени без
+    числового суффикса. Верхней границы у суффикса нет: любой `_<числа>`
+    маскируется fail-closed, чтобы будущий `_17` не утёк в лог молча.
+    """
+    upper = name.upper()
+    if upper in SECRET_ENV_NAMES or upper.endswith(SECRET_ENV_SUFFIXES):
+        return upper
+    base = _ENV_INDEX_SUFFIX.sub("", upper)
+    if base != upper and (
+        base in SECRET_ENV_NAMES or base.endswith(SECRET_ENV_SUFFIXES)
+    ):
+        return base
+    return None
+
+
 def redact_secrets(text: str) -> str:
     """Вырезать значения секретов перед публикацией в issue/PR (всё публично)."""
-    out = text
-    seen: set[str] = set()
+    values: dict[str, None] = {}
     for name, value in os.environ.items():
-        upper = name.upper()
-        if not (
-            upper.endswith(("_TOKEN", "_KEY", "_SECRET", "_PRIVATE_KEY"))
-            or upper in {"GH_TOKEN", "GITHUB_TOKEN", "APP_PRIVATE_KEY"}
-        ):
+        if secret_env_base(name) is None or not value or len(value) < 8:
             continue
-        if not value or len(value) < 8 or value in seen:
-            continue
-        seen.add(value)
+        values[value] = None
+    out = text
+    # longest-first: короткое значение-подстрока длинного не оставит хвост.
+    for value in sorted(values, key=len, reverse=True):
         out = out.replace(value, "***")
     return out
 

@@ -5,10 +5,12 @@ import base64
 import http.client
 import io
 import json
+import sys
 import unittest
 import urllib.error
 from unittest import mock
 
+from scripts import repo_new
 from scripts.repo_new import (
     BOOTSTRAP_ISSUE_MARKER,
     GitHub,
@@ -72,6 +74,63 @@ class ValidateRepoNameTest(unittest.TestCase):
     def test_error_mentions_expected_format(self) -> None:
         with self.assertRaisesRegex(RepoError, "a-z0-9"):
             validate_repo_name("Bad!")
+
+
+class JsonLimitsTest(unittest.TestCase):
+    """Ответ API не доверенный: лимиты json не должны давать трейсбек."""
+
+    def test_invalid_json_limits_become_repo_error(self) -> None:
+        gh = GitHub(token="t0k")
+        payloads = [('{"a": ' * 100000 + "1" + "}" * 100000).encode()]
+        if sys.get_int_max_str_digits():
+            payloads.append(('{"n": ' + "9" * 5000 + "}").encode())
+        for raw in payloads:
+            with self.subTest(size=len(raw)):
+                resp = _mock_response(raw)
+                with mock.patch("urllib.request.urlopen", return_value=resp):
+                    with self.assertRaisesRegex(RepoError, "invalid JSON"):
+                        gh.request("GET", "/x")
+
+
+class HttpErrorBodyLimitsTest(unittest.TestCase):
+    """Тело HTTP-ошибки API читается с cap, а не целиком в память."""
+
+    @staticmethod
+    def _http_error(body: bytes) -> urllib.error.HTTPError:
+        return urllib.error.HTTPError(
+            "https://api.github.com/x", 500, "error", {}, io.BytesIO(body)
+        )
+
+    def test_error_body_is_capped_and_redacted(self) -> None:
+        token = "ghp-secret-token"
+        body = (f"invalid token {token} " + "x" * 10_000_000).encode()
+        gh = GitHub(token=token)
+        with mock.patch("urllib.request.urlopen", side_effect=self._http_error(body)):
+            with self.assertRaises(RepoError) as caught:
+                gh.request("GET", "/x")
+        self.assertLessEqual(len(caught.exception.body), repo_new.MAX_ERROR_BODY)
+        self.assertNotIn(token, caught.exception.body)
+
+    def test_error_body_under_cap_is_kept_and_redacted(self) -> None:
+        token = "ghp-secret-token"
+        body = f'{{"message": "bad token {token}"}}'.encode()
+        gh = GitHub(token=token)
+        with mock.patch("urllib.request.urlopen", side_effect=self._http_error(body)):
+            with self.assertRaises(RepoError) as caught:
+                gh.request("GET", "/x")
+        self.assertEqual(caught.exception.body, '{"message": "bad token ***"}')
+        self.assertIn("GitHub API 500", str(caught.exception))
+
+    def test_error_read_is_capped_at_source(self) -> None:
+        # read вызван с лимитом: тело сверх cap не материализуется целиком.
+        exc = self._http_error(b"x" * (repo_new.MAX_ERROR_BODY + 1))
+        read = mock.Mock(wraps=exc.read)
+        exc.read = read
+        gh = GitHub(token="t")
+        with mock.patch("urllib.request.urlopen", side_effect=exc):
+            with self.assertRaises(RepoError):
+                gh.request("GET", "/x")
+        read.assert_called_once_with(repo_new.MAX_ERROR_BODY)
 
 
 class PagesHomepageTest(unittest.TestCase):
@@ -1180,6 +1239,22 @@ class GitHubHttpTest(unittest.TestCase):
         with mock.patch("urllib.request.urlopen", side_effect=err):
             with self.assertRaisesRegex(RepoError, r"GitHub API 404"):
                 gh.get_repo("o/r")
+
+    def test_http_error_body_redacts_token(self) -> None:
+        # Тело ответа внешнее и может эхом вернуть токен: в текст ошибки нельзя.
+        gh = GitHub(token="ghp-secret-token")
+        err = urllib.error.HTTPError(
+            "https://api.github.com/repos/o/r",
+            401,
+            "Unauthorized",
+            {},
+            io.BytesIO(b'{"message": "bad credentials ghp-secret-token"}'),
+        )
+        with mock.patch("urllib.request.urlopen", side_effect=err):
+            with self.assertRaises(RepoError) as caught:
+                gh.get_repo("o/r")
+        self.assertNotIn("ghp-secret-token", str(caught.exception))
+        self.assertIn("***", str(caught.exception))
 
     def test_timeout_becomes_repo_error(self) -> None:
         # RN-6: socket timeout не должен вылетать сырым TimeoutError.

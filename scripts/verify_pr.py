@@ -15,13 +15,19 @@
    Outputs: guard_pass, head_sha, base_sha, pending_status_id,
    prepare_started_at (+ plan_json — строгий план без секретов для
    downstream trusted job; это вывод завершённого prepare, код PR на
-   него повлиять не может).
+   него повлиять не может). Идемпотентен: если на exact SHA последний
+   harness/verify уже success, фаза ничего не делает
+   (already_verified=true, без pending и dispatch). Кап попыток
+   (HARNESS_MAX_PRODUCER_ATTEMPTS; пусто/мусор = без капа) превышен по
+   истории статусов — fail-closed failure-статусом с классом.
 2. check (без write-токенов вообще; только read-only GH_TOKEN
    окружения workflow): clone exact head, `verify_in_copy` на нём —
    недоверенный код PR исполняется только здесь и только как advisory
-   evidence. Результат — строгая JSON-схема в artifact (per-check
-   name/ok, без логов и произвольных полей). Сам по себе этот
-   результат основанием для success НЕ является.
+   evidence. Результат — строгая JSON-схема в artifact: passing чек —
+   ровно name/ok; упавший — name/ok/timeout/detail, где detail это
+   редакченный и ограниченный по размеру хвост stdout/stderr (имена
+   упавших тестов, без значений секретов). Сам по себе этот результат
+   основанием для success НЕ является.
 3. report (отдельный job, свежий checkout main, токены только в
    trusted job; запускается при не-cancelled prepare): скачивает
    artifact, строго валидирует схему (неизвестные/лишние поля →
@@ -84,7 +90,7 @@ BASE_REF = "main"
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 PLAN_SCHEMA = "core.verify-pr.plan/v2"
-RESULT_SCHEMA = "core.verify-pr.result/v2"
+RESULT_SCHEMA = "core.verify-pr.result/v3"
 # Свежий external/verify=success обязан быть от нашего бота; GitHub
 # отдаёт логин App-бота с суффиксом [bot], допускаем и голое имя.
 EXTERNAL_CREATOR_ALLOWLIST = frozenset(
@@ -113,6 +119,27 @@ PLAN_FIELDS = frozenset(
 )
 RESULT_FIELDS = frozenset({"schema", "repo", "pr", "head_sha", "base_sha", "checks", "ok"})
 CHECK_FIELDS = frozenset({"name", "ok"})
+# Упавший чек несёт причину для разбора: явный timeout-флаг и
+# санитизированную сводку (redacted хвост вывода, жёсткий лимит).
+# Passing чек остаётся строго name/ok — никаких лишних полей.
+FAILED_CHECK_FIELDS = frozenset({"name", "ok", "timeout", "detail"})
+MAX_CHECK_DETAIL = 2000
+MAX_DETAIL_LINES = 25
+MAX_DETAIL_LINE = 300
+MAX_DETAIL_STDERR = 900
+MAX_DETAIL_STDOUT = 600
+MAX_FAILED_TEST_NAMES = 8
+# Классы failure-статуса producer'а: description всегда несёт ровно один из
+# них, чтобы retry-политика решала по статусу, не разбирая свободный текст.
+# infra -- сбой окружения/API/внешней проверки (повтор может помочь);
+# content -- детерминированный исход по PR/конфигу (повтор не поможет).
+ERROR_CLASS_INFRA = "infra"
+ERROR_CLASS_CONTENT = "content"
+ERROR_CLASSES = (ERROR_CLASS_INFRA, ERROR_CLASS_CONTENT)
+_FAILURE_CLASS_RE = re.compile(r"\[(infra|content)\]\s*$")
+# common.GitHub.create_status режет description[:140]; класс должен
+# пережить эту обрезку, поэтому длину держим сами.
+MAX_STATUS_DESCRIPTION = 140
 
 
 class _FailurePosted(HarnessError):
@@ -472,25 +499,91 @@ def _statuses_for(api: Any, repo: str, sha: str, context: str) -> list[dict[str,
     ]
 
 
+def _status_sort_key(item: dict[str, Any]) -> tuple[int, float, str]:
+    parsed = _parse_ts(item.get("updated_at") or item.get("created_at"))
+    return (
+        _status_id(item) or -1,
+        parsed.timestamp() if parsed is not None else 0.0,
+        str(item.get("created_at") or ""),
+    )
+
+
+def _status_history(
+    api: Any, repo: str, sha: str, context: str
+) -> list[dict[str, Any]]:
+    """Все статусы context на exact SHA, новые первыми (по id/времени)."""
+    return sorted(
+        _statuses_for(api, repo, sha, context), key=_status_sort_key, reverse=True
+    )
+
+
 def _latest_status(api: Any, repo: str, sha: str, context: str) -> dict[str, Any] | None:
-    candidates = _statuses_for(api, repo, sha, context)
-    if not candidates:
-        return None
+    history = _status_history(api, repo, sha, context)
+    return history[0] if history else None
 
-    def key(item: dict[str, Any]) -> tuple[int, float, str]:
-        parsed = _parse_ts(item.get("updated_at") or item.get("created_at"))
-        return (
-            _status_id(item) or -1,
-            parsed.timestamp() if parsed is not None else 0.0,
-            str(item.get("created_at") or ""),
-        )
 
-    return max(candidates, key=key)
+def _producer_attempts(history: list[dict[str, Any]]) -> int:
+    """Сколько попыток producer'а уже было на SHA по истории статусов.
+
+    Каждая попытка ставит pending (prepare), а завершившаяся неудачей --
+    ещё и failure (report). Берём max(), а не сумму: pending+failure одной
+    попытки не должны считаться двумя; незавершённая попытка видна только
+    по pending, а failure без pending (prepare упал до поста) -- тоже
+    попытка.
+    """
+    pending = sum(1 for item in history if str(item.get("state") or "") == "pending")
+    failed = sum(
+        1 for item in history if str(item.get("state") or "") in ("failure", "error")
+    )
+    return max(pending, failed)
+
+
+def _failure_class(description: Any) -> str:
+    """Класс [infra|content] из description статуса; "" если класса нет."""
+    match = _FAILURE_CLASS_RE.search(str(description or ""))
+    return match.group(1) if match else ""
+
+
+def _api_failure(exc: BaseException) -> bool:
+    """Сбой GitHub API в цепочке причин: retryable, класс infra.
+
+    ``_get_pull`` заворачивает ``GitHubError`` в ``HarnessError`` (с
+    ``from``), поэтому одного isinstance на верхнем исключении мало.
+    """
+    current: BaseException | None = exc
+    for _ in range(3):
+        if current is None:
+            return False
+        if isinstance(current, GitHubError):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _failure_description(message: Any, error_class: str = ERROR_CLASS_INFRA) -> str:
+    """Description failure-статуса с ровно одним классом в конце.
+
+    Текст ужимается так, чтобы суффикс класса пережил обрезку
+    ``description[:140]`` в ``GitHub.create_status`` (common.py):
+    иначе длинная ошибка отрежет класс и failure станет неклассифицируемым.
+    """
+    text = _FAILURE_CLASS_RE.sub("", str(message or "").strip()).strip()
+    text = text or "verify-pr failed"
+    cls = error_class if error_class in ERROR_CLASSES else ERROR_CLASS_INFRA
+    suffix = f" [{cls}]"
+    budget = MAX_STATUS_DESCRIPTION - len(suffix)
+    if len(text) > budget:
+        text = text[:budget].rstrip()
+    return f"{text}{suffix}"
 
 
 def _post_failure_best_effort(
     api: Any, repo: str, pin: str, description: str, run_url: str
 ) -> None:
+    """Best-effort failure: description всегда несёт класс (default infra)."""
+    description = _failure_description(
+        description, _failure_class(description) or ERROR_CLASS_INFRA
+    )
     try:
         set_status(api, repo, pin, "failure", description, run_url or None, context=CONTEXT)
     except Exception:  # noqa: BLE001 — best-effort: не падаем поверх исходной ошибки
@@ -498,10 +591,19 @@ def _post_failure_best_effort(
 
 
 def _fail_closed(
-    api: Any, repo: str, pin: str, description: str, message: str, run_url: str
+    api: Any,
+    repo: str,
+    pin: str,
+    description: str,
+    message: str,
+    run_url: str,
+    *,
+    error_class: str = ERROR_CLASS_INFRA,
 ) -> Any:
-    """Сначала best-effort failure, затем _FailurePosted (exit 1 в CLI)."""
-    _post_failure_best_effort(api, repo, pin, description, run_url)
+    """Сначала best-effort failure с классом, затем _FailurePosted (exit 1)."""
+    _post_failure_best_effort(
+        api, repo, pin, _failure_description(description, error_class), run_url
+    )
     raise _FailurePosted(message)
 
 
@@ -591,15 +693,20 @@ def prepare_phase(
     workdir: Path | None = None,
     rules: dict[str, Any] | None = None,
     started_at: str = "",
+    max_attempts: int | None = None,
 ) -> dict[str, Any]:
     """Фаза prepare (trusted): валидация + guard + external pending/dispatch.
 
     Никакой код из PR здесь не исполняется. Возвращает record:
     {plan, guard_pass, pending_status_id, prepare_started_at,
-    external_dispatched, verify_repo}. External-конфиг валидируется
-    ДО любых статусов и dispatch; pending external стоит ДО dispatch.
-    При guard_pass=False external не диспатчится (исход уже failure),
+    external_dispatched, verify_repo, already_verified}. External-конфиг
+    валидируется ДО любых статусов и dispatch; pending external стоит ДО
+    dispatch. При guard_pass=False external не диспатчится (исход уже failure),
     record всё равно возвращается — report увидит guard_pass=false.
+    Идемпотентность: последний harness/verify на exact SHA уже success —
+    фаза ничего не делает (already_verified=True, без pending и dispatch).
+    max_attempts (None/<=0 — без капа) превышен по истории статусов —
+    fail-closed failure-статусом с классом.
     """
     started = started_at or utcnow()
     if _parse_ts(started) is None:
@@ -643,6 +750,38 @@ def prepare_phase(
         }
     )
 
+    # Идемпотентность и бюджет попыток — ДО постановки pending (:658 старой
+    # нумерации): повторный запуск на exact SHA, где harness/verify уже
+    # success, не должен перезаписывать success pending'ом и заново
+    # диспатчить external. Latest-статус, а не «когда-либо success»: после
+    # failure retry на том же SHA легитимен (success мог быть перекрыт).
+    history = _status_history(api, repo, pin, CONTEXT)
+    latest = history[0] if history else None
+    if latest is not None and str(latest.get("state") or "") == "success":
+        print(
+            f"[verify-pr] harness/verify is already success on {pin[:12]}; "
+            "no-op (idempotent)"
+        )
+        return {
+            "plan": plan,
+            "guard_pass": True,
+            "pending_status_id": None,
+            "prepare_started_at": started,
+            "external_dispatched": False,
+            "verify_repo": verify_repo,
+            "already_verified": True,
+        }
+    if max_attempts is not None and max_attempts > 0:
+        attempts = _producer_attempts(history)
+        if attempts >= max_attempts:
+            description = _failure_description("verify-pr failed", ERROR_CLASS_CONTENT)
+            _post_failure_best_effort(api, repo, pin, description, run_url)
+            raise _FailurePosted(
+                f"producer attempt cap reached for PR #{pr_number} @ {pin[:12]}: "
+                f"{attempts} attempts >= HARNESS_MAX_PRODUCER_ATTEMPTS="
+                f"{max_attempts} [{ERROR_CLASS_CONTENT}]"
+            )
+
     set_status(
         api, repo, pin, "pending", "verify-pr pending", run_url or None, context=CONTEXT
     )
@@ -657,6 +796,7 @@ def prepare_phase(
         "prepare_started_at": started,
         "external_dispatched": False,
         "verify_repo": verify_repo,
+        "already_verified": False,
     }
     if not guard_pass:
         return record
@@ -692,22 +832,129 @@ def _empty_checks() -> list[dict[str, Any]]:
     return []
 
 
+# Имена упавших тестов из unittest-вывода: "FAIL: test_x (...)" / "ERROR: ...".
+_FAILED_TEST_RE = re.compile(r"^(?:FAIL|ERROR):\s+(\S+)", re.MULTILINE)
+# KEY=value / KEY: value для ключей-секретов: значение не публикуем даже
+# если его нет в окружении (belt-and-suspenders к redact_secrets).
+_SECRET_ASSIGN_RE = re.compile(
+    r"\b([A-Za-z0-9_.-]*"
+    r"(?:TOKEN|SECRET|PASSWORD|PASSWD|APIKEY|API_KEY|PRIVATE_KEY|ACCESS_KEY|CREDENTIALS?)"
+    r"[A-Za-z0-9_.-]*)"
+    r"\s*[:=]\s*(\"[^\"]*\"|'[^']*'|[^\s,;]+)",
+    re.IGNORECASE,
+)
+_BEARER_RE = re.compile(r"\b(Bearer)\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
+
+
+def _mask_key_values(text: str) -> str:
+    """Замаскировать значения секретных KEY=value и Bearer-токенов."""
+    masked = _SECRET_ASSIGN_RE.sub(lambda m: f"{m.group(1)}=***", text)
+    return _BEARER_RE.sub(lambda m: f"{m.group(1)} ***", masked)
+
+
+def _clean_text(text: Any) -> str:
+    """Redaction + нормализация управляющих символов; только str."""
+    if not isinstance(text, str) or not text:
+        return ""
+    clean = redact_secret_values(redact_secrets(text))
+    clean = _mask_key_values(clean)
+    clean = clean.replace("\r\n", "\n").replace("\r", "\n").replace("\0", "")
+    return "".join(ch for ch in clean if ch == "\n" or ch.isprintable() or ch == "\t")
+
+
+def _tail_excerpt(text: Any, *, limit: int) -> str:
+    """Последние строки вывода, redacted, с лимитами на строку и объём."""
+    clean = _clean_text(text)
+    if not clean:
+        return ""
+    lines = [line.rstrip()[:MAX_DETAIL_LINE] for line in clean.splitlines()]
+    joined = "\n".join(lines[-MAX_DETAIL_LINES:])
+    return joined[-limit:].strip() if limit > 0 else ""
+
+
+def _failed_test_names(*texts: Any) -> list[str]:
+    names: list[str] = []
+    for text in texts:
+        clean = _clean_text(text)
+        for match in _FAILED_TEST_RE.finditer(clean):
+            name = match.group(1)[:200]
+            if name and name not in names:
+                names.append(name)
+        if len(names) >= MAX_FAILED_TEST_NAMES:
+            break
+    return names[:MAX_FAILED_TEST_NAMES]
+
+
+def _bounded_detail(parts: list[str]) -> str:
+    """Собрать detail в порядке приоритета, не превышая MAX_CHECK_DETAIL."""
+    out: list[str] = []
+    used = 0
+    for part in parts:
+        if not part:
+            continue
+        sep = 1 if out else 0
+        remaining = MAX_CHECK_DETAIL - used - sep
+        if remaining <= 0:
+            break
+        out.append(part[:remaining])
+        used += min(len(part), remaining) + sep
+    return "\n".join(out)
+
+
+def _failure_detail(item: dict[str, Any], *, timed_out: bool) -> str:
+    """Санитизированная причина упавшего чека: тесты + хвосты stderr/stdout."""
+    names = _failed_test_names(item.get("stderr"), item.get("stdout"))
+    parts = ["failed tests: " + ", ".join(names)] if names else []
+    if timed_out:
+        parts.append("timeout: true")
+    stderr_tail = _tail_excerpt(item.get("stderr"), limit=MAX_DETAIL_STDERR)
+    if stderr_tail:
+        parts.append("stderr tail:\n" + stderr_tail)
+    stdout_tail = _tail_excerpt(item.get("stdout"), limit=MAX_DETAIL_STDOUT)
+    if stdout_tail:
+        parts.append("stdout tail:\n" + stdout_tail)
+    return _bounded_detail(parts) or "no failure output captured"
+
+
+def _check_name(value: Any) -> str:
+    """Имя чека для result: печатаемое, без переводов строк, <= 200."""
+    text = str(value or "?")
+    text = "".join(ch if ch.isprintable() else " " for ch in text).strip()
+    return (text or "?")[:200]
+
+
 def _sanitize_checks(report: Any) -> list[dict[str, Any]]:
-    """Только name/ok по чекам: command/stdout/stderr в result не попадают."""
+    """Строгая сводка чеков: passing — name/ok, failed — + timeout/detail.
+
+    command/stdout/stderr целиком в result не попадают: только
+    редакченный и ограниченный по размеру хвост вывода. Detail —
+    advisory-данные для разбора, report их никогда не использует
+    в решении о статусе.
+    """
     if not isinstance(report, dict):
         return []
     checks: list[dict[str, Any]] = []
     for item in report.get("checks") or []:
         if not isinstance(item, dict):
             # Битый элемент не выбрасываем молча: он обязан ронять aggregate.
-            checks.append({"name": "?", "ok": False})
+            checks.append({
+                "name": "?",
+                "ok": False,
+                "timeout": False,
+                "detail": "malformed check entry",
+            })
             continue
-        checks.append(
-            {
-                "name": str(item.get("name") or "?")[:200],
-                "ok": item.get("ok") is True,
-            }
-        )
+        name = _check_name(item.get("name"))
+        if item.get("ok") is True:
+            checks.append({"name": name, "ok": True})
+            continue
+        timed_out = item.get("timed_out") is True
+        checks.append({
+            "name": name,
+            "ok": False,
+            "timeout": timed_out,
+            "detail": _failure_detail(item, timed_out=timed_out),
+        })
     return checks
 
 
@@ -813,10 +1060,12 @@ def _validate_result(result: Any, plan: dict[str, Any]) -> dict[str, Any]:
     for item in checks:
         if not isinstance(item, dict):
             raise HarnessError("verify-pr result check must be an object")
-        if set(item) != CHECK_FIELDS:
+        fields = set(item)
+        if fields not in (CHECK_FIELDS, FAILED_CHECK_FIELDS):
             raise HarnessError(
-                f"verify-pr result check fields are invalid: {sorted(item)!r}, "
-                f"expected {sorted(CHECK_FIELDS)!r}"
+                f"verify-pr result check fields are invalid: {sorted(fields)!r}, "
+                f"expected {sorted(CHECK_FIELDS)!r} for a passing check or "
+                f"{sorted(FAILED_CHECK_FIELDS)!r} for a failed one"
             )
         name = item.get("name")
         if (
@@ -831,6 +1080,35 @@ def _validate_result(result: Any, plan: dict[str, Any]) -> dict[str, Any]:
         seen.add(name)
         if type(item.get("ok")) is not bool:
             raise HarnessError("verify-pr result check ok must be a boolean")
+        if fields == CHECK_FIELDS:
+            if item["ok"] is not True:
+                raise HarnessError(
+                    "verify-pr result check for a failed check must carry "
+                    "timeout/detail fields"
+                )
+            continue
+        # Failed check: явный timeout-флаг и bounded redacted detail.
+        # Detail — только advisory для разбора; гейты его не читают.
+        if item["ok"] is not False:
+            raise HarnessError(
+                "verify-pr result check timeout/detail are only allowed for a failed check"
+            )
+        if type(item.get("timeout")) is not bool:
+            raise HarnessError("verify-pr result check timeout must be a boolean")
+        detail = item.get("detail")
+        if (
+            not isinstance(detail, str)
+            or not detail
+            or len(detail) > MAX_CHECK_DETAIL
+        ):
+            raise HarnessError(
+                "verify-pr result check detail must be a non-empty string of at most "
+                f"{MAX_CHECK_DETAIL} chars"
+            )
+        if "\r" in detail or "\0" in detail:
+            raise HarnessError(
+                "verify-pr result check detail must not contain CR/NUL"
+            )
     if type(result.get("ok")) is not bool:
         raise HarnessError("verify-pr result ok must be a boolean")
     expected_ok = all(c["ok"] is True for c in checks)
@@ -936,14 +1214,22 @@ def report_phase(
         identity = _extract_plan_identity(plan)
         if identity is not None and api is not None:
             repo, pin = identity
-            _post_failure_best_effort(api, repo, pin, "verify-pr failed", run_url)
+            _post_failure_best_effort(
+                api, repo, pin,
+                _failure_description("verify-pr failed", ERROR_CLASS_CONTENT),
+                run_url,
+            )
             raise _FailurePosted(f"{exc}") from exc
         raise
     except Exception as exc:  # noqa: BLE001 — любая ошибка report = failure + exit 1
         identity = _extract_plan_identity(plan)
         if identity is not None and api is not None:
             repo, pin = identity
-            _post_failure_best_effort(api, repo, pin, "verify-pr failed", run_url)
+            _post_failure_best_effort(
+                api, repo, pin,
+                _failure_description("verify-pr failed", ERROR_CLASS_INFRA),
+                run_url,
+            )
             raise _FailurePosted(f"verify-pr report failed: {exc}") from exc
         raise HarnessError(f"verify-pr report failed: {exc}") from exc
 
@@ -977,6 +1263,7 @@ def _report_phase_inner(
         _fail_closed(
             api, repo, pin, "external verify not configured",
             f"external verify is not configured for PR #{pr_number}: {exc}", run_url,
+            error_class=ERROR_CLASS_CONTENT,
         )
 
     if guard_pass is not True:
@@ -985,6 +1272,7 @@ def _report_phase_inner(
             f"guard did not pass for PR #{pr_number} @ {pin[:12]} "
             f"(guard_pass={guard_pass!r})",
             run_url,
+            error_class=ERROR_CLASS_CONTENT,
         )
 
     if (
@@ -1015,10 +1303,21 @@ def _report_phase_inner(
             expected_head_sha=pin,
             default_branch=default_branch,
         )
+    except GitHubError as exc:
+        # Сбой GitHub API на revalidation (5xx/429/сеть) retryable: класс
+        # infra, не content -- повтор может помочь.
+        _fail_closed(
+            api, repo, pin, "PR validation failed",
+            f"PR #{pr_number}: revalidation failed: {exc}", run_url,
+            error_class=ERROR_CLASS_INFRA,
+        )
     except HarnessError as exc:
         _fail_closed(
             api, repo, pin, "PR validation failed",
             f"PR #{pr_number}: revalidation failed: {exc}", run_url,
+            error_class=(
+                ERROR_CLASS_INFRA if _api_failure(exc) else ERROR_CLASS_CONTENT
+            ),
         )
     if info["base_sha"] != clean["base_sha"]:
         _fail_closed(
@@ -1026,6 +1325,7 @@ def _report_phase_inner(
             f"PR #{pr_number}: base sha changed since prepare: "
             f"plan {clean['base_sha']!r} != current {info['base_sha']!r}",
             run_url,
+            error_class=ERROR_CLASS_CONTENT,
         )
 
     try:
@@ -1034,6 +1334,9 @@ def _report_phase_inner(
         _fail_closed(
             api, repo, pin, "check result invalid",
             f"verify-pr result invalid for PR #{pr_number}: {exc}", run_url,
+            error_class=(
+                ERROR_CLASS_INFRA if result is None else ERROR_CLASS_CONTENT
+            ),
         )
 
     if not _advisory_ok(checked):
@@ -1041,6 +1344,7 @@ def _report_phase_inner(
             api, repo, pin, "advisory check failed",
             f"advisory check did not pass for PR #{pr_number} @ {pin[:12]}",
             run_url,
+            error_class=ERROR_CLASS_CONTENT,
         )
 
     fresh, reason = _fresh_external_ok(
@@ -1096,6 +1400,7 @@ def _write_step_outputs(record: dict[str, Any]) -> None:
         f"base_sha={plan['base_sha']}",
         f"pending_status_id={pending if pending is not None else ''}",
         f"prepare_started_at={record['prepare_started_at']}",
+        f"already_verified={'true' if record.get('already_verified') is True else 'false'}",
         "plan_json=" + json.dumps(plan, separators=(",", ":"), ensure_ascii=False),
     ]
     with Path(path).open("a", encoding="utf-8") as fh:
@@ -1135,6 +1440,7 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
             head_sha=args.head_sha,
             run_url=env("VERIFY_PR_RUN_URL"),
             clone_token=env("GH_TOKEN"),
+            max_attempts=_parse_int_env(env("HARNESS_MAX_PRODUCER_ATTEMPTS")),
         )
         write_json(args.plan, record["plan"])
         _write_step_outputs(record)
@@ -1204,7 +1510,30 @@ def _generic_failure_post(api: Any) -> None:
     except HarnessError:
         # Сетевой/иной сбой чтения PR: пост ниже всё равно best-effort.
         pass
-    _post_failure_best_effort(api, repo, pin, "verify-pr failed", env("VERIFY_PR_RUN_URL"))
+    _post_failure_best_effort(
+        api, repo, pin,
+        _failure_description(
+            "verify-pr failed",
+            _latest_failure_class(api, repo, pin) or ERROR_CLASS_INFRA,
+        ),
+        env("VERIFY_PR_RUN_URL"),
+    )
+
+
+def _latest_failure_class(api: Any, repo: str, pin: str) -> str:
+    """Класс последнего failure-статуса harness/verify ("" если его нет).
+
+    Prepare мог уже поставить failure с классом (например, исчерпан кап
+    попыток), а report при недоступном plan постит generic failure поверх:
+    без переноса класса финальный статус врал бы про infra.
+    """
+    try:
+        latest = _latest_status(api, repo, pin, CONTEXT)
+    except HarnessError:
+        return ""
+    if latest is None or str(latest.get("state") or "") not in ("failure", "error"):
+        return ""
+    return _failure_class(latest.get("description"))
 
 
 def _cmd_report(args: argparse.Namespace) -> int:

@@ -401,14 +401,14 @@ class DispatchStreamSelectionTest(unittest.TestCase):
         with mock.patch.object(
             premerge_gate_module,
             "select_review_stream",
-            return_value=(2, [1], "1,3,4"),
+            return_value=(2, [1], "1,3,4,5,6"),
         ):
             run = self._dispatch(verify)
         self.assertEqual(run["id"], 501)
         payload = verify.payloads[0]["client_payload"]
         self.assertEqual(payload["stream"], 2)
         self.assertEqual(payload["assumed_busy"], "1")
-        self.assertEqual(payload["fallback_streams"], "1,3,4")
+        self.assertEqual(payload["fallback_streams"], "1,3,4,5,6")
 
     def test_selection_exception_is_reported_as_selection_error(self) -> None:
         verify = self.VerifyClient()

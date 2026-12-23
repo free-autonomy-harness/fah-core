@@ -46,7 +46,9 @@ def _parse_json_body(raw: bytes) -> dict:
         return {}
     try:
         parsed = json.loads(text)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
+        # ValueError: битый JSON или int > 4300 цифр; RecursionError: глубокая
+        # вложенность. Ответ API внешний — отдаём raw, не падаем.
         return {"raw": text[:200]}
     return parsed if isinstance(parsed, dict) else {"data": parsed}
 

@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 import traceback
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -64,8 +64,14 @@ from publish.pr import (  # noqa: E402
     status_marker,
     wait_for_checks,
 )
-from publish.prepare import load_meta, load_patch, validate_meta  # noqa: E402
+from publish.prepare import (  # noqa: E402
+    MAX_ERROR_TEXT,
+    load_meta,
+    load_patch,
+    validate_meta,
+)
 from publish.revert import revert_merge  # noqa: E402
+from scripts import progress_check  # noqa: E402
 from scripts.common import (  # noqa: E402
     DEFAULT_BOT_LOGIN,
     GIVE_UP_DETAIL,
@@ -77,6 +83,7 @@ from scripts.common import (  # noqa: E402
     env,
     git,
     issue_labels,
+    label_color,
     live_issue_labels,
     load_progress,
     load_target,
@@ -96,6 +103,7 @@ from scripts.done_when_coverage import (  # noqa: E402
     parse_done_when,
     render_coverage,
 )
+from scripts.deps import DependencyChecker, DepStatus, dep_status_detail  # noqa: E402
 from scripts.failures import (  # noqa: E402
     BLOCK_AFTER,
     GLOBAL_PAUSE_AFTER,
@@ -121,6 +129,22 @@ from verify.run import verify  # noqa: E402
 
 FAILURE_VAR = "HARNESS_FAILURES"
 PAUSE_VAR = "HARNESS_PAUSED"
+# state уходит в state_comment с indent=2: глубже cap не сериализуем.
+MAX_STATE_DEPTH = 100
+# HARNESS_SUBAGENTS уходит в каждый git-субпроцесс: execve отклоняет одну
+# env-строку от 128 KiB (E2BIG, MAX_ARG_STRLEN), поэтому держим JSON вдвое
+# короче с запасом на остальной env.
+MAX_SUBAGENTS_ENV_BYTES = 64 * 1024
+
+
+class ProgressContradictionError(HarnessError):
+    """Отчёт state/progress противоречит себе: merge запрещён (fail-closed).
+
+    PR и ветка не закрываются: код может быть в порядке, чинить нужно
+    отчёт и решение оператора, а не выбрасывать накопленную работу.
+    """
+
+
 FORCED_MERGE_NOTE = (
     "Внимание: исходный merge выполнен с FORCE_MERGE — premerge gate был обойдён "
     "(свидетельства были неполными, см. merge commit)."
@@ -156,6 +180,34 @@ def forced_merge_evidence(
 
 def log(message: str) -> None:
     print(f"[publish] {message}", flush=True)
+
+
+def _int_or(value: Any, default: int) -> int:
+    """``int`` из внешнего JSON без падения на Infinity/NaN и мусоре.
+
+    ``int(float('inf'))`` бросает OverflowError, а не ValueError: без него
+    исключение из разбора state закрывало PR и удаляло ветку вместо keep_pr.
+    """
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def state_iteration(state: dict[str, Any]) -> int:
+    """Номер итерации для лимита: мусор/Infinity → 1, 0 и False тоже 1.
+
+    Прежнее ``int(state.get("iteration") or 1)`` считало 0 и False первой
+    итерацией; ``or 1`` сохраняет это, а ``_int_or`` убирает OverflowError.
+    """
+    return _int_or(state.get("iteration"), 1) or 1
+
+
+def subagents_calls_count(subagents: Any) -> int:
+    """Вызовы сабагентов для отчёта verify: Infinity/NaN/мусор → 0."""
+    if not isinstance(subagents, dict):
+        return 0
+    return _int_or(subagents.get("calls"), 0)
 
 
 def merge_pr_with_gate(
@@ -350,6 +402,44 @@ def state_finished(state: dict[str, Any] | None) -> bool:
     premerge gate-ом.
     """
     return bool(state and truthy(str(state.get("finished"))))
+
+
+def merge_progress_blockers(
+    core: GitHub,
+    issue_repo: str,
+    issue_number: int,
+    labels: Iterable[str] = (),
+) -> list[str]:
+    """Противоречия progress/state, при которых merge запрещён (D4).
+
+    ``progress_check`` и раньше публиковал противоречия комментарием из
+    health, но merge шёл дальше. Здесь те же живые комментарии issue
+    проверяются жёстким набором правил (``find_merge_blockers``):
+    failed-этап при done-утверждении, ``finished: true`` вместе с
+    ``harness:failed``, «всё готово» с непустым next, невозможные счётчики.
+    Pending/running pr/external/merge не блокируют: их ведёт текущий publish.
+
+    Ошибка чтения комментариев тоже блокирует merge (fail-closed): «не смогли
+    проверить» не равно «противоречий нет». Она оборачивается в
+    ``ProgressContradictionError``, поэтому PR и ветка сохраняются (keep_pr):
+    чинится инфраструктура, а не накопленная работа агента.
+    """
+    bot = env("HARNESS_BOT_LOGIN") or DEFAULT_BOT_LOGIN
+    try:
+        comments = core.issue_comments(issue_repo, issue_number)
+    except HarnessError as exc:
+        raise ProgressContradictionError(
+            f"cannot validate progress/state before merge: {exc}"
+        ) from exc
+    if not isinstance(comments, list):
+        # Ответ не той формы — это не доказательство чистоты отчёта.
+        # Fail-closed, но с сохранением PR: чинится инфраструктура, а не
+        # накопленная работа агента.
+        raise ProgressContradictionError(
+            "cannot validate progress/state before merge: issue comments "
+            f"response is {type(comments).__name__}, not a list"
+        )
+    return progress_check.scan_merge_blockers(comments, labels, bot=bot)
 
 
 def record_failure(
@@ -693,6 +783,72 @@ def record_needs_labels(
         core.comment(issue_repo, issue_number, body)
     except HarnessError as exc:
         log(f"cannot update issue: {exc}")
+    return 0
+
+
+def park_for_dependencies(
+    core: GitHub,
+    issue_repo: str,
+    issue_number: int,
+    status: DepStatus,
+    *,
+    run_url: str | None = None,
+) -> int:
+    """Неудовлетворённые Depends-on: работа сохранена, issue запаркован.
+
+    Это НЕ ``record_failure``: PR не закрывается, ветка не удаляется,
+    счётчик ошибок не растёт. Issue уходит в ``harness:publish`` —
+    ``core / dispatch`` (resume_publish) повторит publish для открытого
+    PR, когда зависимости выполнятся. Лейбл publish ставится ДО снятия
+    queue-лейблов, а ``harness:active`` снимается ПОСЛЕДНИМ (R1=b,
+    владелец 2026-12-20), чтобы issue ни на миг не осталась без
+    queue-маркера.
+    """
+    detail = dep_status_detail(status, limit=180)
+    # preserve_terminal: give-up мог появиться между live-проверкой
+    # вызывающего и этой записью. Парковка не должна ни перезаписать
+    # терминальный done=give-up, ни вернуть issue в очередь лейблом
+    # harness:publish (resume_publish воскресил бы задачу).
+    if not upsert_progress(
+        core,
+        issue_repo,
+        issue_number,
+        preserve_terminal=True,
+        merge={
+            "state": "pending",
+            "detail": truncate(f"Depends-on не выполнены: {detail}", 180),
+        },
+        done={
+            "state": "running",
+            "detail": "issue запаркован в harness:publish до выполнения Depends-on",
+        },
+    ):
+        log(
+            f"issue #{issue_number}: dependency park skipped because progress "
+            "was not written (give-up is terminal or API error)"
+        )
+        return 0
+    body = (
+        "## Harness: ожидание зависимостей Depends-on\n\n"
+        "Publish не завершён: не выполнены зависимости из тела issue.\n\n"
+        f"```\n{redact_secrets(truncate(detail, 1000))}\n```\n\n"
+        "PR не закрыт, ветка не удалена. Issue переведён в `harness:publish`: "
+        "когда зависимости будут закрыты с лейблом `harness:done`, "
+        "`core / dispatch` (resume publish) повторит publish для открытого PR.\n"
+    )
+    if run_url:
+        body += f"\nRun: {run_url}\n"
+    try:
+        core.add_labels(issue_repo, issue_number, ["harness:publish"])
+        # R1=b (владелец 2026-12-20): active снимается последним, после
+        # task/continue. R2=a: harness:dry-run НЕ снимается — resume
+        # восстанавливает dry-run-парковку вместо forced merge (см.
+        # resume_publish в scripts/dispatch.py).
+        for label in ("harness:task", "harness:continue", "harness:active"):
+            core.remove_label(issue_repo, issue_number, label)
+        core.comment(issue_repo, issue_number, body)
+    except HarnessError as exc:
+        log(f"cannot park issue for dependencies: {exc}")
     return 0
 
 
@@ -1292,6 +1448,84 @@ def dispatch_kernel_merge(
     return True
 
 
+def _json_too_deep(value: Any, limit: int = MAX_STATE_DEPTH) -> bool:
+    """Итеративно: превышает ли JSON-значение depth-limit (без str/repr).
+
+    ``str()``/``repr()`` глубокого значения стоит сотни миллисекунд до
+    RecursionError, поэтому глубину проверяем до печати.
+    """
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > limit:
+            return True
+        if isinstance(node, dict):
+            stack.extend((child, depth + 1) for child in node.values())
+        elif isinstance(node, (list, tuple)):
+            stack.extend((child, depth + 1) for child in node)
+    return False
+
+
+def _check_json_depth(
+    value: Any, label: str = "harness state", limit: int = MAX_STATE_DEPTH
+) -> None:
+    """Итеративно проверить вложенность внешнего JSON-значения до дампа.
+
+    ``state_comment`` сериализует state с ``indent=2``: размер вывода
+    квадратичен по глубине (глубина 40000 → гигабайты), а на Python 3.12
+    рекурсивный энкодер ещё и падает RecursionError. common.py держат другие
+    PR, поэтому guard стоит на стороне вызывающего. Обход итеративный: на
+    том же входе рекурсивная проверка упала бы сама.
+    """
+    if _json_too_deep(value, limit):
+        raise HarnessError(
+            f"{label} is nested too deeply (limit {limit}); "
+            "refusing to serialize it"
+        )
+
+
+def _check_state_depth(value: Any, limit: int = MAX_STATE_DEPTH) -> None:
+    _check_json_depth(value, label="harness state", limit=limit)
+
+
+def _subagents_env_value(subagents: Any) -> str:
+    """JSON для HARNESS_SUBAGENTS: только dict, depth-guard и size-cap.
+
+    meta.json пишет агент: 40000-вложенный subagents проходит load_meta и
+    validate_meta, а json.dumps на нём падает RecursionError, чьё сообщение
+    содержит repr объекта (сотни килобайт). Guard итеративный, а сообщение
+    об ошибке короткое и без исходного исключения.
+
+    Size-cap: значение уходит в каждый git-субпроцесс через git_env(), а
+    execve отклоняет одну env-строку от 128 KiB (E2BIG). Плоский 10MB dict
+    проходит depth-guard (глубина 1), поэтому длину JSON в utf-8 ограничиваем
+    MAX_SUBAGENTS_ENV_BYTES. Превышение — HarnessError, как и depth-guard:
+    publish() превращает её в record_failure, а невалидный env не создаётся.
+    """
+    if not isinstance(subagents, dict):
+        return "{}"
+    _check_json_depth(subagents, label="artifact subagents")
+    try:
+        serialized = json.dumps(subagents)
+    except RecursionError:
+        raise HarnessError(
+            "artifact subagents is nested too deeply to serialize"
+        ) from None
+    except ValueError:
+        # int длиннее 4300 цифр: str() бросает ValueError ещё до записи
+        # результата; исходное сообщение не пробрасываем.
+        raise HarnessError(
+            "artifact subagents contains a value too large to serialize"
+        ) from None
+    size = len(serialized.encode("utf-8"))
+    if size > MAX_SUBAGENTS_ENV_BYTES:
+        raise HarnessError(
+            "artifact subagents is too large for the environment "
+            f"({size} bytes > {MAX_SUBAGENTS_ENV_BYTES}); refusing to export it"
+        )
+    return serialized
+
+
 def post_state(
     core: GitHub,
     repo: str,
@@ -1314,7 +1548,9 @@ def post_state(
         return
     try:
         posted_subagents = json.loads(os.environ.get("HARNESS_SUBAGENTS") or "{}")
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
+        # Битый env: ValueError (включая JSONDecodeError и лимит цифр int)
+        # или RecursionError на глубокой вложенности. Не роняем state-post.
         posted_subagents = {}
     if not isinstance(posted_subagents, dict):
         posted_subagents = {}
@@ -1331,11 +1567,17 @@ def post_state(
         "publish_run_url": env("PUBLISH_RUN_URL") or None,
     }
     try:
+        # Глубокий state нельзя отдавать state_comment: json.dumps(indent=2)
+        # квадратичен по глубине, а на Python 3.12 ещё и рекурсивен.
+        _check_state_depth(posted_state)
         # Тот же upsert, что dispatch/state: один state-комментарий и живая
         # summary в теле issue, без отдельной расходящейся реализации PATCH.
         upsert_state(core, repo, issue, posted_state)
     except HarnessError as exc:
         log(f"cannot post harness state: {exc}")
+    except RecursionError:
+        # Defense-in-depth: common.py держат другие PR, его дамп не обёрнут.
+        log("cannot post harness state: state is nested too deeply to serialize")
 
 
 def transition_to_continue(core: GitHub, repo: str, issue: int) -> bool:
@@ -1475,10 +1717,7 @@ def previous_iteration_of(state: dict[str, Any] | None) -> int | None:
     """
     if state is None:
         return None
-    try:
-        value = int(state.get("iteration") or 0)
-    except (TypeError, ValueError):
-        return 0
+    value = _int_or(state.get("iteration"), 0)
     if value <= 0:
         return 0
     published = any(
@@ -1493,10 +1732,7 @@ def previous_iteration_of(state: dict[str, Any] | None) -> int | None:
 def previous_nochange_streak(state: dict[str, Any] | None) -> int:
     if not state:
         return 0
-    try:
-        return max(0, int(state.get("nochange_streak") or 0))
-    except (TypeError, ValueError):
-        return 0
+    return max(0, _int_or(state.get("nochange_streak"), 0))
 
 
 def next_nochange_streak(
@@ -1519,6 +1755,28 @@ GIVE_UP_CLEANUP_LABELS = (
     "harness:blocked",
     "harness:needs-approval",
 )
+
+
+# Описание канонического terminal-лейбла (как в bootstrap_labels); цвет
+# берётся из единого реестра label_color.
+GIVE_UP_LABEL_DESCRIPTION = "Терминальная остановка; снимает оператор"
+
+# Канонические env-имена репозиториев give-up-пути. Первое имя в кортеже
+# основное, остальные — совместимые алиасы: publish.yml задаёт WORK_REPO, а
+# dispatch выставляет WORK_RUN_REPO в рантайме; HARNESS_MANAGE_REPO — канон
+# конфига, MANAGE_REPO остаётся у publish-шага. Все чтения идут через
+# _repo_env, чтобы три места одного пути не расходились в приоритете.
+WORK_REPO_ENVS = ("WORK_RUN_REPO", "WORK_REPO")
+MANAGE_REPO_ENVS = ("HARNESS_MANAGE_REPO", "MANAGE_REPO")
+
+
+def _repo_env(names: tuple[str, ...]) -> str:
+    """Первое непустое значение env из канонического списка имён."""
+    for name in names:
+        value = env(name).strip()
+        if value:
+            return value
+    return ""
 
 
 def _rollback_give_up_label(core: GitHub, repo: str, issue: int) -> None:
@@ -1577,7 +1835,7 @@ def _self_run_refs(repo: str) -> set[tuple[str, int]]:
     refs: set[tuple[str, int]] = set()
     pairs = (
         (env("GITHUB_REPOSITORY"), env("GITHUB_RUN_ID")),
-        (env("WORK_RUN_REPO"), env("WORK_RUN_ID")),
+        (_repo_env(WORK_REPO_ENVS), env("WORK_RUN_ID")),
         (repo, env("PUBLISH_RUN_ID")),
     )
     for run_repo, run_id_text in pairs:
@@ -1616,19 +1874,18 @@ def build_give_up_cancel_clients(
     ``WORK_CANCEL_TOKEN`` (отдельный шаг, actions: write только на
     work-репо) для ``WORK_RUN_REPO``/``WORK_REPO`` и ``MANAGE_TOKEN``
     (actions: write только на manage-репо) для ``HARNESS_MANAGE_REPO``/
-    ``MANAGE_REPO``/``<owner>/fah-manage-settings``.  Пустой токен клиент
-    не создаёт: ``GitHub("")`` молча подхватил бы ``GH_TOKEN`` из env и
+    ``MANAGE_REPO``/``<owner>/fah-manage-settings``.  Имена репозиториев
+    резолвятся через _repo_env (единый приоритет с discovery).  Пустой токен
+    клиент не создаёт: ``GitHub("")`` молча подхватил бы ``GH_TOKEN`` из env и
     специализированный клиент превратился бы в основной.
     """
     clients: dict[str, GitHub] = {}
     work_token = env("WORK_CANCEL_TOKEN").strip()
-    work_repo = env("WORK_RUN_REPO").strip() or env("WORK_REPO").strip()
+    work_repo = _repo_env(WORK_REPO_ENVS)
     if work_token and work_repo:
         clients[work_repo] = GitHub(work_token)
     manage_token = env("MANAGE_TOKEN").strip()
-    manage_repo = (
-        env("HARNESS_MANAGE_REPO").strip() or env("MANAGE_REPO").strip()
-    )
+    manage_repo = _repo_env(MANAGE_REPO_ENVS)
     if not manage_repo:
         owner_repo = target_repo or issue_repo
         if "/" in owner_repo:
@@ -1712,7 +1969,7 @@ def _discover_issue_run_candidates(
                 add_candidate(match.group(1), run_id, is_trusted=True)
         marker = progress.get("repo_create")
         if isinstance(marker, dict):
-            manage_repo = env("HARNESS_MANAGE_REPO")
+            manage_repo = _repo_env(MANAGE_REPO_ENVS)
             if not manage_repo and "/" in repo:
                 manage_repo = f"{repo.split('/', 1)[0]}/fah-manage-settings"
             add_candidate(
@@ -1733,13 +1990,13 @@ def _discover_issue_run_candidates(
         run_id = _run_id_int((parsed or {}).get("run_id"))
         if run_id is None:
             continue
-        run_repo = url_repo_by_id.get(run_id) or env("WORK_RUN_REPO") or repo
+        run_repo = url_repo_by_id.get(run_id) or _repo_env(WORK_REPO_ENVS) or repo
         # Доверен только если repo взят из progress-URL того же id; угаданный
         # repo дополнительно подтвердится метаданными run'а при отмене.
         add_candidate(run_repo, run_id, is_trusted=run_id in url_repo_by_id)
 
     note_repo(repo)
-    work_repo = env("WORK_RUN_REPO")
+    work_repo = _repo_env(WORK_REPO_ENVS)
     if work_repo:
         note_repo(work_repo)
     for run_repo in list_repos:
@@ -1894,6 +2151,10 @@ def give_up_issue(
     ``cancel_clients`` (slice 3) — специализированные клиенты только под
     list/get/cancel runs в своих репозиториях; основной ``core`` ими не
     расширяется, а без записи для репозитория действует прежний fallback.
+
+    Возвращает 0, когда terminal подтверждён (успех или идемпотентный no-op),
+    и 1 при отказе: live-read недоступен, лейбл/причина/progress не записались.
+    Ошибки отмены runs terminal не откатывают и код не меняют.
     """
     reason_text = str(reason or "").strip()
     if not reason_text:
@@ -1918,7 +2179,7 @@ def give_up_issue(
     if GIVE_UP_LABEL in live:
         log(f"issue #{issue}: harness:give-up already set; idempotent no-op")
         _cleanup_give_up_issue(core, repo, issue)
-        return 1
+        return 0
 
     body = (
         "## Harness: give-up\n\n"
@@ -1933,7 +2194,15 @@ def give_up_issue(
 
     try:
         # Terminal-лейбл ставится первым: он немедленно блокирует dispatch,
-        # publish и retry, пока причина/progress записываются.
+        # publish и retry, пока причина/progress записываются. ensure_label
+        # создаёт его с каноническим цветом/описанием на чистом репозитории:
+        # add_labels сам гарантирует только имя (дефолтный серый лейбл).
+        core.ensure_label(
+            repo,
+            GIVE_UP_LABEL,
+            label_color(GIVE_UP_LABEL),
+            GIVE_UP_LABEL_DESCRIPTION,
+        )
         core.add_labels(repo, issue, [GIVE_UP_LABEL])
     except Exception as exc:  # noqa: BLE001 — без terminal safe exit не состоялся
         log(f"cannot set give-up label on issue #{issue}: {exc}")
@@ -1995,7 +2264,7 @@ def give_up_issue(
             log(f"issue #{issue}: cancel note was not persisted")
 
     _cleanup_give_up_issue(core, repo, issue)
-    return 1
+    return 0
 
 
 def record_stagnation(
@@ -2097,6 +2366,42 @@ def recheck_updated_head(
 AGENT_REPORT_MAX_CHARS = 4000
 
 
+def _evidence_text(value: Any, label: str) -> str:
+    """str() внешнего значения для evidence: глубина не должна ронять publish.
+
+    ``transcript``/``summary`` пишет агент: на 100k-вложенном JSON ``str``
+    падает RecursionError ещё до обрезки. Возвращаем короткий маркер вместо
+    исходного текста, чтобы evidence-блок не терял остальные части.
+    """
+    if _json_too_deep(value):
+        return f"<{label}: слишком глубокая вложенность, текст не показан>"
+    try:
+        return str(value or "").strip()
+    except ValueError:
+        return f"<{label}: число слишком длинное, текст не показан>"
+    except RecursionError:
+        return f"<{label}: слишком глубокая вложенность, текст не показан>"
+
+
+# Ярлык источника evidence (route/exit) — одна короткая строка, не полотно.
+MAX_EVIDENCE_LABEL = 80
+
+
+def _evidence_label(value: Any, label: str) -> str:
+    """Короткий скаляр для строки-источника evidence: длина и глубина не злят."""
+    if _json_too_deep(value):
+        return f"<{label}: слишком глубокая вложенность>"
+    try:
+        text = str(value)
+    except ValueError:
+        return f"<{label}: слишком длинное число>"
+    except RecursionError:
+        return f"<{label}: слишком глубокая вложенность>"
+    if len(text) > MAX_EVIDENCE_LABEL:
+        return text[: MAX_EVIDENCE_LABEL - 1] + "…"
+    return text
+
+
 def agent_evidence_parts(
     meta: dict[str, Any], state: dict[str, Any] | None, artifact_dir: Path
 ) -> tuple[list[str], list[str]]:
@@ -2108,15 +2413,22 @@ def agent_evidence_parts(
     """
     parts: list[str] = []
     sources: list[str] = []
-    attempts = [a for a in (meta.get("attempts") or []) if isinstance(a, dict)]
+    raw_attempts = meta.get("attempts")
+    # meta.json внешний: скаляр в attempts иначе даёт TypeError на итерации.
+    attempts = (
+        [a for a in raw_attempts if isinstance(a, dict)]
+        if isinstance(raw_attempts, list)
+        else []
+    )
     for attempt in reversed(attempts):
         if attempt.get("kind") not in (None, "route"):
             continue
-        text = str(attempt.get("transcript") or "").strip()
+        text = _evidence_text(attempt.get("transcript"), "transcript")
         if text:
+            route = _evidence_label(attempt.get("route") or "?", "route")
+            exit_code = _evidence_label(attempt.get("exit"), "exit")
             sources.append(
-                f"transcript route `{attempt.get('route') or '?'}` "
-                f"(exit {attempt.get('exit')}) из meta.json"
+                f"transcript route `{route}` (exit {exit_code}) из meta.json"
             )
             parts.append(text)
             break
@@ -2129,7 +2441,7 @@ def agent_evidence_parts(
                 parts.append(answer)
     except OSError:
         pass
-    summary = str((state or {}).get("summary") or "").strip()
+    summary = _evidence_text((state or {}).get("summary"), "summary")
     if summary:
         sources.append("summary из harness-state.json")
         parts.append(summary)
@@ -2412,6 +2724,23 @@ def publish(args: argparse.Namespace) -> int:
         log(f"auto-granted labels по телу задачи: {', '.join(granted)}")
     title = str(issue.get("title") or f"issue {args.issue}")
 
+    # Ранний Depends-on gate (сразу после чтения issue): неудовлетворённая
+    # зависимость паркует issue в harness:publish до любых clone/PR/merge
+    # действий. Кросс-репо ошибки API здесь не блокируют (publish-токен
+    # может не видеть чужой репозиторий) — pending там блокирует как обычно.
+    dep_checker = DependencyChecker(core)
+    dep_status = dep_checker.check(
+        issue_repo,
+        args.issue,
+        str(issue.get("body") or ""),
+        tolerate_cross_repo_errors=True,
+    )
+    if not dep_status.ok:
+        log(f"issue #{args.issue}: Depends-on не выполнены ({dep_status.detail()}) — park")
+        return park_for_dependencies(
+            core, issue_repo, args.issue, dep_status, run_url=publish_url
+        )
+
     artifact_dir = Path(args.artifact_dir).resolve()
     try:
         # download-artifact намеренно continue-on-error: отсутствующий meta.json
@@ -2431,16 +2760,32 @@ def publish(args: argparse.Namespace) -> int:
         )
 
     # Счётчик сабагентов из артефакта должен дойти и до state-комментария.
+    # subagents — внешний JSON: depth-guard и короткая ошибка до json.dumps,
+    # иначе 40000-вложенный объект роняет publish неотловленным RecursionError.
     subagents = meta.get("subagents")
-    os.environ["HARNESS_SUBAGENTS"] = json.dumps(subagents if isinstance(subagents, dict) else {})
+    try:
+        os.environ["HARNESS_SUBAGENTS"] = _subagents_env_value(subagents)
+    except HarnessError as exc:
+        return record_failure(
+            core,
+            issue_repo,
+            args.issue,
+            str(exc),
+            run_url=run_url,
+            target_api=target_api,
+            target_repo=target_repo,
+        )
     base_sha = str(meta["base_sha"])
     route = meta.get("route")
     # partial: маршруты не закончили задачу, но правки сохранены. Такой PR
     # публикуется, но не мержатся — иначе недоделанная работа попадёт в main.
     partial = str(meta.get("status") or "") == "partial"
+    # route уже нормализован validate_meta (str/None), но он внешний: капнем
+    # в лог, чтобы не печатать мегабайты.
+    route_text = route[:MAX_ERROR_TEXT] if isinstance(route, str) else "unknown"
     log(
         f"issue #{args.issue} target={args.target} base={base_sha[:12]} "
-        f"route={route}{' partial' if partial else ''}"
+        f"route={route_text}{' partial' if partial else ''}"
     )
     # Live re-read после снимка на входе: give-up мог появиться, пока
     # грузились meta/patch. Snapshot-проверка наверху не покрывает этот лаг.
@@ -2483,7 +2828,7 @@ def publish(args: argparse.Namespace) -> int:
             # Любой прогресс кода сбрасывает серию пустых итераций; иначе
             # продолжаем серию из опубликованного ранее state.
             state["nochange_streak"] = previous_streak if state_only else 0
-            iteration = int(state.get("iteration") or 1)
+            iteration = state_iteration(state)
             branch = f"harness/issue-{args.issue}-continue"
             log(f"iterative task: iteration={iteration} finished={state.get('finished')}")
             # План первой итерации должен быть виден в issue сразу, даже если
@@ -2982,7 +3327,7 @@ def publish(args: argparse.Namespace) -> int:
                         f"- Verify: {checks_line or '—'}\n"
                         f"- Files: {files_line}\n"
                         f"- State: iteration {iteration}, finished={state.get('finished') if state else 'n/a'}\n"
-                        f"- Subagents: {int((subagents or {}).get('calls') or 0)}\n"
+                        f"- Subagents: {subagents_calls_count(subagents)}\n"
                         f"- Publish: {publish_url}{done_when_block}"
                     )
                 },
@@ -3194,6 +3539,18 @@ def publish(args: argparse.Namespace) -> int:
                 "Снимите `HARNESS_DRY_RUN`, чтобы разрешить merge.",
             )
             return 0
+
+        # D4: противоречивый отчёт не даёт разрешения на merge. Валидатор
+        # progress_check раньше только комментировал такие отчёты из health;
+        # здесь и kernel-dispatch, и прямой merge блокируются до записи в
+        # main. Pending/running pr/external/merge не считаются блокерами
+        # (их ведёт этот самый publish), failed и ложные утверждения — да.
+        blockers = merge_progress_blockers(core, issue_repo, args.issue, labels)
+        if blockers:
+            raise ProgressContradictionError(
+                "progress/state противоречат друг другу, merge запрещён: "
+                + "; ".join(blockers)
+            )
 
         if guard_report.get("requires_approval"):
             # Trusted kernel-merge — отдельный путь записи в main, поэтому
@@ -3521,6 +3878,66 @@ def publish(args: argparse.Namespace) -> int:
             changed_files_complete=gate_files_complete,
             immune_paths=list(manifest.get("immune_paths") or ()),
         )
+        # Поздний Depends-on gate: зависимость могла измениться (или тело
+        # issue — отредактировано), пока шли verify/wait_for_checks.
+        # Кэш checker'а сбрасываем, чтобы перечитать issue из API, а не
+        # ранний снимок. PR при этом НЕ закрываем и ветку НЕ удаляем.
+        # Fail-closed: ошибка чтения issue, payload не словарь, отсутствующий
+        # ключ body или не-строковое body — это ошибка, а НЕ повод проверять по
+        # старому телу: иначе добавленные перед merge Depends-on можно
+        # пропустить. Исключение: body=None — легальное пустое тело issue
+        # (GitHub отдаёт null), а не ошибка чтения; трактовать None как ошибку
+        # нельзя: park->resume->park зациклил бы publish на пустом теле.
+        dep_checker.clear_cache()
+        late_body: str | None = None
+        late_read_error = ""
+        try:
+            fresh_issue = core.get_issue(issue_repo, args.issue)
+        except Exception as exc:  # noqa: BLE001 - любая ошибка чтения = fail-closed
+            late_read_error = f"{type(exc).__name__}: {exc}"
+        else:
+            if isinstance(fresh_issue, dict):
+                if "body" not in fresh_issue:
+                    late_read_error = "в issue отсутствует поле body"
+                else:
+                    raw_body = fresh_issue.get("body")
+                    if raw_body is None:
+                        late_body = ""
+                    elif isinstance(raw_body, str):
+                        late_body = raw_body
+                    else:
+                        late_read_error = (
+                            "неожиданный тип body: "
+                            f"{type(raw_body).__name__}"
+                        )
+            else:
+                late_read_error = (
+                    "неожиданный payload issue: "
+                    f"{type(fresh_issue).__name__}"
+                )
+        if late_body is None:
+            late_dep_status = DepStatus(
+                state="error",
+                errors=[
+                    f"не удалось перечитать issue #{args.issue}: {late_read_error}"
+                ],
+            )
+        else:
+            late_dep_status = dep_checker.check(
+                issue_repo,
+                args.issue,
+                late_body,
+                tolerate_cross_repo_errors=True,
+            )
+        if not late_dep_status.ok:
+            log(
+                f"issue #{args.issue}: Depends-on gate перед merge не пройден "
+                f"({late_dep_status.detail()}) — park"
+            )
+            return park_for_dependencies(
+                core, issue_repo, args.issue, late_dep_status, run_url=publish_url
+            )
+
         # Финальный live-guard непосредственно перед merge-вызовом: между
         # guard'ом после wait_for_checks и записью в main лежат сбор
         # gate_files/gate_inputs и возможный долгий recheck внутри
@@ -3726,7 +4143,7 @@ def publish(args: argparse.Namespace) -> int:
                 iteration=iteration,
                 run_id=str(args.run_id),
             )
-        keep_pr = isinstance(exc, MergeConflictError)
+        keep_pr = isinstance(exc, (MergeConflictError, ProgressContradictionError))
         if keep_pr and getattr(exc, "head", ""):
             head = exc.head
         return record_failure(

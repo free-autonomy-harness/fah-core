@@ -81,6 +81,7 @@ from scripts.common import (  # noqa: E402
     GitHub,
     HarnessError,
     TARGETS_DIR,
+    TARGET_ALIAS_DRIFT,
     contains_secret_value,
     env,
     issue_labels,
@@ -116,11 +117,11 @@ FAILED_LABEL = "harness:failed"
 TARGET_CORE_ALIAS = "core"
 
 # Дрейф alias'ов: issue и вердикты тест-юзера могли пережить переименование
-# репозитория. `oauth-worker` — первое имя будущего `oauth-worker-tool`
-# (#166); без канонизации один проект разъезжается на две секции хроники.
-ALIAS_DRIFT = {
-    "oauth-worker": "oauth-worker-tool",
-}
+# репозитория (`oauth-worker` → `oauth-worker-tool`, legacy-лейбл
+# `connection` по имени репо `fah-connection` → `integrations`). Карта живёт
+# в scripts/common.py (TARGET_ALIAS_DRIFT) и общая для всех путей; здесь она
+# не дублируется, чтобы соответствия не разъехались. Без канонизации один
+# проект разъезжается на две секции хроники (в т.ч. фантомную с пустым repo).
 
 # Маркер машинного блока в файле дня: сайт собирается из фактов, а не из
 # разбора markdown (парсер markdown ломался бы на первой же правке формата).
@@ -420,13 +421,13 @@ def canonical_alias(alias: str, known: Any = None) -> str:
     """Каноническое имя alias'а: дрейф после переименования → имя проекта.
 
     ``known`` — известные alias'ы (target-манифесты + ``core``). Канон из
-    ``ALIAS_DRIFT`` применяется только если он есть в ``known``: иначе
+    ``TARGET_ALIAS_DRIFT`` применяется только если он есть в ``known``: иначе
     старый alias остаётся как есть, чтобы проект не пропал из хроники.
     """
     alias = str(alias or "").strip()
     if not alias:
         return ""
-    canonical = ALIAS_DRIFT.get(alias, alias)
+    canonical = TARGET_ALIAS_DRIFT.get(alias, alias)
     if canonical == alias:
         return alias
     known_set = {str(item) for item in (known or ()) if item}
@@ -435,20 +436,32 @@ def canonical_alias(alias: str, known: Any = None) -> str:
     return canonical
 
 
-def _issue_group_alias(issue: dict[str, Any]) -> str:
+def _issue_group_alias(issue: dict[str, Any], known: Any = None) -> str:
     """Alias проекта, которому принадлежит issue.
 
     Основной источник — лейбл ``target:<alias>`` (его ставит test-юзер и
     dispatch). Fallback — префикс ``[alias]`` в заголовке: так же, как
     ``scripts/dispatch.py``, — чтобы старые issue, созданные до появления
-    лейбла, не терялись в секции ``core``.
+    лейбла, не терялись.
+
+    Префикс считается проектом только если alias есть в ``known``
+    (target-манифесты + ``core``) или канонизируется в известный: служебные
+    маркеры вроде ``[smoke]`` и неизвестные префиксы не создают фантомных
+    секций, а попадают в секцию ``core``.
     """
     alias = target_alias(issue_labels(issue))
     if alias:
         return alias
     match = re.match(r"\s*\[([a-z0-9_-]+)\]", str(issue.get("title") or ""), re.IGNORECASE)
     if match:
-        return match.group(1).lower()
+        prefix = match.group(1).lower()
+        known_set = {str(item) for item in (known or ()) if item}
+        if (
+            not known_set
+            or prefix in known_set
+            or canonical_alias(prefix, known_set) in known_set
+        ):
+            return prefix
     return TARGET_CORE_ALIAS
 
 
@@ -616,7 +629,7 @@ def collect_day_facts(
     # Старые имена проектов тоже запрашиваем: issue с `target:oauth-worker`
     # должны попасть в каноническую секцию, а не потеряться.
     labels_to_query += [
-        f"target:{legacy}" for legacy, canonical in sorted(ALIAS_DRIFT.items())
+        f"target:{legacy}" for legacy, canonical in sorted(TARGET_ALIAS_DRIFT.items())
         if canonical in groups
     ]
     labels_to_query += [
@@ -642,7 +655,7 @@ def collect_day_facts(
 
     for number in sorted(issues):
         issue = issues[number]
-        alias = canonical_alias(_issue_group_alias(issue), known_aliases)
+        alias = canonical_alias(_issue_group_alias(issue, known_aliases), known_aliases)
         group = groups.setdefault(alias, {
             "alias": alias,
             "repo": "",

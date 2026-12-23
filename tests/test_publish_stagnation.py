@@ -161,7 +161,7 @@ class StagnationTest(unittest.TestCase):
             has_changes=False,
         )
 
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, 0)
         # Issue не закрыт и не помечен failed: внешний пункт решает оператор.
         core.close_issue.assert_not_called()
         core.add_labels.assert_any_call(ISSUE_REPO, 9, ["harness:give-up"])
@@ -267,6 +267,39 @@ class IterationCounterTest(unittest.TestCase):
         published = {"iteration": 1, "finished": False, "run_id": "run-1"}
         self.assertEqual(publish_run.previous_iteration_of(published), 1)
         self.assertIsNone(publish_run.previous_iteration_of(None))
+
+
+class IntOrInfinityTest(unittest.TestCase):
+    """Infinity/NaN из внешнего JSON: int() бросает OverflowError, не ValueError."""
+
+    def test_int_or_falls_back_on_non_finite(self) -> None:
+        for value in (float("inf"), float("-inf"), float("nan")):
+            self.assertEqual(publish_run._int_or(value, 7), 7, value)
+
+    def test_previous_iteration_of_infinite_is_zero(self) -> None:
+        self.assertEqual(
+            publish_run.previous_iteration_of({"iteration": float("inf")}), 0
+        )
+
+    def test_previous_nochange_streak_infinite_is_zero(self) -> None:
+        self.assertEqual(
+            publish_run.previous_nochange_streak({"nochange_streak": float("inf")}),
+            0,
+        )
+
+    def test_state_iteration_non_finite_and_zero_are_first(self) -> None:
+        # Прежнее int(x or 1): 0 и False тоже первая итерация, мусор/Infinity — 1.
+        for value in (0, False, float("inf"), float("nan"), "мусор"):
+            self.assertEqual(publish_run.state_iteration({"iteration": value}), 1, value)
+        self.assertEqual(publish_run.state_iteration({"iteration": 3}), 3)
+
+    def test_subagents_calls_count_non_finite_is_zero(self) -> None:
+        for value in (float("inf"), float("nan")):
+            self.assertEqual(
+                publish_run.subagents_calls_count({"calls": value}), 0, value
+            )
+        self.assertEqual(publish_run.subagents_calls_count({"calls": 3}), 3)
+        self.assertEqual(publish_run.subagents_calls_count("мусор"), 0)
 
 
 if __name__ == "__main__":

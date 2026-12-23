@@ -30,9 +30,19 @@ on:
     types: [opened, labeled, closed]
   issue_comment:
     types: [created]
+  # review-fix / merge-failure: repository_dispatch от merger'а
+  # (fah-manage-settings#138/#142). PR-review failure лечится без issue
+  # (handle_review_fix); merge-failure signal строго валидируется и планирует
+  # unconfirmed issue (handle_merge_failure) -- дедуп по маркеру, cap 3.
+  repository_dispatch:
+    types: [review-fix, merge-failure]
 
 permissions:
   contents: read
+  # issues: write здесь НЕТ: право мутировать issue нужно только
+  # merge-failure-пути, поэтому оно выдано job-level в job `merge-failure`
+  # ниже. Остальные прогоны dispatch (cron/issues/issue_comment/review-fix)
+  # остаются read-only.
 
 concurrency:
   group: core-dispatch
@@ -58,6 +68,7 @@ jobs:
         && github.event.sender.type != 'Bot'
         && github.event.comment.user.login != 'free-autonomy-harness-bot[bot]'
         && startsWith(github.event.comment.body, '/harness ')))
+      && !(github.event_name == 'repository_dispatch' && github.event.action == 'merge-failure')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
@@ -121,18 +132,10 @@ jobs:
           # override HARNESS_KEY_LIMIT_*); объём очереди ёмкость НЕ раздувает.
           # Пусто/нечисло → 1 (прежнее поведение).
           HARNESS_KEY_SLOTS: ${{ vars.HARNESS_KEY_SLOTS || '1' }}
-          # Живой SubQ-ключ (Q4): ТОЛЬКО в этом шаге (scripts/dispatch.py) —
-          # другие шаги job'а, включая intake, секрет не видят. Только имя
-          # секрета, значение в логи не попадает. Не «безлимит»: 5 задач на
-          # ключ из fah.config.yml. Пусто/недоступен → явная деградация на
-          # NVIDIA-коридор.
-          SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
-          # Второй SubQ-ключ (Q5): явное имя, без toJSON. Ёмкость = число
-          # живых ключей × лимит на ключ (декларативно: fah.config.yml /
-          # HARNESS_KEY_LIMIT_SUBQ). core передаёт слот в work как key_slot,
-          # но подстановка SUBQ_API_KEY_<N> на стороне work — зависимость
-          # T117 (см. scripts/dispatch.py).
-          SUBQ_API_KEY_2: ${{ secrets.SUBQ_API_KEY_2 }}
+          # SubQ/Savant убран 2026-12-21 (срочная замена владельца, баланс
+          # SubQ исчерпан): SUBQ-секреты в dispatch не передаются, поэтому
+          # scripts/dispatch.py идёт штатным NVIDIA-режимом по ключам ниже
+          # (NVIDIA_API_KEY база + NVIDIA_API_KEY_2 и далее по allowlist).
           # LLM-triage target/лейблов: ключ нужен и здесь, не только в work.
           # Org secret NVIDIA_API_KEY должен быть доступен fah-core
           # (selected repositories), иначе triage fail-soft -> clarify.
@@ -158,4 +161,46 @@ jobs:
           NVIDIA_API_KEY_14: ${{ secrets.NVIDIA_API_KEY_14 }}
           NVIDIA_API_KEY_15: ${{ secrets.NVIDIA_API_KEY_15 }}
           NVIDIA_API_KEY_16: ${{ secrets.NVIDIA_API_KEY_16 }}
+        run: python scripts/dispatch.py
+
+  # merge-failure: единственный путь dispatch, который мутирует issue
+  # (unconfirmed issue / комментарий-эскалация). Отдельный job, потому что
+  # permissions в GitHub Actions задаются на job, а не на шаг: issues: write
+  # выдан ТОЛЬКО здесь и не достаётся остальным прогонам workflow.
+  # Обработчик -- тот же scripts/dispatch.py: для repository_dispatch
+  # merge-failure он строго валидирует client_payload и завершается, не
+  # трогая очередь issue (без payload -- явный fail-closed отказ).
+  merge-failure:
+    if: >-
+      github.event_name == 'repository_dispatch'
+      && github.event.action == 'merge-failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: GitHub App token
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Handle merge-failure signal
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: python scripts/dispatch.py

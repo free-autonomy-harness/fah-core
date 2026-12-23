@@ -179,11 +179,13 @@ class DirtyPrFlowTest(unittest.TestCase):
         from types import SimpleNamespace
 
         core = mock.Mock()
+        core.issue_comments.return_value = []
         target = mock.Mock()
         target.pull_files.return_value = [{"filename": "x.py"}]
         core.get_issue.return_value = {
             "number": 66,
             "title": "[console] P6.4",
+            "body": "",
             "labels": [{"name": "harness:continue"}, {"name": "target:sandbox"}],
         }
         # Последовательность ответов get_pull: dirty → (после update) clean@new head.

@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -198,6 +199,78 @@ class FindContradictionsTest(unittest.TestCase):
                 f"next={next_value!r} не должен считаться незавершённым шагом",
             )
 
+    def test_summary_vse_gotovo_with_pipeline_next_is_silent(self) -> None:
+        """next про merge/verify/деплой ведёт харнес: по #377 это agent_finished."""
+        for next_value in (
+            "Merge PR #386",
+            "мержить",
+            "готово к merge",
+            "ready to merge",
+            "запустить внешнюю проверку",
+            "дождаться checks",
+            "live-проверка на проде после деплоя",
+        ):
+            text = progress_check.collect_issue_text(
+                "",
+                state_comment({"finished": True, "summary": "всё готово", "next": next_value}),
+                [],
+            )
+            self.assertEqual(
+                progress_check.find_contradictions(text),
+                [],
+                f"next={next_value!r} описывает шаг конвейера, не работу агента",
+            )
+
+    def test_summary_vse_gotovo_with_merge_after_fix_still_flags(self) -> None:
+        """Явная работа агента в next отменяет скидку на шаг конвейера."""
+        for next_value in ("merge после фикса теста", "Merge PR, потом чинить flaky"):
+            text = progress_check.collect_issue_text(
+                "",
+                state_comment({"summary": "всё готово", "next": next_value}),
+                [],
+            )
+            contradictions = progress_check.find_contradictions(text)
+            self.assertEqual(len(contradictions), 1, f"next={next_value!r}")
+            self.assertIn("next", contradictions[0])
+
+    def test_summary_vse_gotovo_with_more_pipeline_forms_is_silent(self) -> None:
+        """merge-ready / ожидание проверок / merge после ревью ведёт харнес."""
+        for next_value in (
+            "merge-ready",
+            "дождаться проверок",
+            "wait for checks",
+            "мержить после ревью",
+        ):
+            text = progress_check.collect_issue_text(
+                "",
+                state_comment({"finished": True, "summary": "всё готово", "next": next_value}),
+                [],
+            )
+            self.assertEqual(
+                progress_check.find_contradictions(text),
+                [],
+                f"next={next_value!r} описывает шаг конвейера",
+            )
+
+    def test_summary_vse_gotovo_with_negated_or_english_work_next_flags(self) -> None:
+        """Отрицание merge и английская работа агента не дают разрешения."""
+        for next_value in (
+            "не merge",
+            "не надо merge",
+            "отменить merge",
+            "не деплой",
+            "fix before merge",
+            "merge after fixing tests",
+        ):
+            text = progress_check.collect_issue_text(
+                "",
+                state_comment({"summary": "всё готово", "next": next_value}),
+                [],
+            )
+            contradictions = progress_check.find_contradictions(text)
+            self.assertEqual(len(contradictions), 1, f"next={next_value!r}")
+            self.assertIn("next", contradictions[0])
+
     def test_markdown_only_without_json(self) -> None:
         """Старые комментарии без JSON-блока тоже проверяются (markdown-фолбэк)."""
         body = (
@@ -236,8 +309,16 @@ class FindContradictionsTest(unittest.TestCase):
         self.assertEqual(progress_check.find_contradictions(broken), [])
 
     def test_contradiction_list_is_deterministic(self) -> None:
-        """Один и тот же текст даёт один и тот же список (для dedupe по телу)."""
-        progress = {"agent": {"state": "done"}, "pr": {"state": "pending"}}
+        """Один и тот же текст даёт один и тот же список (для dedupe по телу).
+
+        finished с непустым next = agent_finished, поэтому pending PR сам по
+        себе больше не противоречие; несколько правил даёт упавший этап.
+        """
+        progress = {
+            "agent": {"state": "done"},
+            "patch": {"state": "failed"},
+            "pr": {"state": "pending"},
+        }
         text = progress_check.collect_issue_text(
             render_progress(progress),
             state_comment({"finished": True, "summary": "все сделано", "next": "ждать"}),
@@ -337,6 +418,16 @@ class SyncCommentTest(unittest.TestCase):
         action = progress_check.sync_comment(api, "o/r", 7, ["новое"], bot=BOT)
         self.assertEqual(action, "created")
         self.assertEqual(len(api.posted), 1)
+        self.assertIn("новое", api.posted[0][2])
+
+    def test_infinite_comment_id_does_not_crash(self) -> None:
+        """int(Infinity) из JSON API не роняет health: отчёт создаётся заново."""
+        existing = bot_comment(progress_check.render_check_comment(["старое"]), 55)
+        existing["id"] = float("inf")
+        api = FakeApi(comments=[existing])
+        action = progress_check.sync_comment(api, "o/r", 7, ["новое"], bot=BOT)
+        self.assertEqual(action, "created")
+        self.assertEqual(api.updated, [])
         self.assertIn("новое", api.posted[0][2])
 
     def test_render_is_deterministic_and_deduplicated(self) -> None:
@@ -503,6 +594,151 @@ class ReviewFixesTest(unittest.TestCase):
         self.assertEqual(api.posted, [])
 
 
+class AgentVsPipelineFinishedTest(unittest.TestCase):
+    """#322/P4.3: finished агента ≠ закрытие конвейера.
+
+    Контракт агента (fah-work prompt): внешние шаги (external verify,
+    meta-review, merge) не блокер ``finished`` — они живут в ``next``.
+    Валидатор не должен объявлять такой отчёт закрытым или противоречивым
+    из-за pending-этапов конвейера; упавший этап остаётся противоречием.
+    """
+
+    def collect(self, progress, state, labels=()):
+        return progress_check.collect_issue_text(
+            render_progress(progress) if progress is not None else "",
+            state_comment(state),
+            list(labels),
+        )
+
+    def test_finished_with_external_next_is_agent_finished_not_closure(self) -> None:
+        """#322: finished=true + pending PR/verify/merge + next про external.
+
+        Единственное противоречие — реально упавший guard (правило 3);
+        pending-этапы конвейера не выдаются за закрытую задачу.
+        """
+        progress = {
+            "agent": {"state": "done"},
+            "patch": {"state": "failed", "detail": "guard reject"},
+            "verify": {"state": "running"},
+            "pr": {"state": "pending"},
+            "external": {"state": "pending"},
+            "merge": {"state": "pending"},
+            "done": {"state": "failed"},
+        }
+        text = self.collect(
+            progress,
+            {
+                "iteration": 2,
+                "finished": True,
+                "summary": "код и доступные проверки готовы",
+                "next": "external verify + App meta-review + merge PR; live smoke",
+            },
+            ["harness:failed"],
+        )
+        contradictions = progress_check.find_contradictions(text)
+        self.assertEqual(len(contradictions), 1)
+        self.assertIn("Патч и guard", contradictions[0])
+        self.assertIn("failed", contradictions[0])
+        self.assertNotIn("объявлена закрытой", contradictions[0])
+        self.assertNotIn("не завершены", contradictions[0])
+
+    def test_finished_with_pending_pr_and_empty_next_stays_loud(self) -> None:
+        """Пустой next = заявка на закрытие: pending PR по-прежнему противоречие."""
+        text = self.collect(
+            {"pr": {"state": "pending"}},
+            {"iteration": 1, "finished": True},
+        )
+        contradictions = progress_check.find_contradictions(text)
+        self.assertEqual(len(contradictions), 1)
+        self.assertIn("Pull request", contradictions[0])
+        self.assertIn("pending", contradictions[0])
+        # Явно: конвейер не закрыт, «тихого» success нет.
+        self.assertFalse(
+            progress_check.pipeline_finished({"pr": "pending"})
+        )
+
+    def test_legacy_markdown_without_state_does_not_claim_finished(self) -> None:
+        """Без state JSON правило 5 молчит: finished не на чем утверждать.
+
+        done-sources legacy-текста не потеряны: «Завершено: да» при pending PR
+        по-прежнему ловится правилом 1 (поведение base).
+        """
+        legacy_pending = (
+            "## Harness: что происходит\n"
+            "- ✅ **Агент и модель**: done\n"
+            "- ⏳ **Патч и guard**: pending\n"
+        )
+        text = progress_check.collect_issue_text(legacy_pending, "", [])
+        self.assertEqual(progress_check.find_contradictions(text), [])
+        legacy_done = (
+            "## Harness: что происходит\n"
+            "- ⏳ **Pull request**: pending\n"
+            "- Завершено: **да**\n"
+        )
+        text = progress_check.collect_issue_text(legacy_done, "", [])
+        contradictions = progress_check.find_contradictions(text)
+        self.assertEqual(len(contradictions), 1)
+        self.assertIn("Pull request", contradictions[0])
+
+    def test_done_label_with_finished_and_next_keeps_rule5(self) -> None:
+        """harness:done закрывает задачу независимо от next: правило 5 в силе."""
+        text = self.collect(
+            {"patch": {"state": "pending"}},
+            {"finished": True, "next": "merge PR"},
+            ["harness:done"],
+        )
+        contradictions = progress_check.find_contradictions(text)
+        self.assertEqual(len(contradictions), 1)
+        self.assertIn("Патч и guard", contradictions[0])
+
+    def test_pipeline_finished_is_derived_from_stages_not_from_finished(self) -> None:
+        """pipeline_finished смотрит только на этапы конвейера."""
+        all_done = {key: item["state"] for key, item in all_done_progress().items()}
+        self.assertTrue(progress_check.pipeline_finished(all_done))
+        self.assertTrue(progress_check.pipeline_finished({"merge": "done"}))
+        for stages in (
+            {},
+            {"agent": "done"},
+            {"pr": "pending"},
+            {"external": "running"},
+            {"merge": "failed"},
+            {"done": "give-up"},
+        ):
+            with self.subTest(stages=stages):
+                self.assertFalse(progress_check.pipeline_finished(stages))
+
+    def test_agent_finished_accepts_string_true(self) -> None:
+        """finished строкой "true" остаётся agent_finished (P3-совместимость)."""
+        self.assertTrue(progress_check.agent_finished({"finished": "true"}))
+        self.assertTrue(progress_check.agent_finished({"finished": True}))
+        self.assertFalse(progress_check.agent_finished({"finished": "no"}))
+        self.assertFalse(progress_check.agent_finished(None))
+
+    def test_agent_finished_accepts_da_string(self) -> None:
+        """Docstring обещает "да": русский отчёт не должен терять finished.
+
+        Молчаливый пропуск здесь скрывал правило 3 (finished при failed-этапе).
+        """
+        self.assertTrue(progress_check.agent_finished({"finished": "да"}))
+        self.assertTrue(progress_check.agent_finished({"finished": " Да "}))
+        text = self.collect(
+            {"patch": {"state": "failed"}}, {"iteration": 1, "finished": "да"}
+        )
+        contradictions = progress_check.find_contradictions(text)
+        self.assertEqual(len(contradictions), 1)
+        self.assertIn("failed", contradictions[0])
+
+    def test_agent_finished_non_dict_is_false_not_crash(self) -> None:
+        """Враждебный вход: list вместо state не бросает AttributeError."""
+        self.assertFalse(progress_check.agent_finished(["finished", True]))  # type: ignore[arg-type]
+
+    def test_pipeline_finished_fails_closed_on_non_string_values(self) -> None:
+        """Unhashable/list значения этапов не роняют TypeError и не закрывают конвейер."""
+        self.assertFalse(progress_check.pipeline_finished({"merge": ["done"]}))  # type: ignore[dict-item]
+        self.assertFalse(progress_check.pipeline_finished({"merge": {"state": "done"}}))  # type: ignore[dict-item]
+        self.assertTrue(progress_check.pipeline_finished({"merge": "done"}))
+
+
 class FinishedStageConsistencyTest(unittest.TestCase):
     """#342: finished: true требует завершённых этапов конвейера."""
 
@@ -623,6 +859,317 @@ class FinishedStageConsistencyTest(unittest.TestCase):
             all_done_progress(), {"iteration": 2, "finished": False}
         )
         self.assertEqual(progress_check.find_contradictions(text), [])
+
+
+class MergeBlockerTest(unittest.TestCase):
+    """D4: подмножество противоречий блокирует merge, остальное остаётся advisory."""
+
+    def collect(self, progress, state, labels=()):
+        return progress_check.collect_issue_text(
+            render_progress(progress) if progress is not None else "",
+            state_comment(state) if state is not None else "",
+            list(labels),
+        )
+
+    def test_failed_stage_with_finished_blocks(self):
+        """finished=true при merge=failed: это блокер merge, а не заметка."""
+        text = self.collect(
+            {"pr": {"state": "done"}, "merge": {"state": "failed"}},
+            {"iteration": 3, "finished": True},
+        )
+        blockers = progress_check.find_merge_blockers(text)
+        self.assertEqual(len(blockers), 1)
+        self.assertIn("finished: true", blockers[0])
+        self.assertIn("Merge", blockers[0])
+        self.assertIn("failed", blockers[0])
+
+    def test_owned_pending_stages_are_advisory_only(self):
+        """Штатный финал: merge=pending и external=running ведёт сам publish."""
+        progress = {
+            "patch": {"state": "pending"},
+            "pr": {"state": "done"},
+            "external": {"state": "running"},
+            "merge": {"state": "pending"},
+        }
+        text = self.collect(progress, {"iteration": 2, "finished": True})
+        self.assertEqual(progress_check.find_merge_blockers(text), [])
+        # Advisory-отчёт эти строки по-прежнему видит: не блокируем, но не молчим.
+        self.assertTrue(progress_check.find_contradictions(text))
+
+    def test_patch_pending_is_advisory_not_blocker(self):
+        """patch в progress не переводится в done, поэтому не блокер."""
+        text = self.collect({"patch": {"state": "pending"}}, {"finished": True})
+        self.assertEqual(len(progress_check.find_contradictions(text)), 1)
+        self.assertEqual(progress_check.find_merge_blockers(text), [])
+
+    def test_summary_done_with_next_blocks(self):
+        text = self.collect(
+            None,
+            {"finished": False, "summary": "всё готово", "next": "чинить flaky-тест"},
+        )
+        blockers = progress_check.find_merge_blockers(text)
+        self.assertEqual(len(blockers), 1)
+        self.assertIn("next", blockers[0])
+
+    def test_finished_with_failed_label_blocks(self):
+        text = self.collect({}, {"finished": True}, ["harness:failed"])
+        blockers = progress_check.find_merge_blockers(text)
+        self.assertEqual(len(blockers), 1)
+        self.assertIn("harness:failed", blockers[0])
+
+    def test_all_done_stages_with_failed_label_blocks(self):
+        """Все этапы терминальны, но висит harness:failed: merge запрещён."""
+        progress = {
+            "patch": {"state": "done"},
+            "pr": {"state": "done"},
+            "external": {"state": "skipped"},
+            "merge": {"state": "done"},
+        }
+        text = self.collect(progress, {"finished": False}, ["harness:failed"])
+        blockers = progress_check.find_merge_blockers(text)
+        self.assertEqual(len(blockers), 1)
+        self.assertIn("все этапы progress-блока завершены", blockers[0])
+
+    def test_summary_done_with_merge_next_is_not_blocker(self):
+        """«Всё готово» + next «Merge PR»: agent_finished, не блокер (#377)."""
+        text = self.collect(
+            {"pr": {"state": "done"}, "merge": {"state": "pending"}},
+            {"finished": True, "summary": "Всё готово", "next": "Merge PR #386"},
+        )
+        self.assertEqual(progress_check.find_merge_blockers(text), [])
+
+    def test_summary_done_with_waiting_checks_next_is_not_blocker(self):
+        """merge-ready / ожидание проверок / merge после ревью не блокер."""
+        for next_value in ("merge-ready", "дождаться проверок", "wait for checks"):
+            text = self.collect(
+                {},
+                {"finished": True, "summary": "всё готово", "next": next_value},
+            )
+            self.assertEqual(
+                progress_check.find_merge_blockers(text), [], next_value
+            )
+
+    def test_summary_done_with_negated_merge_next_blocks(self):
+        """«Не merge»/«отменить merge» не разрешение, а противоречие."""
+        for next_value in ("не merge", "не надо merge", "отменить merge", "fix before merge"):
+            text = self.collect(
+                {},
+                {"finished": True, "summary": "всё готово", "next": next_value},
+            )
+            blockers = progress_check.find_merge_blockers(text)
+            self.assertEqual(len(blockers), 1, next_value)
+            self.assertIn("next", blockers[0])
+
+    def test_impossible_subagent_counters_block(self):
+        text = self.collect(
+            {},
+            {"finished": True, "subagents": {"calls": 1, "failed": 2}},
+        )
+        blockers = progress_check.find_merge_blockers(text)
+        self.assertEqual(len(blockers), 1)
+        self.assertIn("failed=2", blockers[0])
+        self.assertIn("calls=1", blockers[0])
+
+    def test_infinite_subagent_counters_block_without_crash(self):
+        """Infinity из json.loads: блокер, а не OverflowError трейсбеком.
+
+        ``int(float('inf'))`` бросает OverflowError, а не ValueError: раньше
+        исключение уходило из валидатора в publish и закрывало PR с удалением
+        ветки вместо keep_pr. Неконечный счётчик — невозможное число.
+        """
+        text = self.collect(
+            {},
+            {"finished": True, "subagents": {"calls": float("inf"), "failed": 1}},
+        )
+        self.assertIn("Infinity", text)
+        blockers = progress_check.find_merge_blockers(text)
+        self.assertEqual(len(blockers), 1)
+        self.assertIn("calls=inf", blockers[0])
+
+    def test_hostile_json_infinite_counters_block_without_crash(self):
+        """Реальный JSON 1e999 → float('inf') не роняет гейт трейсбеком.
+
+        ``int(float('inf'))`` бросает OverflowError, а не ValueError: без его
+        перехвата исключение уходило из валидатора в publish и закрывало PR с
+        удалением ветки. Неконечный счётчик остаётся невозможным числом, то
+        есть блокером merge, а не разрешением.
+        """
+        hostile = (
+            "<!-- harness-state v1 -->\n```json\n"
+            '{"finished": true, "subagents": {"calls": 1e999, "failed": 2}}\n'
+            "```"
+        )
+        blockers = progress_check.find_merge_blockers(hostile)
+        self.assertEqual(len(blockers), 1)
+        self.assertIn("calls=inf", blockers[0])
+
+    def test_empty_and_legacy_text_does_not_block(self):
+        """Пустой/битый/старый текст не выдумывает блокеров (и не падает)."""
+        broken = PROGRESS_MARKER + "\n```json\n{not json\n```\n"
+        for text in ("", "   ", "labels: harness:active", broken):
+            self.assertEqual(progress_check.find_merge_blockers(text), [])
+
+    def test_old_markdown_format_is_checked(self):
+        """Старый формат без JSON-маркеров тоже блокируется при противоречии."""
+        body = (
+            "## Harness: состояние итерации\n"
+            "- Завершено: **да ✅**\n\n"
+            "## Harness: что происходит\n"
+            "- ❌ **Merge**: failed\n"
+        )
+        self.assertTrue(progress_check.find_merge_blockers(body))
+
+    def test_blockers_are_subset_of_advisory_contradictions(self):
+        samples = [
+            self.collect({"merge": {"state": "failed"}}, {"finished": True}),
+            self.collect({"pr": {"state": "pending"}}, {"finished": True}),
+            self.collect({}, {"finished": True, "summary": "всё готово", "next": "x"}),
+            self.collect({}, {"finished": True, "subagents": {"calls": 0, "failed": 1}}),
+            self.collect({"external": {"state": "running"}}, {"finished": True}),
+        ]
+        for text in samples:
+            with self.subTest(text=text[:80]):
+                self.assertLessEqual(
+                    set(progress_check.find_merge_blockers(text)),
+                    set(progress_check.find_contradictions(text)),
+                )
+
+    def test_scan_merge_blockers_reads_only_bot_comments(self):
+        contradictory = (
+            render_progress({"merge": {"state": "failed"}})
+            + "\n"
+            + state_comment({"finished": True})
+        )
+        self.assertEqual(
+            progress_check.scan_merge_blockers(
+                [human_comment(contradictory)], [], bot=BOT
+            ),
+            [],
+        )
+        self.assertTrue(
+            progress_check.scan_merge_blockers(
+                [bot_comment(contradictory)], [], bot=BOT
+            )
+        )
+
+
+class ArchiveAndMalformedStageTest(unittest.TestCase):
+    """Архив прошлого прогона не аргумент; кривое значение этапа не теряется."""
+
+    @staticmethod
+    def archived_progress(progress: dict[str, Any]) -> str:
+        return (
+            "<details><summary>Предыдущий прогон (архив)</summary>\n\n"
+            + PROGRESS_MARKER
+            + "\n```json\n"
+            + json.dumps(progress)
+            + "\n```\n\n</details>"
+        )
+
+    def test_archived_progress_json_is_not_a_current_claim(self) -> None:
+        """JSON-маркер внутри <details> не возвращает старые failed/pending."""
+        text = (
+            self.archived_progress(
+                {"pr": {"state": "failed"}, "merge": {"state": "pending"}}
+            )
+            + "\n\n"
+            + state_comment({"iteration": 1, "finished": True})
+        )
+        self.assertEqual(progress_check.find_contradictions(text), [])
+
+    def test_current_progress_after_archive_wins(self) -> None:
+        """Если свежий прогресс идёт после архива, читается свежий."""
+        text = (
+            self.archived_progress({"pr": {"state": "failed"}})
+            + "\n\n"
+            + render_progress({"pr": {"state": "done"}, "merge": {"state": "done"}})
+            + "\n\n"
+            + state_comment({"iteration": 1, "finished": True})
+        )
+        self.assertEqual(progress_check.find_contradictions(text), [])
+
+    def test_bare_string_stage_state_is_not_silently_dropped(self):
+        """{"patch": "failed"} — упавший этап, а не «этапа нет»."""
+        text = (
+            PROGRESS_MARKER
+            + "\n```json\n"
+            + json.dumps({"patch": "failed"})
+            + "\n```\n\n"
+            + state_comment({"iteration": 1, "finished": True})
+        )
+        contradictions = progress_check.find_contradictions(text)
+        self.assertEqual(len(contradictions), 1)
+        self.assertIn("Патч и guard", contradictions[0])
+        self.assertIn("failed", contradictions[0])
+
+
+class NextHeuristicTableTest(unittest.TestCase):
+    """Таблица next-эвристики: прежние фразы + уточнение негации.
+
+    Негация относится к шагу конвейера, только если стоит при самом
+    действии; идиомы «блокеров нет» — разрешение, а явная работа агента
+    и «не merge» по-прежнему блок.
+    """
+
+    CASES = {
+        # шаг конвейера -> разрешение (прежнее поведение)
+        "Merge PR #386": True,
+        "мержить": True,
+        "готово к merge": True,
+        "ready to merge": True,
+        "запустить внешнюю проверку": True,
+        "дождаться checks": True,
+        "live-проверка на проде после деплоя": True,
+        "merge-ready": True,
+        "дождаться проверок": True,
+        "wait for checks": True,
+        "waiting for CI": True,
+        "мержить после ревью": True,
+        "merge after review": True,
+        "deploy": True,
+        # негация/отмена самого шага -> блок
+        "не merge": False,
+        "не надо merge": False,
+        "отменить merge": False,
+        "не деплой": False,
+        "do not merge": False,
+        "don't merge": False,
+        "no merge": False,
+        "не мержить пока": False,
+        "merge not needed": False,
+        # явная работа агента -> блок (в т.ч. английская)
+        "fix before merge": False,
+        "merge after fixing tests": False,
+        "merge после фикса теста": False,
+        "Merge PR, потом чинить flaky": False,
+        # идиомы «блокеров нет» -> разрешение, а не «no merge»
+        "Merge PR, no blockers": True,
+        "merge PR, нет блокеров": True,
+        "blockers: none": True,
+        "no issues blocking": True,
+        "merge after checks, no failures": True,
+    }
+
+    def test_next_heuristic_table(self) -> None:
+        for next_value, allowed in self.CASES.items():
+            with self.subTest(next=next_value):
+                text = progress_check.collect_issue_text(
+                    "",
+                    state_comment(
+                        {
+                            "finished": True,
+                            "summary": "всё готово",
+                            "next": next_value,
+                        }
+                    ),
+                    [],
+                )
+                contradictions = progress_check.find_contradictions(text)
+                if allowed:
+                    self.assertEqual(contradictions, [], next_value)
+                else:
+                    self.assertEqual(len(contradictions), 1, next_value)
+                    self.assertIn("next", contradictions[0], next_value)
 
 
 if __name__ == "__main__":

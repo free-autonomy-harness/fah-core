@@ -19,6 +19,7 @@ silent skip генерируется падающая проверка с пон
 from __future__ import annotations
 
 import json
+import math
 import re
 import shlex
 from pathlib import Path
@@ -66,6 +67,13 @@ DEFAULT_TIMEOUTS: dict[str, int] = {
     "artefacts": 60,
     "secrets": 60,
 }
+
+# Верхняя граница таймаута одной проверки: 6 часов — предел job'а в CI
+# (GitHub Actions отменяет job дольше). Больший таймаут физически не может
+# сработать и означает ошибку конфигурации, а не намерение ждать дольше;
+# огромный int (10**400) к тому же не конвертируется в float и уронил бы
+# subprocess.run OverflowError'ом.
+MAX_TIMEOUT_SECONDS: int = 6 * 60 * 60
 
 # Маркеры bot-репозитория (серверный бот, например Telegram FAH-инфлюенсер).
 BOT_FILES = ("bot.py", "run_bot.py")
@@ -152,10 +160,24 @@ def _load_package(workdir: Path) -> tuple[dict[str, Any] | None, str | None]:
         return None, f"profile {NODE_APP}: package.json not found in repo root"
     try:
         pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except RecursionError:
+        # Патологическая вложенность JSON: сообщение RecursionError содержит
+        # нестабильный объём стека, поэтому отдаём стабильный текст.
+        return None, f"profile {NODE_APP}: invalid package.json: nested too deeply"
+    except (OSError, ValueError) as exc:
+        # ValueError покрывает json.JSONDecodeError, UnicodeDecodeError
+        # (BOM/UTF-16/битая кодировка) и лимит цифр int в CPython >= 3.11:
+        # это битый вход, а не повод для трейсбека мимо fail-closed.
         return None, f"profile {NODE_APP}: invalid package.json: {exc}"
     if not isinstance(pkg, dict):
         return None, f"profile {NODE_APP}: package.json must be a JSON object"
+    for field in ("dependencies", "devDependencies"):
+        value = pkg.get(field)
+        if value is not None and not isinstance(value, dict):
+            return None, (
+                f"profile {NODE_APP}: package.json {field} must be a JSON object, "
+                f"got {type(value).__name__}"
+            )
     return pkg, None
 
 
@@ -201,6 +223,56 @@ def profile_conflict(workdir: Path, profile: str) -> str:
     return ""
 
 
+def _timeout_value(name: str, value: Any) -> int:
+    """Одно значение ``timeouts``: конечное положительное число секунд.
+
+    ``bool`` отвергается (подкласс int, но не таймаут); ``inf``/``nan``/
+    строки/списки — тоже ошибка конфигурации, а не трейсбек позже в
+    ``subprocess.run``. Значение обязано конвертироваться в float без
+    ``OverflowError`` (огромный int, например ``10**400``, не влезает в
+    C-double таймаута) и не превышать ``MAX_TIMEOUT_SECONDS``.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise HarnessError(
+            f"profile timeout {name!r} must be a finite positive number, got {value!r}"
+        )
+    try:
+        seconds_float = float(value)
+    except OverflowError:
+        raise HarnessError(
+            f"profile timeout {name!r} is too large to be a timeout: {value!r}"
+        ) from None
+    if not math.isfinite(seconds_float):
+        raise HarnessError(f"profile timeout {name!r} must be finite, got {value!r}")
+    seconds = int(value)
+    if seconds <= 0:
+        raise HarnessError(f"profile timeout {name!r} must be positive, got {value!r}")
+    if seconds > MAX_TIMEOUT_SECONDS:
+        raise HarnessError(
+            f"profile timeout {name!r} must be at most {MAX_TIMEOUT_SECONDS} seconds "
+            f"(CI job limit), got {value!r}"
+        )
+    return seconds
+
+
+def _timeouts(options: dict[str, Any]) -> dict[str, int]:
+    """Таймауты проверок: дефолты + валидированные override'ы из манифеста.
+
+    Манифест может задать ``timeouts:`` неверного типа/значения; это ошибка
+    конфигурации (HarnessError -> падающая проверка), а не трейсбек при
+    построении набора.
+    """
+    overrides = options.get("timeouts")
+    if overrides is None:
+        return dict(DEFAULT_TIMEOUTS)
+    if not isinstance(overrides, dict):
+        raise HarnessError("profile timeouts must be a mapping")
+    merged = dict(DEFAULT_TIMEOUTS)
+    for name, value in overrides.items():
+        merged[str(name)] = _timeout_value(str(name), value)
+    return merged
+
+
 def static_site_checks(workdir: Path, options: dict[str, Any]) -> list[dict[str, Any]]:
     """Проверки статического сайта: структура HTML и локальные ссылки.
 
@@ -208,7 +280,7 @@ def static_site_checks(workdir: Path, options: dict[str, Any]) -> list[dict[str,
     node-зависимостей. В авто-режиме репозиторий без HTML — не сайт, проверки
     не добавляются; при явном профиле отсутствие входной страницы — ошибка.
     """
-    timeouts = {**DEFAULT_TIMEOUTS, **dict(options.get("timeouts") or {})}
+    timeouts = _timeouts(options)
     if not options.get("strict") and not entry_pages(Path(workdir)):
         # Репозиторий без HTML — не сайт: набор проверок пустой.
         return []
@@ -258,7 +330,7 @@ def node_app_checks(workdir: Path, options: dict[str, Any]) -> list[dict[str, An
       явно поддерживающего --coverage (vitest/jest);
     - build: scripts.build (production build обязателен).
     """
-    timeouts = {**DEFAULT_TIMEOUTS, **dict(options.get("timeouts") or {})}
+    timeouts = _timeouts(options)
     pkg, error = _load_package(workdir)
     if error:
         return [fail_check("node-app:package-json", error, profile=NODE_APP)]
@@ -421,7 +493,9 @@ def _has_node_vite(workdir: Path) -> bool:
         return False
     pkg, error = _load_package(workdir)
     if error:
-        return False
+        # Нечитаемый package.json: auto-detect обязан упасть с понятной
+        # ошибкой, а не молча увести target в «сайт» без проверок.
+        raise HarnessError(error)
     dependencies = {
         **(pkg.get("dependencies") or {}),
         **(pkg.get("devDependencies") or {}),
@@ -544,7 +618,7 @@ def _py_mode_checks(
     mode: str, workdir: Path, options: dict[str, Any], secrets_ere: str
 ) -> list[dict[str, Any]]:
     """Общий набор python/bot: компиляция, тесты, артефакты, секреты."""
-    timeouts = {**DEFAULT_TIMEOUTS, **dict(options.get("timeouts") or {})}
+    timeouts = _timeouts(options)
     sources = _py_sources(workdir)
     checks: list[dict[str, Any]] = []
 
@@ -670,7 +744,20 @@ def manifest_profiles(manifest: dict[str, Any]) -> list[str]:
     declared = str(manifest.get("profile") or "").strip()
     if declared:
         names.append(declared)
-    for item in manifest.get("profiles") or []:
+    raw = manifest.get("profiles")
+    if raw is None:
+        items: list[Any] = []
+    elif isinstance(raw, (list, tuple)):
+        items = list(raw)
+    elif isinstance(raw, str):
+        # Скаляр вместо списка: нормализуем в одно имя, а не в символы.
+        items = [raw]
+    else:
+        try:
+            items = list(raw)  # dict -> ключи, set -> элементы (как раньше)
+        except TypeError:
+            items = [raw]  # int/float: одно заведомо неверное имя
+    for item in items:
         name = str(item).strip()
         if name and name not in names:
             names.append(name)
@@ -742,9 +829,11 @@ def expand_profiles(workdir: Path, manifest: dict[str, Any]) -> list[dict[str, A
     Явный `mode:` приоритетен. Если его нет — `profile:`/`profiles:` (алиасы
     на режимы). Если ничего не объявлен — автодетект по содержимому checkout'а.
     """
-    options_all = manifest.get("profile_options") or {}
-    if not isinstance(options_all, dict):
+    options_all = manifest.get("profile_options")
+    if options_all is None:
         options_all = {}
+    elif not isinstance(options_all, dict):
+        return [fail_check("mode:options", "profile_options must be a mapping")]
     try:
         modes = _modes_from_manifest(manifest)
     except HarnessError as exc:
@@ -761,17 +850,17 @@ def expand_profiles(workdir: Path, manifest: dict[str, Any]) -> list[dict[str, A
             return [fail_check("mode:auto-detect", str(exc))]
     checks: list[dict[str, Any]] = []
     for mode in modes:
-        options = _mode_options(options_all, mode)
-        # Явный режим — строгий; авто-режим — терпимый.
-        options["strict"] = explicit
-        # Явный static-site на Node/Vite-проекте — конфликт (fail-closed),
-        # не добавляем проверки сайта.
-        if explicit and mode == SITE:
-            conflict = profile_conflict(workdir, STATIC_SITE)
-            if conflict:
-                checks.append(fail_check(f"mode:{mode}", conflict, profile=str(mode)))
-                continue
         try:
+            options = _mode_options(options_all, mode)
+            # Явный режим — строгий; авто-режим — терпимый.
+            options["strict"] = explicit
+            # Явный static-site на Node/Vite-проекте — конфликт (fail-closed),
+            # не добавляем проверки сайта.
+            if explicit and mode == SITE:
+                conflict = profile_conflict(workdir, STATIC_SITE)
+                if conflict:
+                    checks.append(fail_check(f"mode:{mode}", conflict, profile=str(mode)))
+                    continue
             checks.extend(mode_checks(workdir, mode, options))
         except HarnessError as exc:
             checks.append(fail_check(f"mode:{mode}", str(exc), profile=str(mode)))

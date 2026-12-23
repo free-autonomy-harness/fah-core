@@ -38,7 +38,7 @@ class AbBatchWorkflowTest(unittest.TestCase):
         inputs = self.triggers["workflow_dispatch"]["inputs"]
         self.assertEqual(inputs["pairs_file"]["default"], "scripts/ab_batch.yml")
         self.assertEqual(inputs["pairs"]["default"], "")
-        self.assertEqual(inputs["model_route"]["default"], "glm-5.3-flash-nvidia")
+        self.assertEqual(inputs["model_route"]["default"], "nemotron-super-vl-nvidia")
         self.assertEqual(inputs["target"]["default"], "fain")
         self.assertEqual(str(inputs["max_pairs"]["default"]), "1")
         self.assertIs(inputs["dry_run"]["default"], True)

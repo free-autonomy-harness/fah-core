@@ -35,7 +35,6 @@ GUARDED = {
     "daily.yml": "daily",
     "dispatch.yml": "dispatch",
     "harness-edit.yml": "harness-edit",
-    "harness2-lab.yml": "lab",
     "health.yml": "health",
     "issues-cleanup.yml": "cleanup",
     "publish.yml": "publish",
@@ -52,9 +51,14 @@ TRIGGERS = {
     "app-check.yml": {"workflow_dispatch"},
     "chronicle.yml": {"schedule", "workflow_dispatch", "workflow_run"},
     "daily.yml": {"schedule", "workflow_dispatch"},
-    "dispatch.yml": {"schedule", "workflow_dispatch", "issues", "issue_comment"},
+    "dispatch.yml": {
+        "schedule",
+        "workflow_dispatch",
+        "issues",
+        "issue_comment",
+        "repository_dispatch",
+    },
     "harness-edit.yml": {"workflow_dispatch", "repository_dispatch"},
-    "harness2-lab.yml": {"workflow_dispatch"},
     "health.yml": {"workflow_dispatch", "schedule", "workflow_run"},
     "issues-cleanup.yml": {"workflow_dispatch", "schedule"},
     "publish.yml": {"workflow_dispatch"},
@@ -78,6 +82,13 @@ DISPATCH_OLD_CONDITION = (
     " && github.event.sender.type != 'Bot'"
     " && github.event.comment.user.login != 'free-autonomy-harness-bot[bot]'"
     " && startsWith(github.event.comment.body, '/harness ')))"
+)
+
+# merge-failure обрабатывает отдельный job с собственными правами
+# (issues: write только там), поэтому основной dispatch job его исключает.
+DISPATCH_MERGE_FAILURE_EXCLUSION = (
+    "!(github.event_name == 'repository_dispatch'"
+    " && github.event.action == 'merge-failure')"
 )
 
 
@@ -187,7 +198,13 @@ class WorkflowRefGuardTest(unittest.TestCase):
 
     def test_dispatch_keeps_event_matrix_under_guard(self) -> None:
         actual = normalized(job_if(load("dispatch.yml"), "dispatch"))
-        self.assertEqual(actual, normalized(f"({GUARD}) && {DISPATCH_OLD_CONDITION}"))
+        self.assertEqual(
+            actual,
+            normalized(
+                f"({GUARD}) && {DISPATCH_OLD_CONDITION}"
+                f" && {DISPATCH_MERGE_FAILURE_EXCLUSION}"
+            ),
+        )
 
     def test_target_register_only_dispatch_job_is_guarded(self) -> None:
         doc = load("target-register.yml")

@@ -251,6 +251,22 @@ class PlanClosuresTest(unittest.TestCase):
                 )
                 self.assertEqual(plan([created, bootstrap]), [])
 
+    def test_autocreated_done_respects_all_protected_labels(self) -> None:
+        """Любой PROTECTED_LABEL сильнее autocreated-done: publish/дневник тоже."""
+        bootstrap = issue(
+            178,
+            ["harness:task", "target:fah-docs"],
+            title="[fah-docs] Bootstrap o/fah-docs: репозиторий к работе",
+        )
+        for label in sorted(issues_cleanup.PROTECTED_LABELS):
+            with self.subTest(label=label):
+                created = issue(
+                    169,
+                    ["harness:task", "harness:autocreated", "target:fah-docs", label],
+                    title="Создать репо fah-docs",
+                )
+                self.assertEqual(plan([created, bootstrap]), [])
+
     def test_bootstrap_with_project_label_counts_as_live(self) -> None:
         created = issue(
             169,
@@ -311,6 +327,23 @@ class PlanClosuresTest(unittest.TestCase):
             with self.subTest(**kwargs):
                 with self.assertRaises(ValueError):
                     plan([], **kwargs)
+
+    def test_parked_publish_issue_is_never_archived(self) -> None:
+        # Запаркованный publish ждёт Depends-on: resume_publish повторит
+        # publish после выполнения зависимостей, закрывать его за давностью
+        # нельзя (T45: harness:publish добавлен в KEEP_LABELS).
+        parked_failed = issue(77, ["harness:publish", "harness:failed"],
+                              age_hours=500.0)
+        parked_dry = issue(78, ["harness:publish", "harness:dry-run"],
+                           age_hours=500.0)
+        plan = issues_cleanup.plan_closures(
+            [parked_failed, parked_dry], now=NOW, ab_age_hours=24,
+            failed_age_days=3, dry_age_days=3,
+        )
+        self.assertEqual(plan, [])
+
+    def test_publish_label_is_kept(self) -> None:
+        self.assertIn("harness:publish", issues_cleanup.KEEP_LABELS)
 
 
 class RunCleanupTest(unittest.TestCase):

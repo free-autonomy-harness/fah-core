@@ -200,6 +200,16 @@ class TestCheckApp(unittest.TestCase):
         self.assertEqual(status, 502)
         self.assertIn("502 Bad Gateway", data.get("raw", ""))
 
+    def test_parse_json_body_fails_closed_on_json_limits(self) -> None:
+        # Ответ API не доверенный: лимит цифр int и глубокая вложенность.
+        payloads = [('{"a": ' * 100000 + "1" + "}" * 100000).encode()]
+        if sys.get_int_max_str_digits():
+            payloads.append(('{"n": ' + "9" * 5000 + "}").encode())
+        for raw in payloads:
+            with self.subTest(size=len(raw)):
+                data = check_app._parse_json_body(raw)
+                self.assertIn("raw", data)
+
 
 if __name__ == "__main__":
     unittest.main()

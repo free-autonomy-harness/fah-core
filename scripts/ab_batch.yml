@@ -41,7 +41,7 @@ arm_profiles:
   full: [memory_full, en_prompt]
 
 target: fain
-model_route: glm-5.3-flash-nvidia
+model_route: nemotron-super-vl-nvidia
 issue_repo: free-autonomy-harness/fah-core
 work_repo: free-autonomy-harness/fah-work
 

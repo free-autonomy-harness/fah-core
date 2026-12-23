@@ -128,7 +128,7 @@ def make_cfg(tmpdir: str, **overrides):
         "target_repo": "o/fain",
         "issue_repo": "o/fah-core",
         "work_repo": "o/fah-work",
-        "model_route": "glm-5.3-flash-nvidia",
+        "model_route": "nemotron-super-vl-nvidia",
         "chain": list(ab_batch.DEFAULT_CHAIN),
         "dry_run": True,
         "max_pairs": None,
@@ -161,7 +161,7 @@ class NormalizeLlmTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "m.yml"
             path.write_text(
-                "target: fain\nmodel_route: glm-5.3-flash-nvidia\n"
+                "target: fain\nmodel_route: nemotron-super-vl-nvidia\n"
                 "pairs:\n"
                 "  - {pair: pair11, baseline: 46, retrieved: 47, llm: freellmapi}\n"
                 "  - {pair: pair12, baseline: 70, retrieved: 71}\n",

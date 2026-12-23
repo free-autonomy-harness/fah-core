@@ -17,6 +17,7 @@ from scripts.common import (
     canonical_target_alias,
     extract_marked_json,
     load_target,
+    redact_secrets,
     state_comment,
     state_extra,
     target_alias,
@@ -110,6 +111,45 @@ class CommonTest(unittest.TestCase):
         self.assertIn("| route | calls |", updated)
         # JSON-блок остался единственным и разбирается как раньше.
         self.assertEqual(extract_marked_json(updated, STATE_MARKER)["iteration"], 2)
+
+    def test_upsert_state_tolerates_infinite_comment_id(self) -> None:
+        """int(Infinity) из JSON API не роняет запись: публикуем новый комментарий."""
+        bot = "free-autonomy-harness-bot[bot]"
+        api = mock.Mock()
+        api.issue_comments.return_value = [
+            {
+                "id": float("inf"),
+                "user": {"login": bot},
+                "body": marked(STATE_MARKER, {"iteration": 1}),
+            }
+        ]
+        action = upsert_state(api, "o/r", 10, {"iteration": 2}, bot_login=bot)
+        self.assertEqual(action, "created")
+        api.update_comment.assert_not_called()
+        api.comment.assert_called_once()
+
+    def test_upsert_state_infinite_comment_id_fails_closed_on_cas(self) -> None:
+        """Compare-and-set с нечитаемым id не затирает чужой комментарий."""
+        bot = "free-autonomy-harness-bot[bot]"
+        api = mock.Mock()
+        api.issue_comments.return_value = [
+            {
+                "id": float("inf"),
+                "user": {"login": bot},
+                "body": marked(STATE_MARKER, {"iteration": 1}),
+            }
+        ]
+        with self.assertRaises(HarnessError):
+            upsert_state(
+                api,
+                "o/r",
+                10,
+                {"iteration": 2},
+                bot_login=bot,
+                expected_comment_id=7,
+            )
+        api.update_comment.assert_not_called()
+        api.comment.assert_not_called()
 
     def test_state_extra_returns_empty_without_marker(self) -> None:
         self.assertEqual(state_extra("просто текст"), "")
@@ -480,6 +520,84 @@ class CommonTest(unittest.TestCase):
             load_state('{"plan":"everything"}')
         with self.assertRaises(Exception):
             load_state('{"iteration":"two"}')
+
+
+class RedactSecretsTest(unittest.TestCase):
+    """Значения секретов не попадают в публичный текст (инвентарь O)."""
+
+    @staticmethod
+    def redact(text: str, env: dict[str, str]) -> str:
+        with mock.patch.dict(os.environ, env, clear=True):
+            return redact_secrets(text)
+
+    def test_numbered_provider_key_names_are_redacted(self) -> None:
+        env = {
+            "NVIDIA_API_KEY_2": "nvapi-secret-value-two",
+            "SUBQ_API_KEY_2": "subq-secret-value-two",
+            "SUBQ_API_KEY_16": "subq-secret-value-sixteen",
+        }
+        text = (
+            "nvidia=nvapi-secret-value-two subq=subq-secret-value-two "
+            "subq16=subq-secret-value-sixteen"
+        )
+        out = self.redact(text, env)
+        for value in env.values():
+            self.assertNotIn(value, out)
+        self.assertEqual(out.count("***"), 3)
+
+    def test_base_names_without_suffix_are_still_redacted(self) -> None:
+        env = {
+            "NVIDIA_API_KEY": "nvapi-secret-value-base",
+            "SUBQ_API_KEY": "subq-secret-value-base",
+            "GH_TOKEN": "gh-secret-value-base",
+        }
+        text = "nvidia=nvapi-secret-value-base subq=subq-secret-value-base gh=gh-secret-value-base"
+        out = self.redact(text, env)
+        for value in env.values():
+            self.assertNotIn(value, out)
+
+    def test_secret_name_may_be_printed_value_must_not(self) -> None:
+        out = self.redact("NVIDIA_API_KEY_2=nvapi-secret-value-two", {"NVIDIA_API_KEY_2": "nvapi-secret-value-two"})
+        self.assertIn("NVIDIA_API_KEY_2", out)
+        self.assertNotIn("nvapi-secret-value-two", out)
+        self.assertIn("***", out)
+
+    def test_unrelated_numbered_variables_are_not_redacted(self) -> None:
+        env = {
+            "HTTP_PORT_2": "port-8080-value",
+            "MAX_TOKENS_2": "tokens-limit-value",
+            "BATCH_SIZE_2": "batch-size-value",
+        }
+        text = "port-8080-value tokens-limit-value batch-size-value"
+        self.assertEqual(self.redact(text, env), text)
+
+    def test_numeric_suffix_has_no_upper_bound(self) -> None:
+        # `_1` (нижняя граница), `_17` (за верхней границей allowlist) и `_01`
+        # (ведущий ноль) — всё числовой суффикс поверх секретного base-имени.
+        env = {
+            "DEMO_API_KEY_1": "aaaaaaaa1",
+            "DEMO_API_KEY_17": "bbbbbbbb17",
+            "DEMO_API_KEY_01": "cccccccc01",
+        }
+        text = "one=aaaaaaaa1 seventeen=bbbbbbbb17 zeroone=cccccccc01"
+        out = self.redact(text, env)
+        for value in env.values():
+            self.assertNotIn(value, out)
+        self.assertEqual(out.count("***"), 3)
+
+    def test_non_numeric_suffix_is_not_matched(self) -> None:
+        # Прежнее поведение зафиксировано явно: `_x` не числовой суффикс.
+        env = {"DEMO_API_KEY_x": "ddddddddx"}
+        text = "x=ddddddddx"
+        self.assertEqual(self.redact(text, env), text)
+
+    def test_longest_secret_is_replaced_first(self) -> None:
+        env = {"DEMO_API_KEY": "aaaaaaaa", "DEMO_API_KEY_2": "aaaaaaaa1234"}
+        self.assertEqual(self.redact("value=aaaaaaaa1234", env), "value=***")
+
+    def test_short_or_empty_values_are_left_alone(self) -> None:
+        env = {"DEMO_API_KEY_2": "short", "DEMO_API_KEY": ""}
+        self.assertEqual(self.redact("short", env), "short")
 
 
 if __name__ == "__main__":

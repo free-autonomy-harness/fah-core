@@ -14,7 +14,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from scripts.common import GitHub, state_comment  # noqa: E402
+from scripts.common import STATE_MARKER, GitHub, state_comment  # noqa: E402
 from scripts.failures import (  # noqa: E402
     BLOCK_AFTER,
     GLOBAL_PAUSE_AFTER,
@@ -134,6 +134,23 @@ class PerIssueFailuresTest(unittest.TestCase):
     def test_state_comment_renders_failures(self) -> None:
         body = state_comment({"failures": 2})
         self.assertIn("Ошибок подряд в этой задаче: **2**", body)
+
+    def test_state_comment_renders_infinite_failures_as_zero(self) -> None:
+        """Infinity из json.loads: int() → OverflowError, а не трейсбек."""
+        body = state_comment({"failures": float("inf")})
+        self.assertIn("Ошибок подряд в этой задаче: **0**", body)
+
+    def test_read_failures_tolerates_infinite_counter(self) -> None:
+        """Счётчик Infinity в state-комментарии читается как 0, без падения."""
+        gh = FakeGitHub()  # type: ignore[arg-type]
+        gh.comments[14] = [
+            {
+                "id": 1,
+                "body": f"text\n\n{STATE_MARKER}\n```json\n{{\"failures\": Infinity}}\n```\n",
+                "user": {"login": "free-autonomy-harness-bot[bot]"},
+            }
+        ]
+        self.assertEqual(read_failures(gh, "o/core", 14), 0)
 
     def test_thresholds(self) -> None:
         self.assertEqual(BLOCK_AFTER, 2)

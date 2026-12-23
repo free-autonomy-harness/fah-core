@@ -35,15 +35,20 @@ from scripts.common import (  # noqa: E402
     PROJECT_LABEL,
     TARGETS_DIR,
     auto_grant_labels,
+    contains_secret_value,
     env,
+    extract_marked_json,
     issue_labels,
+    latest_marked_comment,
     live_issue_labels,
     load_progress,
     load_target,
     parse_state_comment,
     previous_run_snapshot,
     redact_secret_values,
+    redact_secrets,
     target_alias,
+    target_name_index,
     target_variable_name,
     truthy,
     truncate,
@@ -63,7 +68,24 @@ from scripts.slot_lease import (  # noqa: E402
 )
 from scripts import subissues  # noqa: E402
 from scripts import target_register  # noqa: E402
+from scripts.deps import DependencyChecker, DepStatus, dep_status_detail  # noqa: E402
 from scripts.target_register import new_target_manifest  # noqa: E402
+# merge-failure (U3): сигнал merger'а планируется теми же чистыми функциями,
+# что и U1/U4 unconfirmed-issue. Импорт не тянет сеть: модули чистые.
+from scripts.unconfirmed_issue import (  # noqa: E402
+    DEFAULT_CAP as UNCONFIRMED_CAP,
+    ERROR_CLASSES as UNCONFIRMED_ERROR_CLASSES,
+    MARKER_CLOSE as UNCONFIRMED_MARKER_CLOSE,
+    MARKER_OPEN as UNCONFIRMED_MARKER_OPEN,
+    MARKER_RE as UNCONFIRMED_MARKER_RE,
+    UNCONFIRMED_LABEL,
+    build_issue_body as build_unconfirmed_issue_body,
+    build_issue_title as build_unconfirmed_issue_title,
+    plan_unconfirmed_action,
+)
+from scripts.unconfirmed_triage import (  # noqa: E402
+    build_triage_comment as build_unconfirmed_triage_comment,
+)
 
 
 ALLOWED_TASK_AUTHORS = frozenset({"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"})
@@ -1029,6 +1051,63 @@ def fail_issue(api: GitHub, repo: str, number: int, reason: str, *, stage: str =
     )
 
 
+def dependency_status(
+    api: GitHub,
+    repo: str,
+    number: int,
+    issue: dict[str, Any],
+    checker: DependencyChecker | None = None,
+) -> DepStatus:
+    """Статус Depends-on из тела issue (тело — только из снимка очереди)."""
+    body = str((issue or {}).get("body") or "")
+    return (checker or DependencyChecker(api)).check(repo, number, body)
+
+
+def handle_dependency_status(
+    api: GitHub,
+    repo: str,
+    number: int,
+    status: DepStatus,
+    *,
+    remove_publish_label: bool = False,
+) -> bool:
+    """Применить gate-исход; True — вызывающий код должен пропустить issue.
+
+    pending/error → defer: ``queued.pending`` с деталями, queue-лейблы
+    (task/continue, а в resume — и harness:publish) сохраняются, задача
+    не фейлится. invalid → ``fail_issue`` + комментарий; в resume-пути
+    дополнительно снимается ``harness:publish``, иначе задача зациклилась
+    бы между resume и fail.
+    """
+    if status.ok:
+        return False
+    detail = dep_status_detail(status)
+    if status.state == "invalid":
+        if remove_publish_label:
+            api.remove_label(repo, number, "harness:publish")
+        fail_issue(api, repo, number, f"Depends-on invalid: {detail}")
+        api.comment(
+            repo,
+            number,
+            "## Harness: некорректные зависимости Depends-on\n\n"
+            f"```\n{truncate(detail, 1000)}\n```\n\n"
+            "Исправьте строки `Depends-on:` в теле issue "
+            "(формат: `Depends-on: #294, #296` или `Depends-on: owner/repo#30`; "
+            "зависимости/циклы/self-dependency недопустимы), затем верните "
+            "`harness:task`.",
+        )
+        log(f"issue #{number}: Depends-on invalid ({detail[:160]}) — failed")
+        return True
+    upsert_progress(
+        api,
+        repo,
+        number,
+        queued={"state": "pending", "detail": f"Depends-on: {detail}"},
+    )
+    log(f"issue #{number}: Depends-on {status.state} ({detail[:160]}) — deferred")
+    return True
+
+
 def age_minutes(issue: dict) -> float:
     raw = str(issue.get("updated_at") or "")
     if not raw:
@@ -1506,8 +1585,15 @@ def _state_run_id(api: GitHub, repo: str, number: int) -> str:
 
 
 def resume_publish(api: GitHub, core_repo: str, work_repo: str) -> int:
-    """По лейблу harness:publish повторить publish для уже созданного PR."""
+    """По лейблу harness:publish повторить publish для уже созданного PR.
+
+    Dry-run issue не мержится: ``harness:dry-run``, сохранённый парковкой
+    (R2=a), восстанавливается вместе с queue-лейблом task, publish-запрос
+    снимается; задача возвращается в обычную dry-run-очередь до снятия
+    лейбла оператором (или ``core / resume``).
+    """
     resumed = 0
+    dep_checker = DependencyChecker(api)
     for issue in api.list_issues(core_repo, labels="harness:publish"):
         number = int(issue["number"])
         # list_issues — stale snapshot.  Повтор publish способен прийти по
@@ -1531,6 +1617,40 @@ def resume_publish(api: GitHub, core_repo: str, work_repo: str) -> int:
         if not author_allowed(association, (issue.get("user") or {}).get("login", "")):
             api.remove_label(core_repo, number, "harness:publish")
             api.comment(core_repo, number, "Publish отклонён: автор не доверен.")
+            continue
+        # R2=a (владелец 2026-12-20): harness:dry-run сохраняется park'ом и не
+        # обходится forced merge'ом resume. Восстанавливаем штатную dry-run-
+        # парковку: dry-run гарантированно на месте (идемпотентно), queue-лейбл
+        # task возвращается (dispatch пропускает dry-run до его снятия), а
+        # publish-запрос снимается. Снятие dry-run оператором (или core /
+        # resume) снова вернёт задачу в обычную очередь publish.
+        if DRY_RUN_LABEL in live:
+            try:
+                api.add_labels(
+                    core_repo, number, [DRY_RUN_LABEL, "harness:task"]
+                )
+                api.remove_label(core_repo, number, "harness:publish")
+            except Exception as exc:  # noqa: BLE001 — restore fail-soft
+                log(f"issue #{number}: cannot restore dry-run park ({exc})")
+                continue
+            upsert_progress(
+                api,
+                core_repo,
+                number,
+                preserve_terminal=True,
+                queued={"state": "pending", "detail": DRY_RUN_PENDING_DETAIL},
+            )
+            log(
+                f"issue #{number}: dry-run preserved; publish resume skipped "
+                "until harness:dry-run is released"
+            )
+            continue
+        # Depends-on gate: pending/error оставляет harness:publish на месте
+        # (следующий dispatch повторит проверку), invalid — fail_issue.
+        status = dependency_status(api, core_repo, number, issue, dep_checker)
+        if handle_dependency_status(
+            api, core_repo, number, status, remove_publish_label=True
+        ):
             continue
         target = target_alias(live)
         if not target:
@@ -3822,6 +3942,958 @@ def triage_issue(
     return None
 
 
+# ---------------------------------------------------------------------------
+# review-fix: repository_dispatch от merger'а (fah-manage-settings#138).
+#
+# PR-review failure лечится БЕЗ issue: merger присылает masked review-fix-spec,
+# core строго валидирует payload, дедупит запуски по head_sha и капит их на PR.
+# Контракт события (владелец, 2026-12-20):
+#   event_type: review-fix
+#   client_payload: {repo, pr, head_sha, head_ref, base_sha, spec}
+# Принимаются ровно две формы client_payload:
+#   1) canonical -- контракт выше (ровно REVIEW_FIX_PAYLOAD_KEYS);
+#   2) merger-shape -- плоский review_fix_spec из #138: {version, kind,
+#      emitted, repo, pr, head_sha, head_ref, review_run_id,
+#      review_details_url, title, summary, points, signal_ordinal, cap,
+#      capped, instruction, action} (+ необязательный base_sha).
+# Merger-форма нормализуется в canonical ДО строгой валидации:
+#   base_sha = payload.base_sha, иначе head_sha PR (ничего не выдумываем);
+#   spec.title = первая непустая строка title, иначе summary;
+#   summary/points/instruction/capped/review_run_id/details_url -- из
+#   одноимённых merger-полей (review_details_url -> details_url).
+# Неизвестные поля не проходят ни в одной форме, строгость не ослабляется.
+# Ничего из payload не печатается целиком: логи несут только координаты PR и
+# причины отказа. Строки spec отклоняются как секретоподобные до любых логов
+# (SECRET_VALUE_RES + env-style имена + фактические значения env-секретов).
+# ---------------------------------------------------------------------------
+
+REVIEW_FIX_EVENT = "review-fix"
+REVIEW_FIX_MARKER = "<!-- harness-review-fix v1 -->"
+# Не более двух запусков на PR: третий review-fix по тому же PR не стартует.
+REVIEW_FIX_MAX_RUNS = 2
+REVIEW_FIX_SUMMARY_LIMIT = 2000
+REVIEW_FIX_POINTS_LIMIT = 20
+REVIEW_FIX_POINT_LIMIT = 1000
+REVIEW_FIX_TITLE_LIMIT = 500
+REVIEW_FIX_INSTRUCTION_LIMIT = 8000
+REVIEW_FIX_URL_LIMIT = 2000
+REVIEW_FIX_SHA_RE = re.compile(r"[0-9a-f]{40}")
+REVIEW_FIX_REPO_RE = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*"
+)
+# env-style ИМЕНА секретов (SUBQ_API_KEY, APP_PRIVATE_KEY, github_token) и
+# формы key=value. Одиночное слово «token» не отклоняется: это не имя секрета.
+REVIEW_FIX_SECRET_NAME_RE = re.compile(
+    r"(?i)(?<![a-z0-9])(?:[a-z0-9]+[_-])+(?:key|token|secret|password|passwd)"
+    r"(?![a-z0-9])"
+    r"|\b(?:key|token|secret|password|passwd)\s*[:=]\s*\S{6,}"
+)
+REVIEW_FIX_BEARER_RE = re.compile(r"(?i)\bbearer\s+\S+")
+REVIEW_FIX_PAYLOAD_KEYS = frozenset(
+    {"repo", "pr", "head_sha", "head_ref", "base_sha", "spec"}
+)
+REVIEW_FIX_SPEC_KEYS = frozenset(
+    {
+        "title",
+        "summary",
+        "points",
+        "instruction",
+        "capped",
+        "review_run_id",
+        "details_url",
+    }
+)
+# Merger-форма fah-manage-settings#138 (build_review_fix_spec): плоский
+# review_fix_spec. Обязательные ключи -- ровно то, что merger кладёт в
+# emitted=true; base_sha merger пока не шлёт, но если пришлёт -- примем его
+# вместо head_sha. Любой другой ключ = отказ (контракт жёсткий с обеих сторон).
+REVIEW_FIX_MERGER_KEYS = frozenset(
+    {
+        "version",
+        "kind",
+        "emitted",
+        "repo",
+        "pr",
+        "head_sha",
+        "head_ref",
+        "review_run_id",
+        "review_details_url",
+        "title",
+        "summary",
+        "points",
+        "signal_ordinal",
+        "cap",
+        "capped",
+        "instruction",
+        "action",
+    }
+)
+REVIEW_FIX_MERGER_OPTIONAL_KEYS = frozenset({"base_sha"})
+REVIEW_FIX_MERGER_VERSION = 1
+REVIEW_FIX_MERGER_ACTIONS = frozenset({"spec-only", "cap-reached"})
+REVIEW_FIX_RUN_STATES = frozenset({"dispatching", "launched", "failed"})
+# Состояния, которые считаются запуском для дедупа и капа: failed не считается,
+# чтобы упавший dispatch можно было повторить новым событием.
+REVIEW_FIX_COUNTED_STATES = frozenset({"dispatching", "launched"})
+
+# Куда уходит принятый review-fix: fah-work/.github/workflows/review-fix.yml
+# (repository_dispatch type review-fix, контракт work#80). client_payload --
+# ровно canonical request ({repo, pr, head_sha, head_ref, base_sha, spec});
+# значения не логируются.
+
+
+class ReviewFixPayloadError(HarnessError):
+    """Невалидный review-fix payload/ledger: явный отказ без эха значений."""
+
+
+def _review_fix_reject_secret(field: str, text: str) -> None:
+    """Отклонить секретоподобную строку ДО логов; само значение не цитируется."""
+    if (
+        contains_secret_value(text)
+        or redact_secrets(text) != text
+        or REVIEW_FIX_SECRET_NAME_RE.search(text)
+        or REVIEW_FIX_BEARER_RE.search(text)
+    ):
+        raise ReviewFixPayloadError(f"{field}: секретоподобная строка отклонена")
+
+
+def _review_fix_text(
+    value: Any, field: str, *, limit: int, required: bool = True
+) -> str:
+    if not isinstance(value, str):
+        raise ReviewFixPayloadError(f"{field}: ожидается строка")
+    text = value.strip()
+    if required and not text:
+        raise ReviewFixPayloadError(f"{field}: пустая строка")
+    if len(text) > limit:
+        raise ReviewFixPayloadError(f"{field}: длина {len(text)} больше лимита {limit}")
+    if any(ord(ch) < 32 and ch not in "\n\t" for ch in text):
+        raise ReviewFixPayloadError(f"{field}: управляющие символы")
+    _review_fix_reject_secret(field, text)
+    return text
+
+
+def _review_fix_repo(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ReviewFixPayloadError("repo: ожидается строка")
+    repo = value.strip()
+    if not REVIEW_FIX_REPO_RE.fullmatch(repo) or repo.count("/") != 1:
+        raise ReviewFixPayloadError("repo: ожидается owner/name")
+    owner, name = repo.split("/", 1)
+    if (
+        ".." in repo
+        or owner.endswith(("-", "."))
+        or name in {".", ".."}
+        or name.endswith(".git")
+    ):
+        raise ReviewFixPayloadError("repo: недопустимое имя owner/name")
+    return repo
+
+
+def _review_fix_pr(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ReviewFixPayloadError("pr: ожидается положительный int")
+    return value
+
+
+def _review_fix_sha(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not REVIEW_FIX_SHA_RE.fullmatch(value):
+        raise ReviewFixPayloadError(f"{field}: ожидается ровно 40 lowercase hex")
+    return value
+
+
+def _review_fix_ref(value: Any) -> str:
+    """Безопасная branch-форма по правилам git check-ref-format (без shell)."""
+    if not isinstance(value, str):
+        raise ReviewFixPayloadError("head_ref: ожидается строка")
+    ref = value.strip()
+    if not ref or len(ref) > 255 or ref == "@":
+        raise ReviewFixPayloadError("head_ref: пустая/слишком длинная ветка")
+    if any(ord(ch) < 32 or ch == "\x7f" or ch in " ~^:?*[\\" for ch in ref):
+        raise ReviewFixPayloadError("head_ref: недопустимые символы")
+    if ".." in ref or "@{" in ref or "//" in ref:
+        raise ReviewFixPayloadError("head_ref: недопустимая последовательность")
+    if ref.startswith(("/", "-", ".")) or ref.endswith(("/", ".")):
+        raise ReviewFixPayloadError("head_ref: недопустимые края")
+    for part in ref.split("/"):
+        if not part or part.startswith(".") or part.endswith((".", ".lock")):
+            raise ReviewFixPayloadError("head_ref: недопустимый компонент")
+    return ref
+
+
+def _review_fix_run_id(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ReviewFixPayloadError("spec.review_run_id: ожидается null или положительный int")
+    return value
+
+
+def _review_fix_url(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ReviewFixPayloadError("spec.details_url: ожидается null или строка")
+    url = value.strip()
+    if not url:
+        return None
+    if (
+        len(url) > REVIEW_FIX_URL_LIMIT
+        or not url.startswith(("https://", "http://"))
+        or any(ch.isspace() or ord(ch) < 32 for ch in url)
+    ):
+        raise ReviewFixPayloadError("spec.details_url: ожидается http(s) URL")
+    _review_fix_reject_secret("spec.details_url", url)
+    return url
+
+
+def _review_fix_first_line(text: str) -> str:
+    """Первая непустая строка (title/summary merger'а) без хвоста."""
+    for line in text.splitlines():
+        line = line.strip()
+        if line:
+            return line
+    return ""
+
+
+def _review_fix_merger_shape(payload: dict[str, Any]) -> bool:
+    """Похоже ли на merger review_fix_spec (#138), а не на canonical payload.
+
+    Признак -- поля, которых нет в canonical: kind/cap/version. Точный набор
+    ключей проверяется отдельно; canonical-форма сюда не попадает, потому что
+    её ключи совпадают ровно с REVIEW_FIX_PAYLOAD_KEYS.
+    """
+    return "kind" in payload or "cap" in payload or "version" in payload
+
+
+def _review_fix_merger_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Merger review_fix_spec -> canonical payload (без ослабления проверок).
+
+    Значения не маскируются и не переписываются: canonical-валидация ниже
+    сама отклоняет секретоподобные строки, не эхуя их. Здесь только строгая
+    сверка набора ключей и перенос полей.
+    """
+    keys = set(payload)
+    allowed = REVIEW_FIX_MERGER_KEYS | REVIEW_FIX_MERGER_OPTIONAL_KEYS
+    if not REVIEW_FIX_MERGER_KEYS <= keys or not keys <= allowed:
+        raise ReviewFixPayloadError(
+            "merger payload keys mismatch: missing="
+            f"{sorted(REVIEW_FIX_MERGER_KEYS - keys)} "
+            f"unknown={sorted(keys - allowed)}"
+        )
+    if payload["emitted"] is not True:
+        raise ReviewFixPayloadError(
+            "emitted: merger review-fix spec не сформирована (ожидается true)"
+        )
+    kind = payload["kind"]
+    if not isinstance(kind, str) or not kind.startswith("review-fix"):
+        raise ReviewFixPayloadError("kind: ожидается review-fix*")
+    version = payload["version"]
+    if (
+        isinstance(version, bool)
+        or not isinstance(version, int)
+        or version != REVIEW_FIX_MERGER_VERSION
+    ):
+        raise ReviewFixPayloadError(
+            f"version: поддерживается только {REVIEW_FIX_MERGER_VERSION}"
+        )
+    cap = payload["cap"]
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0:
+        raise ReviewFixPayloadError("cap: ожидается положительный int")
+    ordinal = payload["signal_ordinal"]
+    if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal <= 0:
+        raise ReviewFixPayloadError("signal_ordinal: ожидается положительный int")
+    capped = payload["capped"]
+    if not isinstance(capped, bool):
+        raise ReviewFixPayloadError("capped: ожидается bool")
+    action = payload["action"]
+    if not isinstance(action, str) or action not in REVIEW_FIX_MERGER_ACTIONS:
+        raise ReviewFixPayloadError(
+            "action: ожидается spec-only или cap-reached"
+        )
+    if capped != (action == "cap-reached"):
+        raise ReviewFixPayloadError("action: не согласован с capped")
+    title = payload["title"]
+    summary = payload["summary"]
+    if not isinstance(title, str):
+        raise ReviewFixPayloadError("title: ожидается строка")
+    if not isinstance(summary, str):
+        raise ReviewFixPayloadError("summary: ожидается строка")
+    # base_sha merger не шлёт: честный источник -- head_sha самого PR
+    # (агент стартует ровно с текущего коммита ветки). Ничего не выдумываем:
+    # если нет ни base_sha, ни head_sha -- явный fail-closed.
+    base_sha = payload.get("base_sha")
+    if base_sha is None or base_sha == "":
+        base_sha = payload.get("head_sha")
+    if base_sha is None or base_sha == "":
+        raise ReviewFixPayloadError(
+            "base_sha: нет ни base_sha, ни head_sha -- fail-closed, не выдумываем"
+        )
+    return {
+        "repo": payload["repo"],
+        "pr": payload["pr"],
+        "head_sha": payload["head_sha"],
+        "head_ref": payload["head_ref"],
+        "base_sha": base_sha,
+        "spec": {
+            "title": _review_fix_first_line(title)
+            or _review_fix_first_line(summary),
+            "summary": summary,
+            "points": payload["points"],
+            "instruction": payload["instruction"],
+            "capped": capped,
+            "review_run_id": payload["review_run_id"],
+            "details_url": payload["review_details_url"] or None,
+        },
+    }
+
+
+def normalize_review_fix_payload(payload: Any) -> Any:
+    """Привести известную merger-форму к canonical ДО строгой валидации.
+
+    Canonical payload возвращается как есть (его проверяет
+    validate_review_fix_payload). Не-dict и незнакомые формы тоже как есть:
+    отказ сформулирует canonical-валидация.
+    """
+    if not isinstance(payload, dict):
+        return payload
+    if any(not isinstance(key, str) for key in payload):
+        # JSON-объект всегда со строковыми ключами; иначе sorted() на
+        # смешанных типах упал бы TypeError вместо честного отказа.
+        raise ReviewFixPayloadError("payload keys: ожидаются строки")
+    if set(payload) == REVIEW_FIX_PAYLOAD_KEYS:
+        return payload
+    if _review_fix_merger_shape(payload):
+        return _review_fix_merger_payload(payload)
+    return payload
+
+
+def validate_review_fix_payload(payload: Any) -> dict[str, Any]:
+    """Строгая валидация client_payload review-fix.
+
+    Merger-форма #138 нормализуется в canonical до проверки; canonical и
+    merger-shape -- единственные принимаемые формы, ровно с известными
+    ключами. Возвращает нормализованный словарь; любое отклонение --
+    ReviewFixPayloadError с именем поля (значения не эхуются: они могут быть
+    живыми секретами).
+    """
+    if not isinstance(payload, dict):
+        raise ReviewFixPayloadError("payload: ожидается объект")
+    payload = normalize_review_fix_payload(payload)
+    keys = set(payload)
+    if keys != REVIEW_FIX_PAYLOAD_KEYS:
+        raise ReviewFixPayloadError(
+            "payload keys mismatch: missing="
+            f"{sorted(REVIEW_FIX_PAYLOAD_KEYS - keys)} "
+            f"unknown={sorted(keys - REVIEW_FIX_PAYLOAD_KEYS)}"
+        )
+    spec = payload["spec"]
+    if not isinstance(spec, dict):
+        raise ReviewFixPayloadError("spec: ожидается объект")
+    spec_keys = set(spec)
+    if spec_keys != REVIEW_FIX_SPEC_KEYS:
+        raise ReviewFixPayloadError(
+            "spec keys mismatch: missing="
+            f"{sorted(REVIEW_FIX_SPEC_KEYS - spec_keys)} "
+            f"unknown={sorted(spec_keys - REVIEW_FIX_SPEC_KEYS)}"
+        )
+    points = spec["points"]
+    if not isinstance(points, list):
+        raise ReviewFixPayloadError("spec.points: ожидается список")
+    if len(points) > REVIEW_FIX_POINTS_LIMIT:
+        raise ReviewFixPayloadError(
+            f"spec.points: {len(points)} больше лимита {REVIEW_FIX_POINTS_LIMIT}"
+        )
+    capped = spec["capped"]
+    if not isinstance(capped, bool):
+        raise ReviewFixPayloadError("spec.capped: ожидается bool")
+    return {
+        "repo": _review_fix_repo(payload["repo"]),
+        "pr": _review_fix_pr(payload["pr"]),
+        "head_sha": _review_fix_sha(payload["head_sha"], "head_sha"),
+        "head_ref": _review_fix_ref(payload["head_ref"]),
+        "base_sha": _review_fix_sha(payload["base_sha"], "base_sha"),
+        "spec": {
+            "title": _review_fix_text(
+                spec["title"], "spec.title", limit=REVIEW_FIX_TITLE_LIMIT
+            ),
+            "summary": _review_fix_text(
+                spec["summary"],
+                "spec.summary",
+                limit=REVIEW_FIX_SUMMARY_LIMIT,
+                required=False,
+            ),
+            "points": [
+                _review_fix_text(
+                    point, f"spec.points[{index}]", limit=REVIEW_FIX_POINT_LIMIT
+                )
+                for index, point in enumerate(points)
+            ],
+            "instruction": _review_fix_text(
+                spec["instruction"],
+                "spec.instruction",
+                limit=REVIEW_FIX_INSTRUCTION_LIMIT,
+            ),
+            "capped": capped,
+            "review_run_id": _review_fix_run_id(spec["review_run_id"]),
+            "details_url": _review_fix_url(spec["details_url"]),
+        },
+    }
+
+
+def review_fix_target(api: GitHub, core_repo: str, repo: str) -> str:
+    """owner/name PR-репозитория -> target alias. Fail-closed."""
+    name = repo.split("/", 1)[1].lower()
+    alias = target_name_index().get(name)
+    if not alias:
+        raise ReviewFixPayloadError(
+            f"repo: {repo} не относится ни к одному известному target"
+        )
+    manifest = load_target(
+        alias, bridge=lambda variable: api.get_variable(core_repo, variable)
+    )
+    if str(manifest.get("repo") or "").lower() != repo.lower():
+        raise ReviewFixPayloadError(f"repo: {repo} не совпадает с target {alias}")
+    if manifest.get("enabled") is False:
+        raise ReviewFixPayloadError(f"target {alias} архивирован (enabled: false)")
+    return alias
+
+
+def review_fix_ledger(
+    comments: list[dict[str, Any]], bot_login: str = ""
+) -> dict[str, Any]:
+    """Разобрать ledger review-fix из комментариев PR (append-only runs)."""
+    comment = latest_marked_comment(comments, REVIEW_FIX_MARKER, bot_login)
+    if comment is None:
+        return {"runs": []}
+    data = extract_marked_json(str(comment.get("body") or ""), REVIEW_FIX_MARKER)
+    if not isinstance(data, dict) or not isinstance(data.get("runs"), list):
+        raise ReviewFixPayloadError("ledger: битый маркер review-fix в PR-комментарии")
+    runs: list[dict[str, str]] = []
+    for item in data["runs"]:
+        if not isinstance(item, dict):
+            raise ReviewFixPayloadError("ledger: запись run не объект")
+        sha = item.get("head_sha")
+        state = item.get("state")
+        if not isinstance(sha, str) or not REVIEW_FIX_SHA_RE.fullmatch(sha):
+            raise ReviewFixPayloadError("ledger: head_sha записи не 40 hex")
+        if state not in REVIEW_FIX_RUN_STATES:
+            raise ReviewFixPayloadError("ledger: неизвестное состояние run")
+        runs.append(
+            {"head_sha": sha, "state": str(state), "at": str(item.get("at") or "")[:32]}
+        )
+    return {"runs": runs}
+
+
+def review_fix_decision(
+    ledger: dict[str, Any], head_sha: str, *, max_runs: int = REVIEW_FIX_MAX_RUNS
+) -> str:
+    """launch | duplicate (тот же SHA) | capped (лимит запусков на PR)."""
+    counted = [
+        run
+        for run in ledger.get("runs") or []
+        if run.get("state") in REVIEW_FIX_COUNTED_STATES
+    ]
+    if any(run.get("head_sha") == head_sha for run in counted):
+        return "duplicate"
+    if len(counted) >= max_runs:
+        return "capped"
+    return "launch"
+
+
+def review_fix_comment_body(ledger: dict[str, Any]) -> str:
+    return (
+        "Review-fix ledger (core/dispatch): один запуск на head SHA, "
+        f"не больше {REVIEW_FIX_MAX_RUNS} запусков на PR.\n\n"
+        f"{REVIEW_FIX_MARKER}\n```json\n"
+        f"{json.dumps(ledger, ensure_ascii=False, sort_keys=True, indent=2)}\n"
+        "```\n"
+    )
+
+
+def read_review_fix_ledger(
+    api: GitHub, repo: str, pr: int, bot_login: str
+) -> tuple[dict[str, Any], int | None]:
+    comments = api.issue_comments(repo, pr)
+    ledger = review_fix_ledger(comments, bot_login)
+    comment = latest_marked_comment(comments, REVIEW_FIX_MARKER, bot_login)
+    return ledger, (int(comment["id"]) if comment else None)
+
+
+def write_review_fix_ledger(
+    api: GitHub,
+    repo: str,
+    pr: int,
+    ledger: dict[str, Any],
+    comment_id: int | None,
+) -> int:
+    body = review_fix_comment_body(ledger)
+    if comment_id is None:
+        created = api.comment(repo, pr, body)
+        return int(created["id"])
+    api.update_comment(repo, comment_id, body)
+    return comment_id
+
+
+def handle_review_fix(
+    api: GitHub, core_repo: str, work_repo: str, payload: Any
+) -> int:
+    """Принять review-fix: валидация -> дедуп/кап -> repository_dispatch в fah-work.
+
+    Возвращает код выхода: 0 -- обработано (в т.ч. дедуп/кап/capped), 1 --
+    отклонено или dispatch невозможен/упал. Успех никогда не имитируется:
+    событие review-fix подтверждается только успешным ответом GitHub API, а
+    отсутствие прав на fah-work (403/404) логируется явной причиной.
+    """
+    try:
+        request = validate_review_fix_payload(payload)
+    except ReviewFixPayloadError as exc:
+        log(f"review-fix: payload отклонён: {exc}")
+        return 1
+    repo, pr, head = request["repo"], request["pr"], request["head_sha"]
+    spec = request["spec"]
+    log(
+        f"review-fix: {repo}#{pr} head={head[:12]} ref={request['head_ref']} "
+        f"points={len(spec['points'])} capped={spec['capped']}"
+    )
+    if spec["capped"]:
+        log("review-fix: spec.capped=true -- ревью обрезано, запуск не выполняется")
+        return 0
+    try:
+        target = review_fix_target(api, core_repo, repo)
+    except (ReviewFixPayloadError, HarnessError) as exc:
+        log(f"review-fix: маршрутизация отклонена: {exc}")
+        return 1
+    bot_login = env("HARNESS_BOT_LOGIN") or "free-autonomy-harness-bot[bot]"
+    try:
+        ledger, comment_id = read_review_fix_ledger(api, repo, pr, bot_login)
+    except HarnessError as exc:
+        reason = redact_secret_values(str(exc))[:160]
+        log(f"review-fix: ledger не прочитан ({reason}) -- fail-closed, без запуска")
+        return 1
+    decision = review_fix_decision(ledger, head)
+    if decision == "duplicate":
+        log(
+            f"review-fix: head {head[:12]} уже запускался для {repo}#{pr} -- "
+            "дедуп, повторный запуск запрещён"
+        )
+        return 0
+    if decision == "capped":
+        log(
+            f"review-fix: cap {REVIEW_FIX_MAX_RUNS} запусков на {repo}#{pr} "
+            "исчерпан -- запуск не выполняется"
+        )
+        return 0
+    ledger["runs"].append(
+        {"head_sha": head, "state": "dispatching", "at": utcnow()}
+    )
+    try:
+        comment_id = write_review_fix_ledger(api, repo, pr, ledger, comment_id)
+    except HarnessError as exc:
+        reason = redact_secret_values(str(exc))[:160]
+        log(f"review-fix: ledger не записан ({reason}) -- запуск отменён")
+        return 1
+    try:
+        api.post(
+            f"/repos/{work_repo}/dispatches",
+            {"event_type": REVIEW_FIX_EVENT, "client_payload": request},
+        )
+    except HarnessError as exc:
+        ledger["runs"][-1]["state"] = "failed"
+        try:
+            write_review_fix_ledger(api, repo, pr, ledger, comment_id)
+        except HarnessError:
+            # Ledger не обновлён: запись dispatching не считается запуском
+            # для капа только если состояние failed; лог объясняет риск.
+            log("review-fix: ledger не обновлён после сбоя dispatch")
+        status = getattr(exc, "status", None)
+        if status in (403, 404):
+            log(
+                f"review-fix: repository_dispatch в {work_repo} отклонён "
+                f"(HTTP {status}): у токена нет прав на репозиторий -- "
+                "запуск НЕ выполнен"
+            )
+        else:
+            reason = redact_secret_values(str(exc))[:160]
+            log(f"review-fix: repository_dispatch в {work_repo} упал: {reason}")
+        return 1
+    ledger["runs"][-1]["state"] = "launched"
+    try:
+        write_review_fix_ledger(api, repo, pr, ledger, comment_id)
+    except HarnessError as exc:
+        reason = redact_secret_values(str(exc))[:160]
+        log(
+            "review-fix: dispatch выполнен, но ledger не обновлён "
+            f"({reason}) -- следующий event может перезапустить тот же SHA"
+        )
+    log(
+        f"review-fix: dispatched {repo}#{pr} head={head[:12]} "
+        f"target={target} -> {work_repo} event={REVIEW_FIX_EVENT}"
+    )
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# merge-failure: repository_dispatch от merger'а (fah-manage-settings#142).
+#
+# Сбой merge-контура (не content reject) приходит сигналом фиксированной схемы:
+#   event_type: merge-failure
+#   client_payload: {
+#     kind: "merge-failure-signal", version: 1,
+#     repo: "owner/name", pr: int>0, head_sha: 40 lowercase hex,
+#     run_id: int>=0, details_url: "" | http(s) URL,
+#     error_class: retryable|infra|content|owner,
+#     reason_masked: str, checked: [str, ...],
+#   }
+# Core строго валидирует payload (ровно известные ключи, типы и формы; сами
+# значения не эхуются), читает открытые unconfirmed issue (read-only) и
+# планирует действие через unconfirmed_issue.plan_unconfirmed_action:
+#   * create -> POST issue с маркером дедупа, masked телом и лейблом unconfirmed;
+#   * noop/retry -> issue не создаётся;
+#   * escalate -> комментарий в уже существующий unconfirmed issue того же PR,
+#     если он есть, иначе только лог (новый issue для owner не создаётся).
+# Дедуп -- по маркеру (PR, exact head, класс), cap -- 3 открытых unconfirmed.
+# reason_masked уже masked merger'ом; core повторно проверяет, что в нём нет
+# незамаскированных секретов, и только из него строит заголовок/тело issue.
+# ---------------------------------------------------------------------------
+
+MERGE_FAILURE_EVENT = "merge-failure"
+MERGE_FAILURE_KIND = "merge-failure-signal"
+MERGE_FAILURE_VERSION = 1
+MERGE_FAILURE_KEYS = frozenset(
+    {
+        "kind",
+        "version",
+        "repo",
+        "pr",
+        "head_sha",
+        "run_id",
+        "details_url",
+        "error_class",
+        "reason_masked",
+        "checked",
+    }
+)
+MERGE_FAILURE_REASON_LIMIT = 3000
+MERGE_FAILURE_CHECKED_LIMIT = 20
+MERGE_FAILURE_CHECKED_ITEM_LIMIT = 200
+MERGE_FAILURE_URL_LIMIT = 2000
+MERGE_FAILURE_LABEL_COLOR = "d93f0b"
+MERGE_FAILURE_LABEL_DESCRIPTION = "merge/infra сбой: triage до подтверждения"
+
+
+class MergeFailurePayloadError(HarnessError):
+    """Невалидный merge-failure signal: явный отказ без эха значений."""
+
+
+def _merge_failure_text(
+    value: Any, field: str, *, limit: int, required: bool = True
+) -> str:
+    """Свободный текст сигнала: форма, лимит и проверка маскирования.
+
+    Значение никогда не цитируется в ошибке: reason/checked приходят из
+    логов merger'а и могут содержать секрет. Уже masked текст обязан быть
+    идемпотентным под redaction core: иначе это не masked-текст, а дыра.
+    """
+    if not isinstance(value, str):
+        raise MergeFailurePayloadError(f"{field}: ожидается строка")
+    text = value.strip()
+    if required and not text:
+        raise MergeFailurePayloadError(f"{field}: пустая строка")
+    if len(text) > limit:
+        raise MergeFailurePayloadError(f"{field}: длина больше лимита {limit}")
+    if any(ord(ch) < 32 and ch not in "\n\t" for ch in text):
+        raise MergeFailurePayloadError(f"{field}: управляющие символы")
+    if (
+        contains_secret_value(text)
+        or redact_secret_values(text) != text
+        or redact_secrets(text) != text
+    ):
+        raise MergeFailurePayloadError(
+            f"{field}: незамаскированный секрет -- сигнал отклонён"
+        )
+    return text
+
+
+def _merge_failure_repo(value: Any) -> str:
+    try:
+        return _review_fix_repo(value)
+    except ReviewFixPayloadError as exc:
+        raise MergeFailurePayloadError(str(exc)) from None
+
+
+def _merge_failure_pr(value: Any) -> int:
+    try:
+        return _review_fix_pr(value)
+    except ReviewFixPayloadError as exc:
+        raise MergeFailurePayloadError(str(exc)) from None
+
+
+def _merge_failure_sha(value: Any) -> str:
+    try:
+        return _review_fix_sha(value, "head_sha")
+    except ReviewFixPayloadError as exc:
+        raise MergeFailurePayloadError(str(exc)) from None
+
+
+def _merge_failure_run_id(value: Any) -> int:
+    """run_id merger'а: int >= 0 (0 = вне Actions, id неизвестен)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise MergeFailurePayloadError("run_id: ожидается неотрицательный int")
+    return value
+
+
+def _merge_failure_url(value: Any) -> str:
+    """details_url: пустая строка или http(s) URL без пробелов и секретов."""
+    if not isinstance(value, str):
+        raise MergeFailurePayloadError("details_url: ожидается строка")
+    url = value.strip()
+    if not url:
+        return ""
+    if (
+        len(url) > MERGE_FAILURE_URL_LIMIT
+        or not url.startswith(("https://", "http://"))
+        or any(ch.isspace() or ord(ch) < 32 for ch in url)
+    ):
+        raise MergeFailurePayloadError("details_url: ожидается http(s) URL")
+    if (
+        contains_secret_value(url)
+        or redact_secret_values(url) != url
+        or redact_secrets(url) != url
+    ):
+        raise MergeFailurePayloadError("details_url: незамаскированный секрет")
+    return url
+
+
+def _merge_failure_checked(value: Any) -> list[str]:
+    """checked: список уже пройденных этапов (строки, стабильные метки)."""
+    if not isinstance(value, list):
+        raise MergeFailurePayloadError("checked: ожидается список")
+    if len(value) > MERGE_FAILURE_CHECKED_LIMIT:
+        raise MergeFailurePayloadError(
+            f"checked: больше лимита {MERGE_FAILURE_CHECKED_LIMIT}"
+        )
+    return [
+        _merge_failure_text(
+            item, f"checked[{index}]", limit=MERGE_FAILURE_CHECKED_ITEM_LIMIT
+        )
+        for index, item in enumerate(value)
+    ]
+
+
+def validate_merge_failure_payload(payload: Any) -> dict[str, Any]:
+    """Строгая валидация client_payload merge-failure.
+
+    Ровно известные ключи, никаких неизвестных полей; значения проверяются
+    по типам и формам и не попадают в текст ошибки. Возвращает нормализованный
+    словарь; любое отклонение -- MergeFailurePayloadError.
+    """
+    if not isinstance(payload, dict):
+        raise MergeFailurePayloadError("payload: ожидается объект")
+    if any(not isinstance(key, str) for key in payload):
+        raise MergeFailurePayloadError("payload keys: ожидаются строки")
+    keys = set(payload)
+    if keys != MERGE_FAILURE_KEYS:
+        raise MergeFailurePayloadError(
+            "payload keys mismatch: missing="
+            f"{sorted(MERGE_FAILURE_KEYS - keys)} "
+            f"unknown={sorted(keys - MERGE_FAILURE_KEYS)}"
+        )
+    if payload["kind"] != MERGE_FAILURE_KIND:
+        raise MergeFailurePayloadError(
+            f"kind: ожидается {MERGE_FAILURE_KIND}"
+        )
+    version = payload["version"]
+    if (
+        isinstance(version, bool)
+        or not isinstance(version, int)
+        or version != MERGE_FAILURE_VERSION
+    ):
+        raise MergeFailurePayloadError(
+            f"version: поддерживается только {MERGE_FAILURE_VERSION}"
+        )
+    error_class = payload["error_class"]
+    if (
+        not isinstance(error_class, str)
+        or error_class.strip().lower() not in UNCONFIRMED_ERROR_CLASSES
+    ):
+        raise MergeFailurePayloadError(
+            "error_class: ожидается один из "
+            f"{list(UNCONFIRMED_ERROR_CLASSES)}"
+        )
+    return {
+        "kind": MERGE_FAILURE_KIND,
+        "version": MERGE_FAILURE_VERSION,
+        "repo": _merge_failure_repo(payload["repo"]),
+        "pr": _merge_failure_pr(payload["pr"]),
+        "head_sha": _merge_failure_sha(payload["head_sha"]),
+        "run_id": _merge_failure_run_id(payload["run_id"]),
+        "details_url": _merge_failure_url(payload["details_url"]),
+        "error_class": error_class.strip().lower(),
+        "reason_masked": _merge_failure_text(
+            payload["reason_masked"], "reason_masked", limit=MERGE_FAILURE_REASON_LIMIT
+        ),
+        "checked": _merge_failure_checked(payload["checked"]),
+    }
+
+
+def _merge_failure_first_line(text: str) -> str:
+    for line in str(text).splitlines():
+        if line.strip():
+            return line.strip()
+    return ""
+
+
+def merge_failure_plan_signal(signal: Mapping[str, Any]) -> dict[str, Any]:
+    """Валидированный сигнал -> форма, которую понимает unconfirmed_issue.
+
+    repo и номер PR в сигнале лежат отдельно, а маркер дедупа обязан включать
+    repo: поэтому pr приводится к канону ``owner/repo#N``. reason_masked
+    становится summary и первой строкой title; run_id/details_url/checked
+    проходят как есть.
+    """
+    data = dict(signal)
+    data["pr"] = f"{signal['repo']}#{signal['pr']}"
+    data["check_summary"] = signal["reason_masked"]
+    data["check_title"] = _merge_failure_first_line(signal["reason_masked"])
+    return data
+
+
+def _merge_failure_markers(issue: Any) -> set[str]:
+    if not isinstance(issue, Mapping):
+        return set()
+    body = str(issue.get("body") or "")
+    return {
+        f"{UNCONFIRMED_MARKER_OPEN}{inner}{UNCONFIRMED_MARKER_CLOSE}"
+        for inner in UNCONFIRMED_MARKER_RE.findall(body)
+    }
+
+
+def _merge_failure_escalation_issue(
+    existing: list[dict[str, Any]], marker: str, repo: str, pr: int
+) -> dict[str, Any] | None:
+    """Issue для escalate: exact-маркер, иначе любой unconfirmed issue этого PR."""
+    exact: dict[str, Any] | None = None
+    same_pr: dict[str, Any] | None = None
+    prefix = f"{UNCONFIRMED_MARKER_OPEN}{repo}#{pr}:"
+    for issue in existing:
+        markers = _merge_failure_markers(issue)
+        if exact is None and marker in markers:
+            exact = issue
+        if same_pr is None and any(item.startswith(prefix) for item in markers):
+            same_pr = issue
+    return exact or same_pr
+
+
+def _merge_failure_create_issue(
+    api: GitHub, core_repo: str, plan_signal: Mapping[str, Any], action: Any
+) -> int:
+    """Создать unconfirmed issue; успех подтверждается только ответом API."""
+    title = build_unconfirmed_issue_title(plan_signal)
+    body = build_unconfirmed_issue_body(plan_signal, action.marker)
+    try:
+        api.ensure_label(
+            core_repo,
+            UNCONFIRMED_LABEL,
+            MERGE_FAILURE_LABEL_COLOR,
+            MERGE_FAILURE_LABEL_DESCRIPTION,
+        )
+        created = api.create_issue(
+            core_repo, title, body, labels=[UNCONFIRMED_LABEL]
+        )
+    except HarnessError as exc:
+        status = getattr(exc, "status", None)
+        if status in (403, 404):
+            log(
+                f"merge-failure: создание issue отклонено (HTTP {status}): "
+                "у токена нет issues:write -- issue НЕ создан"
+            )
+        else:
+            reason = redact_secret_values(str(exc))[:160]
+            log(f"merge-failure: создание issue упало: {reason}")
+        return 1
+    number = created.get("number") if isinstance(created, dict) else None
+    log(
+        f"merge-failure: unconfirmed issue создан #{number} "
+        f"class={action.error_class}"
+    )
+    return 0
+
+
+def handle_merge_failure(api: GitHub, core_repo: str, payload: Any) -> int:
+    """Принять merge-failure signal: валидация -> план -> create/escalate/noop.
+
+    Возвращает код выхода: 0 -- обработано (в т.ч. noop/retry/escalate без
+    issue), 1 -- отклонено или мутация невозможна/упала. Успех никогда не
+    имитируется: issue считается созданным только по ответу GitHub API.
+    """
+    try:
+        signal = validate_merge_failure_payload(payload)
+    except MergeFailurePayloadError as exc:
+        log(f"merge-failure: payload отклонён: {exc}")
+        return 1
+    repo, pr, error_class = signal["repo"], signal["pr"], signal["error_class"]
+    # Координаты PR -- не секрет; reason/checked/details не логируются вовсе.
+    log(f"merge-failure: {repo}#{pr} class={error_class}")
+    try:
+        existing = api.list_issues(
+            core_repo, labels=UNCONFIRMED_LABEL, state="open", limit="all"
+        )
+    except HarnessError as exc:
+        reason = redact_secret_values(str(exc))[:160]
+        log(
+            f"merge-failure: открытые unconfirmed issue не прочитаны ({reason}) "
+            "-- fail-closed, без мутаций"
+        )
+        return 1
+    plan_signal = merge_failure_plan_signal(signal)
+    actions = plan_unconfirmed_action(plan_signal, existing, cap=UNCONFIRMED_CAP)
+    action = actions[0] if actions else None
+    if action is None:
+        log("merge-failure: планировщик не вернул решение -- issue не создаётся")
+        return 1
+    if action.action == "create":
+        return _merge_failure_create_issue(api, core_repo, plan_signal, action)
+    if action.action == "escalate":
+        issue = _merge_failure_escalation_issue(existing, action.marker, repo, pr)
+        if issue is None:
+            log(
+                "merge-failure: escalate -- unconfirmed issue для этого PR нет, "
+                "причина остаётся только в логе"
+            )
+            return 0
+        number = issue.get("number")
+        if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
+            log(
+                "merge-failure: escalate -- у найденного issue нет номера, "
+                "причина остаётся только в логе"
+            )
+            return 0
+        try:
+            api.comment(
+                core_repo,
+                number,
+                build_unconfirmed_triage_comment(
+                    "escalate", {"evidence": signal["reason_masked"]}
+                ),
+            )
+        except HarnessError as exc:
+            status = getattr(exc, "status", None)
+            log(
+                f"merge-failure: комментарий-эскалация в #{number} не записан "
+                f"(HTTP {status or 'error'})"
+            )
+            return 1
+        log(f"merge-failure: escalate -- комментарий добавлен в #{number}")
+        return 0
+    # noop / retry: issue не создаётся; reason планировщика фиксированный.
+    log(
+        f"merge-failure: действие {action.action} ({action.reason}) -- "
+        "issue не создаётся"
+    )
+    return 0
+
+
 def main() -> int:
     core_repo = env("GITHUB_REPOSITORY", required=True)
     owner = core_repo.split("/", 1)[0]
@@ -3861,6 +4933,39 @@ def main() -> int:
             # ниже: иначе лишние get_issue/add_labels/upsert_progress на прогон.
             skip_comment_id = event_comment_id(event)
 
+    # review-fix / merge-failure: repository_dispatch от merger'а
+    # (fah-manage-settings#138/#142). Событие одноразовое, payload читаем
+    # сразу, а обрабатываем после проверки паузы ниже. Другие типы
+    # repository_dispatch идут обычным путём.
+    review_fix_payload: Any = None
+    merge_failure_payload: Any = None
+    merge_failure_event = False
+    if env("GITHUB_EVENT_NAME") == "repository_dispatch":
+        event_path = env("GITHUB_EVENT_PATH", required=True)
+        try:
+            repo_event = json.loads(Path(event_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            log(f"repository_dispatch event не прочитан ({exc})")
+            return 1
+        if isinstance(repo_event, dict):
+            repo_event_type = str(repo_event.get("action") or "")
+            if repo_event_type == REVIEW_FIX_EVENT:
+                review_fix_payload = repo_event.get("client_payload")
+            elif repo_event_type == MERGE_FAILURE_EVENT:
+                merge_failure_event = True
+                merge_failure_payload = repo_event.get("client_payload")
+
+    # Fail-closed: merge-failure без client_payload (ключа нет или null) --
+    # это не обычное событие очереди. Явно отказываем и НЕ трогаем очередь
+    # issue: без сигнала обрабатывать нечего, а тихий проход в queue-путь
+    # скрыл бы сломанный dispatch от merger'а.
+    if merge_failure_event and merge_failure_payload is None:
+        log(
+            "merge-failure: client_payload отсутствует -- событие отклонено "
+            "fail-closed, очередь issue не трогаем"
+        )
+        return 1
+
     # Вариант A (инцидент #48): на ЛЮБОМ событии дособираем `/harness …`-
     # команды, потерянные отменённым или упавшим issue_comment-прогоном.
     # Скан — страховка: его сбой не должен ломать основной проход очереди.
@@ -3874,6 +4979,19 @@ def main() -> int:
         log(f"comment rescue: пропущен ({str(exc)[:160]})")
 
     paused = truthy(api.get_variable(core_repo, "HARNESS_PAUSED"))
+    if review_fix_payload is not None:
+        # review-fix не связан с очередью issue: обрабатываем событие и
+        # выходим, не трогая лейблы/слоты очереди.
+        if paused:
+            log("review-fix: HARNESS_PAUSED=true, запуск пропущен")
+            return 0
+        return handle_review_fix(api, core_repo, work_repo, review_fix_payload)
+    if merge_failure_payload is not None:
+        # merge-failure тоже одноразовое событие: не трогаем очередь issue.
+        if paused:
+            log("merge-failure: HARNESS_PAUSED=true, обработка пропущена")
+            return 0
+        return handle_merge_failure(api, core_repo, merge_failure_payload)
     # promote идёт ДО раннего return по паузе, но сам уважает паузу: на
     # HARNESS_PAUSED лейблы саб-ишью не двигаем (флаг передаётся явно).
     promote_subissues(api, core_repo, paused=paused)
@@ -4057,6 +5175,7 @@ def main() -> int:
     # Holder identifies this dispatch process. The lease issue changes when
     # one run fills several key slots; a foreign holder is still blocked.
     dispatch_holder = new_holder("dispatch")
+    dep_checker = DependencyChecker(api)
     for issue in issues:
         number = int(issue["number"])
         if watchdog_reset:
@@ -4111,6 +5230,12 @@ def main() -> int:
         # task+failed беззвучно отбрасывались (такую пару ставил и exception path).
         labels = acknowledge_manual_retry(api, core_repo, number, labels)
         if "harness:failed" in labels:
+            continue
+        # Depends-on gate: после failed-skip и до target-логики. Pending и
+        # ошибки API откладывают задачу (task/continue сохраняются),
+        # invalid — терминальный fail_issue с комментарием.
+        dep_status = dependency_status(api, core_repo, number, issue, dep_checker)
+        if handle_dependency_status(api, core_repo, number, dep_status):
             continue
         target = target_alias(labels)
         if not target:

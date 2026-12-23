@@ -327,6 +327,7 @@ class FlowTest(unittest.TestCase):
     def test_state_only_final_recovers_accumulated_branch_as_pr(self) -> None:
         """Код на continue-ветке не теряется: publish сам открывает PR и мержит."""
         core = mock.Mock()
+        core.issue_comments.return_value = []
         target = mock.Mock()
         target.get.return_value = {"status": "behind"}
         target.pull_files.return_value = [{"filename": "src/App.tsx"}]
@@ -341,6 +342,7 @@ class FlowTest(unittest.TestCase):
         core.get_issue.return_value = {
             "number": 9,
             "title": "[sandbox] test",
+            "body": "",
             "labels": [{"name": "harness:active"}, {"name": "target:sandbox"}],
         }
         args = SimpleNamespace(
@@ -464,11 +466,13 @@ class FlowTest(unittest.TestCase):
     def test_state_only_final_with_open_pr_verifies_pr_head(self) -> None:
         """Финальная итерация без правок обязана тестировать накопленный PR."""
         core = mock.Mock()
+        core.issue_comments.return_value = []
         target = mock.Mock()
         target.pull_files.return_value = [{"filename": "src/App.tsx"}]
         core.get_issue.return_value = {
             "number": 9,
             "title": "[sandbox] test",
+            "body": "",
             "labels": [{"name": "harness:continue"}, {"name": "target:sandbox"}],
         }
         pr = {"number": 10, "head": {"sha": "b" * 40}}

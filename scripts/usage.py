@@ -13,7 +13,9 @@ from typing import Any
 def load_usage(path: Path) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
+        # ValueError покрывает JSONDecodeError/UnicodeDecodeError и лимит
+        # 4300 цифр у int; RecursionError — глубокая вложенность.
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -26,11 +28,15 @@ def _safe_float(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        result = float(value)
+        try:
+            result = float(value)
+        except (OverflowError, ValueError, TypeError):
+            # OverflowError — int из 309+ цифр не влезает в float.
+            return None
     elif isinstance(value, str):
         try:
             result = float(value.strip())
-        except ValueError:
+        except (OverflowError, ValueError):
             return None
     else:
         return None
@@ -38,9 +44,15 @@ def _safe_float(value: Any) -> float | None:
 
 
 def _int_field(data: dict[str, Any], *keys: str) -> int:
+    """Счётчик из первого валидного поля; мусор и отрицательные → 0.
+
+    Счётчик (api_calls, токены) не бывает < 0, поэтому отрицательное
+    значение невалидно, как мусор: оно не побеждает следующее поле и не
+    попадает в row/totals (0 = unknown).
+    """
     for key in keys:
         parsed = _safe_float(data.get(key))
-        if parsed is not None:
+        if parsed is not None and parsed >= 0:
             return int(parsed)
     return 0
 
@@ -48,18 +60,29 @@ def _int_field(data: dict[str, Any], *keys: str) -> int:
 def _cost(data: dict[str, Any]) -> float | None:
     """Стоимость из estimated_cost (приоритет) или estimated_cost_usd.
 
-    Отсутствие обоих полей и мусор дают None; явный 0 остаётся 0.0 и не
-    подменяется вторым полем.
+    Отсутствие обоих полей, мусор и отрицательная цена дают None: стоимость
+    не бывает < 0, поэтому -1 не known-цена (как и мусор, она не подменяет
+    второе поле). Явный 0 остаётся 0.0 и не подменяется вторым полем.
     """
     for key in ("estimated_cost", "estimated_cost_usd"):
         if key in data:
             parsed = _safe_float(data[key])
-            if parsed is not None:
+            if parsed is not None and parsed >= 0:
                 return parsed
     return None
 
 
 def aggregate(directory: Path) -> dict[str, Any]:
+    """Собрать usage*.json каталога в rows и totals.
+
+    ``totals["estimated_cost_usd"]`` — float, пока сумма конечна, и None,
+    если сумма конечных цен переполнилась в +inf (цены неотрицательны, так
+    что иного переполнения нет): нефинитный итог в отчёт
+    не пишется. ``cost_unknown_count`` считает файлы с неизвестной ценой и
+    файлы, чей вклад не вошёл в итог из-за переполнения: переполнение
+    выбрасывает всю сумму, поэтому в счёт попадают и ранее просуммированные
+    файлы (итог тогда — не число, а unknown).
+    """
     rows: list[dict[str, Any]] = []
     totals: dict[str, Any] = {
         "api_calls": 0,
@@ -68,6 +91,10 @@ def aggregate(directory: Path) -> dict[str, Any]:
         "estimated_cost_usd": 0.0,
         "cost_unknown_count": 0,
     }
+    # Сколько known-цен уже вошло в текущую конечную сумму: при
+    # переполнении вся сумма выбрасывается, и их вклад тоже становится
+    # unknown.
+    contributed = 0
     for path in sorted(directory.rglob("usage*.json")):
         data = load_usage(path)
         if not data:
@@ -89,8 +116,19 @@ def aggregate(directory: Path) -> dict[str, Any]:
         totals["output_tokens"] += row["output_tokens"]
         if cost is None:
             totals["cost_unknown_count"] += 1
+            continue
+        current = totals["estimated_cost_usd"]
+        candidate = None if current is None else current + cost
+        if candidate is not None and math.isfinite(candidate):
+            totals["estimated_cost_usd"] = candidate
+            contributed += 1
         else:
-            totals["estimated_cost_usd"] += cost
+            # Каждая цена конечна, но сумма переполнилась в +inf: итог
+            # неизвестен (None), и весь вклад (текущий файл + уже
+            # просуммированные) помечается unknown.
+            totals["estimated_cost_usd"] = None
+            totals["cost_unknown_count"] += 1 + contributed
+            contributed = 0
     return {"rows": rows, "totals": totals}
 
 
@@ -128,7 +166,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     if totals["cost_unknown_count"]:
         print(
-            f"({totals['cost_unknown_count']} artifact(s) with unknown cost "
+            f"({totals['cost_unknown_count']} artifact(s) with unknown or overflowed cost "
             "are not included in the total)"
         )
     return 0

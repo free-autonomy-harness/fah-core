@@ -31,7 +31,7 @@ on:
         description: "Маршрут модели для pin (HERMES_DISABLED_ROUTES = все остальные)"
         required: false
         type: string
-        default: "glm-5.3-flash-nvidia"
+        default: "nemotron-super-vl-nvidia"
       target:
         description: "alias target'а (targets/<alias>.yml)"
         required: false

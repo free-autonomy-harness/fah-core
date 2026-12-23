@@ -818,10 +818,12 @@ class PublishIntegrationTest(unittest.TestCase):
         from publish import run as publish_run
 
         core = mock.Mock()
+        core.issue_comments.return_value = []
         target = mock.Mock()
         core.get_issue.return_value = {
             "number": 66,
             "title": "[console] P6.4",
+            "body": "",
             "labels": [{"name": "harness:continue"}, {"name": "target:sandbox"}],
         }
         queue = list(pulls)

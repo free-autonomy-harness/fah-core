@@ -54,7 +54,7 @@ def make_config(tmpdir: str, pairs, **overrides):
         "target_repo": TARGET_REPO,
         "issue_repo": CORE,
         "work_repo": WORK,
-        "model_route": "glm-5.3-flash-nvidia",
+        "model_route": "nemotron-super-vl-nvidia",
         "chain": list(ab_batch.DEFAULT_CHAIN),
         "dry_run": True,
         "max_pairs": None,

@@ -568,9 +568,13 @@ def assert_pr_head(
 
 def attempts_count(meta: dict[str, Any]) -> int:
     """Число реальных попыток маршрутов (preflight не считается)."""
+    attempts = meta.get("attempts")
+    if not isinstance(attempts, list):
+        # meta.json внешний: скаляр в attempts иначе даёт TypeError на итерации.
+        return 0
     return sum(
         1
-        for item in (meta.get("attempts") or [])
+        for item in attempts
         if isinstance(item, dict) and item.get("kind") != "preflight"
     )
 
