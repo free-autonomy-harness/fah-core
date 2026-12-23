@@ -145,6 +145,55 @@ class HttpErrorBodyLimitsTest(unittest.TestCase):
         read.assert_called_once_with(repo_new.MAX_ERROR_BODY)
 
 
+class PathInErrorMessageTest(unittest.TestCase):
+    """Path caller-controlled: мегабайтный путь не раздувает текст RepoError."""
+
+    TOKEN = "ghp-secret-token"
+    HUGE_PATH = "/x/" + TOKEN + "/" + "a" * 2_000_000
+
+    def _error(self, *, error=None, response=None) -> RepoError:
+        gh = GitHub(token=self.TOKEN)
+        if response is not None:
+            patcher = mock.patch("urllib.request.urlopen", return_value=response)
+        else:
+            patcher = mock.patch("urllib.request.urlopen", side_effect=error)
+        with patcher:
+            with self.assertRaises(RepoError) as caught:
+                gh.request("GET", self.HUGE_PATH)
+        return caught.exception
+
+    def test_huge_path_is_capped_and_redacted(self) -> None:
+        http_error = urllib.error.HTTPError(
+            "https://api.github.com/x", 500, "error", {}, io.BytesIO(b"boom")
+        )
+        cases = {
+            "http": {"error": http_error},
+            "network": {"error": urllib.error.URLError("boom")},
+            "timeout": {"error": TimeoutError("timed out")},
+            "protocol": {"error": http.client.BadStatusLine("bogus")},
+            "invalid-json": {"response": _mock_response(b"not json")},
+        }
+        for name, kwargs in cases.items():
+            with self.subTest(mode=name):
+                message = str(self._error(**kwargs))
+                self.assertLessEqual(len(message), 1000)
+                self.assertNotIn(self.TOKEN, message)
+                self.assertIn("/x/", message)
+
+    def test_normal_path_is_printed_in_full(self) -> None:
+        gh = GitHub(token=self.TOKEN)
+        with mock.patch(
+            "urllib.request.urlopen", side_effect=urllib.error.URLError("boom")
+        ):
+            with self.assertRaises(RepoError) as caught:
+                gh.request("GET", "/repos/acme/app")
+        self.assertEqual(
+            str(caught.exception),
+            "GitHub API network error for "
+            "https://api.github.com/repos/acme/app: boom",
+        )
+
+
 class PagesHomepageTest(unittest.TestCase):
     """P4.4: Pages URL строится из owner + ИМЕНИ репо, не из alias."""
 
