@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -14,6 +15,7 @@ from publish.pr import find_open_pr, pr_body, wait_for_checks
 from publish.prepare import (
     MAX_ERROR_TEXT,
     _clip as meta_clip,
+    _too_deep as meta_too_deep,
     _too_long,
     load_meta,
     load_patch,
@@ -25,6 +27,7 @@ from publish.run import (
     _check_state_depth,
     _evidence_label,
     _evidence_text,
+    _json_too_deep,
     _subagents_env_value,
     agent_evidence_parts,
     external_verify_enabled,
@@ -283,6 +286,20 @@ class PublishTest(unittest.TestCase):
         self.assertIn("invalid base_sha", str(caught.exception))
         self.assertLessEqual(len(str(caught.exception)), MAX_ERROR_TEXT)
 
+    def test_validate_meta_rejects_bool_base_sha(self) -> None:
+        # bool проходит isinstance(int): True ушёл бы аргументом в git.
+        for raw in (True, False):
+            with self.subTest(base_sha=raw):
+                meta = {
+                    "target": "sandbox",
+                    "issue": 7,
+                    "status": "success",
+                    "base_sha": raw,
+                }
+                with self.assertRaises(HarnessError) as caught:
+                    validate_meta(meta, target="sandbox", issue=7)
+                self.assertIn("invalid base_sha", str(caught.exception))
+
     def test_validate_meta_caps_base_sha_in_utf8_bytes(self) -> None:
         # base_sha уходит компонентом ref: лимит git'а 255 БАЙТ, а не
         # символов. 255 четырёхбайтовых символов (~1KB) проходили cap.
@@ -350,6 +367,33 @@ class PublishTest(unittest.TestCase):
         # Обычные скаляры не меняются.
         self.assertEqual(meta_clip("boom"), "boom")
         self.assertFalse(_too_long("a" * 40, 255))
+
+    def test_too_deep_boundary_is_inclusive(self) -> None:
+        # Глубина ровно limit проходит; limit + 1 отсекается.
+        value = _nested(100)
+        self.assertFalse(meta_too_deep(value, 100))
+        self.assertTrue(meta_too_deep(value, 99))
+        # Пустой контейнер на границе: узлов глубже limit нет.
+        self.assertFalse(meta_too_deep([], 0))
+        self.assertTrue(meta_too_deep([[]], 0))
+
+    def test_too_deep_wide_list_is_constant_memory(self) -> None:
+        # Стек узлов держал все 2M сиблингов (сотни MiB пика); итераторы - нет.
+        value = [0] * 2_000_000
+        tracemalloc.start()
+        try:
+            self.assertFalse(meta_too_deep(value))
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 1_000_000)
+        tracemalloc.start()
+        try:
+            self.assertFalse(_json_too_deep(value))
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 1_000_000)
 
     def test_evidence_helpers_do_not_str_deep_values(self) -> None:
         value: object = {"probe": _StrProbe(), "deep": _nested(100_000)}
@@ -447,6 +491,18 @@ class PublishTest(unittest.TestCase):
         )
         self.assertEqual(parts, ["hello", "done"])
         self.assertEqual(len(sources), 2)
+
+    def test_agent_evidence_ignores_non_list_attempts(self) -> None:
+        # meta.json внешний: скаляр в attempts иначе даёт TypeError на срезе.
+        artifact = Path(self.tmp.name) / "artifact-evidence-nonlist"
+        artifact.mkdir()
+        for attempts in ("route", 3, {"kind": "route"}, None):
+            with self.subTest(attempts=attempts):
+                parts, sources = agent_evidence_parts(
+                    {"attempts": attempts}, None, artifact
+                )
+                self.assertEqual(parts, [])
+                self.assertEqual(sources, [])
 
     def test_agent_evidence_survives_huge_int_transcript_and_summary(self) -> None:
         # Повторный фаззинг: int > 4300 цифр → str() бросает ValueError,
@@ -1001,6 +1057,16 @@ class PublishTest(unittest.TestCase):
                     take_state(self.repo)
                 self.assertIn("invalid harness-state.json", str(caught.exception))
                 self.assertTrue(path.exists())
+
+    def test_take_state_wraps_oserror(self) -> None:
+        # exists() успел, а read_json упал OSError: доменная ошибка, не трейсбек.
+        path = self.repo / "harness-state.json"
+        path.write_text("{}", encoding="utf-8")
+        with mock.patch("publish.apply.read_json", side_effect=OSError("boom")):
+            with self.assertRaises(HarnessError) as caught:
+                take_state(self.repo)
+        self.assertIn("invalid harness-state.json", str(caught.exception))
+        self.assertTrue(path.exists())
 
     def test_find_open_pr_ignores_other_base(self) -> None:
         api = mock.Mock()

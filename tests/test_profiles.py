@@ -262,6 +262,13 @@ class ProfilesAndMetadataTest(unittest.TestCase):
             {"route": "legacy"},
         ]}), 2)
 
+    def test_attempts_count_of_non_list_is_zero(self) -> None:
+        # meta.json внешний: скаляр/объект в attempts не должен падать.
+        for raw in ("route", 3, {"kind": "route"}, None):
+            with self.subTest(attempts=raw):
+                self.assertEqual(attempts_count({"attempts": raw}), 0)
+        self.assertEqual(attempts_count({}), 0)
+
 
 class ManifestProfileTest(unittest.TestCase):
     def write_manifest(self, alias: str, body: str) -> Path:
