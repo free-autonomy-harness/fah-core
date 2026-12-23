@@ -355,6 +355,12 @@ def _expanded_nodes(value: Any, memo: dict[int, int], active: set[int]) -> int:
     Сумма обрезается на превышении бюджета: точное значение не нужно,
     а гигантские int'ы экспоненциальной глубины не накапливаются.
     """
+    if isinstance(value, str):
+        # Скаляр копируется на каждое вхождение алиаса: 1MB-строка x1000
+        # вхождений даёт 1GB при 1000 "узлах". Заряжаем длину.
+        return 1 + len(value) // 64
+    if isinstance(value, (bytes, bytearray)):
+        return 1 + len(value) // 64
     if not isinstance(value, (dict, list, tuple)):
         return 1
     key = id(value)
@@ -382,14 +388,8 @@ def _expanded_nodes(value: Any, memo: dict[int, int], active: set[int]) -> int:
     return total
 
 
-def render_target_manifest(manifest: dict[str, Any]) -> str:
-    """YAML-файл манифеста: простой ``key: <json>`` без PyYAML.
-
-    JSON-значения (строка/список/объект) — валидный YAML-flow, поэтому
-    target-register workflow может писать файл на раннере без установки
-    зависимостей. ``alias`` опускается: он выводится из имени файла.
-    """
-    alias = str(manifest.get("alias") or "")
+def _check_manifest_budget(manifest: dict[str, Any], alias: str) -> None:
+    """Fail-closed бюджет разворачивания: вызывается до str()/json.dumps."""
     try:
         nodes = _expanded_nodes(manifest, {}, set())
     except HarnessError as exc:
@@ -403,6 +403,17 @@ def render_target_manifest(manifest: dict[str, Any]) -> str:
             f"target {alias}: манифест разворачивается больше чем в "
             f"{MANIFEST_MAX_NODES} узлов (вероятный alias-bomb)"
         )
+
+
+def render_target_manifest(manifest: dict[str, Any]) -> str:
+    """YAML-файл манифеста: простой ``key: <json>`` без PyYAML.
+
+    JSON-значения (строка/список/объект) — валидный YAML-flow, поэтому
+    target-register workflow может писать файл на раннере без установки
+    зависимостей. ``alias`` опускается: он выводится из имени файла.
+    """
+    alias = str(manifest.get("alias") or "")
+    _check_manifest_budget(manifest, alias)
     lines = [
         f"# Target `{alias}`: репозиторий зарегистрирован харнесом автоматически.",
         "# Манифест минимальный: verify/профили дополняются по мере bootstrap.",
@@ -515,6 +526,9 @@ def ensure_target(
         )
     if path.exists():
         manifest = _read_manifest(path, alias)
+        # Бюджет до str() полей (_verify_manifest) и до --json-out:
+        # render проверяет его только на пути перезаписи.
+        _check_manifest_budget(manifest, alias)
         _verify_manifest(manifest, alias, repo, branch)
         if gh is not None and not bool(manifest.get("require_native_ci")):
             if _repo_has_ci(gh, repo, repo_contents(gh, repo)):

@@ -754,6 +754,53 @@ class ManifestYamlGuardTest(unittest.TestCase):
         self.assertLess(elapsed, 2.0)
         self.assertLess(peak, 32 * 2**20)
 
+    def test_expanded_nodes_memoizes_shared_dag(self) -> None:
+        # Мемоизация по id: каждый уникальный узел DAG обходится ровно один
+        # раз, хотя в развёрнутом дереве он встречается тысячи раз. Проба
+        # падает на втором обходе узла, поэтому мутация «убрать memo»
+        # убивается сразу, без экспоненциального зависания.
+        class _ProbeList(list):
+            def __init__(self, items: list) -> None:
+                super().__init__(items)
+                self.visits = 0
+
+            def __iter__(self):
+                self.visits += 1
+                if self.visits > 1:
+                    raise AssertionError("list-узел обойдён повторно: memo не работает")
+                return super().__iter__()
+
+        class _ProbeDict(dict):
+            def __init__(self, data: dict) -> None:
+                super().__init__(data)
+                self.visits = 0
+
+            def items(self):
+                self.visits += 1
+                if self.visits > 1:
+                    raise AssertionError("dict-узел обойдён повторно: memo не работает")
+                return super().items()
+
+        inner = _ProbeList([1, 2])
+        shared = _ProbeDict({"a": inner, "b": inner, "c": [inner]})
+        dag = [shared] * 100
+        nodes = target_register._expanded_nodes(dag, {}, set())
+        # inner = 1+1+1; shared = 1+(1+3)+(1+3)+(1+1+3); dag = 1+100*shared.
+        self.assertEqual(nodes, 1 + 100 * (1 + 4 + 4 + 5))
+        self.assertEqual(inner.visits, 1)
+        self.assertEqual(shared.visits, 1)
+
+    def test_expanded_nodes_charges_long_scalars(self) -> None:
+        # Скаляр копируется на каждое вхождение алиаса: вес растёт с длиной,
+        # иначе 1MB-строка × 1000 вхождений проходит как 1000 «узлов».
+        self.assertEqual(target_register._expanded_nodes("short", {}, set()), 1)
+        self.assertEqual(
+            target_register._expanded_nodes("x" * 640, {}, set()), 1 + 640 // 64
+        )
+        self.assertEqual(
+            target_register._expanded_nodes(b"y" * 128, {}, set()), 1 + 128 // 64
+        )
+
     def test_yaml_nan_inf_render_is_domain_error(self) -> None:
         # YAML `.nan`/`.inf` → float nan/inf. json.dumps по умолчанию пишет
         # NaN/Infinity (JSON-расширение), и YAML читает их обратно строкой —
