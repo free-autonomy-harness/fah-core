@@ -96,8 +96,9 @@ def _local_target(page: Path, ref: str, root: Path) -> Path | None:
         return None
     try:
         candidate = (page.parent / target).resolve()
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         # NUL/непредставимое имя: resolve падает, exists() ниже вернёт False.
+        # RuntimeError — symlink-loop на Python <=3.12 (на 3.13+ это OSError).
         candidate = page.parent / target
     try:
         candidate.relative_to(root)
@@ -112,7 +113,8 @@ def link_problems(root: Path) -> list[str]:
     """Битые локальные ссылки (href/src) на входных страницах."""
     try:
         root = root.resolve()
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
+        # RuntimeError — symlink-loop на Python <=3.12 (на 3.13+ это OSError).
         return []
     problems: list[str] = []
     for page in entry_pages(root):
@@ -127,7 +129,13 @@ def link_problems(root: Path) -> list[str]:
             if str(target) == "/\0outside-repository":
                 problems.append(f"{page.name}: link leaves the repository: {ref}")
                 continue
-            if not target.exists():
+            try:
+                exists = target.exists()
+            except OSError:
+                # Python <=3.13: exists() на пути в chmod-000 директории кидает
+                # PermissionError. Fail-closed: ссылка считается битой.
+                exists = False
+            if not exists:
                 problems.append(f"{page.name}: broken local link {ref}")
     return problems
 
@@ -148,7 +156,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    root = Path(args.workdir).resolve()
+    try:
+        root = Path(args.workdir).resolve()
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"static-site: invalid --workdir {args.workdir!r}: {exc}", file=sys.stderr)
+        return 2
     if args.check == "structure":
         problems = structure_problems(root, strict=args.strict)
     else:

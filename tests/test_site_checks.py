@@ -7,6 +7,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from verify.site_checks import (
     _local_target,
@@ -94,6 +95,71 @@ class UnreadablePageTests(unittest.TestCase):
                 )
             finally:
                 locked.chmod(0o644)
+
+
+@unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root обходит биты прав")
+class UnreadableDirectoryTargetTests(unittest.TestCase):
+    def test_unreadable_directory_target_reported_broken(self) -> None:
+        # Python <=3.13: exists() на пути внутри chmod-000 директории кидает
+        # PermissionError (3.14 глотает). Fail-closed: ссылка считается битой.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            locked = root / "lockeddir"
+            locked.mkdir()
+            (locked / "index.html").write_text(
+                "<html><body>locked</body></html>", encoding="utf-8"
+            )
+            (root / "index.html").write_text(
+                '<html><body><a href="lockeddir">x</a></body></html>',
+                encoding="utf-8",
+            )
+            locked.chmod(0)
+            try:
+                self.assertEqual(
+                    link_problems(root),
+                    ["index.html: broken local link lockeddir"],
+                )
+            finally:
+                locked.chmod(0o755)
+
+
+class VersionDependentResolveTests(unittest.TestCase):
+    """Регрессии фаззинга: pathlib по-разному ведёт себя на 3.12/3.13/3.14."""
+
+    @staticmethod
+    def _patch_resolve(failing_name: str):
+        real_resolve = Path.resolve
+
+        def fake_resolve(self: Path, *args, **kwargs):
+            if self.name == failing_name:
+                raise RuntimeError(f"Symlink loop from {str(self)!r}")
+            return real_resolve(self, *args, **kwargs)
+
+        return mock.patch.object(Path, "resolve", fake_resolve)
+
+    def test_symlink_loop_href_runtime_error_reported_broken(self) -> None:
+        # Python <=3.12: resolve() на symlink-loop кидает RuntimeError
+        # (3.13+ — OSError ELOOP). Патч воспроизводит 3.12 на любой версии.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.html").write_text(
+                '<html><body><a href="loop.html">loop</a></body></html>',
+                encoding="utf-8",
+            )
+            os.symlink("loop.html", root / "loop.html")
+            with self._patch_resolve("loop.html"):
+                self.assertEqual(
+                    link_problems(root),
+                    ["index.html: broken local link loop.html"],
+                )
+
+    def test_symlink_loop_root_runtime_error_returns_empty(self) -> None:
+        # Тот же RuntimeError из guard'а корня: проверять нечего -> [].
+        with tempfile.TemporaryDirectory() as tmp:
+            loop_root = Path(tmp) / "looproot"
+            os.symlink("looproot", loop_root)
+            with self._patch_resolve("looproot"):
+                self.assertEqual(link_problems(loop_root), [])
 
 
 class StructureProblemsTests(unittest.TestCase):
@@ -330,6 +396,14 @@ class MainCliTests(unittest.TestCase):
                 rc_links_ok = main(["--workdir", str(root), "--check", "links"])
             self.assertEqual(rc_links_ok, 0)
             self.assertEqual(stderr.getvalue(), "")
+
+    def test_cli_nul_workdir_reports_error_instead_of_traceback(self) -> None:
+        # Регрессия: Path(args.workdir).resolve() на NUL кидал ValueError.
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            rc = main(["--workdir", "a\0b", "--check", "links"])
+        self.assertEqual(rc, 2)
+        self.assertIn("static-site: invalid --workdir", stderr.getvalue())
 
 
 if __name__ == "__main__":
