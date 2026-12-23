@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from dataclasses import dataclass, field
@@ -388,6 +389,51 @@ def _expanded_nodes(value: Any, memo: dict[int, int], active: set[int]) -> int:
     return total
 
 
+def _field_segment(key: Any) -> str:
+    """Сегмент пути для сообщения об ошибке (str() ключа-экзотики может падать)."""
+    try:
+        return str(key)
+    except (TypeError, ValueError):  # int больше 4300 цифр и подобное
+        return type(key).__name__
+
+
+def _check_finite(
+    value: Any, alias: str, *, _where: str = "manifest", _seen: set[int] | None = None
+) -> None:
+    """Fail-closed: в манифесте не должно быть non-finite float (``.nan``/``.inf``).
+
+    YAML ``.nan``/``.inf`` дают float nan/inf, а ``json.dumps`` по умолчанию
+    пишет их как NaN/Infinity — расширение JSON, которое не принимает строгий
+    потребитель (variable-мост, ``--json-out``). ``render`` ловит это через
+    allow_nan=False, но путь «манифест уже существует» (status exists) ничего
+    не рендерит. Обход с memo по id: YAML-алиасы и циклы якорей не
+    разворачиваются бесконечно.
+    """
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise HarnessError(
+                f"target {alias}: манифест содержит нефинитный float "
+                f"({value!r}) в {_where} — JSON-мост требует конечных чисел"
+            )
+        return
+    if not isinstance(value, (dict, list, tuple)):
+        return
+    if _seen is None:
+        _seen = set()
+    marker = id(value)
+    if marker in _seen:
+        return
+    _seen.add(marker)
+    if isinstance(value, dict):
+        for item_key, item_value in value.items():
+            where = f"{_where}.{_field_segment(item_key)}"
+            _check_finite(item_key, alias, _where=where, _seen=_seen)
+            _check_finite(item_value, alias, _where=where, _seen=_seen)
+    else:
+        for index, item in enumerate(value):
+            _check_finite(item, alias, _where=f"{_where}[{index}]", _seen=_seen)
+
+
 def _check_manifest_budget(manifest: dict[str, Any], alias: str) -> None:
     """Fail-closed бюджет разворачивания: вызывается до str()/json.dumps."""
     try:
@@ -526,6 +572,10 @@ def ensure_target(
         )
     if path.exists():
         manifest = _read_manifest(path, alias)
+        # YAML `.nan`/`.inf` в уже существующем манифесте: status exists
+        # ничего не рендерит, и --json-out писал бы нестрогий JSON
+        # (NaN/Infinity). Доменная ошибка до бюджета и сверки repo/branch.
+        _check_finite(manifest, alias)
         # Бюджет до str() полей (_verify_manifest) и до --json-out:
         # render проверяет его только на пути перезаписи.
         _check_manifest_budget(manifest, alias)
@@ -835,9 +885,16 @@ def main(argv: list[str] | None = None) -> int:
             args.repo, args.alias, gh=GitHub(), branch=args.branch
         )
         if args.json_out:
-            Path(args.json_out).write_text(
-                json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
-            )
+            try:
+                # allow_nan=False: мост обязан получить строгий JSON. Выше
+                # ensure_target уже отклонил нефинитные float, это второй барьер.
+                payload = json.dumps(manifest, ensure_ascii=False, allow_nan=False)
+            except (TypeError, ValueError) as exc:
+                raise HarnessError(
+                    f"target {args.alias}: манифест не сериализуется в строгий "
+                    f"JSON: {exc}"
+                ) from exc
+            Path(args.json_out).write_text(payload, encoding="utf-8")
         print(f"target {args.alias}: {status}")
         return 0
     status = ensure_umbrella_issue(

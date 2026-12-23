@@ -857,6 +857,95 @@ class EnsureTargetFilesystemTest(unittest.TestCase):
         self.assertEqual(status, "exists")
         self.assertEqual(manifest["repo"], "o/notes")
 
+    def test_non_finite_manifest_is_domain_error(self) -> None:
+        # YAML `.nan`/`.inf` в уже существующем манифесте: status exists ничего
+        # не рендерил (render-путь ловил, ensure-путь нет), а --json-out писал
+        # NaN/Infinity. Теперь ensure-ветка отказывает доменной ошибкой.
+        directory = self.root / "targets"
+        directory.mkdir()
+        path = directory / "notes.yml"
+        payloads = (
+            "x: .nan",
+            "y: .inf",
+            "z: -.inf",
+            "nested: [1, .nan]",
+            "deep:\n  inner: {value: .inf}",
+            ".nan: 1",
+        )
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                path.write_text(
+                    f'repo: "o/notes"\nbranch: "main"\n{payload}\n', encoding="utf-8"
+                )
+                with self.assertRaises(HarnessError) as raised:
+                    target_register.ensure_target(
+                        "o/notes", "notes", targets_dir=directory
+                    )
+                self.assertIn("нефинитный", str(raised.exception))
+
+    def test_non_finite_manifest_does_not_write_json_out(self) -> None:
+        # CLI ensure-target --json-out: мост не должен получить нестрогий JSON.
+        directory = self.root / "targets"
+        directory.mkdir()
+        (directory / "notes.yml").write_text(
+            'repo: "o/notes"\nbranch: "main"\nx: .nan\n', encoding="utf-8"
+        )
+        output = self.root / "manifest.json"
+        api = mock.MagicMock()
+        with mock.patch.object(target_register, "GitHub", return_value=api), \
+             mock.patch.object(target_register, "TARGETS_DIR", directory):
+            with self.assertRaises(HarnessError):
+                target_register.main(
+                    [
+                        "ensure-target",
+                        "--alias",
+                        "notes",
+                        "--repo",
+                        "o/notes",
+                        "--json-out",
+                        str(output),
+                    ]
+                )
+        self.assertFalse(output.exists())
+
+    def test_json_out_is_strict_json_for_normal_manifest(self) -> None:
+        # Успешный путь не меняется: обычный манифест пишет валидный JSON.
+        directory = self.root / "targets"
+        directory.mkdir()
+        (directory / "notes.yml").write_text(
+            'repo: "o/notes"\nbranch: "main"\n', encoding="utf-8"
+        )
+        output = self.root / "manifest.json"
+        api = mock.MagicMock()
+        with mock.patch.object(target_register, "GitHub", return_value=api), \
+             mock.patch.object(target_register, "TARGETS_DIR", directory), \
+             mock.patch("sys.stdout"):
+            rc = target_register.main(
+                [
+                    "ensure-target",
+                    "--alias",
+                    "notes",
+                    "--repo",
+                    "o/notes",
+                    "--json-out",
+                    str(output),
+                ]
+            )
+        self.assertEqual(rc, 0)
+        text = output.read_text(encoding="utf-8")
+        self.assertNotIn("NaN", text)
+        self.assertNotIn("Infinity", text)
+        self.assertEqual(json.loads(text)["repo"], "o/notes")
+
+    def test_check_finite_handles_cyclic_anchor(self) -> None:
+        # YAML `a: &x {b: *x}` даёт цикл: обход не должен зацикливаться.
+        cyclic: dict = {}
+        cyclic["self"] = cyclic
+        target_register._check_finite(cyclic, "notes")
+        cyclic["bad"] = float("nan")
+        with self.assertRaises(HarnessError):
+            target_register._check_finite(cyclic, "notes")
+
 
 class TriageRegistersTargetTest(unittest.TestCase):
     def setUp(self) -> None:
