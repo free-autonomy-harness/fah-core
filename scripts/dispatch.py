@@ -726,7 +726,14 @@ class SubqSlotGrid(Sequence[int]):
         if isinstance(other, SubqSlotGrid):
             return self._equals_grid(other)
         if isinstance(other, Sequence) and not isinstance(other, (str, bytes)):
-            return self._total() == len(other) and all(
+            try:
+                other_length = len(other)
+            except OverflowError:
+                # Sequence длиннее sys.maxsize (например range(10**30)):
+                # точная длина недоступна, а поэлементный обход был бы
+                # бесконечным. Как list == range, такое сравнение не равно.
+                return False
+            return self._total() == other_length and all(
                 left == right for left, right in zip(self, other)
             )
         return NotImplemented

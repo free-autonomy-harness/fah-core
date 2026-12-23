@@ -677,6 +677,23 @@ class KeyCapacityUnitTest(unittest.TestCase):
             len(huge_a)
         self.assertNotEqual(huge_a, huge_b)
 
+    def test_grid_equality_with_over_maxsize_sequence_is_false(self) -> None:
+        # range(10**30) — Sequence с len() > sys.maxsize: len(other) бросает
+        # OverflowError. Сравнение обязано вернуть False без исключения
+        # (как list == range), в обе стороны.
+        grid = dispatch.SubqSlotGrid([1], 5)  # [1..5]
+        huge = range(10**30)
+        with self.assertRaises(OverflowError):
+            len(huge)
+        self.assertFalse(grid == huge)
+        self.assertFalse(huge == grid)
+        self.assertNotEqual(grid, huge)
+        # Маленький range сравнивается по значению и симметрично.
+        self.assertEqual(grid, range(1, 6))
+        self.assertEqual(range(1, 6), grid)
+        self.assertNotEqual(grid, range(1, 5))
+        self.assertNotEqual(grid, range(0, 5))
+
     def test_grid_equality_between_grids_is_by_value(self) -> None:
         # Равенство сеток value-based, как у list: слияние отрезков блоков
         # без материализации, итерации и len().
