@@ -43,7 +43,9 @@ CLI::
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import math
 import os
 import sys
 import tempfile
@@ -51,9 +53,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 # Стоимость считается тем же кодом, что и везде в харнесе (usage.aggregate:
 # estimated_cost/estimated_cost_usd, unknown ≠ 0). Прямой запуск
@@ -119,6 +122,16 @@ AB_ACTIVE_LABEL = "harness:active"
 # артефактов/доступа — в дайджесте честное «н/д», а не ноль.
 COST_WINDOW_HOURS = OUTCOMES_LOOKBACK_HOURS
 COST_RUNS_LIMIT = 5
+# id прогона длиннее 20 цифр — уже не id, а мусор: f-string с таким int
+# упирается в лимит цифр int→str (ValueError, Python 3.11+), а имя временной
+# папки упирается в лимит длины файла (OSError с 4+ КБ цифр в тексте).
+RUN_ID_MAX_DIGITS = 20
+# Счётчики и ячейки таблиц: int больше 10**20 (или отрицательный счётчик) —
+# уже не число отчёта. Огромный int нельзя ни отформатировать, ни
+# сериализовать: str()/json.dumps упираются в лимит цифр int→str
+# (ValueError на 10**5000), а float() — в OverflowError. Кап держит рендер
+# и json.dumps(cost, allow_nan=False) безопасными для любых totals.
+COUNT_MAX = 10 ** RUN_ID_MAX_DIGITS
 USAGE_ARTIFACT_EXACT = ("harness-output",)
 USAGE_ARTIFACT_CONTAINS = "usage"
 ARTIFACT_DOWNLOAD_TIMEOUT = 120
@@ -525,6 +538,77 @@ def pick_usage_artifact(artifacts: list[dict[str, Any]]) -> dict[str, Any] | Non
     return None
 
 
+def _run_number(value: Any) -> int | None:
+    """id прогона как целое или None (fail-soft, без усечения).
+
+    Принимаются только ``int`` (не ``bool``) и строки из ASCII-цифр:
+    ``1.5`` не превращается в ``1``, ``[1]``/``{...}``/``"abc"``/суррогат
+    не бросают исключение, а пропускают прогон. Длиннее
+    ``RUN_ID_MAX_DIGITS`` цифр — не id: такой int нельзя безопасно
+    превратить в строку/имя папки, поэтому прогон пропускается.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if 0 < value < 10 ** RUN_ID_MAX_DIGITS else None
+    if isinstance(value, str):
+        digits = value.strip()
+        if digits and digits.isascii() and digits.isdigit():
+            if len(digits) > RUN_ID_MAX_DIGITS:
+                return None
+            try:
+                number = int(digits)
+            except ValueError:  # лимит длины int()-строки (Python 3.11+)
+                return None
+            # "0"/"00" — не id прогона: тот же контракт, что у int-ветки.
+            return number if number > 0 else None
+    return None
+
+
+def _count(value: Any) -> int:
+    """Счётчик как int; ``nan``/``inf``/мусор/минус → 0, кап ``COUNT_MAX``.
+
+    ``int(nan)``/``int(inf)`` бросают ValueError/OverflowError, а totals
+    приходят из разобранных usage-файлов: подменённые значения не должны
+    ронять дайджест. Огромный int (10**5000) не форматируется и не
+    сериализуется в JSON, поэтому кап; отрицательный счётчик бессмысленен.
+    Конечные float усекаются как ``int()``, bool → 0/1.
+    """
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        number = value
+    else:
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+        if not math.isfinite(number):
+            return 0
+        number = int(number)
+    if number < 0:
+        return 0
+    return number if number <= COUNT_MAX else COUNT_MAX
+
+
+def _finite_cost(value: Any) -> float | None:
+    """Цена как конечное неотрицательное число; ``inf``/``nan``/минус → None.
+
+    Отрицательная цена — не «известный итог», а мусор: показывать её как
+    $ -1.0000 нельзя, честнее unknown.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not (math.isfinite(result) and result >= 0):
+        return None
+    # -0.0 проходит >= 0, но рендерится как «-0.0000»: канонизируем в 0.0.
+    return 0.0 if result == 0 else result
+
+
 def collect_cost(
     gh: Any,
     repo: str,
@@ -564,6 +648,7 @@ def collect_cost(
             "output_tokens": 0,
             "estimated_cost_usd": None,
             "cost_unknown_count": 0,
+            "sum_overflow": False,
             "rows": [],
             "errors": [],
             "detail": "",
@@ -593,7 +678,10 @@ def collect_cost(
         candidates.append(run)
     candidates.sort(key=lambda run: str(run.get("created_at") or ""), reverse=True)
     window_total = len(candidates)
-    candidates = candidates[: max(0, int(max_runs))]
+    # Прогоны с невалидным id в цикле пропускаются: не считаем их сканированными.
+    candidates = [
+        run for run in candidates if _run_number(run.get("id")) is not None
+    ][: max(0, int(max_runs))]
 
     rows: list[dict[str, Any]] = []
     errors: list[str] = []
@@ -601,7 +689,9 @@ def collect_cost(
     cost_sum = 0.0
     cost_known = cost_unknown = 0
     for run in candidates:
-        run_id = int(run.get("id") or 0)
+        run_id = _run_number(run.get("id"))
+        if run_id is None:
+            continue
         try:
             artifacts = gh.list_run_artifacts(repo, run_id)
         except GitHubError as exc:
@@ -618,13 +708,20 @@ def collect_cost(
                 with zipfile.ZipFile(zip_path) as archive:
                     archive.extractall(out_dir)
                 report = usage_aggregate(out_dir)
-        except (GitHubError, zipfile.BadZipFile, OSError) as exc:
+        except (
+            GitHubError, zipfile.BadZipFile, OSError, OverflowError, ValueError,
+            zlib.error, RuntimeError,
+        ) as exc:
+            # OverflowError/ValueError — от usage-файлов с гигантскими
+            # числами: float(huge) в _int_field и json.loads литерала
+            # длиннее int→str лимита; zlib.error/RuntimeError — битый или
+            # зашифрованный член zip-архива. Прогон пропускается, дайджест живёт.
             errors.append(f"run {run_id}: {exc}")
             continue
         totals = report.get("totals") or {}
-        run_calls = int(totals.get("api_calls") or 0)
-        run_in = int(totals.get("input_tokens") or 0)
-        run_out = int(totals.get("output_tokens") or 0)
+        run_calls = _count(totals.get("api_calls"))
+        run_in = _count(totals.get("input_tokens"))
+        run_out = _count(totals.get("output_tokens"))
         # aggregate подставляет 0.0, когда цены в usage-файлах нет (тот же
         # приём, что в ab_batch.usage_cost_usd): прогон «с известной ценой»
         # только если в его отчёте есть хоть один usage-файл с ценой.
@@ -632,8 +729,8 @@ def collect_cost(
             isinstance(item, dict) and item.get("estimated_cost_usd") is not None
             for item in (report.get("rows") or [])
         )
-        run_cost = totals.get("estimated_cost_usd") if run_known else None
-        unknown = int(totals.get("cost_unknown_count") or 0)
+        run_cost = _finite_cost(totals.get("estimated_cost_usd")) if run_known else None
+        unknown = _count(totals.get("cost_unknown_count"))
         rows.append({
             "run_id": run_id,
             "name": str(run.get("name") or ""),
@@ -647,19 +744,28 @@ def collect_cost(
         api_calls += run_calls
         input_tokens += run_in
         output_tokens += run_out
-        if run_known:
+        if run_known and run_cost is not None:
             if unknown:
                 # Часть usage-файлов прогона без цены: сумма — нижняя граница.
                 cost_unknown += unknown
-            cost_sum += float(run_cost or 0.0)
+            cost_sum += float(run_cost)
             cost_known += 1
         else:
+            # Нет цены или итог не конечен (None/inf/nan): не включаем.
             cost_unknown += 1
 
     status = "ok" if rows else "no-data"
     if errors and not rows:
         status = "error"
-    total: float | None = round(cost_sum, 6) if cost_known else None
+    # Сумма конечных цен сама может переполниться (1e308 + 1e308 = inf):
+    # не показываем «$inf» как известный итог. Переполнение считается
+    # «неизвестным», иначе рендер скажет «цены отсутствуют», хотя они есть.
+    sum_overflow = bool(cost_known) and not math.isfinite(cost_sum)
+    if sum_overflow:
+        cost_unknown += 1
+    total: float | None = None
+    if cost_known and not sum_overflow:
+        total = round(cost_sum, 6)
     detail = ""
     if status == "no-data" and not errors:
         detail = "в окне нет usage-артефактов"
@@ -672,6 +778,7 @@ def collect_cost(
         output_tokens=output_tokens,
         estimated_cost_usd=total,
         cost_unknown_count=cost_unknown,
+        sum_overflow=sum_overflow,
         rows=rows,
         errors=errors,
         detail=detail,
@@ -1030,8 +1137,23 @@ def collect_digest(
 
 
 def _cell(value: Any) -> str:
-    """Значение ячейки markdown-таблицы: None/пустое → «—», '|' экранируем."""
-    text = "" if value is None else str(value).strip()
+    """Значение ячейки markdown-таблицы: None/пустое → «—», '|' экранируем.
+
+    Огромный int не превращается в строку: int→str упирается в лимит цифр
+    (ValueError на 10**5000). |value| > ``COUNT_MAX`` рендерится как «…».
+    """
+    if (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and abs(value) > COUNT_MAX
+    ):
+        value = "…"
+    if isinstance(value, float) and not math.isfinite(value):
+        value = "…"
+    try:
+        text = "" if value is None else str(value).strip()
+    except ValueError:  # int→str лимит внутри контейнера, например [10**5000]
+        text = "…"
     text = text.replace("|", "\\|")
     return text or "—"
 
@@ -1046,16 +1168,18 @@ def _issue_lines(
     count, который больше обрезанного списка): «ещё» считается от него,
     иначе скрытых строк никто бы не увидел.
     """
-    total = len(items) if total is None else int(total)
+    total = len(items) if total is None else _count(total)
     shown = list(items)[:limit]
     lines: list[str] = []
     for item in shown:
         if isinstance(item, dict):
-            number = int(item.get("number") or 0)
-            title = str(item.get("title") or "").strip()
-            lines.append(f"- #{number} {title}" if number else f"- {title}")
+            number = _count(item.get("number"))
+            title = _cell(item.get("title")) if item.get("title") else ""
+            lines.append(f"- #{number} {title}".rstrip() if number else f"- {title}".rstrip())
         else:
-            lines.append(f"- {item}")
+            # Мусорный элемент (огромный int, список, ...) не должен ронять
+            # рендер: _cell отдаёт «…»/строку вместо исключения.
+            lines.append(f"- {_cell(item)}")
     more = total - len(shown)
     if more > 0:
         lines.append(f"- …и ещё {more}")
@@ -1068,18 +1192,45 @@ def _recent_outcomes(outcomes: list[dict[str, Any]], *, date_iso: str) -> list[d
     Сборщик тянет окно 36 ч (запас на пропуск cron), поэтому без фильтра в
     дайджест утренним прогоном попадала бы позавчерашняя дата. Записи без
     closed_at не фильтруются (сборщик их не отдаёт — не наказываем за редкий
-    сбой API).
+    сбой API). Не-dict элементы пропускаются, не-строковый closed_at считается
+    отсутствующим: мусор в списке не должен ронять рендер.
     """
+    items = (
+        [item for item in outcomes if isinstance(item, dict)]
+        if isinstance(outcomes, (list, tuple))
+        else []
+    )
     try:
         today = date.fromisoformat(str(date_iso)[:10])
     except ValueError:
-        return list(outcomes)
+        return items
     min_closed = (today - timedelta(days=1)).isoformat()
+
+    def _closed(item: dict[str, Any]) -> str:
+        value = item.get("closed_at")
+        return value[:10] if isinstance(value, str) else ""
+
     return [
-        item for item in outcomes
-        if not str(item.get("closed_at") or "")[:10]
-        or str(item.get("closed_at"))[:10] >= min_closed
+        item for item in items
+        if not _closed(item) or _closed(item) >= min_closed
     ]
+
+
+def _usd(value: float) -> str:
+    """Цена для таблицы: 4 знака, огромные суммы — экспонентой; мусор → «н/д».
+
+    ``f"{1e300:.4f}"`` разворачивается в 300+ цифр: при ``|value| >= 1e15``
+    переходим на ``:.4e`` (NIT ревью #4). Обычные цены не меняются.
+    ``nan``/``inf`` не печатаем как «nan»/«inf», а слишком большой int
+    (``float(10**5000)`` переполняется) не роняем: честное «н/д».
+    """
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return "н/д"
+    if not math.isfinite(number):
+        return "н/д"
+    return f"{number:.4e}" if abs(number) >= 10 ** 15 else f"{number:.4f}"
 
 
 def _cost_section(cost: dict[str, Any]) -> list[str]:
@@ -1090,52 +1241,68 @@ def _cost_section(cost: dict[str, Any]) -> list[str]:
     граница (прогоны без цены в неё не входят).
     """
     lines = ["## Стоимость"]
-    cost = cost or {}
-    status = str(cost.get("status") or "off")
-    rows = list(cost.get("rows") or [])
+    cost = cost if isinstance(cost, dict) else {}
+    status = _cell(cost.get("status") or "off")
+    raw_rows = cost.get("rows") or []
+    rows = list(raw_rows) if isinstance(raw_rows, (list, tuple)) else []
     if status != "ok" or not rows:
-        reason = str(cost.get("detail") or "")
+        reason = _cell(cost.get("detail")) if cost.get("detail") else ""
         if status == "off":
             reason = "источник стоимости не задан"
         elif status == "no-data" and not reason:
             reason = "в окне нет usage-артефактов"
         elif status == "error":
-            errors = list(cost.get("errors") or [])
-            reason = errors[0] if errors else reason
+            raw_errors = cost.get("errors") or []
+            errors = list(raw_errors) if isinstance(raw_errors, (list, tuple)) else []
+            reason = _cell(errors[0]) if errors else reason
         lines.append("н/д" + (f" ({reason})" if reason else ""))
         return lines
 
     lines.append(
-        f"Окно {int(cost.get('window_hours') or 0)} ч "
-        f"(с {str(cost.get('since') or '')[:16]}), прогоны "
-        f"{cost.get('repo')}: {cost.get('runs_scanned')} из "
-        f"{cost.get('runs_in_window')} сканировано."
+        f"Окно {_count(cost.get('window_hours'))} ч "
+        f"(с {_cell(cost.get('since'))[:16]}), прогоны "
+        f"{_cell(cost.get('repo'))}: {_count(cost.get('runs_scanned'))} из "
+        f"{_count(cost.get('runs_in_window'))} сканировано."
     )
     lines += [
         "| прогон | workflow | создан | вызовы | токены in | токены out | usd |",
         "|---|---|---|---|---|---|---|",
     ]
     for row in rows:
-        run_cost = row.get("estimated_cost_usd")
+        if not isinstance(row, dict):
+            continue
+        run_cost = _finite_cost(row.get("estimated_cost_usd"))
         lines.append(
             f"| {_cell(row.get('run_id'))} | {_cell(row.get('name'))} "
-            f"| {_cell(str(row.get('created_at') or '')[:16])} "
+            f"| {_cell(row.get('created_at'))[:16]} "
             f"| {_cell(row.get('api_calls'))} | {_cell(row.get('input_tokens'))} "
             f"| {_cell(row.get('output_tokens'))} "
-            f"| {_cell(f'{run_cost:.4f}' if run_cost is not None else 'н/д')} |"
+            f"| {_cell(_usd(run_cost) if run_cost is not None else 'н/д')} |"
         )
-    unknown = int(cost.get("cost_unknown_count") or 0)
-    total = cost.get("estimated_cost_usd")
+    unknown = _count(cost.get("cost_unknown_count"))
+    total = _finite_cost(cost.get("estimated_cost_usd"))
     if total is None:
-        lines.append("Всего: н/д (цена в usage-артефактах отсутствует)")
-    else:
-        lines.append(f"Всего: ${total:.4f}")
-    if unknown:
-        lines.append(
-            f"({unknown} прогон(ов) без цены в сумму не включены — "
-            "это нижняя граница)"
+        reason = (
+            "сумма цен переполнена"
+            if cost.get("sum_overflow")
+            else "цена в usage-артефактах отсутствует"
         )
-    errors = list(cost.get("errors") or [])
+        lines.append(f"Всего: н/д ({reason})")
+    else:
+        lines.append(f"Всего: ${_usd(total)}")
+    if unknown:
+        if cost.get("sum_overflow"):
+            lines.append(
+                f"({unknown}: сумма цен переполнена, часть прогонов "
+                "не включена — это нижняя граница)"
+            )
+        else:
+            lines.append(
+                f"({unknown} прогон(ов) без цены в сумму не включены — "
+                "это нижняя граница)"
+            )
+    raw_errors = cost.get("errors") or []
+    errors = list(raw_errors) if isinstance(raw_errors, (list, tuple)) else []
     if errors:
         lines.append(f"Ошибки чтения артефактов: {len(errors)} (см. лог прогона)")
     return lines
@@ -1148,19 +1315,20 @@ def _canary_section(canary: dict[str, Any]) -> list[str]:
     Пустые данные — не «всё ок», а явная строка «новых 0, закрыто 0».
     """
     lines = ["## Канареечный вопрос недели"]
-    canary = canary or {}
-    if str(canary.get("status") or "") == "error":
-        lines.append(f"нет данных ({canary.get('error') or 'ошибка API'})")
+    canary = canary if isinstance(canary, dict) else {}
+    if _cell(canary.get("status")) == "error":
+        error = _cell(canary.get("error")) if canary.get("error") else "ошибка API"
+        lines.append(f"нет данных ({error})")
         return lines
-    additions = int(canary.get("additions") or 0)
-    closed = int(canary.get("closed") or 0)
+    additions = _count(canary.get("additions"))
+    closed = _count(canary.get("closed"))
     lines.append(
-        f"Окно {int(canary.get('window_days') or 0)} дн "
-        f"(с {canary.get('since') or '—'}): новых задач {additions}, "
+        f"Окно {_count(canary.get('window_days'))} дн "
+        f"(с {_cell(canary.get('since'))}): новых задач {additions}, "
         f"закрыто {closed} "
-        f"(done {int(canary.get('closed_done') or 0)} / "
-        f"failed {int(canary.get('closed_failed') or 0)}), "
-        f"в backlog сейчас {int(canary.get('backlog_now') or 0)}."
+        f"(done {_count(canary.get('closed_done'))} / "
+        f"failed {_count(canary.get('closed_failed'))}), "
+        f"в backlog сейчас {_count(canary.get('backlog_now'))}."
     )
     if bool(canary.get("growing")):
         lines.append(
@@ -1173,9 +1341,13 @@ def _canary_section(canary: dict[str, Any]) -> list[str]:
         lines.append(
             f"✅ Закрытия не отстают от новых задач ({closed} ≥ {additions})."
         )
-    for item in list(canary.get("additions_items") or []):
-        number = int(item.get("number") or 0)
-        title = str(item.get("title") or "").strip()
+    raw_additions = canary.get("additions_items") or []
+    additions_items = raw_additions if isinstance(raw_additions, (list, tuple)) else []
+    for item in additions_items:
+        if not isinstance(item, dict):
+            continue
+        number = _count(item.get("number"))
+        title = _cell(item.get("title")) if item.get("title") else ""
         lines.append(f"- новая #{number} {title}".rstrip())
     return lines
 
@@ -1192,10 +1364,14 @@ def render_digest(digest: dict[str, Any], *, date_iso: str) -> str:
     lines: list[str] = [f"# Дневной дайджест {date_iso}"]
 
     backlog = digest.get("backlog") or {}
-    backlog_items = list(backlog.get("items") or [])
+    backlog = backlog if isinstance(backlog, dict) else {}
+    raw_items = backlog.get("items") or []
+    backlog_items = list(raw_items) if isinstance(raw_items, (list, tuple)) else []
     if not backlog_items:
-        backlog_items = [{"title": str(title)} for title in (backlog.get("titles") or [])]
-    count = int(backlog.get("count") or 0)
+        raw_titles = backlog.get("titles") or []
+        titles = raw_titles if isinstance(raw_titles, (list, tuple)) else []
+        backlog_items = [{"title": _cell(title)} for title in titles]
+    count = _count(backlog.get("count"))
     lines += ["", "## Очередь"]
     if count or backlog_items:
         total = count or len(backlog_items)
@@ -1208,13 +1384,17 @@ def render_digest(digest: dict[str, Any], *, date_iso: str) -> str:
         ("Активные", "active", "active_issues", ""),
         ("Провалы", "failed", "failed_issues", "failed_closed_issues"),
     ):
-        items = list(digest.get(items_key) or [])
+        raw_items = digest.get(items_key) or []
+        items = list(raw_items) if isinstance(raw_items, (list, tuple)) else []
         if not items:
-            items = [str(item) for item in (digest.get(key) or [])]
+            raw_legacy = digest.get(key) or []
+            legacy = raw_legacy if isinstance(raw_legacy, (list, tuple)) else []
+            items = [_cell(item) for item in legacy]
         # Провалы, закрытые в окне, — в том же разделе: провал не должен
         # пропасть из дайджеста (согласованность отчётов, P4.3).
         if extra_key:
-            items += list(digest.get(extra_key) or [])
+            raw_extra = digest.get(extra_key) or []
+            items += list(raw_extra) if isinstance(raw_extra, (list, tuple)) else []
         lines += ["", f"## {section}"]
         if items:
             lines.extend(_issue_lines(items))
@@ -1243,7 +1423,8 @@ def render_digest(digest: dict[str, Any], *, date_iso: str) -> str:
     else:
         lines.append("—")
 
-    runs = (digest.get("runs") or [])[:RUNS_RENDER_LIMIT]
+    raw_runs = digest.get("runs") or []
+    runs = list(raw_runs)[:RUNS_RENDER_LIMIT] if isinstance(raw_runs, (list, tuple)) else []
     lines += ["", "## Последние прогоны"]
     if runs:
         lines += [
@@ -1251,6 +1432,8 @@ def render_digest(digest: dict[str, Any], *, date_iso: str) -> str:
             "|---|---|---|---|---|---|",
         ]
         for run in runs:
+            if not isinstance(run, dict):
+                continue
             lines.append(
                 f"| {_cell(run.get('project'))} | {_cell(run.get('id'))} "
                 f"| {_cell(run.get('name'))} | {_cell(run.get('status'))} "
@@ -1260,7 +1443,12 @@ def render_digest(digest: dict[str, Any], *, date_iso: str) -> str:
         lines.append("—")
 
     lines += [""] + _cost_section(digest.get("cost") or {})
-    projects = digest.get("projects") or []
+    raw_projects = digest.get("projects") or []
+    projects = (
+        [item for item in raw_projects if isinstance(item, dict)]
+        if isinstance(raw_projects, (list, tuple))
+        else []
+    )
     lines += ["", "## Живые проекты"]
     if projects:
         lines += [
@@ -1275,7 +1463,12 @@ def render_digest(digest: dict[str, Any], *, date_iso: str) -> str:
     else:
         lines.append("—")
 
-    verdicts = digest.get("test_user") or []
+    raw_verdicts = digest.get("test_user") or []
+    verdicts = (
+        [item for item in raw_verdicts if isinstance(item, dict)]
+        if isinstance(raw_verdicts, (list, tuple))
+        else []
+    )
     lines += ["", "## Тестирующий юзер"]
     if verdicts:
         total = len(verdicts)
@@ -1376,14 +1569,94 @@ def integrations_credentials() -> tuple[str, str]:
     return token, repo
 
 
+def _normalize_run_id(value: Any) -> str:
+    """Канонический run_id (положительное целое) или "".
+
+    Схема шины (fah-connection#7) допускает run_id только как
+    положительное целое — JSON number или десятичную строку. Пустое,
+    нечисловое, дробное и нулевое значение не шлём вовсе (поле
+    отсутствует, а не пустая строка); ведущие нули срезаются.
+
+    Цифры — строго ASCII ``[0-9]``: ``str.isdigit()`` считает цифрами и
+    надстрочные/юникод-символы (``"²"``, ``"１２３"``), на которых
+    ``int()`` бросает ValueError, ломая fail-soft.
+
+    Длина ограничена ``RUN_ID_MAX_DIGITS`` (как и у id прогонов в cost):
+    огромный run_id раздувает payload, а его int→str упирается в лимит
+    цифр. Проверка идёт через ``_run_number`` без ``str(int)``, поэтому
+    ``10**5000`` не бросает ValueError, а просто не шлётся.
+    """
+    number = _run_number(value)
+    if number is None or number <= 0:
+        return ""
+    return str(number)
+
+
+def integration_run_id(environ: Mapping[str, str] | None = None) -> str:
+    """``run_id`` продюсера из ``GITHUB_RUN_ID`` (или "" вне Actions)."""
+    env = os.environ if environ is None else environ
+    return _normalize_run_id(env.get("GITHUB_RUN_ID", ""))
+
+
+def integration_event_id(event_type: str, url: str = "", run_id: str = "") -> str:
+    """Детерминированный id события: sha256 от (run_id, type, url).
+
+    Один и тот же прогон+тип+url всегда даёт тот же id (повторный
+    dispatch дедуплицируется шиной по id). События, различающиеся только
+    title/detail, считаются одним и тем же событием (id их не различает);
+    при пустом run_id это относится и к разным запускам с одним type/url.
+    Входные строки только хешируются, поэтому секреты в id не попадают.
+    run_id нормализуется ``_normalize_run_id``: id совпадает с payload,
+    а огромный int (``10**5000``) не бросает ValueError на int→str.
+    """
+    canonical = json.dumps(
+        {"run_id": _normalize_run_id(run_id), "type": str(event_type), "url": str(url)},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return "sha256:" + hashlib.sha256(canonical.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def integration_payload(
+    event_type: str,
+    title: str,
+    detail: str = "",
+    url: str = "",
+    *,
+    run_id: str | None = None,
+) -> dict[str, Any]:
+    """``client_payload`` harness-event: прежние поля + стабильные id/run_id.
+
+    Поля ровно по схеме fah-connection#7: ``type``/``title``/``detail``/
+    ``url`` как раньше, детерминированный ``id`` и ``run_id`` из
+    ``GITHUB_RUN_ID`` (только если он валиден). ``run_id=None`` читает
+    окружение; явное значение нужно тестам и вызывающим.
+    """
+    run = integration_run_id() if run_id is None else _normalize_run_id(run_id)
+    payload: dict[str, Any] = {
+        "id": integration_event_id(event_type, url=url, run_id=run),
+        "type": event_type,
+        "title": title,
+        "detail": detail,
+        "url": url,
+    }
+    if run:
+        payload["run_id"] = run
+    return payload
+
+
 def kick_integrations(event_type: str, title: str, detail: str = "", url: str = "") -> None:
     """P4.2: событие в fah-connection (Telegram и др.), fail-soft.
 
-    repository_dispatch типа `harness-event` с payload {type,title,detail,url}.
-    Токен — отдельный INTEGRATIONS_GH_TOKEN (см. integrations_credentials):
-    основной GH_TOKEN имеет scope только на core. 403/404 (токен без scope,
-    репо нет), сетевые ошибки и пустой INTEGRATIONS_REPO гасятся: ошибка —
-    только в лог, дневной цикл не ломается.
+    repository_dispatch типа `harness-event` с payload
+    {id,type,title,detail,url[,run_id]}: id детерминирован по run+type+url,
+    run_id берётся из GITHUB_RUN_ID и шлётся только когда это положительное
+    целое (пустую строку схема шины не допускает). Токен — отдельный
+    INTEGRATIONS_GH_TOKEN (см. integrations_credentials): основной GH_TOKEN
+    имеет scope только на core. 403/404 (токен без scope, репо нет), сетевые
+    ошибки и пустой INTEGRATIONS_REPO гасятся: ошибка — только в лог,
+    дневной цикл не ломается (exit code не меняется).
     """
     token, repo = integrations_credentials()
     if not token or not repo:
@@ -1391,7 +1664,7 @@ def kick_integrations(event_type: str, title: str, detail: str = "", url: str = 
         return
     payload = {
         "event_type": INTEGRATIONS_EVENT_TYPE,
-        "client_payload": {"type": event_type, "title": title, "detail": detail, "url": url},
+        "client_payload": integration_payload(event_type, title, detail, url),
     }
     try:
         GitHub(token=token).dispatch_event(repo, payload)
