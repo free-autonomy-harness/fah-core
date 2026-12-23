@@ -15,7 +15,9 @@ import unittest
 from pathlib import Path
 
 from scripts.module_manifest import (
+    ALLOWED_REGISTRY_ENTRY_KEYS,
     ALLOWED_TOP_KEYS,
+    COMMIT_SHA_RE,
     EVENT_NAME_RE,
     EVENT_SUBSCRIBE_RE,
     KINDS,
@@ -588,7 +590,7 @@ class RegistryTest(ModuleManifestTestCase):
         path = self.write_registry([])
         self.assertEqual(validate_modules_registry(path), [])
 
-    def test_duplicate_module_names_and_repos(self) -> None:
+    def test_duplicate_module_names(self) -> None:
         self.write_side_module("a", VALID_CONNECTOR_YAML)
         entry = {
             "name": "fah-connection",
@@ -599,11 +601,76 @@ class RegistryTest(ModuleManifestTestCase):
         with self.assertRaises(ModuleManifestError) as ctx:
             validate_modules_registry(path)
         self.assertIn("дубликат модуля name", str(ctx.exception))
-        other = dict(entry, name="fah-conn-2")
-        path = self.write_registry([entry, other])
-        with self.assertRaises(ModuleManifestError) as ctx:
-            validate_modules_registry(path)
-        self.assertIn("дубликат модуля repo", str(ctx.exception))
+
+    def test_shared_repo_is_valid(self) -> None:
+        """Несколько модулей одного репо-плагина: repo не уникален (как живой реестр)."""
+        self.write_side_module("a", VALID_CONNECTOR_YAML)
+        self.write_side_module("b", VALID_UI_YAML)
+        path = self.write_registry(
+            [
+                {
+                    "name": "fah-connection",
+                    "repo": "free-autonomy-harness/fah-connection",
+                    "manifest": "a/module.yml",
+                },
+                {
+                    "name": "fah-console",
+                    "repo": "free-autonomy-harness/fah-connection",
+                    "manifest": "b/module.yml",
+                },
+            ]
+        )
+        modules = validate_modules_registry(path)
+        self.assertEqual([m["name"] for m in modules], ["fah-connection", "fah-console"])
+        self.assertEqual(
+            {m["repo"] for m in modules},
+            {"free-autonomy-harness/fah-connection"},
+        )
+        self.assertNotIn("sha", modules[0])
+
+    def test_registry_sha_is_optional_and_normalized(self) -> None:
+        self.write_side_module("a", VALID_CONNECTOR_YAML)
+        sha = "0123456789abcdef0123456789abcdef01234567"
+        entry = {
+            "name": "fah-connection",
+            "repo": "o/fah-connection",
+            "manifest": "a/module.yml",
+        }
+        path = self.write_registry([entry])
+        self.assertNotIn("sha", validate_modules_registry(path)[0])
+        path = self.write_registry([dict(entry, sha=sha)])
+        self.assertEqual(validate_modules_registry(path)[0]["sha"], sha)
+        path = self.write_registry([dict(entry, sha=sha.upper())])
+        self.assertEqual(validate_modules_registry(path)[0]["sha"], sha)
+
+    def test_registry_sha_must_be_full_hex(self) -> None:
+        self.write_side_module("a", VALID_CONNECTOR_YAML)
+        sha = "0123456789abcdef0123456789abcdef01234567"
+        entry = {
+            "name": "fah-connection",
+            "repo": "o/fah-connection",
+            "manifest": "a/module.yml",
+        }
+        bad_values = (
+            "main",
+            "v1.2.3",
+            "latest",
+            sha[:12],
+            sha + "0",
+            "g" * 40,
+            "",
+            0,
+            True,
+            None,
+            [sha],
+            {"sha": sha},
+        )
+        for bad in bad_values:
+            with self.subTest(sha=bad):
+                path = self.write_registry([dict(entry, sha=bad)])
+                with self.assertRaises(ModuleManifestError) as ctx:
+                    validate_modules_registry(path)
+                self.assertIn("sha", str(ctx.exception))
 
     def test_registry_name_must_match_manifest(self) -> None:
         self.write_side_module("a", VALID_CONNECTOR_YAML)
@@ -754,15 +821,28 @@ class CliAndSchemaTest(ModuleManifestTestCase):
         )
         definitions = schema["definitions"]
         self.assertIn("modulesRegistry", definitions)
+        registry_entry = definitions["registryEntry"]
         self.assertEqual(
-            definitions["registryEntry"]["properties"]["repo"]["pattern"], REPO_RE.pattern
+            set(registry_entry["properties"]), set(ALLOWED_REGISTRY_ENTRY_KEYS)
         )
+        self.assertEqual(
+            registry_entry["properties"]["repo"]["pattern"], REPO_RE.pattern
+        )
+        self.assertEqual(
+            registry_entry["properties"]["sha"]["pattern"], COMMIT_SHA_RE.pattern
+        )
+        self.assertEqual(registry_entry["required"], ["name", "repo"])
         # Семантика ключевых pattern'ов схемы совпадает с валидатором.
         for pattern, good, bad in (
             (EVENT_SUBSCRIBE_RE.pattern, "telegram.*", "Telegram.*"),
             (EVENT_NAME_RE.pattern, "issue.opened", "issue.*"),
             (SECRET_NAME_RE.pattern, "MY_TOKEN_2", "my_token"),
             (NAME_RE.pattern, "fah-connection", "-fah"),
+            (
+                COMMIT_SHA_RE.pattern,
+                "0123456789abcdef0123456789abcdef01234567",
+                "0123456789abcdef0123456789abcdef0123456",
+            ),
         ):
             with self.subTest(pattern=pattern):
                 self.assertTrue(re.fullmatch(pattern, good))
