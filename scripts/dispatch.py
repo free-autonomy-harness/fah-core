@@ -610,10 +610,12 @@ class SubqSlotGrid(Sequence[int]):
     OverflowError, поэтому внутренний код использует ``total`` (и ``bool``).
     Оговорка: срез (``grid[a:b]``) по контракту list материализует список —
     на гигантской сетке полный срез съест память, поэтому внутренний код
-    берёт отдельные номера, а не срезы. Равенство двух сеток структурное и
-    не зависит от лимита: сравниваются ``total`` и канонические ``indices``
-    (поэлементный обход сеток с лимитом ~10^18 не завершился бы); равенство
-    с обычной Sequence (list) по-прежнему поэлементное, по значениям.
+    берёт отдельные номера, а не срезы. Равенство сеток value-based и
+    транзитивно с равенством list: сетки сравниваются слиянием отрезков
+    блоков (арифметические раны с шагом 1) без материализации — O(#runs)
+    ≤ 32 и O(1) памяти, независимо от лимита (поэлементный обход сеток с
+    лимитом ~10^18 не завершился бы). С обычной Sequence (list) равенство
+    поэлементное, по значениям.
 
     Индексы валидируются в конструкторе: принимаются только канонические
     int 1..SUBQ_MAX_KEY_INDEX, всё остальное (0, отрицательные, bool,
@@ -712,23 +714,61 @@ class SubqSlotGrid(Sequence[int]):
             yield self[index]
 
     def __eq__(self, other: object) -> bool:
-        """Grid-grid — O(1) от лимита (total + канонические indices).
+        """Value-based, как у list; grid-grid — слияние отрезков без материализации.
 
-        Поэлементный обход двух сеток был бы O(total): при лимите ~10^18
-        сравнение фактически не завершается. total = len(indices) * limit,
-        поэтому при равных indices равный total означает и равный limit.
-        Для прочих Sequence семантика прежняя — поэлементное равенство
-        значений (с ними сетка сравнивается как обычная последовательность).
+        Сетка = отрезки блоков (арифметические раны с шагом 1) по
+        каноническим indices. Два списка отрезков обходятся указателями,
+        пересекающиеся части сравниваются по значению и длине: O(#runs) ≤ 32
+        и O(1) памяти, без итерации и ``len()`` (при лимите ~10^18
+        поэлементный обход не завершился бы). Семантика совпадает с
+        поэлементной, поэтому равенство транзитивно с сравнением сетки и list.
         """
         if isinstance(other, SubqSlotGrid):
-            # total, не len(): сетка больше sys.maxsize не должна бросать
-            # OverflowError на сравнении.
-            return self._total() == other._total() and self._indices == other._indices
+            return self._equals_grid(other)
         if isinstance(other, Sequence) and not isinstance(other, (str, bytes)):
             return self._total() == len(other) and all(
                 left == right for left, right in zip(self, other)
             )
         return NotImplemented
+
+    def _equals_grid(self, other: "SubqSlotGrid") -> bool:
+        """Слияние двух сеток по отрезкам блоков: O(#runs), без len()/итерации.
+
+        Блок индекса i покрывает подряд идущие значения
+        ``(i-1)*limit+1 .. i*limit``, т.е. каждый блок — арифметический ран
+        (start, count=limit) с шагом 1. Указатели идут по ранам обеих сеток;
+        на пересечении отрезков значения растут синхронно, поэтому достаточно
+        сравнить текущие значения (разные → False) и сдвинуть оба указателя
+        на длину пересечения. Память O(1), число шагов ≤ #runs обеих сеток.
+        """
+        left_indices, right_indices = self._indices, other._indices
+        if (
+            not left_indices
+            or not right_indices
+            or self._limit == 0
+            or other._limit == 0
+        ):
+            # Пустая последовательность (нет ключей или нулевой лимит) равна
+            # только пустой: grid([1], 0) == grid([2], 0), но не grid([1], 5).
+            return self._total() == other._total()
+        left_count, right_count = len(left_indices), len(right_indices)
+        left_pos = right_pos = 0
+        left_used = right_used = 0
+        while left_pos < left_count and right_pos < right_count:
+            left_value = (left_indices[left_pos] - 1) * self._limit + left_used + 1
+            right_value = (right_indices[right_pos] - 1) * other._limit + right_used + 1
+            if left_value != right_value:
+                return False
+            take = min(self._limit - left_used, other._limit - right_used)
+            left_used += take
+            right_used += take
+            if left_used == self._limit:
+                left_pos += 1
+                left_used = 0
+            if right_used == other._limit:
+                right_pos += 1
+                right_used = 0
+        return left_pos == left_count and right_pos == right_count
 
     def __repr__(self) -> str:
         return (
