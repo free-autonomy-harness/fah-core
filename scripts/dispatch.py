@@ -370,7 +370,12 @@ def provider_key_limit(
             provider_cfg.get("limit"), f"fah.config.yml providers.{provider}.limit"
         )
     env_name = KEY_LIMIT_ENV.get(provider, "")
-    raw_env = (source.get(env_name) or "").strip() if env_name else ""
+    # Значение env-маппинга может быть не строкой (тесты, программные
+    # вызывающие): приводим к str до .strip(), иначе int HARNESS_KEY_LIMIT_SUBQ
+    # падает с AttributeError. os.environ всегда str, так что это только
+    # защита от не-строковых source.
+    raw_limit = source.get(env_name) if env_name else None
+    raw_env = str(raw_limit).strip() if raw_limit is not None else ""
     if raw_env:
         env_limit = _parse_key_limit(raw_env, env_name)
         if env_limit is not None:
@@ -603,6 +608,9 @@ class SubqSlotGrid(Sequence[int]):
     лимит; ``total``/``[]``/``in`` считаются арифметикой блока. ``len()``
     ограничен sys.maxsize и для гигантских сеток честно бросает
     OverflowError, поэтому внутренний код использует ``total`` (и ``bool``).
+    Оговорка: срез (``grid[a:b]``) по контракту list материализует список —
+    на гигантской сетке полный срез съест память, поэтому внутренний код
+    берёт отдельные номера, а не срезы.
 
     Индексы валидируются в конструкторе: принимаются только канонические
     int 1..SUBQ_MAX_KEY_INDEX, всё остальное (0, отрицательные, bool,
@@ -702,7 +710,13 @@ class SubqSlotGrid(Sequence[int]):
 
     def __eq__(self, other: object) -> bool:
         if isinstance(other, SubqSlotGrid):
-            return (self._indices, self._limit) == (other._indices, other._limit)
+            # Равенство по ЗНАЧЕНИЯМ, не по структуре: SubqSlotGrid([1], 2) и
+            # SubqSlotGrid([1, 2], 1) оба == [1, 2] и обязаны быть == друг
+            # другу (транзитивность с list). total, не len(): сетка больше
+            # sys.maxsize не должна бросать OverflowError на сравнении.
+            return self._total() == other._total() and all(
+                left == right for left, right in zip(self, other)
+            )
         if isinstance(other, Sequence) and not isinstance(other, (str, bytes)):
             return self._total() == len(other) and all(
                 left == right for left, right in zip(self, other)
@@ -5566,8 +5580,12 @@ def main() -> int:
             # SubQ: слот = токен параллелизма и КАНОНИЧЕСКИЙ адрес ключа
             # (блоки по лимиту, дыры fail-closed). Номер слота уходит в work
             # как key_slot; work резолвит индекс тем же каноном
-            # (slot-1)//limit+1 (T117: fah-work#59; канон закреплён в
-            # fah-work#70) и сам fail-closed, если ключ блока не настроен.
+            # (slot-1)//limit+1 (T117: fah-work#59) ТОЛЬКО после merge
+            # fah-work#70: в fah-work main пока ordinal
+            # ordered[(slot-1) % len], поэтому при ≥2 живых ключах
+            # core-блоки и work-ordinal могут дать разные ключи для одного
+            # slot; per-key cap end-to-end держится core-стороной до #70.
+            # work сам fail-closed, если ключ блока не настроен.
             slot = subq_slot_for_issue(number)
             if slot is None:
                 log(
