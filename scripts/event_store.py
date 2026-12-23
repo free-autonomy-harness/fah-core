@@ -83,6 +83,13 @@ def _redact(value: Any, secret_values: tuple[str, ...]) -> Any:
     if isinstance(value, dict):
         result = {}
         for key, item in value.items():
+            if isinstance(key, float) and not math.isfinite(key):
+                # json.dumps(..., allow_nan=False) отверг бы такой ключ, но
+                # мы приводим ключи к str сами: NaN молча стал бы "nan" и
+                # записался как обычный строковый ключ.
+                raise EventError(
+                    "event contains a non-finite float key (NaN/Infinity)"
+                )
             if isinstance(key, str):
                 key_text = key
             elif key is None or isinstance(key, _JSON_SCALARS):
@@ -160,7 +167,15 @@ def _store_path(value: str | Path) -> Path:
     ровно канон файловой системы: U+DC80..U+DCFF снова становятся исходными
     байтами и остаются легальным путём.
     """
-    target = Path(value)
+    try:
+        target = Path(value)
+    except TypeError as exc:
+        # Path(None/5/bytes) бросает сырой TypeError: путь должен быть
+        # str или os.PathLike, чей __fspath__ возвращает str.
+        raise EventError(
+            f"event store path must be str or path-like, "
+            f"got {type(value).__name__}"
+        ) from exc
     text = str(target)
     if "\0" in text:
         raise EventError(f"event store path contains NUL byte: {target!r}")
@@ -388,7 +403,7 @@ def read_events(
     path: str | Path,
     *,
     limit: int = 50,
-    after_id: str = "",
+    after_id: str | None = "",
 ) -> list[dict[str, Any]]:
     """Прочитать последние валидные события; битые строки пропускаются.
 
@@ -398,15 +413,22 @@ def read_events(
     ответ скрывал бы ошибку пути.
 
     ``after_id`` сравнивается с id записи строго, без ``str()``: int-id 5
-    и ``"5"`` — разные id, ровно как в dedup ``append_event``.
+    и ``"5"`` — разные id, ровно как в dedup ``append_event``. Допускается
+    только str или None (None — как пустой: без фильтра); иначе bool/int
+    молча совпали бы с id: ``after_id=True`` == id 1.
 
-    ``limit`` обязан быть int: ``limit="5"`` падал на сравнении, а
-    ``limit=1.5`` проходил проверку ``< 1`` и падал уже на срезе списка.
+    ``limit`` обязан быть int (bool не считается: ``True == 1`` прошёл бы
+    как limit 1): ``limit="5"`` падал на сравнении, а ``limit=1.5`` проходил
+    проверку ``< 1`` и падал уже на срезе списка.
     """
-    if not isinstance(limit, int):
+    if isinstance(limit, bool) or not isinstance(limit, int):
         raise EventError(f"limit must be an integer, got {type(limit).__name__}")
     if limit < 1:
         raise EventError("limit must be positive")
+    if after_id is not None and not isinstance(after_id, str):
+        raise EventError(
+            f"after_id must be a string, got {type(after_id).__name__}"
+        )
     target = _store_path(path)
     try:
         handle = target.open("rb")

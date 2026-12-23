@@ -818,5 +818,84 @@ class EventStoreArgumentAndPathResidualsTest(unittest.TestCase):
         self.assertEqual(second["id"], first["id"])
 
 
+class EventStoreFinalReviewNitsTest(unittest.TestCase):
+    """Ниты финального ревью PR #398.
+
+    1) ``_store_path``: ``Path(None/5/bytes)`` давал сырой ``TypeError``
+       вместо доменной ``EventError`` с типом аргумента.
+    2) ``limit=True`` проходил как int (bool ⊂ int) и работал как limit 1.
+    3) NaN/Infinity как ключ словаря молча приводился к ``"nan"``/``"inf"``,
+       хотя как значение отвергается.
+    4) ``after_id`` не проверялся: ``None`` был эквивалентен ``""``, а
+       ``after_id=1`` совпадал с id ``True`` (``True == 1``).
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "data" / "events.jsonl"
+
+    def test_non_pathlike_path_is_domain_error(self) -> None:
+        for path in (None, 5, b"/tmp/events.jsonl"):
+            with self.subTest(path=path):
+                with self.assertRaises(EventError) as raised:
+                    read_events(path)
+                message = str(raised.exception)
+                self.assertIn("path", message)
+                self.assertIn(type(path).__name__, message)
+                with self.assertRaises(EventError):
+                    append_event(path, {"type": "t", "title": "x"})
+
+    def test_bool_limit_is_domain_error(self) -> None:
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text("", encoding="utf-8")
+        for limit in (True, False):
+            with self.subTest(limit=limit), self.assertRaises(EventError):
+                read_events(self.path, limit=limit)
+        # Настоящий int по-прежнему работает.
+        self.assertEqual(read_events(self.path, limit=1), [])
+
+    def test_non_finite_float_key_is_domain_error(self) -> None:
+        for key in (float("nan"), float("inf"), float("-inf")):
+            for detail in ({key: 1}, {"nested": {key: 1}}):
+                with self.subTest(key=key, detail=detail), self.assertRaises(
+                    EventError
+                ):
+                    append_event(
+                        self.path, {"type": "t", "title": "x", "detail": detail}
+                    )
+        self.assertFalse(self.path.exists())
+
+    def test_finite_float_key_is_written_as_string(self) -> None:
+        # Конечный float-ключ json.dumps сам приводит к str: не переусердствуем.
+        record, created = append_event(
+            self.path, {"type": "t", "title": "x", "detail": {1.5: "v"}}
+        )
+        self.assertTrue(created)
+        self.assertEqual(record["detail"], {"1.5": "v"})
+
+    def test_after_id_must_be_string_or_none(self) -> None:
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text(
+            _line("1").decode("utf-8")
+            + json.dumps(
+                {"schema": SCHEMA, "id": True, "type": "t", "title": "bool id"}
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        for after_id in (1, True, 5, b"1", ["1"]):
+            with self.subTest(after_id=after_id), self.assertRaises(EventError):
+                read_events(self.path, after_id=after_id)
+        # None документирован как «без фильтра», ровно как "".
+        expected = ["1", True]
+        self.assertEqual(
+            [item["id"] for item in read_events(self.path, after_id=None)], expected
+        )
+        self.assertEqual(
+            [item["id"] for item in read_events(self.path, after_id="")], expected
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
