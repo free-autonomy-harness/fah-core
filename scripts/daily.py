@@ -1168,16 +1168,18 @@ def _issue_lines(
     count, который больше обрезанного списка): «ещё» считается от него,
     иначе скрытых строк никто бы не увидел.
     """
-    total = len(items) if total is None else int(total)
+    total = len(items) if total is None else _count(total)
     shown = list(items)[:limit]
     lines: list[str] = []
     for item in shown:
         if isinstance(item, dict):
             number = _count(item.get("number"))
-            title = str(item.get("title") or "").strip()
-            lines.append(f"- #{number} {title}" if number else f"- {title}")
+            title = _cell(item.get("title")) if item.get("title") else ""
+            lines.append(f"- #{number} {title}".rstrip() if number else f"- {title}".rstrip())
         else:
-            lines.append(f"- {item}")
+            # Мусорный элемент (огромный int, список, ...) не должен ронять
+            # рендер: _cell отдаёт «…»/строку вместо исключения.
+            lines.append(f"- {_cell(item)}")
     more = total - len(shown)
     if more > 0:
         lines.append(f"- …и ещё {more}")
@@ -1190,17 +1192,27 @@ def _recent_outcomes(outcomes: list[dict[str, Any]], *, date_iso: str) -> list[d
     Сборщик тянет окно 36 ч (запас на пропуск cron), поэтому без фильтра в
     дайджест утренним прогоном попадала бы позавчерашняя дата. Записи без
     closed_at не фильтруются (сборщик их не отдаёт — не наказываем за редкий
-    сбой API).
+    сбой API). Не-dict элементы пропускаются, не-строковый closed_at считается
+    отсутствующим: мусор в списке не должен ронять рендер.
     """
+    items = (
+        [item for item in outcomes if isinstance(item, dict)]
+        if isinstance(outcomes, (list, tuple))
+        else []
+    )
     try:
         today = date.fromisoformat(str(date_iso)[:10])
     except ValueError:
-        return list(outcomes)
+        return items
     min_closed = (today - timedelta(days=1)).isoformat()
+
+    def _closed(item: dict[str, Any]) -> str:
+        value = item.get("closed_at")
+        return value[:10] if isinstance(value, str) else ""
+
     return [
-        item for item in outcomes
-        if not str(item.get("closed_at") or "")[:10]
-        or str(item.get("closed_at"))[:10] >= min_closed
+        item for item in items
+        if not _closed(item) or _closed(item) >= min_closed
     ]
 
 
@@ -1304,14 +1316,15 @@ def _canary_section(canary: dict[str, Any]) -> list[str]:
     """
     lines = ["## Канареечный вопрос недели"]
     canary = canary if isinstance(canary, dict) else {}
-    if str(canary.get("status") or "") == "error":
-        lines.append(f"нет данных ({canary.get('error') or 'ошибка API'})")
+    if _cell(canary.get("status")) == "error":
+        error = _cell(canary.get("error")) if canary.get("error") else "ошибка API"
+        lines.append(f"нет данных ({error})")
         return lines
     additions = _count(canary.get("additions"))
     closed = _count(canary.get("closed"))
     lines.append(
         f"Окно {_count(canary.get('window_days'))} дн "
-        f"(с {canary.get('since') or '—'}): новых задач {additions}, "
+        f"(с {_cell(canary.get('since'))}): новых задач {additions}, "
         f"закрыто {closed} "
         f"(done {_count(canary.get('closed_done'))} / "
         f"failed {_count(canary.get('closed_failed'))}), "
@@ -1328,9 +1341,13 @@ def _canary_section(canary: dict[str, Any]) -> list[str]:
         lines.append(
             f"✅ Закрытия не отстают от новых задач ({closed} ≥ {additions})."
         )
-    for item in list(canary.get("additions_items") or []):
-        number = int(item.get("number") or 0)
-        title = str(item.get("title") or "").strip()
+    raw_additions = canary.get("additions_items") or []
+    additions_items = raw_additions if isinstance(raw_additions, (list, tuple)) else []
+    for item in additions_items:
+        if not isinstance(item, dict):
+            continue
+        number = _count(item.get("number"))
+        title = _cell(item.get("title")) if item.get("title") else ""
         lines.append(f"- новая #{number} {title}".rstrip())
     return lines
 
@@ -1348,9 +1365,12 @@ def render_digest(digest: dict[str, Any], *, date_iso: str) -> str:
 
     backlog = digest.get("backlog") or {}
     backlog = backlog if isinstance(backlog, dict) else {}
-    backlog_items = list(backlog.get("items") or [])
+    raw_items = backlog.get("items") or []
+    backlog_items = list(raw_items) if isinstance(raw_items, (list, tuple)) else []
     if not backlog_items:
-        backlog_items = [{"title": str(title)} for title in (backlog.get("titles") or [])]
+        raw_titles = backlog.get("titles") or []
+        titles = raw_titles if isinstance(raw_titles, (list, tuple)) else []
+        backlog_items = [{"title": _cell(title)} for title in titles]
     count = _count(backlog.get("count"))
     lines += ["", "## Очередь"]
     if count or backlog_items:
@@ -1364,13 +1384,17 @@ def render_digest(digest: dict[str, Any], *, date_iso: str) -> str:
         ("Активные", "active", "active_issues", ""),
         ("Провалы", "failed", "failed_issues", "failed_closed_issues"),
     ):
-        items = list(digest.get(items_key) or [])
+        raw_items = digest.get(items_key) or []
+        items = list(raw_items) if isinstance(raw_items, (list, tuple)) else []
         if not items:
-            items = [str(item) for item in (digest.get(key) or [])]
+            raw_legacy = digest.get(key) or []
+            legacy = raw_legacy if isinstance(raw_legacy, (list, tuple)) else []
+            items = [_cell(item) for item in legacy]
         # Провалы, закрытые в окне, — в том же разделе: провал не должен
         # пропасть из дайджеста (согласованность отчётов, P4.3).
         if extra_key:
-            items += list(digest.get(extra_key) or [])
+            raw_extra = digest.get(extra_key) or []
+            items += list(raw_extra) if isinstance(raw_extra, (list, tuple)) else []
         lines += ["", f"## {section}"]
         if items:
             lines.extend(_issue_lines(items))
@@ -1419,7 +1443,12 @@ def render_digest(digest: dict[str, Any], *, date_iso: str) -> str:
         lines.append("—")
 
     lines += [""] + _cost_section(digest.get("cost") or {})
-    projects = digest.get("projects") or []
+    raw_projects = digest.get("projects") or []
+    projects = (
+        [item for item in raw_projects if isinstance(item, dict)]
+        if isinstance(raw_projects, (list, tuple))
+        else []
+    )
     lines += ["", "## Живые проекты"]
     if projects:
         lines += [
@@ -1434,7 +1463,12 @@ def render_digest(digest: dict[str, Any], *, date_iso: str) -> str:
     else:
         lines.append("—")
 
-    verdicts = digest.get("test_user") or []
+    raw_verdicts = digest.get("test_user") or []
+    verdicts = (
+        [item for item in raw_verdicts if isinstance(item, dict)]
+        if isinstance(raw_verdicts, (list, tuple))
+        else []
+    )
     lines += ["", "## Тестирующий юзер"]
     if verdicts:
         total = len(verdicts)

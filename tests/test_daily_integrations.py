@@ -945,6 +945,74 @@ class DailyFuzzHardeningTest(unittest.TestCase):
         )
         self.assertIn("# Дневной дайджест 2026-12-08", text)
 
+    def test_render_survives_garbage_list_items(self) -> None:
+        """Не-dict элементы списков digest не роняют render_digest.
+
+        Находки фаззинга #374: мусор внутри backlog.items/titles,
+        active_issues, failed_issues, failed_closed_issues, outcomes,
+        projects, test_user, canary.additions_items и canary.error.
+        Значимые dict-элементы при этом не теряются, а allow_nan=False
+        проходит по отрендеренному тексту.
+        """
+        huge = 10 ** 5000
+        junk = [huge, float("nan"), None]
+        cases: dict[str, tuple[dict, str]] = {
+            "backlog-items": (
+                {"backlog": {"items": junk + [{"number": 5, "title": "живая очередь"}]}},
+                "- #5 живая очередь",
+            ),
+            "backlog-titles": (
+                {"backlog": {"titles": junk + ["строка очереди"]}},
+                "- строка очереди",
+            ),
+            "active-issues": (
+                {"active_issues": junk + [{"number": 3, "title": "активная"}]},
+                "- #3 активная",
+            ),
+            "failed-issues": (
+                {"failed_issues": junk + [{"number": 4, "title": "провал"}]},
+                "- #4 провал",
+            ),
+            "failed-closed-issues": (
+                {"failed_closed_issues": junk + [{"number": 6, "title": "закрытый провал"}]},
+                "- #6 закрытый провал",
+            ),
+            "outcomes": (
+                {"outcomes": junk + [{
+                    "number": 7, "status": "done", "summary": "итог дня",
+                    "closed_at": "2026-12-08T00:00:00Z",
+                }]},
+                "| 7 | done | итог дня |",
+            ),
+            "projects": (
+                {"projects": junk + [{
+                    "alias": "live-proj", "live_url": "https://x",
+                    "last_run": "daily", "status": "ok",
+                }]},
+                "| live-proj | https://x | daily | ok |",
+            ),
+            "test-user": (
+                {"test_user": junk + [{
+                    "project": "proj-x", "verdict": "ok",
+                    "mismatches": 0, "tasks": 2, "date": "2026-12-08",
+                }]},
+                "| proj-x | ok | 0 | 2 | 2026-12-08 |",
+            ),
+            "canary-additions": (
+                {"canary": {"additions_items": junk + [{"number": 9, "title": "новая"}]}},
+                "- новая #9 новая",
+            ),
+            "canary-error": (
+                {"canary": {"status": "error", "error": huge}},
+                "нет данных (…)",
+            ),
+        }
+        for name, (digest, marker) in cases.items():
+            with self.subTest(case=name):
+                text = render_digest(digest, date_iso="2026-12-08")
+                self.assertIn(marker, text)
+                json.dumps(text, allow_nan=False)
+
 
 if __name__ == "__main__":
     unittest.main()
