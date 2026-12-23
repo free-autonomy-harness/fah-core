@@ -516,6 +516,27 @@ def collect_outcomes(
     return ordered
 
 
+def _safe_text(value: Any) -> str:
+    """Строка без исключений: None → "", огромный int/мусор → «…».
+
+    ``str(10**5000)`` упирается в лимит цифр int→str (ValueError), а
+    ``str([10**5000])`` падает так же внутри контейнера. Метаданные из
+    API и аргументы harness-event не должны из-за этого ронять цикл.
+    """
+    if value is None:
+        return ""
+    if (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and abs(value) > COUNT_MAX
+    ):
+        return "…"
+    try:
+        return str(value)
+    except (TypeError, ValueError):
+        return "…"
+
+
 def pick_usage_artifact(artifacts: list[dict[str, Any]]) -> dict[str, Any] | None:
     """Артефакт с usage-файлами прогона или None.
 
@@ -527,13 +548,13 @@ def pick_usage_artifact(artifacts: list[dict[str, Any]]) -> dict[str, Any] | Non
     alive = [
         artifact
         for artifact in artifacts or []
-        if not artifact.get("expired")
+        if isinstance(artifact, dict) and not artifact.get("expired")
     ]
     for artifact in alive:
-        if str(artifact.get("name") or "") in USAGE_ARTIFACT_EXACT:
+        if _safe_text(artifact.get("name")) in USAGE_ARTIFACT_EXACT:
             return artifact
     for artifact in alive:
-        if USAGE_ARTIFACT_CONTAINS in str(artifact.get("name") or "").lower():
+        if USAGE_ARTIFACT_CONTAINS in _safe_text(artifact.get("name")).lower():
             return artifact
     return None
 
@@ -573,11 +594,31 @@ def _count(value: Any) -> int:
     ронять дайджест. Огромный int (10**5000) не форматируется и не
     сериализуется в JSON, поэтому кап; отрицательный счётчик бессмысленен.
     Конечные float усекаются как ``int()``, bool → 0/1.
+
+    Строки сначала парсятся как int: float теряет точность на длинных
+    decimal-строках (``"12345678901234567890"`` → ...7168), а ``int()``
+    точен. Дробные/экспоненциальные строки идут через float, как раньше.
+
+    Граница int-лимита (Python 3.11+) рваная, и это осознанно принято:
+    ``"9" * 4300`` ещё парсится как int → кап ``COUNT_MAX``, а
+    ``"9" * 4301`` уже ValueError → float inf → 0. Оба значения — мусор,
+    а не счётчик, поэтому согласованный кап на границе не гарантируется.
     """
     if isinstance(value, bool):
         return int(value)
     if isinstance(value, int):
         number = value
+    elif isinstance(value, str):
+        try:
+            number = int(value.strip())
+        except ValueError:
+            try:
+                number = float(value)
+            except (ValueError, OverflowError):
+                return 0
+            if not math.isfinite(number):
+                return 0
+            number = int(number)
     else:
         try:
             number = float(value)
@@ -670,13 +711,13 @@ def collect_cost(
     for run in runs or []:
         if not isinstance(run, dict) or not run.get("id"):
             continue
-        created_at = str(run.get("created_at") or "")
+        created_at = _safe_text(run.get("created_at"))
         if created_at and created_at < since_iso:
             continue
         if not (run.get("conclusion") or run.get("status")):
             continue
         candidates.append(run)
-    candidates.sort(key=lambda run: str(run.get("created_at") or ""), reverse=True)
+    candidates.sort(key=lambda run: _safe_text(run.get("created_at")), reverse=True)
     window_total = len(candidates)
     # Прогоны с невалидным id в цикле пропускаются: не считаем их сканированными.
     candidates = [
@@ -700,17 +741,21 @@ def collect_cost(
         artifact = pick_usage_artifact(artifacts or [])
         if artifact is None:
             continue
+        artifact_id = _run_number(artifact.get("id"))
+        if artifact_id is None:
+            errors.append(f"run {run_id}: у usage-артефакта нет валидного id")
+            continue
         try:
             with tempfile.TemporaryDirectory(prefix=f"cost-{run_id}-") as tmp:
                 zip_path = Path(tmp) / f"artifact-{run_id}.zip"
-                gh.download_artifact(repo, int(artifact.get("id") or 0), zip_path)
+                gh.download_artifact(repo, artifact_id, zip_path)
                 out_dir = Path(tmp) / "usage"
                 with zipfile.ZipFile(zip_path) as archive:
                     archive.extractall(out_dir)
                 report = usage_aggregate(out_dir)
         except (
             GitHubError, zipfile.BadZipFile, OSError, OverflowError, ValueError,
-            zlib.error, RuntimeError,
+            TypeError, zlib.error, RuntimeError,
         ) as exc:
             # OverflowError/ValueError — от usage-файлов с гигантскими
             # числами: float(huge) в _int_field и json.loads литерала
@@ -733,8 +778,8 @@ def collect_cost(
         unknown = _count(totals.get("cost_unknown_count"))
         rows.append({
             "run_id": run_id,
-            "name": str(run.get("name") or ""),
-            "created_at": str(run.get("created_at") or ""),
+            "name": _safe_text(run.get("name")),
+            "created_at": _safe_text(run.get("created_at")),
             "api_calls": run_calls,
             "input_tokens": run_in,
             "output_tokens": run_out,
@@ -1370,7 +1415,7 @@ def render_digest(digest: dict[str, Any], *, date_iso: str) -> str:
     if not backlog_items:
         raw_titles = backlog.get("titles") or []
         titles = raw_titles if isinstance(raw_titles, (list, tuple)) else []
-        backlog_items = [{"title": _cell(title)} for title in titles]
+        backlog_items = [{"title": title} for title in titles]
     count = _count(backlog.get("count"))
     lines += ["", "## Очередь"]
     if count or backlog_items:
@@ -1389,7 +1434,7 @@ def render_digest(digest: dict[str, Any], *, date_iso: str) -> str:
         if not items:
             raw_legacy = digest.get(key) or []
             legacy = raw_legacy if isinstance(raw_legacy, (list, tuple)) else []
-            items = [_cell(item) for item in legacy]
+            items = list(legacy)
         # Провалы, закрытые в окне, — в том же разделе: провал не должен
         # пропасть из дайджеста (согласованность отчётов, P4.3).
         if extra_key:
@@ -1424,7 +1469,13 @@ def render_digest(digest: dict[str, Any], *, date_iso: str) -> str:
         lines.append("—")
 
     raw_runs = digest.get("runs") or []
-    runs = list(raw_runs)[:RUNS_RENDER_LIMIT] if isinstance(raw_runs, (list, tuple)) else []
+    # Не-dict прогоны отбрасываются до среза: мусор не должен съедать
+    # лимит и прятать живые строки.
+    runs = (
+        [run for run in raw_runs if isinstance(run, dict)][:RUNS_RENDER_LIMIT]
+        if isinstance(raw_runs, (list, tuple))
+        else []
+    )
     lines += ["", "## Последние прогоны"]
     if runs:
         lines += [
@@ -1432,8 +1483,6 @@ def render_digest(digest: dict[str, Any], *, date_iso: str) -> str:
             "|---|---|---|---|---|---|",
         ]
         for run in runs:
-            if not isinstance(run, dict):
-                continue
             lines.append(
                 f"| {_cell(run.get('project'))} | {_cell(run.get('id'))} "
                 f"| {_cell(run.get('name'))} | {_cell(run.get('status'))} "
@@ -1610,7 +1659,11 @@ def integration_event_id(event_type: str, url: str = "", run_id: str = "") -> st
     а огромный int (``10**5000``) не бросает ValueError на int→str.
     """
     canonical = json.dumps(
-        {"run_id": _normalize_run_id(run_id), "type": str(event_type), "url": str(url)},
+        {
+            "run_id": _normalize_run_id(run_id),
+            "type": _safe_text(event_type),
+            "url": _safe_text(url),
+        },
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
@@ -1634,12 +1687,14 @@ def integration_payload(
     окружение; явное значение нужно тестам и вызывающим.
     """
     run = integration_run_id() if run_id is None else _normalize_run_id(run_id)
+    safe_type = _safe_text(event_type)
+    safe_url = _safe_text(url)
     payload: dict[str, Any] = {
-        "id": integration_event_id(event_type, url=url, run_id=run),
-        "type": event_type,
-        "title": title,
-        "detail": detail,
-        "url": url,
+        "id": integration_event_id(safe_type, url=safe_url, run_id=run),
+        "type": safe_type,
+        "title": _safe_text(title),
+        "detail": _safe_text(detail),
+        "url": safe_url,
     }
     if run:
         payload["run_id"] = run
@@ -1662,13 +1717,13 @@ def kick_integrations(event_type: str, title: str, detail: str = "", url: str = 
     if not token or not repo:
         print("[daily] integrations skipped: нет токена или репо (fail-soft)", file=sys.stderr)
         return
-    payload = {
-        "event_type": INTEGRATIONS_EVENT_TYPE,
-        "client_payload": integration_payload(event_type, title, detail, url),
-    }
     try:
+        payload = {
+            "event_type": INTEGRATIONS_EVENT_TYPE,
+            "client_payload": integration_payload(event_type, title, detail, url),
+        }
         GitHub(token=token).dispatch_event(repo, payload)
-        print(f"[daily] integrations kicked: {event_type}")
+        print(f"[daily] integrations kicked: {_safe_text(event_type)}")
     except Exception as exc:  # noqa: BLE001
         print(f"[daily] integrations dispatch failed (не влияет на цикл): {exc}", file=sys.stderr)
 
