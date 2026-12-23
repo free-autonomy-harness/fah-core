@@ -91,6 +91,18 @@ class JsonLimitsTest(unittest.TestCase):
                     with self.assertRaisesRegex(RepoError, "invalid JSON"):
                         gh.request("GET", "/x")
 
+    def test_invalid_json_snippet_is_redacted(self) -> None:
+        # Обрезок тела в тексте ошибки не должен эхо'ить токен.
+        token = "ghp-secret-token"
+        gh = GitHub(token=token)
+        raw = b"not json " + token.encode() + b" " + b"x" * 500
+        resp = _mock_response(raw)
+        with mock.patch("urllib.request.urlopen", return_value=resp):
+            with self.assertRaisesRegex(RepoError, "invalid JSON") as caught:
+                gh.request("GET", "/x")
+        self.assertNotIn(token, str(caught.exception))
+        self.assertIn("***", str(caught.exception))
+
 
 class HttpErrorBodyLimitsTest(unittest.TestCase):
     """Тело HTTP-ошибки API читается с cap, а не целиком в память."""
@@ -131,6 +143,55 @@ class HttpErrorBodyLimitsTest(unittest.TestCase):
             with self.assertRaises(RepoError):
                 gh.request("GET", "/x")
         read.assert_called_once_with(repo_new.MAX_ERROR_BODY)
+
+
+class PathInErrorMessageTest(unittest.TestCase):
+    """Path caller-controlled: мегабайтный путь не раздувает текст RepoError."""
+
+    TOKEN = "ghp-secret-token"
+    HUGE_PATH = "/x/" + TOKEN + "/" + "a" * 2_000_000
+
+    def _error(self, *, error=None, response=None) -> RepoError:
+        gh = GitHub(token=self.TOKEN)
+        if response is not None:
+            patcher = mock.patch("urllib.request.urlopen", return_value=response)
+        else:
+            patcher = mock.patch("urllib.request.urlopen", side_effect=error)
+        with patcher:
+            with self.assertRaises(RepoError) as caught:
+                gh.request("GET", self.HUGE_PATH)
+        return caught.exception
+
+    def test_huge_path_is_capped_and_redacted(self) -> None:
+        http_error = urllib.error.HTTPError(
+            "https://api.github.com/x", 500, "error", {}, io.BytesIO(b"boom")
+        )
+        cases = {
+            "http": {"error": http_error},
+            "network": {"error": urllib.error.URLError("boom")},
+            "timeout": {"error": TimeoutError("timed out")},
+            "protocol": {"error": http.client.BadStatusLine("bogus")},
+            "invalid-json": {"response": _mock_response(b"not json")},
+        }
+        for name, kwargs in cases.items():
+            with self.subTest(mode=name):
+                message = str(self._error(**kwargs))
+                self.assertLessEqual(len(message), 1000)
+                self.assertNotIn(self.TOKEN, message)
+                self.assertIn("/x/", message)
+
+    def test_normal_path_is_printed_in_full(self) -> None:
+        gh = GitHub(token=self.TOKEN)
+        with mock.patch(
+            "urllib.request.urlopen", side_effect=urllib.error.URLError("boom")
+        ):
+            with self.assertRaises(RepoError) as caught:
+                gh.request("GET", "/repos/acme/app")
+        self.assertEqual(
+            str(caught.exception),
+            "GitHub API network error for "
+            "https://api.github.com/repos/acme/app: boom",
+        )
 
 
 class PagesHomepageTest(unittest.TestCase):

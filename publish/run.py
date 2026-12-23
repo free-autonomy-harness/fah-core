@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 import traceback
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -1448,21 +1448,28 @@ def dispatch_kernel_merge(
     return True
 
 
+_MISSING = object()
+
+
 def _json_too_deep(value: Any, limit: int = MAX_STATE_DEPTH) -> bool:
     """Итеративно: превышает ли JSON-значение depth-limit (без str/repr).
 
     ``str()``/``repr()`` глубокого значения стоит сотни миллисекунд до
-    RecursionError, поэтому глубину проверяем до печати.
+    RecursionError, поэтому глубину проверяем до печати. Стек итераторов:
+    память O(depth), а не O(width) на плоском широком списке.
     """
-    stack: list[tuple[Any, int]] = [(value, 0)]
+    stack: list[tuple[Iterator[Any], int]] = [(iter((value,)), 0)]
     while stack:
-        node, depth = stack.pop()
-        if depth > limit:
+        iterator, depth = stack[-1]
+        node = next(iterator, _MISSING)
+        if node is _MISSING:
+            stack.pop()
+        elif depth > limit:
             return True
-        if isinstance(node, dict):
-            stack.extend((child, depth + 1) for child in node.values())
+        elif isinstance(node, dict):
+            stack.append((iter(node.values()), depth + 1))
         elif isinstance(node, (list, tuple)):
-            stack.extend((child, depth + 1) for child in node)
+            stack.append((iter(node), depth + 1))
     return False
 
 

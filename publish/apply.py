@@ -58,7 +58,8 @@ def take_state(repo_dir: Path) -> dict[str, Any] | None:
         return None
     try:
         state = read_json(path)
-    except (ValueError, RecursionError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
+        # OSError: файл исчез/не читается между exists() и read;
         # ValueError: битый JSON или int > 4300 цифр; RecursionError: глубокая
         # вложенность. harness-state.json пишет агент: это доменная ошибка.
         raise HarnessError(f"invalid harness-state.json: {exc}") from exc

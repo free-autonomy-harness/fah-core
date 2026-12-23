@@ -52,6 +52,17 @@ USER_AGENT = "free-autonomy-harness"
 # (в сообщение попадают первые 600 символов), поэтому читаем не больше
 # 64 KiB — гигабайтное тело не должно съесть память до редакции токена.
 MAX_ERROR_BODY = 64 * 1024
+# URL в тексте ошибки: path caller-controlled (2MB path → 2MB сообщение),
+# в отчёт/лог показываем только начало.
+MAX_ERROR_URL = 300
+
+
+def _clip(text: str, limit: int) -> str:
+    """Обрезать внешний текст для сообщения об ошибке (не для логики)."""
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"...[{len(text) - limit} chars clipped]"
+
 
 REPO_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,38}$")
 # Единственный канонический формат target alias: lowercase slug без пробелов.
@@ -87,7 +98,7 @@ class RepoError(RuntimeError):
     def api(cls, status: int, body: str, url: str) -> "RepoError":
         """Ошибка ответа GitHub API со статусом и телом (обрезанным)."""
         return cls(
-            f"GitHub API {status} for {url}: {body[:600]}",
+            f"GitHub API {status} for {_clip(url, MAX_ERROR_URL)}: {body[:600]}",
             status=status,
             body=body,
             url=url,
@@ -107,9 +118,16 @@ class GitHub:
         self.api = api.rstrip("/")
 
     # ------------------------------------------------------------------ HTTP
+    def _display_url(self, url: str) -> str:
+        """URL для текста ошибки: без токена и с cap (path caller-controlled)."""
+        if self.token:
+            url = url.replace(self.token, "***")
+        return _clip(url, MAX_ERROR_URL)
+
     def request(self, method: str, path: str, data: Any = None) -> Any:
         """Один запрос к API; JSON-ответ или RepoError со статусом."""
         url = path if path.startswith("http") else self.api + path
+        shown_url = self._display_url(url)
         headers = {
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
@@ -131,16 +149,19 @@ class GitHub:
             if self.token:
                 # Тело ответа внешнее: токен не должен попасть в текст ошибки.
                 body = body.replace(self.token, "***")
-            raise RepoError.api(exc.code, body, url) from exc
+            raise RepoError.api(exc.code, body, shown_url) from exc
         except urllib.error.URLError as exc:
-            raise RepoError(f"GitHub API network error for {url}: {exc.reason}", url=url) from exc
+            raise RepoError(
+                f"GitHub API network error for {shown_url}: {exc.reason}",
+                url=shown_url,
+            ) from exc
         except TimeoutError as exc:
             # socket timeout (urllib может не завернуть его в URLError).
-            raise RepoError(f"GitHub API timeout for {url}: {exc}", url=url) from exc
+            raise RepoError(f"GitHub API timeout for {shown_url}: {exc}", url=shown_url) from exc
         except http.client.HTTPException as exc:
             # RemoteDisconnected/IncompleteRead/BadStatusLine и т.п.
             raise RepoError(
-                f"GitHub API protocol error for {url}: {exc!r}", url=url
+                f"GitHub API protocol error for {shown_url}: {exc!r}", url=shown_url
             ) from exc
         if not payload:
             return None
@@ -149,7 +170,11 @@ class GitHub:
         except (ValueError, RecursionError) as exc:
             # ValueError покрывает JSONDecodeError и лимит 4300 цифр у int;
             # RecursionError — глубокая вложенность. Ответ API внешний.
-            raise RepoError(f"invalid JSON from {url}: {payload[:200]!r}", url=url) from exc
+            snippet = repr(payload[:200])
+            if self.token:
+                # Обрезок тела внешний: токен не должен попасть в текст ошибки.
+                snippet = snippet.replace(self.token, "***")
+            raise RepoError(f"invalid JSON from {shown_url}: {snippet}", url=shown_url) from exc
 
     def get(self, path: str) -> Any:
         return self.request("GET", path)
