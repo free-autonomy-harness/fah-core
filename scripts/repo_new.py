@@ -64,6 +64,9 @@ MAX_ERROR_FIELD = 300
 # (\xNN escapes). Вместе с capped URL и префиксом сообщение должно
 # оставаться ≤1000 символов.
 MAX_ERROR_SNIPPET = 500
+# Финальный cap сообщения RepoError: несколько capped полей вместе
+# (full_name + branch + path) не должны давать больше 1000 символов.
+MAX_ERROR_MESSAGE = 1000
 
 
 def _clip(text: str, limit: int) -> str:
@@ -73,9 +76,26 @@ def _clip(text: str, limit: int) -> str:
     return text[:limit] + f"...[{len(text) - limit} chars clipped]"
 
 
+def _cap_message(text: str, limit: int = MAX_ERROR_MESSAGE) -> str:
+    """Финальный cap сообщения: суффикс входит в лимит, len(result) ≤ limit."""
+    if len(text) <= limit:
+        return text
+    suffix = "...[truncated]"
+    return text[: limit - len(suffix)] + suffix
+
+
 # Минимальный хвостовой префикс секрета, который считаем утечкой: короткие
 # совпадения (1-3 символа) слишком вероятны в обычном тексте.
 MIN_SECRET_TAIL = 4
+
+
+def _secret_tail_size(text: str | bytes, secret: str | bytes) -> int:
+    """Длина хвоста text, совпадающего с префиксом секрета (0 — нет)."""
+    limit = min(len(secret) - 1, len(text))
+    for size in range(limit, MIN_SECRET_TAIL - 1, -1):
+        if text.endswith(secret[:size]):
+            return size
+    return 0
 
 
 def _mask_secret_tail(text: str, secret: str) -> str:
@@ -87,11 +107,8 @@ def _mask_secret_tail(text: str, secret: str) -> str:
     """
     if not secret:
         return text
-    limit = min(len(secret) - 1, len(text))
-    for size in range(limit, MIN_SECRET_TAIL - 1, -1):
-        if text.endswith(secret[:size]):
-            return text[:-size] + "***"
-    return text
+    size = _secret_tail_size(text, secret)
+    return text[:-size] + "***" if size else text
 
 
 REPO_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,38}$")
@@ -119,7 +136,7 @@ class RepoError(RuntimeError):
     def __init__(
         self, message: str, *, status: int = 0, body: str = "", url: str = ""
     ) -> None:
-        super().__init__(message)
+        super().__init__(_cap_message(message))
         self.status = status
         self.body = body
         self.url = url
@@ -222,6 +239,16 @@ class GitHub:
                 f"{type(exc).__name__}: {detail}",
                 url=shown_url,
             ) from exc
+        except OSError as exc:
+            # ConnectionResetError и прочие OSError на resp.read() успешного
+            # ответа: соединение может оборваться уже после заголовков.
+            # URLError/TimeoutError (тоже OSError) пойманы выше.
+            detail = _clip(self._redact(str(exc)), MAX_ERROR_REASON)
+            raise RepoError(
+                f"GitHub API network error for {shown_url}: "
+                f"{type(exc).__name__}: {detail}",
+                url=shown_url,
+            ) from exc
         if not payload:
             return None
         try:
@@ -229,7 +256,15 @@ class GitHub:
         except (ValueError, RecursionError) as exc:
             # ValueError покрывает JSONDecodeError и лимит 4300 цифр у int;
             # RecursionError — глубокая вложенность. Ответ API внешний.
-            snippet = repr(payload[:200])
+            prefix = payload[:200]
+            if self.token:
+                # Cap 200 мог разрезать токен на границе: хвостовой префикс
+                # секрета прячем до repr (как _mask_secret_tail для тела).
+                secret = self.token.encode("utf-8", "replace")
+                size = _secret_tail_size(prefix, secret)
+                if size:
+                    prefix = prefix[:-size] + b"***"
+            snippet = repr(prefix)
             if self.token:
                 # Обрезок тела внешний: токен не должен попасть в текст ошибки.
                 snippet = snippet.replace(self.token, "***")

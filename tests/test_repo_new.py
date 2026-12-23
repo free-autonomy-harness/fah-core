@@ -104,6 +104,45 @@ class JsonLimitsTest(unittest.TestCase):
         self.assertIn("***", str(caught.exception))
 
 
+class InvalidJsonSnippetBoundaryTokenTest(unittest.TestCase):
+    """Токен, разрезанный границей сниппета (200 байт), не эхо'ится."""
+
+    # 39 символов, как у реального ghp_-токена из фаззинга.
+    TOKEN = "ghp_" + "0123456789abcdefghijklmnopqrstuvwxy"
+
+    def _message_with_token_at(self, offset: int) -> str:
+        gh = GitHub(token=self.TOKEN)
+        raw = b"x" * offset + self.TOKEN.encode() + b"y" * 100
+        resp = _mock_response(raw)
+        with mock.patch("urllib.request.urlopen", return_value=resp):
+            with self.assertRaises(RepoError) as caught:
+                gh.request("GET", "/x")
+        return str(caught.exception)
+
+    def test_cut_token_prefix_is_masked(self) -> None:
+        # На смещениях 162..199 от токена выживает 38..1 символов: хвостовой
+        # префикс ≥4 не должен попадать в сниппет.
+        for offset in range(162, 200):
+            with self.subTest(offset=offset):
+                message = self._message_with_token_at(offset)
+                survived = min(200 - offset, len(self.TOKEN) - 1)
+                self.assertNotIn(self.TOKEN, message)
+                if survived >= repo_new.MIN_SECRET_TAIL:
+                    self.assertNotIn(self.TOKEN[:survived], message)
+                    self.assertIn("***", message)
+
+    def test_full_token_inside_snippet_is_still_redacted(self) -> None:
+        gh = GitHub(token=self.TOKEN)
+        raw = b"not json " + self.TOKEN.encode() + b" " + b"x" * 500
+        resp = _mock_response(raw)
+        with mock.patch("urllib.request.urlopen", return_value=resp):
+            with self.assertRaises(RepoError) as caught:
+                gh.request("GET", "/x")
+        message = str(caught.exception)
+        self.assertNotIn(self.TOKEN, message)
+        self.assertIn("***", message)
+
+
 class HttpErrorBodyLimitsTest(unittest.TestCase):
     """Тело HTTP-ошибки API читается с cap, а не целиком в память."""
 
@@ -240,6 +279,32 @@ class ErrorBodyReadFailureTest(unittest.TestCase):
         self.assertEqual(caught.exception.status, 409)
 
 
+class SuccessReadFailureTest(unittest.TestCase):
+    """resp.read() успешного ответа может упасть OSError: наружу только RepoError."""
+
+    def test_connection_reset_on_success_read_becomes_repo_error(self) -> None:
+        gh = GitHub(token="t0k")
+        resp = _mock_response(b"")
+        resp.read.side_effect = ConnectionResetError("connection reset by peer")
+        resp.__exit__.return_value = False  # не подавлять исключение в `with`
+        with mock.patch("urllib.request.urlopen", return_value=resp):
+            with self.assertRaises(RepoError) as caught:
+                gh.request("GET", "/x")
+        message = str(caught.exception)
+        self.assertIn("ConnectionResetError", message)
+        self.assertIn("network error", message)
+        self.assertIsInstance(caught.exception.__cause__, ConnectionResetError)
+
+    def test_generic_oserror_on_success_read_becomes_repo_error(self) -> None:
+        gh = GitHub(token="t0k")
+        resp = _mock_response(b"")
+        resp.read.side_effect = OSError("read failed")
+        resp.__exit__.return_value = False
+        with mock.patch("urllib.request.urlopen", return_value=resp):
+            with self.assertRaises(RepoError):
+                gh.request("GET", "/x")
+
+
 class PathInErrorMessageTest(unittest.TestCase):
     """Path caller-controlled: мегабайтный путь не раздувает текст RepoError."""
 
@@ -359,6 +424,21 @@ class CallerStringErrorMessageTest(unittest.TestCase):
         with mock.patch("urllib.request.urlopen", side_effect=[err, current]):
             with self.assertRaises(RepoError) as caught:
                 gh.enable_pages_from_branch("acme/app", self.HUGE, self.HUGE)
+        message = str(caught.exception)
+        self.assertLessEqual(len(message), 1000)
+        self.assertIn("workflow-сборке", message)
+
+    def test_huge_full_name_branch_and_path_message_is_capped(self) -> None:
+        # Худший случай: три caller-controlled поля по 2MB. Даже с per-field
+        # cap их сумма с суффиксами не должна превысить 1000 символов.
+        gh = GitHub(token="t0k")
+        err = urllib.error.HTTPError(
+            "https://api.github.com/x", 409, "Conflict", {}, io.BytesIO(b"{}")
+        )
+        current = _mock_response(b'{"build_type": "workflow"}')
+        with mock.patch("urllib.request.urlopen", side_effect=[err, current]):
+            with self.assertRaises(RepoError) as caught:
+                gh.enable_pages_from_branch(self.HUGE, self.HUGE, self.HUGE)
         message = str(caught.exception)
         self.assertLessEqual(len(message), 1000)
         self.assertIn("workflow-сборке", message)
