@@ -12,7 +12,10 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
+import tracemalloc
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest import mock
 
@@ -335,6 +338,12 @@ class TargetRegisterCleanupTest(unittest.TestCase):
         self.assertIsNone(target_register.bridge_alias("{not json"))
         self.assertIsNone(target_register.bridge_alias(json.dumps(["notes"])))
         self.assertIsNone(target_register.bridge_alias(json.dumps({"repo": "o/x"})))
+
+    def test_bridge_alias_tolerates_json_limits(self) -> None:
+        # Значение repo variable внешнее: int-лимит и глубокая вложенность
+        # не должны ронять register/reconcile.
+        self.assertIsNone(target_register.bridge_alias('{"n": ' + "1" * 5000 + "}"))
+        self.assertIsNone(target_register.bridge_alias("[" * 200000 + "]" * 200000))
 
     def test_reconcile_deletes_only_migrated_bridges(self) -> None:
         self._manifest("notes")
@@ -665,6 +674,302 @@ class NewTargetManifestTest(unittest.TestCase):
         self.assertEqual(manifest["auto_labels"], ["allow-tests"])
         # Мост нового target'а не слабее файла манифеста (target-register.yml).
         self.assertTrue(manifest["require_external_verify"])
+
+
+class ManifestYamlGuardTest(unittest.TestCase):
+    """_read_manifest/render_target_manifest: битый YAML → доменная ошибка."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_deep_yaml_is_domain_error(self) -> None:
+        # Глубокая вложенность YAML: парсер упирается в RecursionError,
+        # наружу выходит HarnessError, а не падение.
+        path = self.root / "notes.yml"
+        depth = 10_000
+        path.write_text("a: " + "[" * depth + "]" * depth, encoding="utf-8")
+        with self.assertRaises(HarnessError):
+            target_register._read_manifest(path, "notes")
+
+    def test_yaml_date_is_domain_error(self) -> None:
+        # YAML-дата читается как datetime.date и не сериализуется в JSON:
+        # рендер даёт доменную ошибку, а не TypeError.
+        path = self.root / "notes.yml"
+        path.write_text("repo: o/notes\nsince: 2024-01-02\n", encoding="utf-8")
+        manifest = target_register._read_manifest(path, "notes")
+        self.assertEqual(manifest["since"], date(2024, 1, 2))
+        with self.assertRaises(HarnessError):
+            target_register.render_target_manifest(manifest)
+
+    def test_deep_manifest_render_is_domain_error(self) -> None:
+        # Манифест слишком глубок для json.dumps (RecursionError).
+        deep: list = []
+        current = deep
+        for _ in range(100_000):
+            nested: list = []
+            current.append(nested)
+            current = nested
+        with self.assertRaises(HarnessError):
+            target_register.render_target_manifest({"repo": "o/notes", "verify": deep})
+
+    def test_huge_int_is_domain_error(self) -> None:
+        # Лимит 4300 цифр у int: ValueError из конструктора YAML не выходит
+        # наружу, а становится доменной ошибкой.
+        path = self.root / "notes.yml"
+        path.write_text("repo: o/notes\nsize: " + "9" * 5000 + "\n", encoding="utf-8")
+        with self.assertRaises(HarnessError):
+            target_register._read_manifest(path, "notes")
+
+    def test_non_utf8_manifest_is_domain_error(self) -> None:
+        # Битый UTF-8 файла: UnicodeDecodeError (подкласс ValueError) →
+        # доменная ошибка, а не падение.
+        path = self.root / "notes.yml"
+        path.write_bytes(b"repo: o/notes\nname: \xff\xfe broken\n")
+        with self.assertRaises(HarnessError):
+            target_register._read_manifest(path, "notes")
+
+    def test_alias_bomb_is_domain_error_fast_and_small(self) -> None:
+        # YAML-алиасы разворачиваются экспоненциально: 393 байта с ×10 на
+        # уровень дают 58 MB строки и сотни MiB RSS на 6 уровнях. Бюджет
+        # узлов должен отказывать быстро и без аллокаций.
+        lines = ["l0: &l0 [x, x, x, x, x, x, x, x, x, x]"]
+        for level in range(1, 7):
+            refs = ", ".join([f"*l{level - 1}"] * 10)
+            lines.append(f"l{level}: &l{level} [{refs}]")
+        path = self.root / "notes.yml"
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        manifest = target_register._read_manifest(path, "notes")
+        tracemalloc.start()
+        try:
+            started = time.perf_counter()
+            with self.assertRaises(HarnessError):
+                target_register.render_target_manifest(manifest)
+            elapsed = time.perf_counter() - started
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        # Без фикса: секунды и сотни MiB; с фиксом — миллисекунды и доли MiB.
+        self.assertLess(elapsed, 2.0)
+        self.assertLess(peak, 32 * 2**20)
+
+    def test_expanded_nodes_memoizes_shared_dag(self) -> None:
+        # Мемоизация по id: каждый уникальный узел DAG обходится ровно один
+        # раз, хотя в развёрнутом дереве он встречается тысячи раз. Проба
+        # падает на втором обходе узла, поэтому мутация «убрать memo»
+        # убивается сразу, без экспоненциального зависания.
+        class _ProbeList(list):
+            def __init__(self, items: list) -> None:
+                super().__init__(items)
+                self.visits = 0
+
+            def __iter__(self):
+                self.visits += 1
+                if self.visits > 1:
+                    raise AssertionError("list-узел обойдён повторно: memo не работает")
+                return super().__iter__()
+
+        class _ProbeDict(dict):
+            def __init__(self, data: dict) -> None:
+                super().__init__(data)
+                self.visits = 0
+
+            def items(self):
+                self.visits += 1
+                if self.visits > 1:
+                    raise AssertionError("dict-узел обойдён повторно: memo не работает")
+                return super().items()
+
+        inner = _ProbeList([1, 2])
+        shared = _ProbeDict({"a": inner, "b": inner, "c": [inner]})
+        dag = [shared] * 100
+        nodes = target_register._expanded_nodes(dag, {}, set())
+        # inner = 1+1+1; shared = 1+(1+3)+(1+3)+(1+1+3); dag = 1+100*shared.
+        self.assertEqual(nodes, 1 + 100 * (1 + 4 + 4 + 5))
+        self.assertEqual(inner.visits, 1)
+        self.assertEqual(shared.visits, 1)
+
+    def test_expanded_nodes_charges_long_scalars(self) -> None:
+        # Скаляр копируется на каждое вхождение алиаса: вес растёт с длиной,
+        # иначе 1MB-строка × 1000 вхождений проходит как 1000 «узлов».
+        self.assertEqual(target_register._expanded_nodes("short", {}, set()), 1)
+        self.assertEqual(
+            target_register._expanded_nodes("x" * 640, {}, set()), 1 + 640 // 64
+        )
+        self.assertEqual(
+            target_register._expanded_nodes(b"y" * 128, {}, set()), 1 + 128 // 64
+        )
+
+    def test_yaml_nan_inf_render_is_domain_error(self) -> None:
+        # YAML `.nan`/`.inf` → float nan/inf. json.dumps по умолчанию пишет
+        # NaN/Infinity (JSON-расширение), и YAML читает их обратно строкой —
+        # не round-trip. Строгий JSON отказывает доменной ошибкой.
+        payloads = ("x: .nan", "y: .inf", "z: -.inf", "nested: [1, .nan]")
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                path = self.root / "notes.yml"
+                path.write_text(f"repo: o/notes\n{payload}\n", encoding="utf-8")
+                manifest = target_register._read_manifest(path, "notes")
+                with self.assertRaises(HarnessError):
+                    target_register.render_target_manifest(manifest)
+
+    def test_non_finite_top_level_key_is_domain_error(self) -> None:
+        # Top-level ключ-float: json.dumps сериализует только значения, а
+        # `{inf: 1}` рендерился как валидная YAML-строка `inf: 1` (вложенные
+        # ключи _check_finite уже отклонял). Render обязан проверять весь
+        # манифест, включая собственные ключи.
+        for key in (float("inf"), float("-inf"), float("nan")):
+            with self.subTest(key=key):
+                with self.assertRaises(HarnessError):
+                    target_register.render_target_manifest({key: 1})
+
+    def test_huge_int_top_level_key_is_domain_error(self) -> None:
+        # str() int'а больше лимита 4300 цифр бросает ValueError; из
+        # f-строки ключа он выходил наружу. Теперь HarnessError с коротким
+        # сообщением: сам 5001-значный ключ в текст ошибки не попадает.
+        with self.assertRaises(HarnessError) as raised:
+            target_register.render_target_manifest({10**5000: 1})
+        self.assertLessEqual(len(str(raised.exception)), 300)
+
+    def test_oversized_int_top_level_key_is_domain_error(self) -> None:
+        # Под лимитом цифр (4001), но необъятный ключ: YAML на мегабайты
+        # не пишем, ключ манифеста — имя поля, а не данные.
+        with self.assertRaises(HarnessError) as raised:
+            target_register.render_target_manifest({10**4000: 1})
+        self.assertLessEqual(len(str(raised.exception)), 300)
+
+    def test_normal_manifest_still_renders(self) -> None:
+        # Бюджет не мешает обычному манифесту: рендер и обратное чтение.
+        manifest = target_register.new_target_manifest("notes", "o/notes")
+        text = target_register.render_target_manifest(manifest)
+        path = self.root / "notes.yml"
+        path.write_text(text, encoding="utf-8")
+        self.assertEqual(target_register._read_manifest(path, "notes")["repo"], "o/notes")
+
+
+class EnsureTargetFilesystemTest(unittest.TestCase):
+    """ensure_target: аномалии targets/<alias>.yml → доменная ошибка."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_broken_symlink_is_domain_error_and_target_not_written(self) -> None:
+        # Битый симлинк: exists() идёт по нему и даёт False, а write_text
+        # создал бы файл в цели симлинка (вне targets/) и вернул «created».
+        directory = self.root / "targets"
+        directory.mkdir()
+        outside = self.root / "outside.yml"
+        link = directory / "notes.yml"
+        link.symlink_to(outside)
+        with self.assertRaises(HarnessError):
+            target_register.ensure_target("o/notes", "notes", targets_dir=directory)
+        self.assertFalse(outside.exists())
+        self.assertTrue(link.is_symlink())
+
+    def test_valid_symlink_manifest_is_read(self) -> None:
+        # Не переблокировать: живой симлинк на манифест читается как обычно.
+        directory = self.root / "targets"
+        directory.mkdir()
+        real = self.root / "real-notes.yml"
+        real.write_text('repo: "o/notes"\nbranch: "main"\n', encoding="utf-8")
+        (directory / "notes.yml").symlink_to(real)
+        status, manifest = target_register.ensure_target(
+            "o/notes", "notes", targets_dir=directory
+        )
+        self.assertEqual(status, "exists")
+        self.assertEqual(manifest["repo"], "o/notes")
+
+    def test_non_finite_manifest_is_domain_error(self) -> None:
+        # YAML `.nan`/`.inf` в уже существующем манифесте: status exists ничего
+        # не рендерил (render-путь ловил, ensure-путь нет), а --json-out писал
+        # NaN/Infinity. Теперь ensure-ветка отказывает доменной ошибкой.
+        directory = self.root / "targets"
+        directory.mkdir()
+        path = directory / "notes.yml"
+        payloads = (
+            "x: .nan",
+            "y: .inf",
+            "z: -.inf",
+            "nested: [1, .nan]",
+            "deep:\n  inner: {value: .inf}",
+            ".nan: 1",
+        )
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                path.write_text(
+                    f'repo: "o/notes"\nbranch: "main"\n{payload}\n', encoding="utf-8"
+                )
+                with self.assertRaises(HarnessError) as raised:
+                    target_register.ensure_target(
+                        "o/notes", "notes", targets_dir=directory
+                    )
+                self.assertIn("нефинитный", str(raised.exception))
+
+    def test_non_finite_manifest_does_not_write_json_out(self) -> None:
+        # CLI ensure-target --json-out: мост не должен получить нестрогий JSON.
+        directory = self.root / "targets"
+        directory.mkdir()
+        (directory / "notes.yml").write_text(
+            'repo: "o/notes"\nbranch: "main"\nx: .nan\n', encoding="utf-8"
+        )
+        output = self.root / "manifest.json"
+        api = mock.MagicMock()
+        with mock.patch.object(target_register, "GitHub", return_value=api), \
+             mock.patch.object(target_register, "TARGETS_DIR", directory):
+            with self.assertRaises(HarnessError):
+                target_register.main(
+                    [
+                        "ensure-target",
+                        "--alias",
+                        "notes",
+                        "--repo",
+                        "o/notes",
+                        "--json-out",
+                        str(output),
+                    ]
+                )
+        self.assertFalse(output.exists())
+
+    def test_json_out_is_strict_json_for_normal_manifest(self) -> None:
+        # Успешный путь не меняется: обычный манифест пишет валидный JSON.
+        directory = self.root / "targets"
+        directory.mkdir()
+        (directory / "notes.yml").write_text(
+            'repo: "o/notes"\nbranch: "main"\n', encoding="utf-8"
+        )
+        output = self.root / "manifest.json"
+        api = mock.MagicMock()
+        with mock.patch.object(target_register, "GitHub", return_value=api), \
+             mock.patch.object(target_register, "TARGETS_DIR", directory), \
+             mock.patch("sys.stdout"):
+            rc = target_register.main(
+                [
+                    "ensure-target",
+                    "--alias",
+                    "notes",
+                    "--repo",
+                    "o/notes",
+                    "--json-out",
+                    str(output),
+                ]
+            )
+        self.assertEqual(rc, 0)
+        text = output.read_text(encoding="utf-8")
+        self.assertNotIn("NaN", text)
+        self.assertNotIn("Infinity", text)
+        self.assertEqual(json.loads(text)["repo"], "o/notes")
+
+    def test_check_finite_handles_cyclic_anchor(self) -> None:
+        # YAML `a: &x {b: *x}` даёт цикл: обход не должен зацикливаться.
+        cyclic: dict = {}
+        cyclic["self"] = cyclic
+        target_register._check_finite(cyclic, "notes")
+        cyclic["bad"] = float("nan")
+        with self.assertRaises(HarnessError):
+            target_register._check_finite(cyclic, "notes")
 
 
 class TriageRegistersTargetTest(unittest.TestCase):

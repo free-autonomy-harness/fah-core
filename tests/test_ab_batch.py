@@ -127,7 +127,10 @@ class FakeGitHub:
         if payload is None:
             raise HarnessError(f"artifact {name} for run {run_id} not found")
         for filename, content in payload.items():
-            (dest / filename).write_text(content, encoding="utf-8")
+            if isinstance(content, bytes):
+                (dest / filename).write_bytes(content)
+            else:
+                (dest / filename).write_text(content, encoding="utf-8")
         return dest
 
     # pulls
@@ -220,6 +223,32 @@ def fake_artifact(meta: str, lessons: int = 2, cost: float = 0.01) -> dict[str, 
         "usage-glm.json": json.dumps({"route": "glm", "api_calls": 3, "input_tokens": 100,
                                       "output_tokens": 50, "estimated_cost_usd": cost}),
     }
+
+
+class LayoutArtifactGitHub(FakeGitHub):
+    """FakeGitHub, раскладывающий артефакт по layout: файл/каталог/без прав.
+
+    Значение layout: JSON-текст файла, ``"dir"`` (каталог с именем файла)
+    или ``"unreadable"`` (файл без прав на чтение).
+    """
+
+    def __init__(self, layout: dict[str, str]) -> None:
+        super().__init__()
+        self.layout = layout
+
+    def download_artifact_named(self, repo, run_id, name, dest):
+        dest = Path(dest)
+        dest.mkdir(parents=True, exist_ok=True)
+        for filename, kind in self.layout.items():
+            path = dest / filename
+            if kind == "dir":
+                path.mkdir()
+            elif kind == "unreadable":
+                path.write_text("{}", encoding="utf-8")
+                path.chmod(0)
+            else:
+                path.write_text(kind, encoding="utf-8")
+        return dest
 
 
 def make_config(tmpdir: str, pairs, **overrides):
@@ -1279,6 +1308,332 @@ class RunModeActiveSlotTest(unittest.TestCase):
             self.assertIn(("add", 2, ["harness:active"]), api.label_calls)
             self.assertIn(("remove", 2, ["harness:active"]), api.label_calls)
             self.assertEqual(entry["retrieved"]["conclusion"], "success")
+
+
+class CollectMetricsJsonLimitsTest(unittest.TestCase):
+    """Битый артефакт (int-лимит/рекурсия/bytes) не роняет сбор метрик."""
+
+    def test_collect_metrics_survives_int_digit_limit_in_meta(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api = FakeGitHub()
+            api.artifacts[560] = {"meta.json": '{"n": ' + "1" * 5000 + "}"}
+            batch = ab_batch.Batch(api, make_config(tmp, pairs=[]))
+            metrics = batch.collect_metrics(560)
+            self.assertEqual(metrics["error"], "artifact: meta.json не парсится")
+            self.assertIsNone(metrics["attempts"])
+
+    def test_collect_metrics_survives_deep_nesting_in_memory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api = FakeGitHub()
+            api.artifacts[561] = {"memory.json": "[" * 200000 + "]" * 200000}
+            batch = ab_batch.Batch(api, make_config(tmp, pairs=[]))
+            metrics = batch.collect_metrics(561)
+            self.assertIsNone(metrics["lessons"])
+
+    def test_collect_metrics_survives_broken_utf8_in_meta(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api = FakeGitHub()
+            api.artifacts[562] = {"meta.json": b'{"status": "\xff"}'}
+            batch = ab_batch.Batch(api, make_config(tmp, pairs=[]))
+            metrics = batch.collect_metrics(562)
+            self.assertEqual(metrics["error"], "artifact: meta.json не парсится")
+
+    def _collect_artifact(self, artifact=None, *, layout=None):
+        """Метрики для артефакта: обычного (artifact) или специального (layout)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            if layout is not None:
+                api = LayoutArtifactGitHub(layout)
+            else:
+                api = FakeGitHub()
+                api.artifacts[563] = artifact or {}
+            batch = ab_batch.Batch(api, make_config(tmp, pairs=[]))
+            return batch.collect_metrics(563)
+
+    def test_collect_metrics_survives_non_object_meta(self):
+        # Top-level не объект: не .get по числу/строке/массиву и не падение.
+        for payload in ("null", "5", '"str"', "[1, 2]"):
+            with self.subTest(payload=payload):
+                metrics = self._collect_artifact({"meta.json": payload})
+                self.assertEqual(metrics["error"], "artifact: meta.json не объект")
+                self.assertIsNone(metrics["attempts"])
+                self.assertIsNone(metrics["wall_s"])
+
+    def test_collect_metrics_survives_non_object_memory(self):
+        for payload in ("null", "5", '"str"', "[1]"):
+            with self.subTest(payload=payload):
+                metrics = self._collect_artifact(
+                    {"meta.json": make_meta(), "memory.json": payload}
+                )
+                self.assertEqual(metrics["error"], "artifact: memory.json не объект")
+                self.assertIsNone(metrics["lessons"])
+
+    def test_collect_metrics_survives_deep_array_meta(self):
+        metrics = self._collect_artifact({"meta.json": "[" * 1000 + "]" * 1000})
+        self.assertEqual(metrics["error"], "artifact: meta.json не объект")
+        self.assertIsNone(metrics["attempts"])
+
+    def test_collect_metrics_survives_garbage_attempts(self):
+        cases = (("nope", None), ({"kind": "route"}, None), ([1, 2], 0))
+        for attempts, expected in cases:
+            with self.subTest(attempts=attempts):
+                metrics = self._collect_artifact(
+                    {"meta.json": json.dumps({"attempts": attempts})}
+                )
+                self.assertEqual(metrics["attempts"], expected)
+                self.assertIsNone(metrics["wall_s"])
+
+    def test_collect_metrics_counts_only_dict_attempts(self):
+        meta = {"attempts": [
+            1,
+            {"kind": "route", "duration_s": 10},
+            {"kind": "preflight", "duration_s": 1},
+            "x",
+        ]}
+        metrics = self._collect_artifact({"meta.json": json.dumps(meta)})
+        self.assertEqual(metrics["attempts"], 1)
+        self.assertEqual(metrics["wall_s"], 10.0)
+
+    def test_collect_metrics_survives_garbage_duration(self):
+        meta = {"attempts": [{"kind": "route", "duration_s": "abc"}]}
+        metrics = self._collect_artifact({"meta.json": json.dumps(meta)})
+        self.assertEqual(metrics["attempts"], 1)
+        self.assertIsNone(metrics["wall_s"])
+
+    def test_collect_metrics_survives_garbage_lesson_ids(self):
+        metrics = self._collect_artifact(
+            {"meta.json": make_meta(), "memory.json": json.dumps({"lesson_ids": 5})}
+        )
+        self.assertIsNone(metrics["lessons"])
+
+    def test_collect_metrics_survives_meta_directory(self):
+        metrics = self._collect_artifact(layout={"meta.json": "dir"})
+        self.assertTrue(metrics["error"].startswith("artifact: meta.json:"))
+        self.assertIsNone(metrics["attempts"])
+
+    def test_collect_metrics_survives_memory_directory(self):
+        metrics = self._collect_artifact(
+            layout={"meta.json": make_meta(), "memory.json": "dir"}
+        )
+        self.assertIsNone(metrics["lessons"])
+
+    def test_collect_metrics_survives_huge_duration_int(self):
+        # int из 309/400 цифр не влезает в float: OverflowError не должен
+        # уходить наружу, duration считается unknown.
+        for digits in (309, 400):
+            with self.subTest(digits=digits):
+                metrics = self._collect_artifact(
+                    {"meta.json": json.dumps({"attempts": [
+                        {"kind": "route", "duration_s": int("9" * digits)},
+                    ]})}
+                )
+                self.assertEqual(metrics["attempts"], 1)
+                self.assertIsNone(metrics["wall_s"])
+
+    def test_collect_metrics_ignores_bool_duration(self):
+        # bool — не время: True/False не должны давать 1.0/0.0 s в wall_s.
+        for duration in (True, False):
+            with self.subTest(duration=duration):
+                metrics = self._collect_artifact(
+                    {"meta.json": json.dumps({"attempts": [
+                        {"kind": "route", "duration_s": duration},
+                    ]})}
+                )
+                self.assertEqual(metrics["attempts"], 1)
+                self.assertIsNone(metrics["wall_s"])
+
+    def test_collect_metrics_ignores_non_finite_or_negative_duration(self):
+        # NaN/Infinity из json.loads и отрицательное время не пишем в wall_s.
+        for duration in (float("nan"), float("inf"), float("-inf"), -1):
+            with self.subTest(duration=duration):
+                metrics = self._collect_artifact(
+                    {"meta.json": json.dumps({"attempts": [
+                        {"kind": "route", "duration_s": duration},
+                    ]})}
+                )
+                self.assertIsNone(metrics["wall_s"])
+
+    def test_collect_metrics_survives_huge_cost_int(self):
+        # usage_file_has_cost: float() на int из 400 цифр → OverflowError,
+        # стоимость считается unknown, сбор метрик не падает.
+        metrics = self._collect_artifact(
+            {
+                "meta.json": make_meta(),
+                "usage.json": json.dumps({"estimated_cost_usd": int("9" * 400)}),
+            }
+        )
+        self.assertEqual(metrics["cost_usd"], ab_batch.COST_UNKNOWN)
+
+    def test_collect_metrics_cost_sum_overflow_is_unknown(self):
+        # Две конечные цены 1e308: сумма переполняется в inf, но в cost_usd
+        # попадает unknown, а не inf.
+        metrics = self._collect_artifact(
+            {
+                "meta.json": make_meta(),
+                "usage-a.json": json.dumps({"estimated_cost_usd": 1e308}),
+                "usage-b.json": json.dumps({"estimated_cost_usd": 1e308}),
+            }
+        )
+        self.assertEqual(metrics["cost_usd"], ab_batch.COST_UNKNOWN)
+
+    def test_collect_metrics_keeps_single_huge_cost(self):
+        # Одиночная конечная 1e308 остаётся известной стоимостью.
+        metrics = self._collect_artifact(
+            {
+                "meta.json": make_meta(),
+                "usage.json": json.dumps({"estimated_cost_usd": 1e308}),
+            }
+        )
+        self.assertEqual(metrics["cost_usd"], 1e308)
+
+    def test_collect_metrics_non_finite_cost_is_unknown(self):
+        # NaN/Infinity из json.loads: цена не known.
+        for token in ("Infinity", "-Infinity", "NaN"):
+            with self.subTest(token=token):
+                metrics = self._collect_artifact(
+                    {
+                        "meta.json": make_meta(),
+                        "usage.json": '{"estimated_cost_usd": ' + token + "}",
+                    }
+                )
+                self.assertEqual(metrics["cost_usd"], ab_batch.COST_UNKNOWN)
+
+    def test_collect_metrics_negative_cost_is_unknown(self):
+        # Отрицательная цена из usage-JSON не проходит как known: cost_usd
+        # никогда не -1.
+        metrics = self._collect_artifact(
+            {
+                "meta.json": make_meta(),
+                "usage.json": json.dumps({"estimated_cost_usd": -1}),
+            }
+        )
+        self.assertEqual(metrics["cost_usd"], ab_batch.COST_UNKNOWN)
+
+    def test_collect_metrics_drops_duration_sum_overflow(self):
+        # Каждое значение finite, но сумма переполняется в inf.
+        metrics = self._collect_artifact(
+            {"meta.json": json.dumps({"attempts": [
+                {"kind": "route", "duration_s": 1e308},
+                {"kind": "route", "duration_s": 1e308},
+            ]})}
+        )
+        self.assertIsNone(metrics["wall_s"])
+
+    def test_collect_metrics_keeps_valid_duration_among_garbage(self):
+        metrics = self._collect_artifact(
+            {"meta.json": json.dumps({"attempts": [
+                {"kind": "route", "duration_s": int("9" * 400)},
+                {"kind": "route", "duration_s": -5},
+                {"kind": "route", "duration_s": 2.5},
+            ]})}
+        )
+        self.assertEqual(metrics["wall_s"], 2.5)
+
+    @unittest.skipIf(os.geteuid() == 0, "root читает файл без прав")
+    def test_collect_metrics_survives_unreadable_meta(self):
+        metrics = self._collect_artifact(layout={"meta.json": "unreadable"})
+        self.assertTrue(metrics["error"].startswith("artifact: meta.json:"))
+        self.assertIsNone(metrics["attempts"])
+
+    @unittest.skipIf(os.geteuid() == 0, "root читает файл без прав")
+    def test_collect_metrics_survives_unreadable_memory(self):
+        metrics = self._collect_artifact(
+            layout={"meta.json": make_meta(), "memory.json": "unreadable"}
+        )
+        self.assertIsNone(metrics["lessons"])
+
+
+class UsageFileHasCostTest(unittest.TestCase):
+    """usage_file_has_cost: мусорные usage-файлы → False без падения."""
+
+    def _write(self, tmp, payload):
+        path = Path(tmp) / "usage.json"
+        if isinstance(payload, bytes):
+            path.write_bytes(payload)
+        else:
+            path.write_text(payload, encoding="utf-8")
+        return str(path)
+
+    def test_huge_int_is_not_cost(self):
+        # int из 5000 цифр: json.loads → ValueError (лимит цифр) или
+        # float() → OverflowError; оба пути дают False, не падение.
+        with tempfile.TemporaryDirectory() as tmp:
+            name = self._write(tmp, '{"estimated_cost_usd": ' + "9" * 5000 + "}")
+            self.assertFalse(ab_batch.usage_file_has_cost(name))
+
+    def test_deep_nesting_is_not_cost(self):
+        # Вложенность 200k: json.loads → RecursionError, не наружу.
+        with tempfile.TemporaryDirectory() as tmp:
+            name = self._write(tmp, "[" * 200_000 + "]" * 200_000)
+            self.assertFalse(ab_batch.usage_file_has_cost(name))
+
+    def test_broken_utf8_is_not_cost(self):
+        # Битый UTF-8: read_text → UnicodeDecodeError (ValueError), не наружу.
+        with tempfile.TemporaryDirectory() as tmp:
+            name = self._write(tmp, b'{"estimated_cost_usd": 1.0}\xff')
+            self.assertFalse(ab_batch.usage_file_has_cost(name))
+
+    def test_negative_is_not_cost(self):
+        # Отрицательная цена не стоимость: aggregate даёт для неё None.
+        with tempfile.TemporaryDirectory() as tmp:
+            name = self._write(tmp, '{"estimated_cost_usd": -1}')
+            self.assertFalse(ab_batch.usage_file_has_cost(name))
+
+    def test_negative_first_field_falls_back_to_second(self):
+        # Как и мусор, отрицательная цена не подменяет второе поле.
+        with tempfile.TemporaryDirectory() as tmp:
+            name = self._write(
+                tmp, '{"estimated_cost": -1, "estimated_cost_usd": 0.75}'
+            )
+            self.assertTrue(ab_batch.usage_file_has_cost(name))
+
+
+class UsageCostUsdTests(unittest.TestCase):
+    """usage_cost_usd: нефинитный итог не пропускается как стоимость."""
+
+    def _report(self, tmp, total, rows_cost=1.0):
+        path = Path(tmp) / "usage.json"
+        path.write_text(json.dumps({"estimated_cost_usd": rows_cost}), encoding="utf-8")
+        return {
+            "rows": [{"file": str(path), "estimated_cost_usd": rows_cost}],
+            "totals": {"estimated_cost_usd": total, "cost_unknown_count": 0},
+        }
+
+    def test_non_finite_total_is_unknown(self):
+        # Старый/чужой отчёт с inf или NaN в totals: не пропускаем наружу.
+        with tempfile.TemporaryDirectory() as tmp:
+            for total in (float("inf"), float("-inf"), float("nan"), None, "garbage"):
+                with self.subTest(total=total):
+                    self.assertEqual(
+                        ab_batch.usage_cost_usd(self._report(tmp, total)),
+                        ab_batch.COST_UNKNOWN,
+                    )
+
+    def test_finite_total_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for total, expected in ((0.25, 0.25), (0.0, 0.0), (1e308, 1e308)):
+                with self.subTest(total=total):
+                    self.assertEqual(
+                        ab_batch.usage_cost_usd(self._report(tmp, total)), expected
+                    )
+
+    def test_non_finite_file_cost_is_not_known(self):
+        # usage_file_has_cost не считает NaN/Infinity ценой файла.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "usage.json"
+            path.write_text('{"estimated_cost_usd": Infinity}', encoding="utf-8")
+            report = {
+                "rows": [{"file": str(path)}],
+                "totals": {"estimated_cost_usd": 0.0},
+            }
+            self.assertEqual(ab_batch.usage_cost_usd(report), ab_batch.COST_UNKNOWN)
+
+    def test_negative_total_is_unknown(self):
+        # Отрицательный итог не стоимость: cost_usd никогда не -1.
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(
+                ab_batch.usage_cost_usd(self._report(tmp, -1.0)),
+                ab_batch.COST_UNKNOWN,
+            )
 
 
 class ProbeArtifactsRetentionTest(unittest.TestCase):

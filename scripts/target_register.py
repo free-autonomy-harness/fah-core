@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from dataclasses import dataclass, field
@@ -130,7 +131,9 @@ def bridge_alias(raw: str | None) -> str | None:
         return None
     try:
         data = json.loads(raw)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
+        # ValueError покрывает JSONDecodeError и лимит 4300 цифр у int;
+        # RecursionError — глубокая вложенность значения repo variable.
         return None
     if not isinstance(data, dict):
         return None
@@ -335,6 +338,146 @@ def new_target_manifest(
     return manifest
 
 
+# Бюджет разворачивания манифеста. safe_load разрешает YAML-алиасы в общие
+# объекты (DAG), а json.dumps копирует каждый алиас целиком: 393-байтный YAML
+# с ×10 на уровень разворачивается в 58 MB строки на 6 уровнях (сотни MiB RSS,
+# секунды), дальше — OOM. Считаем развёрнутый размер с memo по id: стоимость
+# DAG считается за O(уникальных узлов), даже когда развёрнутый размер
+# экспоненциален. Легитимный манифест (verify-команды, лейблы) на порядки
+# меньше лимита.
+MANIFEST_MAX_NODES = 10_000
+# Top-level ключ манифеста — имя поля, а не данные: легитимные ключи
+# (repo/branch/verify/auto_labels/...) короче 20 символов. Ключ длиннее
+# лимита раздувает YAML без пользы, поэтому это доменная ошибка.
+MANIFEST_MAX_KEY_CHARS = 200
+
+
+def _expanded_nodes(value: Any, memo: dict[int, int], active: set[int]) -> int:
+    """Развёрнутый размер значения (алиасы считаются повторно), с memo.
+
+    ``memo`` по id объекта делает обход линейным по уникальным узлам;
+    ``active`` ловит цикл якорей (json.dumps на нём тоже падает).
+    Сумма обрезается на превышении бюджета: точное значение не нужно,
+    а гигантские int'ы экспоненциальной глубины не накапливаются.
+    """
+    if isinstance(value, str):
+        # Скаляр копируется на каждое вхождение алиаса: 1MB-строка x1000
+        # вхождений даёт 1GB при 1000 "узлах". Заряжаем длину.
+        return 1 + len(value) // 64
+    if isinstance(value, (bytes, bytearray)):
+        return 1 + len(value) // 64
+    if not isinstance(value, (dict, list, tuple)):
+        return 1
+    key = id(value)
+    if key in memo:
+        return memo[key]
+    if key in active:
+        raise HarnessError("цикл из YAML-якорей")
+    active.add(key)
+    total = 1
+    try:
+        if isinstance(value, dict):
+            for item_key, item_value in value.items():
+                total += _expanded_nodes(item_key, memo, active)
+                total += _expanded_nodes(item_value, memo, active)
+                if total > MANIFEST_MAX_NODES:
+                    break
+        else:
+            for item in value:
+                total += _expanded_nodes(item, memo, active)
+                if total > MANIFEST_MAX_NODES:
+                    break
+    finally:
+        active.discard(key)
+    memo[key] = total
+    return total
+
+
+def _field_segment(key: Any) -> str:
+    """Сегмент пути для сообщения об ошибке (str() ключа-экзотики может падать)."""
+    try:
+        return str(key)
+    except (TypeError, ValueError):  # int больше 4300 цифр и подобное
+        return type(key).__name__
+
+
+def _key_text(key: Any, alias: str) -> str:
+    """Строка top-level ключа манифеста: fail-closed вместо ValueError.
+
+    ``str()`` int'а больше лимита 4300 цифр бросает ValueError, а ключ
+    длиннее ``MANIFEST_MAX_KEY_CHARS`` раздувает YAML без пользы. Оба
+    случая недостижимы через ensure_target/CLI, но render — публичная
+    функция, и падение голым ValueError из f-строки недопустимо.
+    """
+    try:
+        text = str(key)
+    except (TypeError, ValueError) as exc:
+        raise HarnessError(
+            f"target {alias}: top-level ключ манифеста ({type(key).__name__}) "
+            f"не приводится к строке ({type(exc).__name__})"
+        ) from exc
+    if len(text) > MANIFEST_MAX_KEY_CHARS:
+        raise HarnessError(
+            f"target {alias}: top-level ключ манифеста ({type(key).__name__}) "
+            f"длиннее {MANIFEST_MAX_KEY_CHARS} символов"
+        )
+    return text
+
+
+def _check_finite(
+    value: Any, alias: str, *, _where: str = "manifest", _seen: set[int] | None = None
+) -> None:
+    """Fail-closed: в манифесте не должно быть non-finite float (``.nan``/``.inf``).
+
+    YAML ``.nan``/``.inf`` дают float nan/inf, а ``json.dumps`` по умолчанию
+    пишет их как NaN/Infinity — расширение JSON, которое не принимает строгий
+    потребитель (variable-мост, ``--json-out``). ``render`` дополнительно
+    ловит это через allow_nan=False и вызывает этот обход сам, но путь
+    «манифест уже существует» (status exists) ничего не рендерит. Обход с
+    memo по id: YAML-алиасы и циклы якорей не разворачиваются бесконечно.
+    """
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise HarnessError(
+                f"target {alias}: манифест содержит нефинитный float "
+                f"({value!r}) в {_where} — JSON-мост требует конечных чисел"
+            )
+        return
+    if not isinstance(value, (dict, list, tuple)):
+        return
+    if _seen is None:
+        _seen = set()
+    marker = id(value)
+    if marker in _seen:
+        return
+    _seen.add(marker)
+    if isinstance(value, dict):
+        for item_key, item_value in value.items():
+            where = f"{_where}.{_field_segment(item_key)}"
+            _check_finite(item_key, alias, _where=where, _seen=_seen)
+            _check_finite(item_value, alias, _where=where, _seen=_seen)
+    else:
+        for index, item in enumerate(value):
+            _check_finite(item, alias, _where=f"{_where}[{index}]", _seen=_seen)
+
+
+def _check_manifest_budget(manifest: dict[str, Any], alias: str) -> None:
+    """Fail-closed бюджет разворачивания: вызывается до str()/json.dumps."""
+    try:
+        nodes = _expanded_nodes(manifest, {}, set())
+    except HarnessError as exc:
+        raise HarnessError(f"target {alias}: {exc}") from exc
+    except RecursionError as exc:
+        raise HarnessError(
+            f"target {alias}: манифест слишком глубоко вложен"
+        ) from exc
+    if nodes > MANIFEST_MAX_NODES:
+        raise HarnessError(
+            f"target {alias}: манифест разворачивается больше чем в "
+            f"{MANIFEST_MAX_NODES} узлов (вероятный alias-bomb)"
+        )
+
+
 def render_target_manifest(manifest: dict[str, Any]) -> str:
     """YAML-файл манифеста: простой ``key: <json>`` без PyYAML.
 
@@ -342,7 +485,16 @@ def render_target_manifest(manifest: dict[str, Any]) -> str:
     target-register workflow может писать файл на раннере без установки
     зависимостей. ``alias`` опускается: он выводится из имени файла.
     """
-    alias = str(manifest.get("alias") or "")
+    alias = _field_segment(manifest.get("alias") or "")
+    # Бюджет до _check_finite: оба обхода рекурсивны, но бюджет уже
+    # превращает RecursionError глубокого манифеста в HarnessError.
+    _check_manifest_budget(manifest, alias)
+    # Весь манифест, включая top-level ключи: json.dumps сериализует только
+    # значения, а ключ-float `inf` рендерился как валидная YAML-строка `inf: 1`.
+    try:
+        _check_finite(manifest, alias)
+    except RecursionError as exc:
+        raise HarnessError(f"target {alias}: манифест слишком глубоко вложен") from exc
     lines = [
         f"# Target `{alias}`: репозиторий зарегистрирован харнесом автоматически.",
         "# Манифест минимальный: verify/профили дополняются по мере bootstrap.",
@@ -350,7 +502,23 @@ def render_target_manifest(manifest: dict[str, Any]) -> str:
     for key, value in manifest.items():
         if key == "alias":
             continue
-        lines.append(f"{key}: {json.dumps(value, ensure_ascii=False)}")
+        key_text = _key_text(key, alias)
+        try:
+            # allow_nan=False: YAML `.nan`/`.inf` дают float nan/inf, а
+            # json.dumps по умолчанию пишет NaN/Infinity — JSON-расширение,
+            # которое YAML обратно читает строкой (не round-trip). Строгий
+            # JSON вместо этого отказывает доменной ошибкой.
+            encoded = json.dumps(value, ensure_ascii=False, allow_nan=False)
+        except (TypeError, RecursionError, ValueError) as exc:
+            # YAML-дата (TypeError), слишком глубокая вложенность
+            # (RecursionError), цикл из YAML-якорей или нефинитный float
+            # (ValueError) — доменная ошибка манифеста, а не падение рендера.
+            # repr(key) для huge int сам бросает ValueError: только сегмент.
+            raise HarnessError(
+                f"target {alias}: не удалось сериализовать поле "
+                f"{_field_segment(key)!r}: {exc}"
+            ) from exc
+        lines.append(f"{key_text}: {encoded}")
     return "\n".join(lines) + "\n"
 
 
@@ -377,6 +545,14 @@ def _read_manifest(path: Path, alias: str) -> dict[str, Any]:
         raise HarnessError(f"target {alias}: не удалось прочитать {path}: {exc}") from exc
     except yaml.YAMLError as exc:
         raise HarnessError(f"target {alias}: invalid YAML in {path}: {exc}") from exc
+    except (ValueError, RecursionError) as exc:
+        # ValueError покрывает лимит 4300 цифр у int, битый UTF-8 файла
+        # (UnicodeDecodeError) и ошибки конструкторов YAML; RecursionError —
+        # глубокая вложенность: парсер упирается в лимит рекурсии.
+        raise HarnessError(
+            f"target {alias}: YAML в {path} не разбирается "
+            f"({type(exc).__name__}: {exc})"
+        ) from exc
     if not isinstance(data, dict):
         raise HarnessError(f"target {alias}: {path} must be a mapping")
     data.setdefault("alias", alias)
@@ -425,8 +601,22 @@ def ensure_target(
     _validate(alias, repo)
     directory = Path(targets_dir) if targets_dir is not None else TARGETS_DIR
     path = directory / f"{alias}.yml"
+    if path.is_symlink() and not path.exists():
+        # exists() идёт по симлинку: у битого он False, и write_text ниже
+        # создал бы файл в цели симлинка (вне targets/) как «created».
+        # Fail-closed: битый манифест-симлинк не чиним молча.
+        raise HarnessError(
+            f"target {alias}: {path} — битый симлинк; манифест не пишется в его цель"
+        )
     if path.exists():
         manifest = _read_manifest(path, alias)
+        # YAML `.nan`/`.inf` в уже существующем манифесте: status exists
+        # ничего не рендерит, и --json-out писал бы нестрогий JSON
+        # (NaN/Infinity). Доменная ошибка до бюджета и сверки repo/branch.
+        _check_finite(manifest, alias)
+        # Бюджет до str() полей (_verify_manifest) и до --json-out:
+        # render проверяет его только на пути перезаписи.
+        _check_manifest_budget(manifest, alias)
         _verify_manifest(manifest, alias, repo, branch)
         if gh is not None and not bool(manifest.get("require_native_ci")):
             if _repo_has_ci(gh, repo, repo_contents(gh, repo)):
@@ -733,9 +923,16 @@ def main(argv: list[str] | None = None) -> int:
             args.repo, args.alias, gh=GitHub(), branch=args.branch
         )
         if args.json_out:
-            Path(args.json_out).write_text(
-                json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
-            )
+            try:
+                # allow_nan=False: мост обязан получить строгий JSON. Выше
+                # ensure_target уже отклонил нефинитные float, это второй барьер.
+                payload = json.dumps(manifest, ensure_ascii=False, allow_nan=False)
+            except (TypeError, ValueError) as exc:
+                raise HarnessError(
+                    f"target {args.alias}: манифест не сериализуется в строгий "
+                    f"JSON: {exc}"
+                ) from exc
+            Path(args.json_out).write_text(payload, encoding="utf-8")
         print(f"target {args.alias}: {status}")
         return 0
     status = ensure_umbrella_issue(
