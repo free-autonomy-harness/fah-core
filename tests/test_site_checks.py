@@ -57,6 +57,39 @@ class UnreadableRootTests(unittest.TestCase):
                 root.chmod(0o755)
 
 
+@unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root обходит биты прав")
+class UnreadablePageTests(unittest.TestCase):
+    def test_unreadable_page_reported_without_crash(self) -> None:
+        # Регрессия фаззинга: chmod 000 на странице (корень читаем) давал
+        # неотловленный PermissionError из _read в link_problems/structure_problems.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            locked = root / "index.html"
+            locked.write_text(
+                '<html><body><a href="missing.html">x</a></body></html>',
+                encoding="utf-8",
+            )
+            (root / "about.html").write_text(
+                '<html><body><a href="missing.html">x</a></body></html>',
+                encoding="utf-8",
+            )
+            locked.chmod(0)
+            try:
+                self.assertEqual(
+                    link_problems(root),
+                    [
+                        "about.html: broken local link missing.html",
+                        "index.html: unreadable file",
+                    ],
+                )
+                self.assertEqual(
+                    structure_problems(root, strict=True),
+                    ["index.html: unreadable file"],
+                )
+            finally:
+                locked.chmod(0o644)
+
+
 class StructureProblemsTests(unittest.TestCase):
     def test_no_entry_pages_strict_vs_non_strict(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

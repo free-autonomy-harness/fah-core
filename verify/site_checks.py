@@ -41,6 +41,19 @@ def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="replace")
 
 
+def _read_page(page: Path) -> str | None:
+    """Текст страницы; None — файл нечитаем (права, директория, битый mount).
+
+    ``OSError`` (``PermissionError``, ``IsADirectoryError`` и т.п.) не должен
+    валить весь verify трейсбеком: вызывающая сторона помечает страницу
+    проблемой (fail-closed).
+    """
+    try:
+        return _read(page)
+    except OSError:
+        return None
+
+
 def structure_problems(root: Path, *, strict: bool = False) -> list[str]:
     """Проблемы структуры: нет входной страницы / пустая / без <html>/<body>.
 
@@ -55,7 +68,10 @@ def structure_problems(root: Path, *, strict: bool = False) -> list[str]:
         return []
     problems: list[str] = []
     for page in pages:
-        text = _read(page)
+        text = _read_page(page)
+        if text is None:
+            problems.append(f"{page.name}: unreadable file")
+            continue
         if not text.strip():
             problems.append(f"{page.name}: empty file")
             continue
@@ -100,7 +116,11 @@ def link_problems(root: Path) -> list[str]:
         return []
     problems: list[str] = []
     for page in entry_pages(root):
-        for ref in _REF_RE.findall(_read(page)):
+        text = _read_page(page)
+        if text is None:
+            problems.append(f"{page.name}: unreadable file")
+            continue
+        for ref in _REF_RE.findall(text):
             target = _local_target(page, ref, root)
             if target is None:
                 continue
