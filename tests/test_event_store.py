@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import fcntl
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from scripts.event_store import SCHEMA, EventError, append_event, read_events, redact_text
 
@@ -103,6 +105,25 @@ class EventStoreTest(unittest.TestCase):
         self.assertEqual(read_events(self.path), [])
         with self.assertRaises(EventError):
             read_events(self.path, limit=0)
+
+    def test_append_holds_exclusive_lock_around_scan_and_write(self) -> None:
+        """dedup-скан и запись идут под LOCK_EX: иначе возможны дубли id.
+
+        Детерминированная проверка критической секции без multiprocessing:
+        flock берётся ровно один раз (LOCK_EX) до чтения/записи и снимается
+        (LOCK_UN) на выходе. Именно эта блокировка делает пару
+        «найти id → дописать» атомарной для параллельных процессов.
+        """
+        calls = []
+        real_flock = fcntl.flock
+
+        def spy(fd, operation):
+            calls.append(operation)
+            return real_flock(fd, operation)
+
+        with mock.patch("scripts.event_store.fcntl.flock", side_effect=spy):
+            append_event(self.path, self.event())
+        self.assertEqual(calls, [fcntl.LOCK_EX, fcntl.LOCK_UN])
 
 
 if __name__ == "__main__":
