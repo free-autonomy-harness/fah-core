@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import operator
 import os
 import re
 import sys
@@ -15,9 +16,10 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Iterator, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Collection, Mapping
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -201,9 +203,9 @@ def key_slot(issue: int, slots: int) -> int:
     """Токен ёмкости для issue: issue % N, где 0 → N.
 
     Это номер токена 1..capacity, а не индекс ключа: реальный индекс
-    ``NVIDIA_API_KEY_<N>`` для токена даёт ``nvidia_key_indices``. В
-    SubQ-режиме номер слота уходит в work тем же ``key_slot``; подстановка
-    ``SUBQ_API_KEY_<N>`` на стороне work — зависимость T117.
+    ``NVIDIA_API_KEY_<N>`` для токена даёт ``nvidia_key_indices``. SubQ-слоты
+    этим плотным диапазоном НЕ адресуются: слот принадлежит каноническому
+    индексу ключа, поэтому выбор идёт по ``subq_slot_for_issue``.
     """
     if slots < 1:
         return 1
@@ -253,6 +255,20 @@ def _subq_key_index(name: str) -> int | None:
     if not 2 <= index <= SUBQ_MAX_KEY_INDEX:
         return None
     return index
+
+
+def _subq_name_for_index(index: int) -> str | None:
+    """Каноническое env-имя SubQ-ключа по индексу (обратно ``_subq_key_index``).
+
+    Индекс 1 = ``SUBQ_API_KEY``, 2..16 = ``SUBQ_API_KEY_<N>``; вне allowlist
+    → None. Имя возвращается даже для ненастроенного ключа: вызывающий сам
+    решает fail-closed по пустому значению.
+    """
+    if index == 1:
+        return SUBQ_API_KEY_ENV
+    if 2 <= index <= SUBQ_MAX_KEY_INDEX:
+        return f"{SUBQ_API_KEY_ENV}_{index}"
+    return None
 
 
 def subq_configured_key_names(env: Mapping[str, str] | None = None) -> list[str]:
@@ -354,7 +370,12 @@ def provider_key_limit(
             provider_cfg.get("limit"), f"fah.config.yml providers.{provider}.limit"
         )
     env_name = KEY_LIMIT_ENV.get(provider, "")
-    raw_env = (source.get(env_name) or "").strip() if env_name else ""
+    # Значение env-маппинга может быть не строкой (тесты, программные
+    # вызывающие): приводим к str до .strip(), иначе int HARNESS_KEY_LIMIT_SUBQ
+    # падает с AttributeError. os.environ всегда str, так что это только
+    # защита от не-строковых source.
+    raw_limit = source.get(env_name) if env_name else None
+    raw_env = str(raw_limit).strip() if raw_limit is not None else ""
     if raw_env:
         env_limit = _parse_key_limit(raw_env, env_name)
         if env_limit is not None:
@@ -464,9 +485,11 @@ def dispatch_slot_capacity(
     (providers.<name>.limit / HARNESS_KEY_LIMIT_<PROVIDER>). NVIDIA: 1
     параллельный прогон на ключ (concurrency-группа work по key_slot,
     fah-work/.github/workflows/agent.yml:89), SubQ: 5 задач/ключ (значение
-    живёт в fah.config.yml, не в коде) — слот уходит в work как key_slot и в
-    SubQ-режиме; подстановка SUBQ_API_KEY_<N> по слоту на стороне work —
-    зависимость T117, до неё per-key occupancy обеспечивает core.
+    живёт в fah.config.yml, не в коде). SubQ-слот нумеруется КАНОНИЧЕСКИ:
+    блок индекса i занимает (i-1)*limit+1..i*limit (subq_slot_numbers), и
+    тот же номер уходит в work как key_slot. Поэтому при дыре в нумерации
+    (пустой ключ 1) максимальный номер слота больше этой ёмкости — это
+    штатно, потребитель обязан брать номера из subq_slot_numbers.
 
     Маршрут тот же, что в main (subq_route_active): при живом SubQ-ключе
     ёмкость считается только по SubQ-ключам. NVIDIA-слоты в этом режиме не
@@ -482,7 +505,8 @@ def dispatch_slot_capacity(
     """
     source = os.environ if env is None else env
     nvidia_live = len(nvidia_key_names(source))
-    subq_live = len(subq_configured_key_names(source))
+    subq_names = subq_configured_key_names(source)
+    subq_live = len(subq_names)
     if not subq_live:
         # Живые ключи проверяются по непустому значению В МОМЕНТ выбора:
         # в GitHub Actions env-имя секрета есть всегда (пустая строка при
@@ -505,6 +529,19 @@ def dispatch_slot_capacity(
             else ""
         )
         log(f"capacity: subq keys={subq_live} × limit={limit} = {capacity}{note}")
+        live_indices = sorted(
+            index
+            for index in (_subq_key_index(name) for name in subq_names)
+            if index is not None
+        )
+        if live_indices and live_indices[-1] != len(live_indices):
+            # Дыра в нумерации (например, пустой ключ 1 при живом _2): блоки
+            # пропущенных индексов остаются fail-closed, ordinal-подмены нет.
+            log(
+                f"SubQ slot grid: живые индексы {live_indices}, "
+                f"канонические слоты до {live_indices[-1] * limit}: "
+                "пустые блоки fail-closed (без подмены)"
+            )
         return max(0, capacity)
     if nvidia_live:
         # Формула — в nvidia_key_indices: >1 живого ключа → по слоту на ключ
@@ -524,36 +561,283 @@ def dispatch_slot_capacity(
 
 
 def subq_key_for_slot(slot: int, env: Mapping[str, str] | None = None) -> str | None:
-    """Имя SubQ-ключа для слота k с учётом лимита на ключ.
+    """Имя SubQ-ключа для слота k по КАНОНИЧЕСКОМУ индексу.
 
-    Ключи перечисляются по ЖИВЫМ именам (``SUBQ_API_KEY``,
-    ``SUBQ_API_KEY_2``, ...), поэтому «слот 1» = первый живой ключ (ordinal),
-    а не обязательно ``SUBQ_API_KEY``: при пустом ``SUBQ_API_KEY`` и живом
-    ``SUBQ_API_KEY_2`` слот 1 закреплён за ``SUBQ_API_KEY_2``.
+    Слот принадлежит индексу ``(slot - 1) // limit + 1`` (канон
+    MULTI_KEY_SUPPORT; work-side formula pending fah-work#70 — в fah-work
+    main пока ordinal-выбор ``ordered[(slot - 1) % len]``): слоты 1..limit →
+    ``SUBQ_API_KEY`` (Q4), limit+1..2*limit → ``SUBQ_API_KEY_2`` (Q5),
+    3*limit+1.. → ``_3`` (Q6)…
 
-    Слоты идут БЛОКАМИ по ``providers.subq.limit``: слоты 1..limit → первый
-    живой ключ, limit+1..2*limit → второй, и так далее по живым ключам.
-    Поэтому каждый ключ получает ровно свой лимит слотов и не больше. Слот
-    вне ``1..len(keys)*limit`` → None (fail-closed, как в work/key_slots.py).
-
-    Если выбранный ключ отсутствует/пуст (env изменился между перечислением и
-    выбором), возвращается None: fail-closed, без подмены чужим ключом.
+    Ordinal-подмена запрещена: при пустом ``SUBQ_API_KEY`` и живом
+    ``SUBQ_API_KEY_2`` слот 1 остаётся за ПУСТЫМ ключом 1 и возвращает None с
+    логом, а не сдвигается на ``_2``. Слот вне allowlist 1..16 → None;
+    слот < 1 и лимит < 1 → None. Пустой блок всегда fail-closed.
     """
     source = os.environ if env is None else env
-    names = subq_key_names(source)
-    if not names or slot < 1:
+    if slot < 1:
         return None
     limit = provider_key_limit("subq", source)
-    if limit < 1 or slot > len(names) * limit:
+    if limit < 1:
         return None
-    name = names[(slot - 1) // limit]
-    if not (source.get(name) or "").strip():
+    index = (slot - 1) // limit + 1
+    name = _subq_name_for_index(index)
+    if name is None:
+        log(
+            f"SubQ slot {slot} → индекс {index}: вне allowlist "
+            f"1..{SUBQ_MAX_KEY_INDEX}, fail-closed"
+        )
+        return None
+    value = source.get(name)
+    if not isinstance(value, str) or not value.strip():
+        log(
+            f"SubQ slot {slot} → {name}: ключ не настроен, "
+            "fail-closed (без подмены другим ключом)"
+        )
         return None
     return name
 
 
+class SubqSlotGrid(Sequence[int]):
+    """Ленивая каноническая сетка SubQ-слотов: O(1) память, доступ по номеру.
+
+    Блок канонического индекса i занимает ``(i-1)*limit+1 .. i*limit``.
+    Материализовать все номера нельзя: лимит приходит из доверенного
+    конфига, и уже при ``limit=10**6`` это десятки мегабайт, а при
+    ``limit=10**9`` — гигабайты. Сетка хранит только индексы живых ключей и
+    лимит; ``total``/``[]``/``in`` считаются арифметикой блока. ``len()``
+    ограничен sys.maxsize и для гигантских сеток честно бросает
+    OverflowError, поэтому внутренний код использует ``total`` (и ``bool``).
+    Оговорка: срез (``grid[a:b]``) по контракту list материализует список —
+    на гигантской сетке полный срез съест память, поэтому внутренний код
+    берёт отдельные номера, а не срезы. Равенство сеток value-based и
+    транзитивно с равенством list: сетки сравниваются слиянием отрезков
+    блоков (арифметические раны с шагом 1) без материализации — O(#runs)
+    ≤ 32 и O(1) памяти, независимо от лимита (поэлементный обход сеток с
+    лимитом ~10^18 не завершился бы). С обычной Sequence (list) равенство
+    поэлементное, по значениям.
+
+    Индексы валидируются в конструкторе: принимаются только канонические
+    int 1..SUBQ_MAX_KEY_INDEX, всё остальное (0, отрицательные, bool,
+    не-int) → ValueError. Это fail-fast, а не тихое отбрасывание: сетку
+    строит доверенный код из уже провалидированных имён ключей, и мусор
+    здесь означал бы баг вызывающего.
+    """
+
+    __slots__ = ("_indices", "_index_set", "_limit")
+
+    def __init__(self, indices: Collection[int], limit: int) -> None:
+        canonical: set[int] = set()
+        for raw in indices:
+            if isinstance(raw, bool):
+                raise ValueError("SubQ key index must be an int, not bool")
+            try:
+                index = operator.index(raw)
+            except TypeError:
+                raise ValueError(
+                    f"SubQ key index must be int 1..{SUBQ_MAX_KEY_INDEX}: {raw!r}"
+                ) from None
+            if not 1 <= index <= SUBQ_MAX_KEY_INDEX:
+                raise ValueError(
+                    f"SubQ key index {index} outside 1..{SUBQ_MAX_KEY_INDEX}"
+                )
+            canonical.add(index)
+        self._indices = tuple(sorted(canonical))
+        self._index_set = frozenset(self._indices)
+        self._limit = max(0, int(limit))
+
+    @property
+    def limit(self) -> int:
+        return self._limit
+
+    @property
+    def indices(self) -> tuple[int, ...]:
+        return self._indices
+
+    @property
+    def total(self) -> int:
+        """Точное число слотов как int, без ограничения sys.maxsize.
+
+        В отличие от ``len()`` не бросает OverflowError: на этом свойстве
+        держится выбор слота для гигантских лимитов.
+        """
+        return self._total()
+
+    def _total(self) -> int:
+        """Точная длина сетки как int, без ограничения sys.maxsize.
+
+        ``len()`` поверх неё честно бросает OverflowError для гигантских
+        лимитов, но ``total``/``[]``/``in`` остаются арифметикой и работают.
+        """
+        return len(self._indices) * self._limit
+
+    def __len__(self) -> int:
+        return self._total()
+
+    def __bool__(self) -> bool:
+        # Не через __len__: для k*limit > sys.maxsize len() бросает
+        # OverflowError, а непустая сетка всё равно истинна.
+        return bool(self._indices) and self._limit > 0
+
+    def __getitem__(self, key: int | slice) -> int | list[int]:
+        total = self._total()  # не len(): для 16×10^18 он бросает OverflowError
+        if isinstance(key, slice):
+            return [self[index] for index in range(*key.indices(total))]
+        index = operator.index(key)  # как list: bool → int, float/str → TypeError
+        if index < 0:
+            index += total
+        if not 0 <= index < total:
+            raise IndexError("SubQ slot index out of range")
+        block, offset = divmod(index, self._limit)
+        return (self._indices[block] - 1) * self._limit + offset + 1
+
+    def __contains__(self, slot: object) -> bool:
+        # Та же семантика, что у конструктора: operator.index принимает
+        # int-подобные (bool → int, np.int64), а float/str → TypeError → False.
+        try:
+            number = operator.index(slot)
+        except TypeError:
+            return False
+        if number < 1 or self._limit < 1:
+            return False
+        return (number - 1) // self._limit + 1 in self._index_set
+
+    def __iter__(self) -> Iterator[int]:
+        for index in self._indices:
+            start = (index - 1) * self._limit + 1
+            yield from range(start, start + self._limit)
+
+    def __reversed__(self) -> Iterator[int]:
+        # Sequence.__reversed__ идёт через len(self) и падал бы на гигантской
+        # сетке; здесь та же арифметика, что и в __getitem__.
+        for index in range(self._total() - 1, -1, -1):
+            yield self[index]
+
+    def __eq__(self, other: object) -> bool:
+        """Value-based, как у list; grid-grid — слияние отрезков без материализации.
+
+        Сетка = отрезки блоков (арифметические раны с шагом 1) по
+        каноническим indices. Два списка отрезков обходятся указателями,
+        пересекающиеся части сравниваются по значению и длине: O(#runs) ≤ 32
+        и O(1) памяти, без итерации и ``len()`` (при лимите ~10^18
+        поэлементный обход не завершился бы). Семантика совпадает с
+        поэлементной, поэтому равенство транзитивно с сравнением сетки и list.
+        """
+        if isinstance(other, SubqSlotGrid):
+            return self._equals_grid(other)
+        if isinstance(other, Sequence) and not isinstance(other, (str, bytes)):
+            try:
+                other_length = len(other)
+            except OverflowError:
+                # Sequence длиннее sys.maxsize (например range(10**30)):
+                # точная длина недоступна, а поэлементный обход был бы
+                # бесконечным. Как list == range, такое сравнение не равно.
+                return False
+            return self._total() == other_length and all(
+                left == right for left, right in zip(self, other)
+            )
+        return NotImplemented
+
+    def _equals_grid(self, other: "SubqSlotGrid") -> bool:
+        """Слияние двух сеток по отрезкам блоков: O(#runs), без len()/итерации.
+
+        Блок индекса i покрывает подряд идущие значения
+        ``(i-1)*limit+1 .. i*limit``, т.е. каждый блок — арифметический ран
+        (start, count=limit) с шагом 1. Указатели идут по ранам обеих сеток;
+        на пересечении отрезков значения растут синхронно, поэтому достаточно
+        сравнить текущие значения (разные → False) и сдвинуть оба указателя
+        на длину пересечения. Память O(1), число шагов ≤ #runs обеих сеток.
+        """
+        left_indices, right_indices = self._indices, other._indices
+        if (
+            not left_indices
+            or not right_indices
+            or self._limit == 0
+            or other._limit == 0
+        ):
+            # Пустая последовательность (нет ключей или нулевой лимит) равна
+            # только пустой: grid([1], 0) == grid([2], 0), но не grid([1], 5).
+            return self._total() == other._total()
+        left_count, right_count = len(left_indices), len(right_indices)
+        left_pos = right_pos = 0
+        left_used = right_used = 0
+        while left_pos < left_count and right_pos < right_count:
+            left_value = (left_indices[left_pos] - 1) * self._limit + left_used + 1
+            right_value = (right_indices[right_pos] - 1) * other._limit + right_used + 1
+            if left_value != right_value:
+                return False
+            take = min(self._limit - left_used, other._limit - right_used)
+            left_used += take
+            right_used += take
+            if left_used == self._limit:
+                left_pos += 1
+                left_used = 0
+            if right_used == other._limit:
+                right_pos += 1
+                right_used = 0
+        return left_pos == left_count and right_pos == right_count
+
+    def __repr__(self) -> str:
+        return (
+            f"SubqSlotGrid(indices={list(self._indices)}, "
+            f"limit={self._limit}, len={self._total()})"
+        )
+
+
+def subq_slot_numbers(env: Mapping[str, str] | None = None) -> SubqSlotGrid:
+    """Канонические номера слотов ЖИВЫХ SubQ-ключей по возрастанию (лениво).
+
+    Блок индекса i занимает ``(i-1)*limit+1 .. i*limit``. При живом только
+    ``SUBQ_API_KEY_2`` это 6..10, а не плотные 1..5: плотный диапазон
+    адресовал бы пустой ключ 1 и все задачи откладывались бы fail-closed.
+    Ёмкость при этом = Σ лимитов живых ключей (``dispatch_slot_capacity``),
+    поэтому номер слота может быть больше ёмкости — это штатно.
+
+    Возвращается ленивая :class:`SubqSlotGrid` (read-only Sequence): номера
+    не материализуются, память O(1) от лимита. work-side formula pending
+    fah-work#70 (в fah-work main пока ordinal-выбор). Пустая сетка
+    (``total == 0``) = живых ключей нет (или лимит не задан).
+    """
+    source = os.environ if env is None else env
+    limit = provider_key_limit("subq", source)
+    if limit < 1:
+        return SubqSlotGrid([], 0)
+    indices = [
+        index
+        for index in (
+            _subq_key_index(name) for name in subq_configured_key_names(source)
+        )
+        if index is not None
+    ]
+    return SubqSlotGrid(indices, limit)
+
+
+def subq_slot_for_issue(
+    issue: int, env: Mapping[str, str] | None = None
+) -> int | None:
+    """Канонический слот issue: round-robin по живым каноническим номерам.
+
+    ``slots[(issue - 1) % slots.total]`` (work-side formula pending
+    fah-work#70; в fah-work main пока ``ordered[(slot - 1) % len]``). Один и
+    тот же issue получает стабильный слот. Нет живых слотов или issue < 1 →
+    None (fail-closed).
+
+    ``slots.total``, а не ``len(slots)``/``bool(slots)``: для лимита
+    ``k*limit > sys.maxsize`` len() бросает OverflowError, и dispatch падал бы
+    на ровном месте. ``total`` — точная арифметика int без этого предела.
+    """
+    issue = int(issue)
+    if issue < 1:
+        return None
+    slots = subq_slot_numbers(env)
+    total = slots.total
+    if total < 1:
+        return None
+    return slots[(issue - 1) % total]
+
+
 def active_subq_key_slot(
-    api: GitHub, repo: str, issue: int, slots: int
+    api: GitHub, repo: str, issue: int, valid_slots: Collection[int]
 ) -> int | None:
     """Слот, с которым active-issue реально стартовала (progress), иначе None.
 
@@ -562,6 +846,12 @@ def active_subq_key_slot(
     соседнего ключа осталась бы недосчитанной. Progress хранит выданный
     ``key_slot`` при dispatch; для старых прогонов без него остаётся текущий
     mapping (задокументированный трейдофф).
+
+    ``valid_slots`` — канонические номера слотов (``subq_slot_numbers``):
+    ёмкость НЕ является верхней границей номера, слот 6 при ёмкости 5
+    валиден, если настроен ключ 2. Проверка членства идёт по коллекции как
+    есть: для :class:`SubqSlotGrid` это O(1), set на весь диапазон не
+    строится (при большом лимите он съел бы память).
     """
     try:
         comments = api.issue_comments(repo, issue)
@@ -573,7 +863,7 @@ def active_subq_key_slot(
         slot = int(raw)
     except (TypeError, ValueError):
         return None
-    if slot < 1 or slot > slots:
+    if slot not in valid_slots:
         return None
     return slot
 
@@ -2261,7 +2551,10 @@ def parse_triage_response(raw: str) -> dict[str, Any] | None:
     """
     try:
         data = json.loads(str(raw or ""))
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
+        # JSONDecodeError входит в ValueError. Лимит CPython на int-строку
+        # (4300 цифр) и глубокая вложенность тоже не должны обходить
+        # контракт fail-closed «любое отклонение → None».
         return None
     if not isinstance(data, dict):
         return None
@@ -5115,14 +5408,20 @@ def main() -> int:
         # посчитался бы на чужом ключе. Для старых прогонов без записанного
         # слота остаётся текущий mapping (трейдофф до их завершения).
         subq_limit = provider_key_limit("subq")
+        # Канонические номера слотов живых ключей (блоки по лимиту, дыры
+        # fail-closed): ёмкость может быть меньше максимального номера.
+        subq_slots = subq_slot_numbers()
         occupied_by_key: dict[str, int] = {}
         used_slots: set[int] = set()
         for item in active:
             active_number = int(item["number"])
-            active_slot = (
-                active_subq_key_slot(api, core_repo, active_number, slots)
-                or key_slot(active_number, slots)
-            )
+            active_slot = active_subq_key_slot(
+                api, core_repo, active_number, subq_slots
+            ) or subq_slot_for_issue(active_number)
+            if active_slot is None:
+                # Живых слотов нет (лимит 0) — ключ active не определить;
+                # len(active) всё равно уменьшит free ниже.
+                continue
             used_slots.add(active_slot)
             active_key = subq_key_for_slot(active_slot)
             if active_key:
@@ -5335,13 +5634,22 @@ def main() -> int:
         key_index: int | None = None
         work_key_slot: str | None = None
         if subq:
-            # SubQ: слот = токен параллелизма и адрес ключа (блоки по
-            # лимиту). core передаёт key_slot в work тем же механизмом, что
-            # NVIDIA, но подстановка SUBQ_API_KEY_<N> на стороне work —
-            # зависимость T117: пока HARNESS_KEY_SLOTS в work = "1",
-            # agent.yml отбрасывает key_slot > коридора, поэтому per-key
-            # occupancy пока держится только на стороне core.
-            slot = key_slot(number, slots)
+            # SubQ: слот = токен параллелизма и КАНОНИЧЕСКИЙ адрес ключа
+            # (блоки по лимиту, дыры fail-closed). Номер слота уходит в work
+            # как key_slot; work резолвит индекс тем же каноном
+            # (slot-1)//limit+1 (T117: fah-work#59) ТОЛЬКО после merge
+            # fah-work#70: в fah-work main пока ordinal
+            # ordered[(slot-1) % len], поэтому при ≥2 живых ключах
+            # core-блоки и work-ordinal могут дать разные ключи для одного
+            # slot; per-key cap end-to-end держится core-стороной до #70.
+            # work сам fail-closed, если ключ блока не настроен.
+            slot = subq_slot_for_issue(number)
+            if slot is None:
+                log(
+                    f"issue #{number}: нет канонического SubQ-слота "
+                    "(лимит 0?), deferred (fail-closed)"
+                )
+                continue
             subq_key = subq_key_for_slot(slot)
             if not subq_key:
                 log(f"issue #{number}: SubQ key for slot {slot} missing, deferred (fail-closed)")
@@ -5646,11 +5954,10 @@ def main() -> int:
                         "verify_json": verify_payload(manifest),
                         # P5.1: слот ключа уходит в work всегда: NVIDIA-режим
                         # передаёт РЕАЛЬНЫЙ индекс NVIDIA_API_KEY_<N>
-                        # (nvidia_key_indices), SubQ-режим — номер слота.
-                        # Work-side подстановка SUBQ_API_KEY_<N> по слоту —
-                        # зависимость T117; до неё work при
-                        # HARNESS_KEY_SLOTS="1" отбрасывает key_slot > 1 и
-                        # маршрут второго ключа не замкнут end-to-end.
+                        # (nvidia_key_indices), SubQ-режим — КАНОНИЧЕСКИЙ
+                        # номер слота (блоки по лимиту). Work резолвит
+                        # SubQ-индекс тем же каноном (slot-1)//limit+1 и
+                        # fail-closed, если ключ блока не настроен (T117).
                         # Значения ключей не передаются.
                         **({"key_slot": work_key_slot} if work_key_slot is not None else {}),
                         # FreeLLMAPI opt-in: маркер `llm: freellmapi` в теле issue.

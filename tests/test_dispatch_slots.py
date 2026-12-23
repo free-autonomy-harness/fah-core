@@ -6,7 +6,10 @@
   HARNESS_KEY_SLOTS (по умолчанию 1) остаётся fallback-коридором без ключей;
   один active = один занятый слот; занятость SubQ считается ПО КЛЮЧАМ;
 - за один запуск dispatch поднимает не больше свободных слотов;
-- слот issue = issue % N (0 → N), тот же, что в work/scripts/key_slots.py;
+- SubQ-слот канонический: блок индекса i = (i-1)*limit+1..i*limit; issue
+  выбирает из ЖИВЫХ канонических номеров ((issue-1) % len); work-side
+  formula pending fah-work#70; пустой ключ блока не подменяется чужим;
+- NVIDIA-слот issue = issue % N (0 → N), тот же, что в work/scripts/key_slots.py;
 - watchdog снимает застрявшие active пачкой (все слоты, не только первый).
 """
 from __future__ import annotations
@@ -453,18 +456,407 @@ class KeyCapacityUnitTest(unittest.TestCase):
             dispatch.dispatch_slot_capacity(env=env, config=config), 10
         )
 
-    def test_first_slot_is_first_live_key_not_base_name(self) -> None:
-        # Пустой SUBQ_API_KEY + живой _2: «слот 1» = первый ЖИВОЙ ключ (ordinal),
-        # а не обязательно базовое имя.
+    def test_canonical_slot_numbers_follow_key_indices(self) -> None:
+        # Слот принадлежит каноническому индексу: блок i = (i-1)*limit+1..i*limit.
+        self.assertEqual(
+            dispatch.subq_slot_numbers(
+                {"SUBQ_API_KEY_2": "k2", "HARNESS_KEY_LIMIT_SUBQ": "5"}
+            ),
+            [6, 7, 8, 9, 10],
+        )
+        self.assertEqual(
+            dispatch.subq_slot_numbers(
+                {
+                    "SUBQ_API_KEY": "k1",
+                    "SUBQ_API_KEY_2": "k2",
+                    "HARNESS_KEY_LIMIT_SUBQ": "2",
+                }
+            ),
+            [1, 2, 3, 4],
+        )
+        # Мусорные имена не превращаются в слоты; без ключей слотов нет.
+        self.assertEqual(
+            dispatch.subq_slot_numbers(
+                {"SUBQ_API_KEY_1": "x", "SUBQ_API_KEY_02": "y", "SUBQ_API_KEY_17": "z"}
+            ),
+            [],
+        )
+        self.assertEqual(dispatch.subq_slot_numbers({}), [])
+
+    def test_default_limit_grid_keeps_list_contract(self) -> None:
+        # Дефолтный лимит (5 из fah.config.yml): ленивая сетка ведёт себя
+        # как прежний список — len, индексация, срез, членство, итерация.
+        env = {"SUBQ_API_KEY": "k1", "SUBQ_API_KEY_2": "k2"}
+        with redirect_stdout(io.StringIO()):
+            grid = dispatch.subq_slot_numbers(env)
+        expected = list(range(1, 11))
+        self.assertEqual(grid, expected)
+        self.assertEqual(expected, grid)
+        self.assertEqual(len(grid), 10)
+        self.assertEqual(grid[0], 1)
+        self.assertEqual(grid[-1], 10)
+        self.assertEqual(grid[2:5], [3, 4, 5])
+        self.assertIn(10, grid)
+        self.assertNotIn(11, grid)
+        self.assertEqual(list(grid), expected)
+        self.assertEqual(list(reversed(grid)), list(reversed(expected)))
+        self.assertTrue(grid)
+        self.assertFalse(dispatch.subq_slot_numbers({}))
+
+    def test_huge_limit_does_not_materialize_slots(self) -> None:
+        # Лимит приходит из доверенного конфига и может быть огромным:
+        # сетка обязана остаться ленивой. Материализация live*limit давала
+        # 40 MB при 10^6 и ~40 GB при 10^9.
+        import tracemalloc
+
+        env = {
+            "SUBQ_API_KEY": "k1",
+            "SUBQ_API_KEY_2": "k2",
+            "HARNESS_KEY_LIMIT_SUBQ": "1000000000",
+        }
+        tracemalloc.start()
+        try:
+            with redirect_stdout(io.StringIO()):
+                slots = dispatch.subq_slot_numbers(env)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        # O(1), а не live*limit: порог с запасом покрывает разовую загрузку
+        # fah.config.yml, но на порядки ниже 40 MB уже при limit=10^6.
+        self.assertLess(peak, 5 * 1024 * 1024)
+        self.assertEqual(len(slots), 2 * 10**9)
+        self.assertEqual(slots[0], 1)
+        self.assertEqual(slots[10**9 - 1], 10**9)
+        self.assertEqual(slots[10**9], 10**9 + 1)  # начало блока ключа 2
+        self.assertEqual(slots[-1], 2 * 10**9)
+        self.assertIn(1, slots)
+        self.assertIn(10**9 + 1, slots)
+        self.assertNotIn(2 * 10**9 + 1, slots)
+        self.assertEqual(slots[:3], [1, 2, 3])
+        # Выбор issue тоже без материализации: обычный round-robin.
+        self.assertEqual(dispatch.subq_slot_for_issue(1, env), 1)
+        self.assertEqual(dispatch.subq_slot_for_issue(10**9 + 1, env), 10**9 + 1)
+        self.assertEqual(dispatch.subq_slot_for_issue(2 * 10**9 + 1, env), 1)
+
+    def test_issue_selection_over_maxsize_does_not_overflow(self) -> None:
+        # k*limit > sys.maxsize: len() сетки честно бросает OverflowError,
+        # bool() раньше падал вместе с ним, и subq_slot_for_issue умирал на
+        # ровном месте. Выбор слота обязан остаться точной арифметикой int.
+        huge = {"HARNESS_KEY_LIMIT_SUBQ": str(10**18)}
+        for index in range(1, 11):
+            name = "SUBQ_API_KEY" if index == 1 else f"SUBQ_API_KEY_{index}"
+            huge[name] = f"k{index}"
+        total = 10 * 10**18
+        self.assertGreater(total, sys.maxsize)
+        with redirect_stdout(io.StringIO()):
+            grid = dispatch.subq_slot_numbers(huge)
+        with self.assertRaises(OverflowError):
+            len(grid)
+        # bool не должен наследовать overflow от len.
+        self.assertTrue(bool(grid))
+        self.assertEqual(grid.total, total)
+        self.assertIn(f"len={total}", repr(grid))
+        self.assertEqual(dispatch.subq_slot_for_issue(1, huge), 1)
+        self.assertEqual(dispatch.subq_slot_for_issue(10**18, huge), 10**18)
+        self.assertEqual(
+            dispatch.subq_slot_for_issue(10**18 + 1, huge), 10**18 + 1
+        )
+        self.assertEqual(dispatch.subq_slot_for_issue(total, huge), total)
+        self.assertEqual(dispatch.subq_slot_for_issue(total + 1, huge), 1)
+        self.assertEqual(dispatch.subq_slot_for_issue(total + 7, huge), 7)
+
+        # Ровно maxsize+1 на одном ключе: len() тоже переполняется.
+        single = {
+            "SUBQ_API_KEY": "k1",
+            "HARNESS_KEY_LIMIT_SUBQ": str(sys.maxsize + 1),
+        }
+        with redirect_stdout(io.StringIO()):
+            grid = dispatch.subq_slot_numbers(single)
+        with self.assertRaises(OverflowError):
+            len(grid)
+        self.assertEqual(
+            dispatch.subq_slot_for_issue(1, single), 1
+        )
+        self.assertEqual(
+            dispatch.subq_slot_for_issue(sys.maxsize + 1, single), sys.maxsize + 1
+        )
+        self.assertEqual(dispatch.subq_slot_for_issue(sys.maxsize + 2, single), 1)
+
+    def test_grid_membership_follows_index_protocol(self) -> None:
+        # Та же семантика, что у конструктора: operator.index → int-подобные
+        # принимаются, float/str/None → False без исключения.
+        grid = dispatch.SubqSlotGrid([1], 5)  # слоты 1..5
+        self.assertIn(1, grid)
+        self.assertIn(True, grid)  # bool — это int, как у list
+        self.assertNotIn(1.0, grid)
+        self.assertNotIn("1", grid)
+        self.assertNotIn(None, grid)
+        try:
+            import numpy as np
+        except ImportError:  # pragma: no cover - numpy не в requirements.txt
+            np = None
+        if np is not None:
+            self.assertIn(np.int64(1), grid)
+            self.assertNotIn(np.int64(6), grid)
+
+    def test_grid_contains_out_of_range_and_properties(self) -> None:
+        # Слот < 1 и пустой лимит короткозамыкаются до арифметики блока;
+        # свойства limit/indices отдают ровно то, что хранит сетка.
+        grid = dispatch.SubqSlotGrid([1, 2], 5)
+        self.assertEqual(grid.limit, 5)
+        self.assertEqual(grid.indices, (1, 2))
+        self.assertNotIn(0, grid)
+        self.assertNotIn(-1, grid)
+        empty = dispatch.SubqSlotGrid([], 0)
+        self.assertEqual(empty.limit, 0)
+        self.assertEqual(empty.indices, ())
+        self.assertNotIn(1, empty)
+
+    def test_grid_getitem_follows_list_index_protocol(self) -> None:
+        # Sequence как list: bool — это int, а float/str не коэрсятся молча.
+        grid = dispatch.SubqSlotGrid([1], 5)
+        self.assertEqual(grid[True], grid[1])
+        self.assertEqual(grid[False], grid[0])
+        for bad in (1.9, 1.0, "2"):
+            with self.assertRaises(TypeError):
+                grid[bad]
+
+    def test_grid_over_maxsize_does_not_need_len(self) -> None:
+        # 2 ключа × 10^19 > sys.maxsize: len() честно бросает OverflowError,
+        # но []/срез/членство считаются арифметикой без len().
+        limit = 10**19
+        grid = dispatch.SubqSlotGrid([1, 16], limit)
+        self.assertGreater(2 * limit, sys.maxsize)
+        with self.assertRaises(OverflowError):
+            len(grid)
+        self.assertEqual(grid[0], 1)
+        self.assertEqual(grid[limit - 1], limit)
+        self.assertEqual(grid[limit], 15 * limit + 1)  # начало блока ключа 16
+        self.assertEqual(grid[-1], 16 * limit)
+        self.assertEqual(grid[2 * limit - 1], 16 * limit)
+        self.assertEqual(grid[:3], [1, 2, 3])
+        self.assertEqual(
+            grid[limit : limit + 2], [15 * limit + 1, 15 * limit + 2]
+        )
+        self.assertIn(1, grid)
+        self.assertIn(15 * limit + 1, grid)
+        self.assertNotIn(limit + 1, grid)  # дыра между блоками 1 и 16
+        self.assertNotIn(16 * limit + 1, grid)
+        with self.assertRaises(IndexError):
+            grid[2 * limit]
+
+    def test_grid_rejects_non_canonical_indices(self) -> None:
+        # Только канонические 1..SUBQ_MAX_KEY_INDEX: иначе блок i сдвигал бы
+        # диапазон (SubqSlotGrid([0], 5) итерировал −4..0).
+        self.assertEqual(list(dispatch.SubqSlotGrid([2], 5)), [6, 7, 8, 9, 10])
+        self.assertEqual(dispatch.SubqSlotGrid([], 0), [])
+        too_big = dispatch.SUBQ_MAX_KEY_INDEX + 1
+        for bad in ([0], [-1], [too_big], [1.5], ["2"], [True]):
+            with self.assertRaises(ValueError):
+                dispatch.SubqSlotGrid(bad, 5)
+
+    def test_grid_equality_with_sequence_is_by_value(self) -> None:
+        # С Sequence (list) сетка сравнивается по значениям: grid == list и
+        # list == grid. Между собой сетки сравниваются тоже по значениям
+        # (ниже), поэтому равенство транзитивно с list.
+        one_key = dispatch.SubqSlotGrid([1], 2)  # [1, 2]
+        as_list = [1, 2]
+        self.assertEqual(one_key, as_list)
+        self.assertEqual(as_list, one_key)
+        self.assertNotEqual(one_key, dispatch.SubqSlotGrid([2], 2))
+        self.assertNotEqual(one_key, [1, 2, 3])
+        self.assertNotEqual(one_key, "12")  # str не участвует в Sequence-контракте
+        self.assertNotEqual(one_key, 12)  # не Sequence → NotImplemented → False
+        # Пустые сетки без слотов равны друг другу и [].
+        self.assertEqual(dispatch.SubqSlotGrid([], 0), dispatch.SubqSlotGrid([], 5))
+        self.assertEqual(dispatch.SubqSlotGrid([], 0), [])
+        # Гигантские сетки: len() бросает OverflowError, а == считает total.
+        huge_a = dispatch.SubqSlotGrid([1], 10**19)
+        huge_b = dispatch.SubqSlotGrid([16], 10**19)
+        with self.assertRaises(OverflowError):
+            len(huge_a)
+        self.assertNotEqual(huge_a, huge_b)
+
+    def test_grid_equality_with_over_maxsize_sequence_is_false(self) -> None:
+        # range(10**30) — Sequence с len() > sys.maxsize: len(other) бросает
+        # OverflowError. Сравнение обязано вернуть False без исключения
+        # (как list == range), в обе стороны.
+        grid = dispatch.SubqSlotGrid([1], 5)  # [1..5]
+        huge = range(10**30)
+        with self.assertRaises(OverflowError):
+            len(huge)
+        self.assertFalse(grid == huge)
+        self.assertFalse(huge == grid)
+        self.assertNotEqual(grid, huge)
+        # Маленький range сравнивается по значению и симметрично.
+        self.assertEqual(grid, range(1, 6))
+        self.assertEqual(range(1, 6), grid)
+        self.assertNotEqual(grid, range(1, 5))
+        self.assertNotEqual(grid, range(0, 5))
+
+    def test_grid_equality_between_grids_is_by_value(self) -> None:
+        # Равенство сеток value-based, как у list: слияние отрезков блоков
+        # без материализации, итерации и len().
+        class NoIter(dispatch.SubqSlotGrid):
+            __slots__ = ()
+
+            def __iter__(self):  # pragma: no cover - вызов = регресс
+                raise AssertionError("grid-grid equality must not iterate")
+
+            def __len__(self):  # pragma: no cover - вызов = регресс
+                raise AssertionError("grid-grid equality must not call len()")
+
+        grid = dispatch.SubqSlotGrid
+        canonical = list(range(1, 11))  # [1..10]
+        self.assertEqual(grid([1], 10), grid([1], 10))
+        # Разная структура, одна последовательность: [1..10] == [1..5, 6..10].
+        self.assertEqual(grid([1], 10), grid([1, 2], 5))
+        self.assertEqual(grid([1], 10), canonical)
+        self.assertEqual(grid([1, 2], 5), canonical)
+        self.assertEqual(canonical, grid([1, 2], 5))
+        # Транзитивность: a == c и b == c → a == b (выше), а неструктурный
+        # сосед по значениям не равен ни одной из них.
+        self.assertNotEqual(grid([1], 10), [1] * 10)
+        self.assertNotEqual([1] * 10, [1, 2] * 5)
+        self.assertNotEqual(grid([1], 10), grid([1], 9))
+        self.assertNotEqual(grid([1], 10), grid([2], 10))
+        # Пустая последовательность: нулевой лимит уравнивает разные indices.
+        self.assertEqual(grid([1], 0), grid([2], 0))
+        self.assertEqual(grid([1], 0), [])
+        self.assertNotEqual(grid([1], 0), grid([1], 5))
+        # Гигантские лимиты: равенство по отрезкам, без len()/итерации.
+        huge_a = NoIter([1, 16], 10**18)
+        huge_b = NoIter([1, 16], 10**18)
+        huge_c = NoIter([1, 15], 10**18)
+        self.assertEqual(huge_a, huge_b)
+        self.assertNotEqual(huge_a, huge_c)
+        # Разная структура на huge-лимите: [1..2*10^18] одним блоком и двумя.
+        self.assertEqual(NoIter([1], 2 * 10**18), NoIter([1, 2], 10**18))
+        over = NoIter([1], sys.maxsize + 1)
+        self.assertEqual(over, NoIter([1], sys.maxsize + 1))
+        self.assertNotEqual(over, NoIter([1, 2], sys.maxsize + 1))
+        # Срезы/индексы не затронуты.
+        self.assertEqual(grid([1, 2], 5)[:3], [1, 2, 3])
+        self.assertEqual(grid([1, 2], 5)[5], 6)
+
+    def test_non_str_key_values_fail_closed_without_crash(self) -> None:
+        # Значение env может быть не строкой: перечисление такие имена
+        # пропускает, выбор слота обязан вернуть None с логом, а не упасть
+        # на .strip().
+        env = {
+            "SUBQ_API_KEY": 123,
+            "SUBQ_API_KEY_2": None,
+            "SUBQ_API_KEY_3": "k3",
+            "HARNESS_KEY_LIMIT_SUBQ": "5",
+        }
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(dispatch.subq_key_names(env), ["SUBQ_API_KEY_3"])
+            slots = dispatch.subq_slot_numbers(env)
+            self.assertIsNone(dispatch.subq_key_for_slot(1, env))
+            self.assertIsNone(dispatch.subq_key_for_slot(6, env))
+            self.assertEqual(dispatch.subq_key_for_slot(11, env), "SUBQ_API_KEY_3")
+        self.assertEqual(slots, [11, 12, 13, 14, 15])
+        log = out.getvalue()
+        self.assertIn("fail-closed", log)
+        self.assertIn("SUBQ_API_KEY", log)
+        self.assertNotIn("123", log)
+
+    def test_non_str_limit_value_does_not_crash(self) -> None:
+        # HARNESS_KEY_LIMIT_SUBQ может прийти не строкой (программный
+        # вызывающий, тестовый env= mapping): .strip() на int падал
+        # AttributeError. int парсится как строка, мусор не подменяет config.
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                dispatch.provider_key_limit("subq", {"HARNESS_KEY_LIMIT_SUBQ": 7}), 7
+            )
+            # Невалидные не-строки (0, bool, None) → лимит из fah.config.yml.
+            for bad in (0, True, None):
+                self.assertEqual(
+                    dispatch.provider_key_limit(
+                        "subq", {"HARNESS_KEY_LIMIT_SUBQ": bad}
+                    ),
+                    5,
+                )
+
+    def test_key_for_slot_outside_allowlist_fails_closed(self) -> None:
+        # Слот 17 при лимите 1 → индекс 17 > SUBQ_MAX_KEY_INDEX: None с
+        # логом, а не IndexError и не тихая подмена другим ключом.
+        env = {"SUBQ_API_KEY_16": "k16", "HARNESS_KEY_LIMIT_SUBQ": "1"}
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(
+                dispatch.subq_key_for_slot(16, env), "SUBQ_API_KEY_16"
+            )
+            self.assertIsNone(dispatch.subq_key_for_slot(17, env))
+        log = out.getvalue()
+        self.assertIn("вне allowlist", log)
+        self.assertIn(f"1..{dispatch.SUBQ_MAX_KEY_INDEX}", log)
+        self.assertNotIn("k16", log)
+
+    def test_zero_limit_disables_slots_and_slot_keys(self) -> None:
+        # Ни config, ни env лимита: сетка пуста, слот-ключ None (fail-closed).
+        env = {"SUBQ_API_KEY": "k1"}
+        out = io.StringIO()
+        with mock.patch.object(dispatch, "_load_fah_config", return_value={}):
+            with redirect_stdout(out):
+                grid = dispatch.subq_slot_numbers(env)
+                self.assertEqual(grid.total, 0)
+                self.assertFalse(grid)
+                self.assertIsNone(dispatch.subq_key_for_slot(1, env))
+        self.assertEqual(grid, [])
+        self.assertIn("fail-closed", out.getvalue())
+
+    def test_issue_slot_selection_matches_work_canonical(self) -> None:
+        # Round-robin по живым каноническим номерам: candidates[(issue-1) %
+        # len(candidates)]. work-side formula pending fah-work#70.
+        only_second = {"SUBQ_API_KEY_2": "k2", "HARNESS_KEY_LIMIT_SUBQ": "5"}
+        slots = [6, 7, 8, 9, 10]
+        self.assertEqual(
+            [
+                dispatch.subq_slot_for_issue(issue, only_second)
+                for issue in range(1, 11)
+            ],
+            slots + slots,
+        )
+        self.assertIsNone(dispatch.subq_slot_for_issue(1, {}))
+        self.assertIsNone(dispatch.subq_slot_for_issue(0, only_second))
+
+    def test_capacity_uses_live_limits_even_when_base_key_missing(self) -> None:
+        # Ёмкость = Σ лимитов живых ключей (5), хотя слоты живого ключа 2 —
+        # 6..10: номер слота не обязан быть <= ёмкости (как в work).
+        env = {"SUBQ_API_KEY": "", "SUBQ_API_KEY_2": "k2"}
+        out = io.StringIO()
+        with redirect_stdout(out):
+            capacity = dispatch.dispatch_slot_capacity(env=env)
+        self.assertEqual(capacity, 5)
+        log = out.getvalue()
+        self.assertIn("keys=1 × limit=5 = 5", log)
+        self.assertIn("SubQ slot grid", log)
+        self.assertIn("до 10", log)
+        self.assertNotIn("k2", log)
+
+    def test_empty_base_key_does_not_shift_slots_to_second_key(self) -> None:
+        # Пустой SUBQ_API_KEY + живой _2: ordinal-подмена ЗАПРЕЩЕНА каноном.
+        # Слот 1 принадлежит индексу 1 (SUBQ_API_KEY) и fail-closed; живой _2
+        # занимает свой канонический блок 6..10.
         env = {
             "SUBQ_API_KEY": "",
             "SUBQ_API_KEY_2": "k2",
             "HARNESS_KEY_LIMIT_SUBQ": "5",
         }
-        self.assertEqual(dispatch.subq_key_names(env), ["SUBQ_API_KEY_2"])
-        self.assertEqual(dispatch.subq_key_for_slot(1, env), "SUBQ_API_KEY_2")
-        self.assertEqual(dispatch.subq_key_for_slot(5, env), "SUBQ_API_KEY_2")
-        self.assertIsNone(dispatch.subq_key_for_slot(6, env))
+        out = io.StringIO()
+        with redirect_stdout(out):
+            mapped = [dispatch.subq_key_for_slot(slot, env) for slot in range(1, 12)]
+        self.assertEqual(
+            mapped, [None] * 5 + ["SUBQ_API_KEY_2"] * 5 + [None]
+        )
+        log = out.getvalue()
+        # Причина отказа видна в логе, значение ключа _2 в него не попадает.
+        self.assertIn("SUBQ_API_KEY", log)
+        self.assertIn("fail-closed", log)
+        self.assertIn("без подмены", log)
+        self.assertNotIn("k2", log)
 
     def test_key_values_never_leak(self) -> None:
         env = {"SUBQ_API_KEY": "secret-one", "SUBQ_API_KEY_2": "secret-two"}
@@ -857,6 +1249,35 @@ class DispatchSlotsTest(unittest.TestCase):
             self.assertRegex(inputs["key_slot"], r"^[1-9][0-9]?$")
             self.assertNotIn("test-subq-key", str(inputs))
 
+    def test_empty_base_key_dispatches_second_key_on_canonical_slots(self) -> None:
+        # Пустой SUBQ_API_KEY + живой _2: задачи получают канонические слоты
+        # 6..10 (блок ключа 2), а не плотные 1..5 (мёртвый блок 1). Иначе
+        # живого ключа не достиг бы никто.
+        api = self._api(
+            {
+                "harness:task": [
+                    make_issue(n, ["harness:task", "target:sandbox"])
+                    for n in range(1, 7)
+                ]
+            }
+        )
+        code, out = self._run_dispatch(
+            api,
+            None,
+            subq=True,
+            extra_env={"SUBQ_API_KEY": "", "SUBQ_API_KEY_2": "test-subq-key-2"},
+        )
+        self.assertEqual(code, 0)
+        inputs = [call.args[3] for call in api.dispatch_workflow.call_args_list]
+        self.assertEqual(len(inputs), 5)
+        self.assertEqual(
+            sorted(item["key_slot"] for item in inputs), ["10", "6", "7", "8", "9"]
+        )
+        # Слот уходит в work как канонический номер, значения ключей скрыты.
+        self.assertEqual(dispatched_subq_keys(out), ["SUBQ_API_KEY_2"] * 5)
+        self.assertIn("slots=5", out)
+        self.assertNotIn("test-subq-key", out)
+
     def test_two_subq_keys_never_exceed_per_key_limit(self) -> None:
         # 12 pending при 2 ключах × лимит 5: стартуют 10, и каждый ключ
         # получает ровно 5 задач — ни один не перегружен.
@@ -914,6 +1335,27 @@ class DispatchSlotsTest(unittest.TestCase):
         self.assertEqual(api.dispatch_workflow.call_count, 4)
         self.assertIn("capacity 10 - active 6", out)
 
+    def test_subq_defers_when_slot_or_key_disappears(self) -> None:
+        # Защитные ветки: между выбором слота и выбором ключа слот/ключ может
+        # исчезнуть (конкурентная правка env). Обе ветки откладывают issue
+        # без dispatch, а не падают.
+        api = self._api(
+            {
+                "harness:task": [
+                    make_issue(1, ["harness:task", "target:sandbox"]),
+                    make_issue(2, ["harness:task", "target:sandbox"]),
+                ]
+            }
+        )
+        with mock.patch.object(
+            dispatch, "subq_slot_for_issue", side_effect=[None, 1]
+        ), mock.patch.object(dispatch, "subq_key_for_slot", return_value=""):
+            code, out = self._run_dispatch(api, None, subq=True)
+        self.assertEqual(code, 0)
+        api.dispatch_workflow.assert_not_called()
+        self.assertIn("нет канонического SubQ-слота", out)
+        self.assertIn("missing, deferred", out)
+
     def test_active_subq_key_slot_reads_persisted_slot(self) -> None:
         def progress(key_slot: str) -> dict:
             return {
@@ -925,13 +1367,51 @@ class DispatchSlotsTest(unittest.TestCase):
                 ),
             }
 
-        api = self._api({}, {7: [progress("2")], 8: [progress("мусор")]})
-        self.assertEqual(dispatch.active_subq_key_slot(api, "o/r", 7, 10), 2)
+        api = self._api({}, {7: [progress("8")], 8: [progress("мусор")]})
+        valid = [6, 7, 8, 9, 10]
+        self.assertEqual(dispatch.active_subq_key_slot(api, "o/r", 7, valid), 8)
         # Старый прогон без записанного слота или мусор → None (fallback).
-        self.assertIsNone(dispatch.active_subq_key_slot(api, "o/r", 8, 10))
-        self.assertIsNone(dispatch.active_subq_key_slot(api, "o/r", 9, 10))
-        # Слот вне текущей ёмкости не принимаем.
-        self.assertIsNone(dispatch.active_subq_key_slot(api, "o/r", 7, 1))
+        self.assertIsNone(dispatch.active_subq_key_slot(api, "o/r", 8, valid))
+        self.assertIsNone(dispatch.active_subq_key_slot(api, "o/r", 9, valid))
+        # Слот мёртвого блока не принимаем (ключ 1 не настроен).
+        self.assertIsNone(dispatch.active_subq_key_slot(api, "o/r", 7, [1, 2, 3, 4, 5]))
+        # Верхняя граница — канонический номер, а не ёмкость: слот 8 валиден
+        # при ёмкости 5 (жив только ключ 2).
+        self.assertEqual(
+            dispatch.active_subq_key_slot(api, "o/r", 7, [6, 7, 8, 9, 10]), 8
+        )
+
+    def test_active_subq_key_slot_does_not_materialize_valid_slots(self) -> None:
+        # set(valid_slots) на весь канонический диапазон при большом лимите
+        # съел бы память: проверка членства обязана идти по коллекции.
+        class NoIterCollection:
+            def __init__(self, allowed: set[int]) -> None:
+                self.allowed = allowed
+
+            def __contains__(self, item: object) -> bool:
+                return item in self.allowed
+
+            def __iter__(self):
+                raise AssertionError("valid_slots must not be materialized")
+
+            def __len__(self) -> int:
+                return 2 * 10**9
+
+        def progress(key_slot: str) -> dict:
+            return {
+                "id": 1,
+                "user": {"login": "free-autonomy-harness-bot[bot]"},
+                "body": marked(
+                    PROGRESS_MARKER,
+                    {"dispatch": {"state": "done", "key_slot": key_slot}},
+                ),
+            }
+
+        valid = NoIterCollection({6, 7, 8, 9, 10})
+        api = self._api({}, {7: [progress("8")]})
+        self.assertEqual(dispatch.active_subq_key_slot(api, "o/r", 7, valid), 8)
+        api = self._api({}, {7: [progress("11")]})
+        self.assertIsNone(dispatch.active_subq_key_slot(api, "o/r", 7, valid))
 
     def test_active_occupancy_uses_persisted_key_not_recomputed(self) -> None:
         # Issue 7 при текущих 10 слотах пересчиталась бы в слот 7 (ключ 2),
