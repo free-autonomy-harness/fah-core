@@ -377,20 +377,27 @@ class CompactRenderTest(unittest.TestCase):
         self.assertEqual(runs_section.count("| sandbox | "), RUNS_RENDER_LIMIT)
         self.assertIn("| sandbox | 11 |", text)
         self.assertIn("| sandbox | 7 |", text)
+        self.assertNotIn("| sandbox | 6 |", text)  # шестая строка уже за лимитом
 
     def test_runs_garbage_does_not_consume_render_limit(self) -> None:
         """Nit-6: не-dict прогоны отбрасываются до среза лимита, не после."""
         junk = [10 ** 5000, None, "junk", float("nan"), 7, ("x",)]
         runs = junk + [
-            {"id": 0, "name": "daily", "status": "completed",
-             "conclusion": "success", "created_at": "2026-12-03T00:00:00Z"},
-            {"id": 1, "name": "daily", "status": "completed",
-             "conclusion": "success", "created_at": "2026-12-03T00:01:00Z"},
+            {"id": i, "name": "daily", "status": "completed",
+             "conclusion": "success", "created_at": f"2026-12-03T00:{i:02d}:00Z"}
+            for i in range(RUNS_RENDER_LIMIT + 2)
         ]
         text = render_digest({"runs": runs}, date_iso="2026-12-07")
-        self.assertIn("| 0 | daily |", text)
-        self.assertIn("| 1 | daily |", text)
-        self.assertNotIn("| sandbox | 6 |", text)  # показаны 5 свежих: 11…7
+        runs_section = text.split("## Последние прогоны", 1)[1].split(
+            "## Живые проекты", 1
+        )[0]
+        # Мусор не занял слоты: показаны ровно первые RUNS_RENDER_LIMIT валидных.
+        self.assertEqual(runs_section.count("| daily |"), RUNS_RENDER_LIMIT)
+        for i in range(RUNS_RENDER_LIMIT):
+            self.assertIn(f"| {i} | daily |", runs_section)
+        self.assertNotIn(f"| {RUNS_RENDER_LIMIT} | daily |", runs_section)
+        self.assertNotIn("junk", runs_section)
+        self.assertNotIn("nan", runs_section)
 
     def test_outcomes_only_since_yesterday(self) -> None:
         digest = {"outcomes": [
@@ -467,6 +474,24 @@ class CountHelperTest(unittest.TestCase):
         self.assertEqual(daily._count("abc"), 0)
         self.assertEqual(daily._count(10 ** 5000), daily.COUNT_MAX)
         self.assertEqual(daily._count("9" * 5000), 0)  # int-лимит → float inf
+
+    def test_digit_limit_boundary_is_documented(self) -> None:
+        """Граница int-лимита рваная и это принято: 4300 цифр → кап, 4301 → 0.
+
+        ``int("9" * limit)`` проходит (limit = 4300 по умолчанию), значение
+        капится до COUNT_MAX; ``int("9" * (limit + 1))`` уже ValueError →
+        float inf → 0. Оба значения — мусор, а не счётчик, поэтому
+        согласованный кап на границе не гарантируется (см. docstring _count).
+        """
+        limit = sys.get_int_max_str_digits()
+        if not limit:
+            self.skipTest("int→str лимит отключён")
+        self.assertEqual(daily._count("9" * limit), daily.COUNT_MAX)
+        self.assertEqual(daily._count("9" * (limit + 1)), 0)
+
+    def test_safe_text_container_with_huge_int(self) -> None:
+        """str([10**5000]) падает на int→str лимите внутри контейнера → «…»."""
+        self.assertEqual(daily._safe_text([10 ** 5000]), "…")
 
 
 class TestUserVerdictsTest(unittest.TestCase):

@@ -663,6 +663,27 @@ class CollectCostRobustnessTest(unittest.TestCase):
         self.assertTrue(cost["errors"])
         self.assertEqual(gh.downloaded, [])
 
+    def test_overlong_or_bool_artifact_id_is_rejected(self) -> None:
+        """Low residual: мусорный id артефакта отбрасывается, а не капится.
+
+        Раньше ``_count`` капил 10**5000 до COUNT_MAX и скачивание шло с
+        фейковым id; теперь ``_run_number`` даёт None: прогон пропускается
+        с ошибкой «у usage-артефакта нет валидного id».
+        """
+        cases = (("huge-int", 10 ** 5000), ("long-str", "9" * 30), ("bool", True))
+        for label, bad in cases:
+            with self.subTest(artifact_id=label):
+                gh = self.cost_gh(
+                    [RUN_TODAY],
+                    artifacts={501: [{"id": bad, "name": "harness-output"}]},
+                )
+                cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
+                self.assertEqual(cost["rows"], [])
+                self.assertEqual(gh.downloaded, [])
+                self.assertTrue(
+                    any("нет валидного id" in error for error in cost["errors"])
+                )
+
     def test_type_error_from_aggregate_is_caught(self) -> None:
         """Low-4: TypeError в caught tuple, мусор aggregate не роняет cost."""
         gh = self.cost_gh(

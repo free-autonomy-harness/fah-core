@@ -598,6 +598,11 @@ def _count(value: Any) -> int:
     Строки сначала парсятся как int: float теряет точность на длинных
     decimal-строках (``"12345678901234567890"`` → ...7168), а ``int()``
     точен. Дробные/экспоненциальные строки идут через float, как раньше.
+
+    Граница int-лимита (Python 3.11+) рваная, и это осознанно принято:
+    ``"9" * 4300`` ещё парсится как int → кап ``COUNT_MAX``, а
+    ``"9" * 4301`` уже ValueError → float inf → 0. Оба значения — мусор,
+    а не счётчик, поэтому согласованный кап на границе не гарантируется.
     """
     if isinstance(value, bool):
         return int(value)
@@ -736,8 +741,8 @@ def collect_cost(
         artifact = pick_usage_artifact(artifacts or [])
         if artifact is None:
             continue
-        artifact_id = _count(artifact.get("id"))
-        if not artifact_id:
+        artifact_id = _run_number(artifact.get("id"))
+        if artifact_id is None:
             errors.append(f"run {run_id}: у usage-артефакта нет валидного id")
             continue
         try:
@@ -1478,8 +1483,6 @@ def render_digest(digest: dict[str, Any], *, date_iso: str) -> str:
             "|---|---|---|---|---|---|",
         ]
         for run in runs:
-            if not isinstance(run, dict):
-                continue
             lines.append(
                 f"| {_cell(run.get('project'))} | {_cell(run.get('id'))} "
                 f"| {_cell(run.get('name'))} | {_cell(run.get('status'))} "
