@@ -346,6 +346,10 @@ def new_target_manifest(
 # экспоненциален. Легитимный манифест (verify-команды, лейблы) на порядки
 # меньше лимита.
 MANIFEST_MAX_NODES = 10_000
+# Top-level ключ манифеста — имя поля, а не данные: легитимные ключи
+# (repo/branch/verify/auto_labels/...) короче 20 символов. Ключ длиннее
+# лимита раздувает YAML без пользы, поэтому это доменная ошибка.
+MANIFEST_MAX_KEY_CHARS = 200
 
 
 def _expanded_nodes(value: Any, memo: dict[int, int], active: set[int]) -> int:
@@ -397,6 +401,29 @@ def _field_segment(key: Any) -> str:
         return type(key).__name__
 
 
+def _key_text(key: Any, alias: str) -> str:
+    """Строка top-level ключа манифеста: fail-closed вместо ValueError.
+
+    ``str()`` int'а больше лимита 4300 цифр бросает ValueError, а ключ
+    длиннее ``MANIFEST_MAX_KEY_CHARS`` раздувает YAML без пользы. Оба
+    случая недостижимы через ensure_target/CLI, но render — публичная
+    функция, и падение голым ValueError из f-строки недопустимо.
+    """
+    try:
+        text = str(key)
+    except (TypeError, ValueError) as exc:
+        raise HarnessError(
+            f"target {alias}: top-level ключ манифеста ({type(key).__name__}) "
+            f"не приводится к строке ({type(exc).__name__})"
+        ) from exc
+    if len(text) > MANIFEST_MAX_KEY_CHARS:
+        raise HarnessError(
+            f"target {alias}: top-level ключ манифеста ({type(key).__name__}) "
+            f"длиннее {MANIFEST_MAX_KEY_CHARS} символов"
+        )
+    return text
+
+
 def _check_finite(
     value: Any, alias: str, *, _where: str = "manifest", _seen: set[int] | None = None
 ) -> None:
@@ -404,10 +431,10 @@ def _check_finite(
 
     YAML ``.nan``/``.inf`` дают float nan/inf, а ``json.dumps`` по умолчанию
     пишет их как NaN/Infinity — расширение JSON, которое не принимает строгий
-    потребитель (variable-мост, ``--json-out``). ``render`` ловит это через
-    allow_nan=False, но путь «манифест уже существует» (status exists) ничего
-    не рендерит. Обход с memo по id: YAML-алиасы и циклы якорей не
-    разворачиваются бесконечно.
+    потребитель (variable-мост, ``--json-out``). ``render`` дополнительно
+    ловит это через allow_nan=False и вызывает этот обход сам, но путь
+    «манифест уже существует» (status exists) ничего не рендерит. Обход с
+    memo по id: YAML-алиасы и циклы якорей не разворачиваются бесконечно.
     """
     if isinstance(value, float):
         if not math.isfinite(value):
@@ -458,8 +485,16 @@ def render_target_manifest(manifest: dict[str, Any]) -> str:
     target-register workflow может писать файл на раннере без установки
     зависимостей. ``alias`` опускается: он выводится из имени файла.
     """
-    alias = str(manifest.get("alias") or "")
+    alias = _field_segment(manifest.get("alias") or "")
+    # Бюджет до _check_finite: оба обхода рекурсивны, но бюджет уже
+    # превращает RecursionError глубокого манифеста в HarnessError.
     _check_manifest_budget(manifest, alias)
+    # Весь манифест, включая top-level ключи: json.dumps сериализует только
+    # значения, а ключ-float `inf` рендерился как валидная YAML-строка `inf: 1`.
+    try:
+        _check_finite(manifest, alias)
+    except RecursionError as exc:
+        raise HarnessError(f"target {alias}: манифест слишком глубоко вложен") from exc
     lines = [
         f"# Target `{alias}`: репозиторий зарегистрирован харнесом автоматически.",
         "# Манифест минимальный: verify/профили дополняются по мере bootstrap.",
@@ -467,6 +502,7 @@ def render_target_manifest(manifest: dict[str, Any]) -> str:
     for key, value in manifest.items():
         if key == "alias":
             continue
+        key_text = _key_text(key, alias)
         try:
             # allow_nan=False: YAML `.nan`/`.inf` дают float nan/inf, а
             # json.dumps по умолчанию пишет NaN/Infinity — JSON-расширение,
@@ -477,10 +513,12 @@ def render_target_manifest(manifest: dict[str, Any]) -> str:
             # YAML-дата (TypeError), слишком глубокая вложенность
             # (RecursionError), цикл из YAML-якорей или нефинитный float
             # (ValueError) — доменная ошибка манифеста, а не падение рендера.
+            # repr(key) для huge int сам бросает ValueError: только сегмент.
             raise HarnessError(
-                f"target {alias}: не удалось сериализовать поле {key!r}: {exc}"
+                f"target {alias}: не удалось сериализовать поле "
+                f"{_field_segment(key)!r}: {exc}"
             ) from exc
-        lines.append(f"{key}: {encoded}")
+        lines.append(f"{key_text}: {encoded}")
     return "\n".join(lines) + "\n"
 
 

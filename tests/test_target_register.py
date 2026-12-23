@@ -814,6 +814,31 @@ class ManifestYamlGuardTest(unittest.TestCase):
                 with self.assertRaises(HarnessError):
                     target_register.render_target_manifest(manifest)
 
+    def test_non_finite_top_level_key_is_domain_error(self) -> None:
+        # Top-level ключ-float: json.dumps сериализует только значения, а
+        # `{inf: 1}` рендерился как валидная YAML-строка `inf: 1` (вложенные
+        # ключи _check_finite уже отклонял). Render обязан проверять весь
+        # манифест, включая собственные ключи.
+        for key in (float("inf"), float("-inf"), float("nan")):
+            with self.subTest(key=key):
+                with self.assertRaises(HarnessError):
+                    target_register.render_target_manifest({key: 1})
+
+    def test_huge_int_top_level_key_is_domain_error(self) -> None:
+        # str() int'а больше лимита 4300 цифр бросает ValueError; из
+        # f-строки ключа он выходил наружу. Теперь HarnessError с коротким
+        # сообщением: сам 5001-значный ключ в текст ошибки не попадает.
+        with self.assertRaises(HarnessError) as raised:
+            target_register.render_target_manifest({10**5000: 1})
+        self.assertLessEqual(len(str(raised.exception)), 300)
+
+    def test_oversized_int_top_level_key_is_domain_error(self) -> None:
+        # Под лимитом цифр (4001), но необъятный ключ: YAML на мегабайты
+        # не пишем, ключ манифеста — имя поля, а не данные.
+        with self.assertRaises(HarnessError) as raised:
+            target_register.render_target_manifest({10**4000: 1})
+        self.assertLessEqual(len(str(raised.exception)), 300)
+
     def test_normal_manifest_still_renders(self) -> None:
         # Бюджет не мешает обычному манифесту: рендер и обратное чтение.
         manifest = target_register.new_target_manifest("notes", "o/notes")
