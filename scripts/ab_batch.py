@@ -417,14 +417,11 @@ def arm_features_warnings(features: dict[str, list[str]]) -> list[str]:
             )
     return warnings
 
-# Копия work/scripts/model_chain.json на 2026-12-11. Используется только если
+# Fallback-копия NVIDIA-маршрутов work/scripts/model_chain.json. Канон
+# (NEMOTRON_ALL_NVIDIA, владелец 2026-12-22): все NVIDIA-модели харнеса →
+# единственный маршрут nemotron-super-vl-nvidia. Используется только если
 # живой список не прочитался из work-репо; pin не должен молча сузиться.
 DEFAULT_CHAIN = (
-    "kimi-k31-pro-nvidia",
-    "glm-5.3-flash-nvidia",
-    "minimax-m3.1-flash-nvidia",
-    "inkling-2-small-nvidia",
-    "mistral-large-4-nvidia",
     "nemotron-super-vl-nvidia",
 )
 
@@ -2084,7 +2081,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--create-issues", action="store_true",
                         help="создать недостающие issue для new_pairs (поиск по <!-- ab-pair:pairN -->, без дублей)")
     parser.add_argument("--target", default=None, help="alias target'а (по умолчанию fain)")
-    parser.add_argument("--model-route", default=None, help="маршрут модели для pin, напр. glm-5.3-flash-nvidia")
+    parser.add_argument("--model-route", default=None, help="маршрут модели для pin, напр. nemotron-super-vl-nvidia")
     parser.add_argument("--issue-repo", default=None, help="owner/fah-core (env HARNESS_CORE_REPO/GITHUB_REPOSITORY)")
     parser.add_argument("--work-repo", default=None, help="owner/fah-work (по умолчанию <owner>/fah-work)")
     parser.add_argument("--routes", default=None, help="цепочка маршрутов через запятую (по умолчанию встроенная копия model_chain.json)")

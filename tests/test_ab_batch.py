@@ -258,7 +258,7 @@ def make_config(tmpdir: str, pairs, **overrides):
         "target_repo": TARGET_REPO,
         "issue_repo": CORE,
         "work_repo": WORK,
-        "model_route": "glm-5.3-flash-nvidia",
+        "model_route": "nemotron-super-vl-nvidia",
         "chain": list(ab_batch.DEFAULT_CHAIN),
         "dry_run": True,
         "max_pairs": None,
@@ -300,9 +300,26 @@ class ParseTest(unittest.TestCase):
             ab_batch.parse_pairs_spec("pair11=46")
 
     def test_disabled_routes_pin(self):
-        disabled = ab_batch.disabled_routes(ab_batch.DEFAULT_CHAIN, "glm-5.3-flash-nvidia")
-        self.assertNotIn("glm-5.3-flash-nvidia", disabled.split(","))
-        self.assertEqual(len(disabled.split(",")), len(ab_batch.DEFAULT_CHAIN) - 1)
+        # Живой контракт fah-work: subq-маршрут + единственный NVIDIA Nemotron.
+        chain = ["subq-savant-1.4-direct", "nemotron-super-vl-nvidia"]
+        disabled = ab_batch.disabled_routes(chain, "nemotron-super-vl-nvidia")
+        self.assertNotIn("nemotron-super-vl-nvidia", disabled.split(","))
+        self.assertIn("subq-savant-1.4-direct", disabled.split(","))
+        self.assertEqual(len(disabled.split(",")), len(chain) - 1)
+
+    def test_disabled_routes_single_route_chain_is_none(self):
+        # Канон DEFAULT_CHAIN = один маршрут: pin его ничего не отключает.
+        self.assertEqual(
+            ab_batch.disabled_routes(ab_batch.DEFAULT_CHAIN, "nemotron-super-vl-nvidia"),
+            "none",
+        )
+
+    def test_default_chain_has_no_nvidia_route_but_nemotron(self):
+        # Guard: все NVIDIA-модели харнеса → Nemotron; чужие NVIDIA-маршруты
+        # не должны вернуться в fallback-цепочку.
+        self.assertIn("nemotron-super-vl-nvidia", ab_batch.DEFAULT_CHAIN)
+        nvidia_routes = [r for r in ab_batch.DEFAULT_CHAIN if "nvidia" in r]
+        self.assertEqual(nvidia_routes, ["nemotron-super-vl-nvidia"])
 
     def test_disabled_routes_unknown_pin_fails(self):
         with self.assertRaises(HarnessError):
@@ -326,7 +343,7 @@ class ParseTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "m.yml"
             path.write_text(
-                "target: fain\nmodel_route: glm-5.3-flash-nvidia\npairs:\n  - {pair: pair11, baseline: 46, retrieved: 47}\n",
+                "target: fain\nmodel_route: nemotron-super-vl-nvidia\npairs:\n  - {pair: pair11, baseline: 46, retrieved: 47}\n",
                 encoding="utf-8",
             )
             pairs, defaults = ab_batch.load_pairs_file(path)
@@ -337,7 +354,7 @@ class ParseTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "m.yml"
             path.write_text(
-                "target: fain\nmodel_route: glm-5.3-flash-nvidia\nseed: 42\npairs:\n"
+                "target: fain\nmodel_route: nemotron-super-vl-nvidia\nseed: 42\npairs:\n"
                 "  - {pair: pair11, baseline: 46, retrieved: 47}\n"
                 "  - {pair: pair12, baseline: 70, retrieved: 71, seed: 0}\n"
                 "  - {pair: pair13, baseline: 72, retrieved: 73, seed: 7}\n",
@@ -428,8 +445,8 @@ class BatchTest(unittest.TestCase):
         agent0 = self.fake.dispatch_log[1]
         self.assertEqual(agent0["variables"][(CORE, "HARNESS_DRY_RUN")], "true")
         pin = agent0["variables"][(WORK, "HERMES_DISABLED_ROUTES")]
-        self.assertNotIn("glm-5.3-flash-nvidia", pin.split(","))
-        self.assertIn("kimi-k31-pro-nvidia", pin.split(","))
+        # Единственный маршрут цепочки и есть pin — отключать нечего.
+        self.assertEqual(pin, "none")
         # слот-lease снят после обеих agent-фаз
         self.assertNotIn((CORE, slot_lease.SLOT_LEASE_VAR), self.fake.variables)
         # отчёт содержит метрики
@@ -1063,7 +1080,7 @@ class BuildConfigNewPairsTest(unittest.TestCase):
             path = Path(tmp) / "m.yml"
             path.write_text(
                 "target: fain\n"
-                "model_route: glm-5.3-flash-nvidia\n"
+                "model_route: nemotron-super-vl-nvidia\n"
                 "issue_repo: o/fah-core\n"
                 "pairs:\n"
                 "  - {pair: pair11, baseline: 46, retrieved: 47}\n"
@@ -1095,7 +1112,7 @@ class BuildConfigNewPairsTest(unittest.TestCase):
             path = Path(tmp) / "m.yml"
             path.write_text(
                 "target: fain\n"
-                "model_route: glm-5.3-flash-nvidia\n"
+                "model_route: nemotron-super-vl-nvidia\n"
                 "issue_repo: o/fah-core\n"
                 "seed: 42\n"
                 "pairs:\n"
@@ -1680,7 +1697,7 @@ class ProbeArtifactsRetentionTest(unittest.TestCase):
             path = Path(tmp) / "m.yml"
             path.write_text(
                 "target: fain\n"
-                "model_route: glm-5.3-flash-nvidia\n"
+                "model_route: nemotron-super-vl-nvidia\n"
                 "issue_repo: o/fah-core\n"
                 "pairs:\n"
                 "  - {pair: pair11, baseline: 46, retrieved: 47}\n",
@@ -1825,7 +1842,7 @@ class ArmFeaturesConfigTest(unittest.TestCase):
             path = Path(tmp) / "m.yml"
             path.write_text(
                 "target: fain\n"
-                "model_route: glm-5.3-flash-nvidia\n"
+                "model_route: nemotron-super-vl-nvidia\n"
                 "arm_profiles:\n"
                 "  bare: []\n"
                 "  full: [memory_full, en_prompt]\n"
