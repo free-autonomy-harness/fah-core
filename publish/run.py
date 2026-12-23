@@ -1448,6 +1448,24 @@ def dispatch_kernel_merge(
     return True
 
 
+def _json_too_deep(value: Any, limit: int = MAX_STATE_DEPTH) -> bool:
+    """Итеративно: превышает ли JSON-значение depth-limit (без str/repr).
+
+    ``str()``/``repr()`` глубокого значения стоит сотни миллисекунд до
+    RecursionError, поэтому глубину проверяем до печати.
+    """
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > limit:
+            return True
+        if isinstance(node, dict):
+            stack.extend((child, depth + 1) for child in node.values())
+        elif isinstance(node, (list, tuple)):
+            stack.extend((child, depth + 1) for child in node)
+    return False
+
+
 def _check_json_depth(
     value: Any, label: str = "harness state", limit: int = MAX_STATE_DEPTH
 ) -> None:
@@ -1459,18 +1477,11 @@ def _check_json_depth(
     PR, поэтому guard стоит на стороне вызывающего. Обход итеративный: на
     том же входе рекурсивная проверка упала бы сама.
     """
-    stack: list[tuple[Any, int]] = [(value, 0)]
-    while stack:
-        node, depth = stack.pop()
-        if depth > limit:
-            raise HarnessError(
-                f"{label} is nested too deeply (limit {limit}); "
-                "refusing to serialize it"
-            )
-        if isinstance(node, dict):
-            stack.extend((child, depth + 1) for child in node.values())
-        elif isinstance(node, (list, tuple)):
-            stack.extend((child, depth + 1) for child in node)
+    if _json_too_deep(value, limit):
+        raise HarnessError(
+            f"{label} is nested too deeply (limit {limit}); "
+            "refusing to serialize it"
+        )
 
 
 def _check_state_depth(value: Any, limit: int = MAX_STATE_DEPTH) -> None:
@@ -2362,6 +2373,8 @@ def _evidence_text(value: Any, label: str) -> str:
     падает RecursionError ещё до обрезки. Возвращаем короткий маркер вместо
     исходного текста, чтобы evidence-блок не терял остальные части.
     """
+    if _json_too_deep(value):
+        return f"<{label}: слишком глубокая вложенность, текст не показан>"
     try:
         return str(value or "").strip()
     except ValueError:
@@ -2376,6 +2389,8 @@ MAX_EVIDENCE_LABEL = 80
 
 def _evidence_label(value: Any, label: str) -> str:
     """Короткий скаляр для строки-источника evidence: длина и глубина не злят."""
+    if _json_too_deep(value):
+        return f"<{label}: слишком глубокая вложенность>"
     try:
         text = str(value)
     except ValueError:

@@ -74,6 +74,10 @@ MAX_ERROR_DETAIL = 300
 # Тело HTTP-ошибки читаем не целиком: detail всё равно режется до
 # MAX_ERROR_DETAIL, а 10GB-тело не должно съесть память до обрезки.
 MAX_ERROR_BODY = 64 * 1024
+# Успешный ответ тоже внешний: без cap `response.read()` соберёт 10GB в
+# память ещё до json.loads. Реальный ответ модели — сотни KiB, 8 MiB с
+# запасом; всё, что больше, отклоняем без парсинга.
+MAX_RESPONSE_BODY = 8 * 1024 * 1024
 # Явный cap вложенности внешних JSON-значений (state, criteria): глубже него
 # json-энкодер не вызывается вовсе. Рекурсивный энкодер падает RecursionError,
 # а итеративный (Python 3.14) всё равно квадратичен по памяти с indent.
@@ -110,12 +114,35 @@ def _redact(text: str, secret: str) -> str:
     return out
 
 
+def _too_deep(value: Any, limit: int = MAX_JSON_DEPTH) -> bool:
+    """Итеративно: превышает ли JSON-значение depth-limit.
+
+    Обход без рекурсии и без str()/repr(): на 100k-вложенном значении
+    ``str()`` тратит сотни миллисекунд до RecursionError, а проверка
+    глубины должна быть дешёвой и сама не падать на этом же входе.
+    """
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > limit:
+            return True
+        if isinstance(node, dict):
+            stack.extend((child, depth + 1) for child in node.values())
+        elif isinstance(node, (list, tuple)):
+            stack.extend((child, depth + 1) for child in node)
+    return False
+
+
 def _clip(value: Any, limit: int = MAX_ERROR_DETAIL) -> str:
     """Короткий безопасный текст внешнего значения для сообщения об ошибке.
 
     ``str`` глубокой вложенной структуры падает RecursionError, а гигантская
     строка раздувает исключение, которое уходит в логи и комментарии.
+    Глубина проверяется итеративно ДО ``str()``: на 100k-вложенности сам
+    ``str()`` стоит сотни миллисекунд, хотя результат всё равно отброшен.
     """
+    if _too_deep(value):
+        return "<unprintable>"
     try:
         text = str(value)
     except (TypeError, ValueError, RecursionError):
@@ -132,17 +159,8 @@ def _check_depth(value: Any, what: str, limit: int = MAX_JSON_DEPTH) -> None:
     падает json-энкодер, и сами не должны упасть на нём же. Глубже ``limit``
     значение не отдаётся ни json.dumps, ни HTTP-запросу.
     """
-    stack: list[tuple[Any, int]] = [(value, 0)]
-    while stack:
-        node, depth = stack.pop()
-        if depth > limit:
-            raise DecisionModelError(
-                f"{what} is nested too deeply (limit {limit})"
-            )
-        if isinstance(node, dict):
-            stack.extend((child, depth + 1) for child in node.values())
-        elif isinstance(node, (list, tuple)):
-            stack.extend((child, depth + 1) for child in node)
+    if _too_deep(value, limit):
+        raise DecisionModelError(f"{what} is nested too deeply (limit {limit})")
 
 
 def _number(value: Any) -> float | None:
@@ -487,7 +505,8 @@ def _post_json(
         request = urllib.request.Request(url, data=body, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(request, timeout=remaining) as response:
-                raw = response.read()
+                # Читаем не больше cap+1: превышение отличимо от ровно cap.
+                raw = response.read(MAX_RESPONSE_BODY + 1)
         except urllib.error.HTTPError as exc:
             detail = _http_error_detail(exc, key)
             retryable = exc.code == 429 or 500 <= exc.code <= 599
@@ -510,6 +529,11 @@ def _post_json(
                 raise last_error from exc
             _sleep(backoff)
             continue
+        if len(raw) > MAX_RESPONSE_BODY:
+            # Тело больше cap: не парсим и не эхо'им его в сообщение.
+            raise DecisionModelError(
+                f"SubQ API response is too large (limit {MAX_RESPONSE_BODY} bytes)"
+            )
         if not raw:
             raise DecisionModelError("SubQ API returned an empty body")
         try:

@@ -87,6 +87,18 @@ def _deep_dict(levels: int) -> object:
     return value
 
 
+class _StrProbe:
+    """Значение, чей str/repr фиксирует вызов: depth-guard не должен звать str()."""
+
+    called = False
+
+    def __repr__(self) -> str:
+        type(self).called = True
+        return "probe"
+
+    __str__ = __repr__
+
+
 class DecisionTestCase(unittest.TestCase):
     """Изоляция от реального конфига, env и сети."""
 
@@ -907,6 +919,57 @@ class HttpErrorBodyLimitsTest(DecisionTestCase):
         self.assertIn("***", message)
         self.assertNotIn(API_KEY[:8], message)
         self.assertLessEqual(len(message), decision_model.MAX_ERROR_DETAIL + 32)
+
+
+class ResponseBodyLimitsTest(DecisionTestCase):
+    """Успешный ответ внешнего API тоже читается с cap, а не целиком."""
+
+    def test_success_body_is_read_with_cap(self) -> None:
+        response = _response(_noul_payload())
+        self.urlopen(response)
+        decide("s", [_noul_question()])
+        response.read.assert_called_once_with(decision_model.MAX_RESPONSE_BODY + 1)
+
+    def test_oversized_success_body_is_rejected_before_parse(self) -> None:
+        # Тело больше cap: не парсим (иначе была бы ошибка invalid JSON).
+        raw = b"x" * (decision_model.MAX_RESPONSE_BODY + 1)
+        self.urlopen(_raw_response(raw))
+        with self.assertRaisesRegex(DecisionModelError, "too large"):
+            decide("s", [_noul_question()])
+
+    def test_body_at_cap_is_parsed(self) -> None:
+        prefix, suffix = b'{"k": "', b'"}'
+        fill = decision_model.MAX_RESPONSE_BODY - len(prefix) - len(suffix)
+        raw = prefix + b"a" * fill + suffix
+        self.assertEqual(len(raw), decision_model.MAX_RESPONSE_BODY)
+        self.urlopen(_raw_response(raw))
+        data = decision_model._post_json(
+            "https://api.subq.ai/v1/systemone", {}, "key", 5
+        )
+        self.assertEqual(data, {"k": "a" * fill})
+
+    def test_oversized_body_is_not_echoed(self) -> None:
+        raw = b'{"secret": "' + b"x" * decision_model.MAX_RESPONSE_BODY + b'"}'
+        self.urlopen(_raw_response(raw))
+        with self.assertRaises(DecisionModelError) as caught:
+            decide("s", [_noul_question()])
+        self.assertNotIn("secret", str(caught.exception))
+        self.assertLessEqual(
+            len(str(caught.exception)), decision_model.MAX_ERROR_DETAIL + 64
+        )
+
+
+class StrCostTest(unittest.TestCase):
+    """Depth-guard стоит ДО str(): глубокое значение не тратит секунды."""
+
+    def test_clip_of_deep_value_does_not_call_str(self) -> None:
+        _StrProbe.called = False
+        value: object = {"probe": _StrProbe(), "deep": _deep_list(100_000)}
+        self.assertEqual(decision_model._clip(value), "<unprintable>")
+        self.assertFalse(_StrProbe.called)
+
+    def test_clip_of_shallow_value_is_unchanged(self) -> None:
+        self.assertEqual(decision_model._clip(["a", 1]), "['a', 1]")
 
 
 class MemoryBudgetTest(DecisionTestCase):

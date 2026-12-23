@@ -10,6 +10,7 @@ import unittest
 import urllib.error
 from unittest import mock
 
+from scripts import repo_new
 from scripts.repo_new import (
     BOOTSTRAP_ISSUE_MARKER,
     GitHub,
@@ -89,6 +90,47 @@ class JsonLimitsTest(unittest.TestCase):
                 with mock.patch("urllib.request.urlopen", return_value=resp):
                     with self.assertRaisesRegex(RepoError, "invalid JSON"):
                         gh.request("GET", "/x")
+
+
+class HttpErrorBodyLimitsTest(unittest.TestCase):
+    """Тело HTTP-ошибки API читается с cap, а не целиком в память."""
+
+    @staticmethod
+    def _http_error(body: bytes) -> urllib.error.HTTPError:
+        return urllib.error.HTTPError(
+            "https://api.github.com/x", 500, "error", {}, io.BytesIO(body)
+        )
+
+    def test_error_body_is_capped_and_redacted(self) -> None:
+        token = "ghp-secret-token"
+        body = (f"invalid token {token} " + "x" * 10_000_000).encode()
+        gh = GitHub(token=token)
+        with mock.patch("urllib.request.urlopen", side_effect=self._http_error(body)):
+            with self.assertRaises(RepoError) as caught:
+                gh.request("GET", "/x")
+        self.assertLessEqual(len(caught.exception.body), repo_new.MAX_ERROR_BODY)
+        self.assertNotIn(token, caught.exception.body)
+
+    def test_error_body_under_cap_is_kept_and_redacted(self) -> None:
+        token = "ghp-secret-token"
+        body = f'{{"message": "bad token {token}"}}'.encode()
+        gh = GitHub(token=token)
+        with mock.patch("urllib.request.urlopen", side_effect=self._http_error(body)):
+            with self.assertRaises(RepoError) as caught:
+                gh.request("GET", "/x")
+        self.assertEqual(caught.exception.body, '{"message": "bad token ***"}')
+        self.assertIn("GitHub API 500", str(caught.exception))
+
+    def test_error_read_is_capped_at_source(self) -> None:
+        # read вызван с лимитом: тело сверх cap не материализуется целиком.
+        exc = self._http_error(b"x" * (repo_new.MAX_ERROR_BODY + 1))
+        read = mock.Mock(wraps=exc.read)
+        exc.read = read
+        gh = GitHub(token="t")
+        with mock.patch("urllib.request.urlopen", side_effect=exc):
+            with self.assertRaises(RepoError):
+                gh.request("GET", "/x")
+        read.assert_called_once_with(repo_new.MAX_ERROR_BODY)
 
 
 class PagesHomepageTest(unittest.TestCase):

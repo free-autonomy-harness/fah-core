@@ -11,11 +11,20 @@ from unittest import mock
 
 from publish.apply import apply_patch, commit_all, has_staged_changes, take_state
 from publish.pr import find_open_pr, pr_body, wait_for_checks
-from publish.prepare import MAX_ERROR_TEXT, load_meta, load_patch, validate_meta
+from publish.prepare import (
+    MAX_ERROR_TEXT,
+    _clip as meta_clip,
+    _too_long,
+    load_meta,
+    load_patch,
+    validate_meta,
+)
 from publish.run import (
     MAX_STATE_DEPTH,
     MAX_SUBAGENTS_ENV_BYTES,
     _check_state_depth,
+    _evidence_label,
+    _evidence_text,
     _subagents_env_value,
     agent_evidence_parts,
     external_verify_enabled,
@@ -48,6 +57,18 @@ def _nested(levels: int) -> object:
     for _ in range(levels):
         value = {"a": value}
     return value
+
+
+class _StrProbe:
+    """Значение, чей str/repr фиксирует вызов: depth-guard не должен звать str()."""
+
+    called = False
+
+    def __repr__(self) -> str:
+        type(self).called = True
+        return "probe"
+
+    __str__ = __repr__
 
 
 class PublishTest(unittest.TestCase):
@@ -185,6 +206,20 @@ class PublishTest(unittest.TestCase):
                     validate_meta(meta, target="sandbox", issue=7)
                 self.assertLessEqual(len(str(caught.exception)), 1000)
 
+    def test_validate_meta_target_does_not_str_deep_value(self) -> None:
+        # Сравнение target делает str() до guard'а: глубина проверяется первой.
+        _StrProbe.called = False
+        meta = {
+            "target": {"probe": _StrProbe(), "deep": _nested(100_000)},
+            "issue": 7,
+            "status": "success",
+            "base_sha": "a" * 40,
+        }
+        with self.assertRaises(HarnessError) as caught:
+            validate_meta(meta, target="sandbox", issue=7)
+        self.assertIn("meta target", str(caught.exception))
+        self.assertFalse(_StrProbe.called)
+
     def test_validate_meta_caps_huge_int_target(self) -> None:
         # Повторный фаззинг: int > 4300 цифр в target → str() бросает
         # ValueError, а ловился только RecursionError.
@@ -264,6 +299,68 @@ class PublishTest(unittest.TestCase):
         self.assertLessEqual(len(str(caught.exception)), MAX_ERROR_TEXT)
         # Валидный ASCII SHA (40 байт) проходит.
         validate_meta({**meta, "base_sha": "a" * 40}, target="sandbox", issue=7)
+
+    def test_validate_meta_rejects_refspec_base_sha(self) -> None:
+        # ':' делает аргумент git fetch refspec'ом: локальный ref в clone.
+        base = {"target": "sandbox", "issue": 7, "status": "success"}
+        for bad in (
+            "main:refs/heads/evil",
+            "refs/heads/main:refs/heads/evil",
+            "main~1",
+            "main^{commit}",
+            "main..x",
+            "main//x",
+            "/main",
+            "main/",
+            ".main",
+            "main.lock",
+            "майн",
+            "main branch",
+            "main\x00branch",
+        ):
+            with self.subTest(base_sha=bad):
+                with self.assertRaises(HarnessError) as caught:
+                    validate_meta({**base, "base_sha": bad}, target="sandbox", issue=7)
+                self.assertIn("invalid base_sha", str(caught.exception))
+                self.assertLessEqual(len(str(caught.exception)), MAX_ERROR_TEXT)
+
+    def test_validate_meta_accepts_sha_and_ref_base(self) -> None:
+        base = {"target": "sandbox", "issue": 7, "status": "success"}
+        for good in (
+            "a" * 40,
+            "4bb10a8",
+            "main",
+            "refs/heads/main",
+            "origin/main",
+            "v1.2.3",
+            "A1_b-2",
+        ):
+            with self.subTest(base_sha=good):
+                validate_meta({**base, "base_sha": good}, target="sandbox", issue=7)
+
+    def test_meta_clip_does_not_str_deep_values(self) -> None:
+        # str() 100k-вложенности стоит сотни миллисекунд до RecursionError.
+        value: object = {"probe": _StrProbe(), "deep": _nested(100_000)}
+        _StrProbe.called = False
+        self.assertEqual(meta_clip(value), "<unprintable>")
+        self.assertFalse(_StrProbe.called)
+        _StrProbe.called = False
+        self.assertTrue(_too_long(value, 255))
+        self.assertFalse(_StrProbe.called)
+        # Обычные скаляры не меняются.
+        self.assertEqual(meta_clip("boom"), "boom")
+        self.assertFalse(_too_long("a" * 40, 255))
+
+    def test_evidence_helpers_do_not_str_deep_values(self) -> None:
+        value: object = {"probe": _StrProbe(), "deep": _nested(100_000)}
+        for helper, label in ((_evidence_label, "route"), (_evidence_text, "transcript")):
+            with self.subTest(helper=helper.__name__):
+                _StrProbe.called = False
+                text = helper(value, label)
+                self.assertIn("глубокая", text)
+                self.assertFalse(_StrProbe.called)
+        self.assertEqual(_evidence_label("glm-5.3", "route"), "glm-5.3")
+        self.assertEqual(_evidence_text("hello", "transcript"), "hello")
 
     def test_validate_meta_rejects_garbage_route(self) -> None:
         # route печатается f-string'ом в лог: не-str тип отклоняем до лога.

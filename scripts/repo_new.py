@@ -48,6 +48,10 @@ from typing import Any
 
 API = "https://api.github.com"
 USER_AGENT = "free-autonomy-harness"
+# Тело HTTP-ошибки внешнего API не ограничено: RepoError хранит его целиком
+# (в сообщение попадают первые 600 символов), поэтому читаем не больше
+# 64 KiB — гигабайтное тело не должно съесть память до редакции токена.
+MAX_ERROR_BODY = 64 * 1024
 
 REPO_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,38}$")
 # Единственный канонический формат target alias: lowercase slug без пробелов.
@@ -122,7 +126,8 @@ class GitHub:
             with urllib.request.urlopen(req, timeout=60) as resp:
                 payload = resp.read()
         except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", "replace")
+            # Тело ошибки читаем с cap: оно внешнее и может быть любого размера.
+            body = exc.read(MAX_ERROR_BODY).decode("utf-8", "replace")
             if self.token:
                 # Тело ответа внешнее: токен не должен попасть в текст ошибки.
                 body = body.replace(self.token, "***")

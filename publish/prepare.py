@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -42,12 +43,48 @@ MAX_BASE_SHA_LEN = 255
 # model/route печатаются в логах и теле PR: длинное имя допустимо, полотно нет.
 MAX_META_NAME_LEN = 1024
 
+# base_sha уходит refspec'ом в `git fetch origin <base_sha>` и в путь GitHub
+# API: ':' превращает аргумент в refspec (`main:refs/heads/x`) и пишет
+# локальный ref в одноразовый clone, пробелы/control-символы ломают URL,
+# ведущий '-' git разбирает как опцию. Разрешён только безопасный алфавит
+# SHA/ref; остальное отклоняется до git/API.
+BASE_SHA_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+
+# str() глубокой вложенности стоит сотни миллисекунд до RecursionError, хотя
+# результат всё равно отбрасывается: depth-guard итеративный и ДО str().
+MAX_STR_DEPTH = 100
+
+
+def _too_deep(value: Any, limit: int = MAX_STR_DEPTH) -> bool:
+    """Итеративно: превышает ли JSON-значение depth-limit (без str/repr)."""
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > limit:
+            return True
+        if isinstance(node, dict):
+            stack.extend((child, depth + 1) for child in node.values())
+        elif isinstance(node, (list, tuple)):
+            stack.extend((child, depth + 1) for child in node)
+    return False
+
+
+def _invalid_base_sha(text: str) -> bool:
+    """Небезопасный или невалидный ref для git fetch / GitHub API."""
+    if not BASE_SHA_RE.fullmatch(text):
+        return True
+    if text.startswith(("-", "/", ".")) or text.endswith(("/", ".", ".lock")):
+        return True
+    return ".." in text or "//" in text
+
 
 def _too_long(value: Any, limit: int) -> bool:
     """Длина скаляра в UTF-8 байтах без str() на гигантском int или глубине.
 
     Байты, не символы: лимиты (ref-компонент, argv) заданы в байтах.
     """
+    if _too_deep(value):
+        return True
     try:
         return len(str(value).encode("utf-8")) > limit
     except (ValueError, RecursionError):
@@ -56,6 +93,8 @@ def _too_long(value: Any, limit: int) -> bool:
 
 def _clip(value: Any, limit: int = MAX_ERROR_TEXT) -> str:
     """Короткий безопасный текст внешнего значения для сообщения об ошибке."""
+    if _too_deep(value):
+        return "<unprintable>"
     try:
         text = str(value)
     except (TypeError, ValueError, RecursionError):
@@ -81,7 +120,8 @@ def _attempts_detail(attempts: Any) -> str:
 def validate_meta(meta: dict[str, Any], *, target: str, issue: int) -> None:
     meta_target = meta.get("target")
     try:
-        target_matches = str(meta_target) == target
+        # Глубокий target не равен строковому alias: не тратим str() впустую.
+        target_matches = not _too_deep(meta_target) and str(meta_target) == target
     except (ValueError, RecursionError):
         # ValueError: int > 4300 цифр; RecursionError: глубокая вложенность.
         # Внешнее значение сравнить не с чем, это mismatch.
@@ -118,12 +158,11 @@ def validate_meta(meta: dict[str, Any], *, target: str, issue: int) -> None:
         )
     # base_sha уходит refspec'ом в `git fetch origin <base_sha>` и в путь
     # GitHub API: значение с ведущим "-" git разбирает как опцию (проверено:
-    # --upload-pack), а пробелы/управляющие символы ломают URL. SHA/ref их не
-    # содержит, поэтому fail-closed до git/API.
+    # --upload-pack), ':' делает аргумент refspec'ом (git fetch пишет
+    # локальный ref в одноразовый clone), пробелы/control ломают URL.
+    # SHA/ref их не содержит, поэтому fail-closed до git/API.
     sha_text = str(base_sha)
-    if sha_text.startswith("-") or any(
-        ch.isspace() or ord(ch) < 32 for ch in sha_text
-    ):
+    if _invalid_base_sha(sha_text):
         raise HarnessError(f"invalid base_sha in meta: {_clip(base_sha, 80)}")
     route = meta.get("route")
     if route is not None and not isinstance(route, str):
