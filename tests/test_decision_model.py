@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 import unittest
 import urllib.error
 from pathlib import Path
@@ -625,6 +626,39 @@ class FailClosedTest(DecisionTestCase):
             decision_model._sanitize_answer("u", question, answer)
         self.assertLessEqual(len(str(caught.exception)), 1000)
 
+    def test_huge_int_legend_key_is_a_decision_error(self) -> None:
+        # ValueError от str() гигантского int ловился только как RecursionError.
+        limit = sys.get_int_max_str_digits()
+        if not limit or limit > 4300:
+            self.skipTest("int digit limit does not trigger on 10**4300")
+        question = {"name": "u", "type": "score", "criteria": ["low", "high"]}
+        answer = {
+            "type": "score",
+            "score": 0.5,
+            "probabilities": {"0": 0.5, "1": 0.5},
+            "confidence": 0.5,
+            "legend": {10**4300: "x", "1": "ok"},
+        }
+        with self.assertRaises(DecisionModelError) as caught:
+            decision_model._sanitize_answer("u", question, answer)
+        self.assertLessEqual(len(str(caught.exception)), 1000)
+
+    def test_huge_int_legend_value_is_a_decision_error(self) -> None:
+        limit = sys.get_int_max_str_digits()
+        if not limit or limit > 4300:
+            self.skipTest("int digit limit does not trigger on 10**4300")
+        question = {"name": "u", "type": "score", "criteria": ["low", "high"]}
+        answer = {
+            "type": "score",
+            "score": 0.5,
+            "probabilities": {"0": 0.5, "1": 0.5},
+            "confidence": 0.5,
+            "legend": {"0": 10**4300, "1": "ok"},
+        }
+        with self.assertRaises(DecisionModelError) as caught:
+            decision_model._sanitize_answer("u", question, answer)
+        self.assertLessEqual(len(str(caught.exception)), 1000)
+
     def test_response_errors_cap_external_keys(self) -> None:
         # Ключи верхнего уровня и имена неизвестных answer тоже эхом из JSON.
         huge = "x" * 10_000_000
@@ -920,9 +954,34 @@ class HttpErrorBodyLimitsTest(DecisionTestCase):
         self.assertNotIn(API_KEY[:8], message)
         self.assertLessEqual(len(message), decision_model.MAX_ERROR_DETAIL + 32)
 
+    def test_http_error_detail_survives_huge_int_fields(self) -> None:
+        # text() ловил только RecursionError: str() гигантского int даёт ValueError.
+        limit = sys.get_int_max_str_digits()
+        if not limit or limit > 4300:
+            self.skipTest("int digit limit does not trigger on 10**4300")
+        exc = _http_error(400, b"{}")
+        with mock.patch.object(
+            decision_model.json,
+            "loads",
+            return_value={"detail": {"error_type": 10**4300, "message": "m"}},
+        ):
+            detail = decision_model._http_error_detail(exc, "key")
+        self.assertIn("<unprintable>", detail)
+        self.assertLessEqual(len(detail), decision_model.MAX_ERROR_DETAIL)
+
 
 class ResponseBodyLimitsTest(DecisionTestCase):
     """Успешный ответ внешнего API тоже читается с cap, а не целиком."""
+
+    def test_error_body_is_read_with_cap(self) -> None:
+        # Тело HTTP-ошибки внешнее: read вызван с лимитом, не целиком.
+        exc = _http_error(401, {"detail": "bad"})
+        read = mock.Mock(wraps=exc.read)
+        exc.read = read
+        self.urlopen(exc)
+        with self.assertRaises(DecisionModelError):
+            decide("s", [_noul_question()])
+        read.assert_called_once_with(decision_model.MAX_ERROR_BODY)
 
     def test_success_body_is_read_with_cap(self) -> None:
         response = _response(_noul_payload())
@@ -970,6 +1029,17 @@ class StrCostTest(unittest.TestCase):
 
     def test_clip_of_shallow_value_is_unchanged(self) -> None:
         self.assertEqual(decision_model._clip(["a", 1]), "['a', 1]")
+
+    def test_too_deep_wide_list_is_constant_memory(self) -> None:
+        # Стек узлов держал все сиблинги широкого списка; итераторы - нет.
+        value = [0] * 2_000_000
+        tracemalloc.start()
+        try:
+            self.assertFalse(decision_model._too_deep(value))
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 1_000_000)
 
 
 class MemoryBudgetTest(DecisionTestCase):

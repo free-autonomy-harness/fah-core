@@ -149,7 +149,11 @@ class GitHub:
         except (ValueError, RecursionError) as exc:
             # ValueError покрывает JSONDecodeError и лимит 4300 цифр у int;
             # RecursionError — глубокая вложенность. Ответ API внешний.
-            raise RepoError(f"invalid JSON from {url}: {payload[:200]!r}", url=url) from exc
+            snippet = repr(payload[:200])
+            if self.token:
+                # Обрезок тела внешний: токен не должен попасть в текст ошибки.
+                snippet = snippet.replace(self.token, "***")
+            raise RepoError(f"invalid JSON from {url}: {snippet}", url=url) from exc
 
     def get(self, path: str) -> Any:
         return self.request("GET", path)

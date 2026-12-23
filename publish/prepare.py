@@ -2,9 +2,9 @@
 """publish/prepare: чтение и проверка meta.json от work/agent."""
 from __future__ import annotations
 
-import json
 import re
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -55,17 +55,27 @@ BASE_SHA_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 MAX_STR_DEPTH = 100
 
 
+_MISSING = object()
+
+
 def _too_deep(value: Any, limit: int = MAX_STR_DEPTH) -> bool:
-    """Итеративно: превышает ли JSON-значение depth-limit (без str/repr)."""
-    stack: list[tuple[Any, int]] = [(value, 0)]
+    """Итеративно: превышает ли JSON-значение depth-limit (без str/repr).
+
+    Стек итераторов, а не узлов: память O(depth), а не O(width). Плоский
+    список шириной 2M держал в стеке все сиблинги (сотни MiB пика).
+    """
+    stack: list[tuple[Iterator[Any], int]] = [(iter((value,)), 0)]
     while stack:
-        node, depth = stack.pop()
-        if depth > limit:
+        iterator, depth = stack[-1]
+        node = next(iterator, _MISSING)
+        if node is _MISSING:
+            stack.pop()
+        elif depth > limit:
             return True
-        if isinstance(node, dict):
-            stack.extend((child, depth + 1) for child in node.values())
+        elif isinstance(node, dict):
+            stack.append((iter(node.values()), depth + 1))
         elif isinstance(node, (list, tuple)):
-            stack.extend((child, depth + 1) for child in node)
+            stack.append((iter(node), depth + 1))
     return False
 
 

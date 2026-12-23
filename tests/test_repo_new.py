@@ -91,6 +91,18 @@ class JsonLimitsTest(unittest.TestCase):
                     with self.assertRaisesRegex(RepoError, "invalid JSON"):
                         gh.request("GET", "/x")
 
+    def test_invalid_json_snippet_is_redacted(self) -> None:
+        # Обрезок тела в тексте ошибки не должен эхо'ить токен.
+        token = "ghp-secret-token"
+        gh = GitHub(token=token)
+        raw = b"not json " + token.encode() + b" " + b"x" * 500
+        resp = _mock_response(raw)
+        with mock.patch("urllib.request.urlopen", return_value=resp):
+            with self.assertRaisesRegex(RepoError, "invalid JSON") as caught:
+                gh.request("GET", "/x")
+        self.assertNotIn(token, str(caught.exception))
+        self.assertIn("***", str(caught.exception))
+
 
 class HttpErrorBodyLimitsTest(unittest.TestCase):
     """Тело HTTP-ошибки API читается с cap, а не целиком в память."""

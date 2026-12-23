@@ -38,6 +38,7 @@ import os
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -114,22 +115,29 @@ def _redact(text: str, secret: str) -> str:
     return out
 
 
+_MISSING = object()
+
+
 def _too_deep(value: Any, limit: int = MAX_JSON_DEPTH) -> bool:
     """Итеративно: превышает ли JSON-значение depth-limit.
 
     Обход без рекурсии и без str()/repr(): на 100k-вложенном значении
     ``str()`` тратит сотни миллисекунд до RecursionError, а проверка
     глубины должна быть дешёвой и сама не падать на этом же входе.
+    Стек итераторов: память O(depth), а не O(width) на широком входе.
     """
-    stack: list[tuple[Any, int]] = [(value, 0)]
+    stack: list[tuple[Iterator[Any], int]] = [(iter((value,)), 0)]
     while stack:
-        node, depth = stack.pop()
-        if depth > limit:
+        iterator, depth = stack[-1]
+        node = next(iterator, _MISSING)
+        if node is _MISSING:
+            stack.pop()
+        elif depth > limit:
             return True
-        if isinstance(node, dict):
-            stack.extend((child, depth + 1) for child in node.values())
+        elif isinstance(node, dict):
+            stack.append((iter(node.values()), depth + 1))
         elif isinstance(node, (list, tuple)):
-            stack.extend((child, depth + 1) for child in node)
+            stack.append((iter(node), depth + 1))
     return False
 
 
@@ -442,7 +450,8 @@ def _http_error_detail(exc: urllib.error.HTTPError, key: str) -> str:
         """str внешнего значения; глубокая вложенность не даёт трейсбек."""
         try:
             return str(value)
-        except RecursionError:
+        except (ValueError, RecursionError):
+            # ValueError: int > 4300 цифр; RecursionError: глубокая вложенность.
             return "<unprintable>"
 
     try:
@@ -627,7 +636,8 @@ def _sanitize_answer(name: str, question: dict[str, Any], answer: Any) -> dict[s
             raise DecisionModelError(f"answer {name!r} legend must be a non-empty object")
         try:
             legend_keys = {str(key) for key in legend}
-        except RecursionError as exc:
+        except (ValueError, RecursionError) as exc:
+            # ValueError: int > 4300 цифр; RecursionError: глубокая вложенность.
             raise DecisionModelError(
                 f"answer {name!r} legend key is too deeply nested"
             ) from exc
@@ -637,7 +647,8 @@ def _sanitize_answer(name: str, question: dict[str, Any], answer: Any) -> dict[s
             )
         try:
             legend = {str(key): str(value) for key, value in legend.items()}
-        except RecursionError as exc:
+        except (ValueError, RecursionError) as exc:
+            # ValueError: int > 4300 цифр; RecursionError: глубокая вложенность.
             raise DecisionModelError(
                 f"answer {name!r} legend value is too deeply nested"
             ) from exc
