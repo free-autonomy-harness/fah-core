@@ -789,9 +789,10 @@ class NewsKnownPoolIndexTest(unittest.TestCase):
             merge_module, "_news_item_identity", counting_identity
         ):
             self.assertTrue(can_discard_pr_news_snapshot(base, main, pr))
-        # Линейно: индекс 2n + проверка PR n + ротация ~3n. Квадратичный
-        # вариант дал бы ~n·2n = 8M вызовов; порог с большим запасом.
-        self.assertLessEqual(calls, 10 * n)
+        # Линейно: индекс 2n + проверка PR n + ротация ~3n = ~6n (12k при
+        # n=2000). Квадратичный вариант дал бы ~n·2n = 8M вызовов; порог 12n
+        # держит двукратный запас.
+        self.assertLessEqual(calls, 12 * n)
 
     def test_same_identity_entries_do_not_scan_whole_bucket(self) -> None:
         # Все записи делят identity: без вторичного индекса по проекции
@@ -820,6 +821,17 @@ class NewsKnownPoolIndexTest(unittest.TestCase):
             self.assertTrue(can_discard_pr_news_snapshot(base, main, pr))
         # Один кандидат на элемент; линейный перебор ведра дал бы ~n·2n.
         self.assertLessEqual(calls, 5 * n)
+
+    def test_dropped_field_is_refused_on_linear_fallback(self) -> None:
+        # Проекция known не замораживается (set) → линейный fallback;
+        # _equal_modulo_volatile обязан заметить пропавшее non-volatile поле.
+        known = {"id": 1, "x": {1}, "title": "one"}
+        base = self._snapshot("t0", items=[known])
+        main = self._snapshot("t2", items=[])
+        self.assertFalse(can_discard_pr_news_snapshot(
+            base, main,
+            self._snapshot("t1", items=[{"id": 1, "x": frozenset({1})}]),
+        ))
 
 
 class MainOwnedNewsRebaseTest(unittest.TestCase):
