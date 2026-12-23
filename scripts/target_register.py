@@ -482,6 +482,7 @@ class RenameReport:
     aliases: list[str] = field(default_factory=list)
     renamed: list[dict[str, Any]] = field(default_factory=list)
     unchanged: list[str] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
     refused: list[dict[str, Any]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     bridges_updated: list[str] = field(default_factory=list)
@@ -499,6 +500,7 @@ class RenameReport:
                 for item in self.renamed
             ],
             "unchanged": self.unchanged,
+            "skipped": self.skipped,
             "refused": self.refused,
             "errors": self.errors,
             "bridges_updated": self.bridges_updated,
@@ -527,6 +529,11 @@ def reconcile_renames(
     проблему целиком. ``dry_run`` ничего не пишет, но детект выполняет
     (GET-запросы read-only). ``bridge_repo`` (owner/name core) включает
     гигиену variable-моста.
+
+    Target'ы с ``enabled: false`` (архив/фикстура) пропускаются как
+    ``skipped`` до обращения к API: их репозиторий может быть удалён, и 404
+    не должен краснить режим. Поле отсутствует -- target включён (та же
+    семантика, что у dispatch/daily: ``manifest.get("enabled") is False``).
     """
     directory = Path(targets_dir) if targets_dir is not None else TARGETS_DIR
     paths = sorted(directory.glob("*.yml"))
@@ -544,6 +551,14 @@ def reconcile_renames(
     for path in paths:
         try:
             before = _read_manifest(path, path.stem)
+        except HarnessError as exc:
+            report.errors.append(str(exc))
+            continue
+        if before.get("enabled", True) is False:
+            # Архивная фикстура: repo мог быть удалён, 404 -- не ошибка.
+            report.skipped.append(path.stem)
+            continue
+        try:
             _check_finite(before, path.stem)
             _check_manifest_budget(before, path.stem)
         except HarnessError as exc:
@@ -625,6 +640,7 @@ def print_rename_report(report: RenameReport) -> None:
         "target-register reconcile-renames: "
         f"targets={len(report.aliases)} renamed={len(report.renamed)} "
         f"unchanged={len(report.unchanged)} refused={len(report.refused)} "
+        f"skipped={','.join(report.skipped) or '-'} "
         f"errors={len(report.errors)} "
         f"bridges-updated={','.join(report.bridges_updated) or '-'} "
         f"bridges-kept={','.join(report.bridges_kept) or '-'} "

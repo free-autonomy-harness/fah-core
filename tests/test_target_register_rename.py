@@ -335,6 +335,112 @@ class RenameBridgeTest(unittest.TestCase):
         self.assertTrue(report.errors)
 
 
+DISABLED_MANIFEST = """\
+# Архивный проект (удалён решением владельца) -- фикстура для тестов.
+enabled: false
+alias: notes
+repo: "o/deleted-notes"
+branch: main
+"""
+
+
+class DisabledTargetTest(unittest.TestCase):
+    """enabled: false -- архив/фикстура: не сканируется и не краснит режим."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+
+    def _write(self, alias: str, text: str) -> Path:
+        path = self.dir / f"{alias}.yml"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_disabled_target_with_404_is_skipped(self) -> None:
+        self._write("notes", DISABLED_MANIFEST)
+        api = FakeApi(errors={"o/deleted-notes": GitHubError(404, "Not Found", "u")})
+
+        report = target_register.reconcile_renames(api, self.dir)
+
+        self.assertEqual(report.skipped, ["notes"])
+        self.assertEqual(report.errors, [])
+        self.assertEqual(report.renamed, [])
+        # Выключенный target даже не дергает API.
+        self.assertEqual(api.get_repo_calls, [])
+
+    def test_disabled_without_alias_field_is_skipped(self) -> None:
+        self._write("notes", DISABLED_MANIFEST.replace("alias: notes\n", ""))
+        api = FakeApi(errors={"o/deleted-notes": GitHubError(404, "Not Found", "u")})
+
+        report = target_register.reconcile_renames(api, self.dir)
+
+        self.assertEqual(report.skipped, ["notes"])
+        self.assertEqual(report.errors, [])
+
+    def test_enabled_target_with_404_is_error(self) -> None:
+        # Поля enabled нет -> target включён (семантика dispatch/daily).
+        self._write("notes", MANIFEST.replace('"o/old-notes"', '"o/gone-notes"'))
+        api = FakeApi(errors={"o/gone-notes": GitHubError(404, "Not Found", "u")})
+
+        report = target_register.reconcile_renames(api, self.dir)
+
+        self.assertEqual(report.skipped, [])
+        self.assertTrue(report.errors)
+        self.assertIn("404", report.errors[0])
+
+    def test_explicit_enabled_true_with_404_is_error(self) -> None:
+        self._write(
+            "notes",
+            MANIFEST.replace('repo: ', 'enabled: true\nrepo: ', 1),
+        )
+        api = FakeApi(errors={"o/old-notes": GitHubError(404, "Not Found", "u")})
+
+        report = target_register.reconcile_renames(api, self.dir)
+
+        self.assertEqual(report.skipped, [])
+        self.assertTrue(report.errors)
+
+    def test_mixed_set_skips_disabled_and_reconciles_enabled(self) -> None:
+        disabled = self._write("notes", DISABLED_MANIFEST)
+        disabled_text = disabled.read_text(encoding="utf-8")
+        enabled = self._write(
+            "other",
+            MANIFEST.replace("notes", "other").replace("o/old-notes", "o/old-other"),
+        )
+        api = FakeApi(
+            {"o/old-other": "o/new-other"},
+            errors={"o/deleted-notes": GitHubError(404, "Not Found", "u")},
+        )
+
+        report = target_register.reconcile_renames(api, self.dir)
+
+        self.assertEqual(report.skipped, ["notes"])
+        self.assertEqual(report.errors, [])
+        self.assertEqual([item["alias"] for item in report.renamed], ["other"])
+        self.assertIn('repo: "o/new-other"', enabled.read_text(encoding="utf-8"))
+        self.assertEqual(disabled.read_text(encoding="utf-8"), disabled_text)
+
+    def test_json_report_includes_skipped(self) -> None:
+        self._write("notes", DISABLED_MANIFEST)
+        api = FakeApi(errors={"o/deleted-notes": GitHubError(404, "Not Found", "u")})
+
+        payload = target_register.reconcile_renames(api, self.dir).as_dict()
+
+        self.assertEqual(payload["skipped"], ["notes"])
+        self.assertEqual(payload["errors"], [])
+
+    def test_dry_run_skips_disabled_without_writes(self) -> None:
+        path = self._write("notes", DISABLED_MANIFEST)
+        api = FakeApi(errors={"o/deleted-notes": GitHubError(404, "Not Found", "u")})
+
+        report = target_register.reconcile_renames(api, self.dir, dry_run=True)
+
+        self.assertEqual(report.skipped, ["notes"])
+        self.assertEqual(report.errors, [])
+        self.assertEqual(path.read_text(encoding="utf-8"), DISABLED_MANIFEST)
+
+
 class RenameCliTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -383,6 +489,15 @@ class RenameCliTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         payload = json.loads(report_path.read_text(encoding="utf-8"))
         self.assertEqual(payload["renamed"][0]["new_repo"], "o/new-notes")
+
+    def test_disabled_target_404_exits_zero(self) -> None:
+        (self.dir / "notes.yml").write_text(DISABLED_MANIFEST, encoding="utf-8")
+        api = FakeApi(errors={"o/deleted-notes": GitHubError(404, "Not Found", "u")})
+        rc, output = self._main(api, "--json")
+        self.assertEqual(rc, 0)
+        payload = json.loads(output)
+        self.assertEqual(payload["skipped"], ["notes"])
+        self.assertEqual(payload["errors"], [])
 
 
 class RenameWorkflowTest(unittest.TestCase):
