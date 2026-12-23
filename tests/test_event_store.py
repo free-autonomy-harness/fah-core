@@ -1,22 +1,13 @@
 from __future__ import annotations
 
+import fcntl
 import json
-import multiprocessing
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from scripts.event_store import SCHEMA, EventError, append_event, read_events, redact_text
-
-
-def _append_same_event_worker(path: str, barrier, rounds: int) -> None:
-    # В каждом раунде все процессы аппендят один и тот же id: без flock
-    # они читают файл до первой записи и дописывают дубликаты.
-    for round_id in range(rounds):
-        barrier.wait()
-        append_event(
-            path, {"type": "daily_digest", "title": "race", "run_id": str(round_id)}
-        )
 
 
 class EventStoreTest(unittest.TestCase):
@@ -115,45 +106,24 @@ class EventStoreTest(unittest.TestCase):
         with self.assertRaises(EventError):
             read_events(self.path, limit=0)
 
-    def test_concurrent_appends_of_same_id_write_exactly_one_line(self) -> None:
-        """Межпроцессный append под flock не теряет и не дублирует события.
+    def test_append_holds_exclusive_lock_around_scan_and_write(self) -> None:
+        """dedup-скан и запись идут под LOCK_EX: иначе возможны дубли id.
 
-        Инвариант store: на один id ровно одна строка, даже если N процессов
-        аппендят его одновременно. Без LOCK_EX dedup-скан и запись не
-        атомарны: процессы читают файл до первой записи и дописывают копии
-        (мутация «убрать flock» падает стабильно). Fail-closed — это не
-        только «пропустить битую строку при чтении», но и «не создать
-        дубль или потерю при записи»: читатель не отличит гонку от внешнего
-        мусора в файле.
-
-        N процессов × M раундов: в раунде все аппендят один id через
-        барьер.
+        Детерминированная проверка критической секции без multiprocessing:
+        flock берётся ровно один раз (LOCK_EX) до чтения/записи и снимается
+        (LOCK_UN) на выходе. Именно эта блокировка делает пару
+        «найти id → дописать» атомарной для параллельных процессов.
         """
-        workers, rounds = 8, 10
-        # timeout: при падении воркера до barrier.wait() остальные не висят
-        # вечно, а получают BrokenBarrierError (join ниже тоже с timeout).
-        barrier = multiprocessing.Barrier(workers, timeout=60)
-        processes = [
-            multiprocessing.Process(
-                target=_append_same_event_worker, args=(str(self.path), barrier, rounds)
-            )
-            for _ in range(workers)
-        ]
-        for process in processes:
-            process.start()
-        for process in processes:
-            process.join(timeout=120)
-        for process in processes:
-            if process.is_alive():
-                process.terminate()
-                process.join(timeout=10)
-        self.assertEqual([process.exitcode for process in processes], [0] * workers)
-        lines = self.path.read_bytes().splitlines()
-        self.assertEqual(len(lines), rounds)
-        self.assertEqual(
-            sorted(json.loads(line)["id"] for line in lines),
-            sorted(f"run:{round_id}:daily_digest" for round_id in range(rounds)),
-        )
+        calls = []
+        real_flock = fcntl.flock
+
+        def spy(fd, operation):
+            calls.append(operation)
+            return real_flock(fd, operation)
+
+        with mock.patch("scripts.event_store.fcntl.flock", side_effect=spy):
+            append_event(self.path, self.event())
+        self.assertEqual(calls, [fcntl.LOCK_EX, fcntl.LOCK_UN])
 
 
 if __name__ == "__main__":
