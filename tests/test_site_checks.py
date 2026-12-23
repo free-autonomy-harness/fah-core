@@ -234,6 +234,20 @@ class StructureProblemsTests(unittest.TestCase):
             self.assertEqual(structure_problems(root, strict=True), [])
 
 
+class NulRootTests(unittest.TestCase):
+    def test_nul_in_root_is_fail_closed_without_crash(self) -> None:
+        # Регрессия фаззинга: root.stat() на пути с NUL кидал неотловленный
+        # ValueError из entry_pages/structure_problems. Fail-closed: страниц
+        # не видно -> strict-отчёт как для нечитаемого корня.
+        root = Path("a\0b")
+        self.assertEqual(entry_pages(root), [])
+        self.assertEqual(structure_problems(root), [])
+        self.assertEqual(
+            structure_problems(root, strict=True),
+            ["no HTML entry page in repo root (expected index.html)"],
+        )
+
+
 class LinkProblemsTests(unittest.TestCase):
     def test_valid_relative_links_and_ignored_schemes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

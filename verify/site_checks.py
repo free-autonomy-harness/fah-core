@@ -31,9 +31,10 @@ def entry_pages(root: Path) -> list[Path]:
         if not stat.S_ISDIR(root.stat().st_mode):
             return []
         entries = list(root.iterdir())
-    except OSError:
-        # Корень (или его предок) нечитаем: страниц не видно. Трейсбек
-        # PermissionError не должен валить весь verify вместо отчёта.
+    except (OSError, ValueError):
+        # Корень (или его предок) нечитаем, либо путь невалиден (NUL,
+        # непредставимое имя): страниц не видно. Трейсбек
+        # PermissionError/ValueError не должен валить весь verify вместо отчёта.
         return []
     pages: list[Path] = []
     for path in entries:
