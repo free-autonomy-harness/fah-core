@@ -59,13 +59,18 @@ Registry ``modules.json`` (JSON, рядом с ним лежат манифес�
   modules   list, обязателен (может быть пустым); элемент:
               name      str, как name манифеста; обязан совпадать с именем
                         в самом module.yml;
-              repo      str ``owner/repo``;
+              repo      str ``owner/repo``; может повторяться у нескольких
+                        модулей одного репо-плагина;
+              sha       str, опционален: полный 40-hex commit SHA источника
+                        (ветки/теги/короткие SHA запрещены; регистр
+                        нормализуется в нижний). Без ``sha`` — вендоренная
+                        запись, прежний контракт;
               manifest  str, опционален, default ``module.yml`` — безопасный
                         относительный путь ВНУТРИ каталога registry, файл
                         обязан существовать и называться module.yml(yaml);
               enabled   bool, опционален, default ``true`` (disabled-модуль
                         остаётся в registry валидной записью).
-  Дубликаты name/repo, неизвестные ключи, дубликаты JSON-ключей и ссылки на
+  Дубликаты name, неизвестные ключи, дубликаты JSON-ключей и ссылки на
   манифесты вне каталога registry — ошибки.
 
 CLI: ``python3 -m scripts.module_manifest <module.yml | modules.json>`` —
@@ -109,6 +114,8 @@ EVENT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,126}$")
 # Подписка: то же + хвостовой wildcard-сегмент ``.*`` (telegram.*).
 EVENT_SUBSCRIBE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,126}(\.\*)?$")
 REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
+# Пин источника: только полный commit SHA; регистр нормализуется в нижний.
+COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 # Имя файла манифеста в registry: фиксировано контрактом, traversal запрещён.
 REGISTRY_MANIFEST_RE = re.compile(
     r"^(?!.*(?:^|/)\.\.(?:/|$))(?:[A-Za-z0-9_.@+-]+/)*module\.(?:yml|yaml)$"
@@ -131,7 +138,9 @@ ALLOWED_TOP_KEYS = frozenset(
 REQUIRED_TOP_KEYS = ("name", "kind", "entrypoint", "healthcheck")
 
 ALLOWED_REGISTRY_KEYS = frozenset({"version", "modules"})
-ALLOWED_REGISTRY_ENTRY_KEYS = frozenset({"name", "repo", "manifest", "enabled"})
+ALLOWED_REGISTRY_ENTRY_KEYS = frozenset(
+    {"name", "repo", "sha", "manifest", "enabled"}
+)
 
 MAX_MANIFEST_BYTES = 256 * 1024
 MAX_REGISTRY_BYTES = 1024 * 1024
@@ -586,9 +595,12 @@ def _no_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 def validate_modules_registry(path: str | Path) -> list[dict[str, Any]]:
     """Прочитать и провалидировать ``modules.json``; вернуть нормализованный список.
 
-    Каждая запись проверяется на структуру/типы, уникальность name и repo,
-    а её манифест загружается тем же ``load_module_manifest``: имя в манифесте
-    обязано совпадать с именем записи. Fail-closed, без сети и запуска.
+    Каждая запись проверяется на структуру/типы, уникальность name (repo может
+    повторяться: несколько модулей законно живут в одном репо-плагине), а её
+    манифест загружается тем же ``load_module_manifest``: имя в манифесте
+    обязано совпадать с именем записи. Опциональный ``sha`` (полный 40-hex
+    commit SHA) нормализуется в нижний регистр; запись без него валидна, как
+    раньше. Fail-closed, без сети и запуска.
     """
     path = Path(path)
     where = str(path)
@@ -624,7 +636,6 @@ def validate_modules_registry(path: str | Path) -> list[dict[str, Any]]:
 
     registry_dir = path.resolve().parent
     seen_names: set[str] = set()
-    seen_repos: set[str] = set()
     result: list[dict[str, Any]] = []
     for index, entry in enumerate(modules):
         entry_where = f"{where}: modules[{index}]"
@@ -653,6 +664,17 @@ def validate_modules_registry(path: str | Path) -> list[dict[str, Any]]:
                 f"{entry_where}: repo {repo!r} не подходит под owner/repo "
                 f"({REPO_RE.pattern})"
             )
+        sha_value = entry["sha"] if "sha" in entry else None
+        sha: str | None = None
+        if "sha" in entry:
+            if not isinstance(sha_value, str) or not COMMIT_SHA_RE.fullmatch(
+                sha_value
+            ):
+                raise ModuleManifestError(
+                    f"{entry_where}: sha {sha_value!r} должен быть полным "
+                    "40-hex commit SHA (ветки, теги и короткие SHA запрещены)"
+                )
+            sha = sha_value.lower()
         manifest_rel = entry.get("manifest", "module.yml")
         if not isinstance(manifest_rel, str) or not REGISTRY_MANIFEST_RE.fullmatch(
             manifest_rel
@@ -669,10 +691,7 @@ def validate_modules_registry(path: str | Path) -> list[dict[str, Any]]:
             )
         if name in seen_names:
             raise ModuleManifestError(f"{where}: дубликат модуля name={name!r}")
-        if repo in seen_repos:
-            raise ModuleManifestError(f"{where}: дубликат модуля repo={repo!r}")
         seen_names.add(name)
-        seen_repos.add(repo)
 
         manifest_path = (registry_dir / manifest_rel).resolve()
         if registry_dir not in manifest_path.parents:
@@ -690,16 +709,17 @@ def validate_modules_registry(path: str | Path) -> list[dict[str, Any]]:
                 f"{entry_where}: имя в манифесте ({manifest['name']!r}) не "
                 f"совпадает с именем записи registry ({name!r})"
             )
-        result.append(
-            {
-                "name": name,
-                "repo": repo,
-                "manifest": manifest_rel,
-                "enabled": enabled,
-                "kind": manifest["kind"],
-                "manifest_path": str(manifest_path),
-            }
-        )
+        normalized = {
+            "name": name,
+            "repo": repo,
+            "manifest": manifest_rel,
+            "enabled": enabled,
+            "kind": manifest["kind"],
+            "manifest_path": str(manifest_path),
+        }
+        if sha is not None:
+            normalized["sha"] = sha
+        result.append(normalized)
     return result
 
 
