@@ -1,16 +1,16 @@
 # Декларативный конфиг репозитория (секретных значений здесь нет).
-# models.<alias> описывает decision-модель SubQ Snap: key_env — ИМЯ
+# models.<alias> описывает decision-модель Nemotron (NVIDIA): key_env — ИМЯ
 # env-переменной с ключом (сам ключ в репозиторий не попадает), queue —
 # ключевая очередь (issue = Q1, service = Q2). Приоритет значений:
-# этот файл, затем env (SUBQ_BASE_URL, SUBQ_SNAP_MODEL, SUBQ_SNAP_TIMEOUT),
-# затем дефолты клиента.
+# этот файл, затем env (HARNESS_DECISION_BASE_URL, HARNESS_DECISION_MODEL,
+# HARNESS_DECISION_TIMEOUT; старые SUBQ_* имена — deprecated-fallback
+# с warning), затем дефолты клиента.
 models:
   snap:
-    provider: subq
-    api: systemone
-    base_url: https://api.subq.ai/v1
-    key_env: SUBQ_API_KEY
-    model: subq-snap-latest
+    provider: nvidia
+    base_url: https://integrate.api.nvidia.com/v1
+    key_env: NVIDIA_API_KEY   # имя переменной, не ключ
+    model: nvidia/nemotron-3.5-super-vl-120b-a12b
     timeout: 60
     queue: service
 # Лимиты провайдеров: только имена секретов, очереди и лимиты, никаких
