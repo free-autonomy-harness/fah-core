@@ -145,6 +145,50 @@ class HttpErrorBodyLimitsTest(unittest.TestCase):
         read.assert_called_once_with(repo_new.MAX_ERROR_BODY)
 
 
+class ErrorBodyReadFailureTest(unittest.TestCase):
+    """Тело HTTP-ошибки может не дочитаться: наружу только RepoError."""
+
+    @staticmethod
+    def _http_error(status: int = 500) -> urllib.error.HTTPError:
+        return urllib.error.HTTPError(
+            "https://api.github.com/x", status, "error", {}, io.BytesIO(b"boom")
+        )
+
+    def test_incomplete_read_becomes_repo_error(self) -> None:
+        # Усечённое тело (Content-Length больше реального) → IncompleteRead
+        # из exc.read(); он не должен вылетать наружу сырым.
+        exc = self._http_error()
+        exc.read = mock.Mock(side_effect=http.client.IncompleteRead(b"partial", 100))
+        gh = GitHub(token="t0k")
+        with mock.patch("urllib.request.urlopen", side_effect=exc):
+            with self.assertRaises(RepoError) as caught:
+                gh.request("GET", "/x")
+        message = str(caught.exception)
+        self.assertIn("GitHub API 500", message)
+        self.assertIn("unreadable", message)
+
+    def test_read_oserror_and_value_error_become_repo_error(self) -> None:
+        for error in (OSError("reset by peer"), ValueError("read of closed file")):
+            with self.subTest(error=type(error).__name__):
+                exc = self._http_error()
+                exc.read = mock.Mock(side_effect=error)
+                gh = GitHub(token="t0k")
+                with mock.patch("urllib.request.urlopen", side_effect=exc):
+                    with self.assertRaises(RepoError):
+                        gh.request("GET", "/x")
+
+    def test_status_is_preserved_for_idempotent_branches(self) -> None:
+        # ensure_label/put_repo_variable смотрят на exc.status (409/422):
+        # ошибка чтения тела не должна его терять.
+        exc = self._http_error(409)
+        exc.read = mock.Mock(side_effect=http.client.IncompleteRead(b"", 1))
+        gh = GitHub(token="t0k")
+        with mock.patch("urllib.request.urlopen", side_effect=exc):
+            with self.assertRaises(RepoError) as caught:
+                gh.request("GET", "/x")
+        self.assertEqual(caught.exception.status, 409)
+
+
 class PathInErrorMessageTest(unittest.TestCase):
     """Path caller-controlled: мегабайтный путь не раздувает текст RepoError."""
 
@@ -192,6 +236,61 @@ class PathInErrorMessageTest(unittest.TestCase):
             "GitHub API network error for "
             "https://api.github.com/repos/acme/app: boom",
         )
+
+
+class InvalidUrlErrorMessageTest(unittest.TestCase):
+    """InvalidURL несёт весь URL: в сообщении он обрезан и без токена."""
+
+    TOKEN = "ghp-secret-token"
+
+    def test_huge_invalid_path_message_is_capped_and_redacted(self) -> None:
+        # Пробел в path → http.client.InvalidURL (HTTPException-ветка);
+        # urlopen падает до сети, но str(exc) содержит весь URL.
+        gh = GitHub(token=self.TOKEN)
+        for size in (2_000_000, 10_000_000):
+            with self.subTest(size=size):
+                with self.assertRaises(RepoError) as caught:
+                    gh.request("GET", "/x/" + self.TOKEN + "/" + "a" * size + " b")
+                message = str(caught.exception)
+                self.assertLessEqual(len(message), 1000)
+                self.assertNotIn(self.TOKEN, message)
+                self.assertIn("protocol error", message)
+
+
+class ReasonRedactionTest(unittest.TestCase):
+    """reason/timeout/HTTPException-текст внешний: токен редактируется."""
+
+    TOKEN = "ghp-secret-token"
+
+    def _message(self, error: BaseException) -> str:
+        gh = GitHub(token=self.TOKEN)
+        with mock.patch("urllib.request.urlopen", side_effect=error):
+            with self.assertRaises(RepoError) as caught:
+                gh.request("GET", "/x")
+        return str(caught.exception)
+
+    def test_url_error_reason_is_redacted(self) -> None:
+        message = self._message(urllib.error.URLError(f"boom {self.TOKEN}"))
+        self.assertNotIn(self.TOKEN, message)
+        self.assertIn("***", message)
+
+    def test_timeout_text_is_redacted(self) -> None:
+        message = self._message(TimeoutError(f"timed out {self.TOKEN}"))
+        self.assertNotIn(self.TOKEN, message)
+        self.assertIn("***", message)
+
+    def test_http_exception_text_is_redacted_and_capped(self) -> None:
+        message = self._message(
+            http.client.BadStatusLine(self.TOKEN + " " + "x" * 10_000)
+        )
+        self.assertNotIn(self.TOKEN, message)
+        self.assertLessEqual(len(message), 1000)
+
+    def test_normal_protocol_error_keeps_detail(self) -> None:
+        # Редакция не должна стирать сам текст протокольной ошибки.
+        message = self._message(http.client.BadStatusLine("bogus"))
+        self.assertIn("BadStatusLine", message)
+        self.assertIn("bogus", message)
 
 
 class PagesHomepageTest(unittest.TestCase):

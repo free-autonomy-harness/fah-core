@@ -55,6 +55,8 @@ MAX_ERROR_BODY = 64 * 1024
 # URL в тексте ошибки: path caller-controlled (2MB path → 2MB сообщение),
 # в отчёт/лог показываем только начало.
 MAX_ERROR_URL = 300
+# reason/timeout/текст HTTPException тоже внешние: та же редакция токена и cap.
+MAX_ERROR_REASON = 300
 
 
 def _clip(text: str, limit: int) -> str:
@@ -118,11 +120,15 @@ class GitHub:
         self.api = api.rstrip("/")
 
     # ------------------------------------------------------------------ HTTP
+    def _redact(self, text: str) -> str:
+        """Убрать токен из внешнего текста ошибки (defense-in-depth)."""
+        if self.token:
+            return text.replace(self.token, "***")
+        return text
+
     def _display_url(self, url: str) -> str:
         """URL для текста ошибки: без токена и с cap (path caller-controlled)."""
-        if self.token:
-            url = url.replace(self.token, "***")
-        return _clip(url, MAX_ERROR_URL)
+        return _clip(self._redact(url), MAX_ERROR_URL)
 
     def request(self, method: str, path: str, data: Any = None) -> Any:
         """Один запрос к API; JSON-ответ или RepoError со статусом."""
@@ -145,23 +151,45 @@ class GitHub:
                 payload = resp.read()
         except urllib.error.HTTPError as exc:
             # Тело ошибки читаем с cap: оно внешнее и может быть любого размера.
-            body = exc.read(MAX_ERROR_BODY).decode("utf-8", "replace")
+            try:
+                raw_body = exc.read(MAX_ERROR_BODY)
+            except (http.client.IncompleteRead, OSError, ValueError) as read_exc:
+                # Усечённое/битое тело не должно вылетать наружу сырым
+                # исключением: короткий RepoError. Статус сохраняем — на него
+                # смотрят идемпотентные ветки ensure_*/put_repo_variable.
+                raise RepoError.api(
+                    exc.code,
+                    f"<error body unreadable: {type(read_exc).__name__}>",
+                    shown_url,
+                ) from exc
+            body = raw_body.decode("utf-8", "replace")
             if self.token:
                 # Тело ответа внешнее: токен не должен попасть в текст ошибки.
                 body = body.replace(self.token, "***")
             raise RepoError.api(exc.code, body, shown_url) from exc
         except urllib.error.URLError as exc:
+            # reason внешний: редактируем токен и обрезаем, как URL.
+            reason = _clip(self._redact(str(exc.reason)), MAX_ERROR_REASON)
             raise RepoError(
-                f"GitHub API network error for {shown_url}: {exc.reason}",
+                f"GitHub API network error for {shown_url}: {reason}",
                 url=shown_url,
             ) from exc
         except TimeoutError as exc:
             # socket timeout (urllib может не завернуть его в URLError).
-            raise RepoError(f"GitHub API timeout for {shown_url}: {exc}", url=shown_url) from exc
-        except http.client.HTTPException as exc:
-            # RemoteDisconnected/IncompleteRead/BadStatusLine и т.п.
+            detail = _clip(self._redact(str(exc)), MAX_ERROR_REASON)
             raise RepoError(
-                f"GitHub API protocol error for {shown_url}: {exc!r}", url=shown_url
+                f"GitHub API timeout for {shown_url}: {detail}", url=shown_url
+            ) from exc
+        except http.client.HTTPException as exc:
+            # RemoteDisconnected/IncompleteRead/BadStatusLine/InvalidURL и т.п.
+            # str(exc) внешний: у InvalidURL он несёт весь URL (path
+            # caller-controlled). Поэтому не {exc!r} целиком, а редакция
+            # токена + cap, как у URL.
+            detail = _clip(self._redact(str(exc)), MAX_ERROR_REASON)
+            raise RepoError(
+                f"GitHub API protocol error for {shown_url}: "
+                f"{type(exc).__name__}: {detail}",
+                url=shown_url,
             ) from exc
         if not payload:
             return None
