@@ -169,6 +169,21 @@ class EventIdentityTest(unittest.TestCase):
                     first, daily.integration_event_id(**dict(base, **{field: clean}))
                 )
 
+    def test_huge_int_type_and_url_do_not_raise(self) -> None:
+        """Low-3: str(type/url) на 10**5000 упирался в int→str лимит."""
+        huge = 10 ** 5000
+        event_id = daily.integration_event_id(huge, url=huge)
+        self.assertTrue(event_id.startswith("sha256:"))
+        # Id считается от безопасной формы, а не падает на str(huge).
+        self.assertEqual(event_id, daily.integration_event_id("…", url="…"))
+        payload = daily.integration_payload(huge, huge, huge, huge, run_id=huge)
+        self.assertEqual(
+            (payload["type"], payload["title"], payload["detail"], payload["url"]),
+            ("…", "…", "…", "…"),
+        )
+        self.assertNotIn("run_id", payload)
+        json.dumps(payload, allow_nan=False)
+
     def test_payload_matches_connection_schema(self) -> None:
         """Ключи — подмножество схемы #7; run_id положительный целый."""
         allowed = {"schema", "id", "run_id", "type", "title", "detail", "url", "source"}
@@ -264,6 +279,24 @@ class KickIntegrationsTest(unittest.TestCase):
                 daily.GitHub, "dispatch_event", side_effect=OSError("network down")
             ):
                 daily.kick_integrations("daily_digest", "t")  # не должно подниматься
+
+    def test_huge_int_event_type_fail_soft(self) -> None:
+        """Low-3: payload строится внутри try, огромный int не роняет цикл."""
+        calls: list[dict] = []
+
+        class FakeGitHub:
+            def __init__(self, token: str = "") -> None:
+                pass
+
+            def dispatch_event(self, repo: str, payload: dict) -> None:
+                calls.append(payload)
+
+        env = {"INTEGRATIONS_GH_TOKEN": "t", "INTEGRATIONS_REPO": "o/i"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            with mock.patch.object(daily, "GitHub", FakeGitHub):
+                daily.kick_integrations(10 ** 5000, 10 ** 5000)  # не поднимает
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["client_payload"]["type"], "…")
 
     def test_cli_main_kicks_integrations_fail_soft(self) -> None:
         """kick_integrations вызывается из main(); его сбой не меняет exit code."""
@@ -566,6 +599,81 @@ class CollectCostRobustnessTest(unittest.TestCase):
         text = render_digest({"cost": cost}, date_iso="2026-12-08")
         self.assertIn("Всего: н/д (сумма цен переполнена)", text)
         self.assertNotIn("цена в usage-артефактах отсутствует", text)
+
+    def test_negative_aggregate_total_is_unknown(self) -> None:
+        """Low-1: минус-итог aggregate не known: total None, а не "$-1.0000"."""
+        gh = self.cost_gh(
+            [RUN_TODAY],
+            artifacts={501: [{"id": 11, "name": "harness-output"}]},
+            zips={11: make_usage_zip({"usage-1.json": USAGE_RICH})},
+        )
+        report = {
+            "rows": [{
+                "file": "usage-1.json", "route": "test",
+                "api_calls": 3, "input_tokens": 1000, "output_tokens": 200,
+                "estimated_cost_usd": 0.25, "cost_missing": False,
+            }],
+            "totals": {
+                "api_calls": 3, "input_tokens": 1000, "output_tokens": 200,
+                "estimated_cost_usd": -1, "cost_unknown_count": 0,
+            },
+        }
+        with mock.patch.object(daily, "usage_aggregate", return_value=report):
+            cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
+        self.assertIsNone(cost["estimated_cost_usd"])
+        self.assertEqual(cost["cost_unknown_count"], 1)
+        self.assertIsNone(cost["rows"][0]["estimated_cost_usd"])
+        text = render_digest({"cost": cost}, date_iso="2026-12-08")
+        self.assertNotIn("$-1", text)
+
+    def test_garbage_run_metadata_is_fail_soft(self) -> None:
+        """Low-4: str(name)/str(created_at) на 10**5000 не роняют collect_cost."""
+        huge = 10 ** 5000
+        gh = self.cost_gh(
+            [dict(RUN_TODAY, name=huge, created_at=huge)],
+            artifacts={501: [{"id": 11, "name": "harness-output"}]},
+            zips={11: make_usage_zip({"usage-1.json": USAGE_RICH})},
+        )
+        cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
+        self.assertEqual(cost["status"], "ok")
+        self.assertEqual(cost["rows"][0]["name"], "…")
+        self.assertEqual(cost["rows"][0]["created_at"], "…")
+        json.dumps(cost, allow_nan=False)
+
+    def test_garbage_artifact_metadata_is_fail_soft(self) -> None:
+        """Low-4: не-dict артефакт и str(name) на 10**5000 не роняют cost."""
+        huge = 10 ** 5000
+        gh = self.cost_gh(
+            [RUN_TODAY],
+            artifacts={501: [1, {"id": 11, "name": huge}]},
+        )
+        cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
+        self.assertEqual(cost["rows"], [])
+        self.assertEqual(cost["errors"], [])
+        self.assertEqual(gh.downloaded, [])
+
+    def test_garbage_artifact_id_is_recorded_not_raised(self) -> None:
+        """Low-4: int(artifact id) на [1] → TypeError; safe-count пишет ошибку."""
+        gh = self.cost_gh(
+            [RUN_TODAY],
+            artifacts={501: [{"id": [1], "name": "harness-output"}]},
+        )
+        cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
+        self.assertEqual(cost["rows"], [])
+        self.assertTrue(cost["errors"])
+        self.assertEqual(gh.downloaded, [])
+
+    def test_type_error_from_aggregate_is_caught(self) -> None:
+        """Low-4: TypeError в caught tuple, мусор aggregate не роняет cost."""
+        gh = self.cost_gh(
+            [RUN_TODAY],
+            artifacts={501: [{"id": 11, "name": "harness-output"}]},
+            zips={11: make_usage_zip({"usage-1.json": USAGE_RICH})},
+        )
+        with mock.patch.object(daily, "usage_aggregate", side_effect=TypeError("bad")):
+            cost = daily.collect_cost(gh, "o/work", now=FROZEN_NOW)
+        self.assertEqual(cost["rows"], [])
+        self.assertTrue(cost["errors"])
 
     def test_bad_run_ids_are_skipped_not_raised(self) -> None:
         """Мусорный id: fail-soft skip, без ValueError/TypeError и усечения."""
@@ -873,6 +981,12 @@ class RenderCostRobustnessTest(unittest.TestCase):
         }, date_iso="2026-12-08")
         self.assertIn("1.0000e+300", text)
         self.assertNotIn("0" * 100, text)
+
+    def test_negative_cost_is_unknown(self) -> None:
+        """Low-1: мутация `and result >= 0` в _finite_cost не выживает."""
+        for value in (-1, -0.5, -1e300, float("-inf")):
+            with self.subTest(value=value):
+                self.assertIsNone(daily._finite_cost(value))
 
     def test_cell_container_with_huge_int_is_fail_soft(self) -> None:
         """NIT: str([10**5000]) упирается в int→str лимит; _cell не падает."""
