@@ -104,7 +104,7 @@ class KeyCapacityUnitTest(unittest.TestCase):
 
     def test_repo_config_declares_provider_limits(self) -> None:
         config = dispatch._load_fah_config()
-        self.assertEqual(config["providers"]["nvidia"]["limit"], 1)
+        self.assertEqual(config["providers"]["nvidia"]["limit"], 5)
         self.assertEqual(config["providers"]["subq"]["limit"], 5)
 
     def test_limit_changes_from_env_without_code_changes(self) -> None:

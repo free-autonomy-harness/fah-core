@@ -20,7 +20,7 @@ models:
 # — конфиг, а не константы кода: меняются без правок кода.
 providers:
   nvidia:
-    limit: 1
+    limit: 5
     secret: NVIDIA_API_KEY
     queue: issue
   subq:
