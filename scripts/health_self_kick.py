@@ -37,7 +37,17 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.common import GitHub, GitHubError, HarnessError  # noqa: E402
+from scripts.common import (  # noqa: E402
+    GitHub,
+    GitHubError,
+    HarnessError,
+    redact_secret_values,
+    redact_secrets,
+)
+
+
+def _safe_exc(exc: BaseException) -> str:
+    return redact_secret_values(redact_secrets(str(exc)))
 
 WATERMARK_VAR = "last_health_run_id"
 STALE_REASON = "stale-watchdog"
@@ -105,7 +115,7 @@ def main() -> int:
     try:
         api = GitHub()
     except Exception as exc:  # noqa: BLE001 — fail-soft: health не должен падать из-за kick
-        print(f"self-kick: GitHub-клиент недоступен ({exc}) — пропуск")
+        print(f"self-kick: GitHub-клиент недоступен ({_safe_exc(exc)}) — пропуск")
         return 0
 
     # Watermark: id последнего прогона, по итогам которого ушёл kick.
@@ -114,7 +124,9 @@ def main() -> int:
         raw = api.get_variable(repo, WATERMARK_VAR)
     except (GitHubError, HarnessError) as exc:
         # 403/404/сеть — не пинаем, health живёт по cron/events.
-        print(f"self-kick: watermark {WATERMARK_VAR!r} недоступен ({exc}) — kick пропущен (fail-soft)")
+        print(
+            f"self-kick: watermark {WATERMARK_VAR!r} недоступен ({_safe_exc(exc)}) — kick пропущен (fail-soft)"
+        )
         return 0
     if raw is not None and str(raw).strip():
         try:
@@ -129,7 +141,7 @@ def main() -> int:
                 # Kick не делаем: лучше пропустить, чем словить каскад.
                 print(
                     f"self-kick: watermark-прогон {watermark_run_id} недоступен "
-                    f"({exc}) — kick пропущен (fail-soft)"
+                    f"({_safe_exc(exc)}) — kick пропущен (fail-soft)"
                 )
                 return 0
             created = parse_created_at(run.get("created_at") if isinstance(run, dict) else None)
@@ -153,14 +165,16 @@ def main() -> int:
     try:
         api.set_variable(repo, WATERMARK_VAR, run_id or "0")
     except (GitHubError, HarnessError) as exc:
-        print(f"self-kick: watermark не записан ({exc}) — kick не отправлен (fail-soft)")
+        print(f"self-kick: watermark не записан ({_safe_exc(exc)}) — kick не отправлен (fail-soft)")
         return 0
 
     ref = str(os.environ.get("GITHUB_REF_NAME") or "main").strip() or "main"
     try:
         api.dispatch_workflow(repo, HEALTH_WORKFLOW, ref, {"reason": STALE_REASON})
     except (GitHubError, HarnessError) as exc:
-        print(f"self-kick: dispatch {HEALTH_WORKFLOW} не принят ({exc}) — fail-soft, watermark оставлен")
+        print(
+            f"self-kick: dispatch {HEALTH_WORKFLOW} не принят ({_safe_exc(exc)}) — fail-soft, watermark оставлен"
+        )
         return 0
     print(
         f"self-kick: {HEALTH_WORKFLOW} задиспатчен с reason={STALE_REASON} "

@@ -8,6 +8,8 @@ kick'и). Анти-цикл и fail-soft (403/404) закреплены тест
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import sys
 import unittest
@@ -234,6 +236,49 @@ class SelfKickLogicTest(unittest.TestCase):
         fake = FakeGitHub(variable_error=HarnessError("boom"))
         self.assertEqual(run_kick(fake), 0)
         self.assertEqual(fake.dispatched, [])
+
+    def test_exception_logs_redact_secrets(self) -> None:
+        env_secret = "env_secret_value_123456"
+        pattern_secret = "ghp_1234567890abcdefghij123456"
+        msg = f"failed with {env_secret} and {pattern_secret}"
+
+        cases = [
+            ("client_init", None, True),
+            ("variable_error", FakeGitHub(variable_error=GitHubError(500, msg, "u")), False),
+            ("run_error", FakeGitHub(variable="555", run_error=GitHubError(500, msg, "u")), False),
+            ("set_error", FakeGitHub(variable=None, set_error=GitHubError(500, msg, "u")), False),
+            ("dispatch_error", FakeGitHub(variable=None, dispatch_error=GitHubError(500, msg, "u")), False),
+        ]
+        for label, fake, patch_client in cases:
+            with self.subTest(label=label):
+                out = io.StringIO()
+                err = io.StringIO()
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "GH_TOKEN": env_secret,
+                        "GITHUB_REPOSITORY": "o/core",
+                        "GITHUB_RUN_ID": "1001",
+                    },
+                    clear=False,
+                ):
+                    with (
+                        contextlib.redirect_stdout(out),
+                        contextlib.redirect_stderr(err),
+                    ):
+                        if patch_client:
+                            with mock.patch.object(
+                                health_self_kick, "GitHub", side_effect=RuntimeError(msg)
+                            ):
+                                rc = health_self_kick.main()
+                        else:
+                            assert fake is not None
+                            rc = run_kick(fake)
+                combined = out.getvalue() + err.getvalue()
+                self.assertEqual(rc, 0)
+                self.assertNotIn(env_secret, combined)
+                self.assertNotIn(pattern_secret, combined)
+                self.assertIn("***", combined)
 
 
 if __name__ == "__main__":

@@ -223,6 +223,33 @@ class SlotLeaseTest(unittest.TestCase):
 
         api.delete_variable.assert_not_called()
 
+    def test_non_finite_active_idle_minutes_falls_back_to_default(self) -> None:
+        for raw in ("inf", "-inf", "nan", "Infinity", "NaN"):
+            with self.subTest(raw=raw):
+                api = FakeApi()
+                api.variables[(REPO, slot_lease.ACTIVE_IDLE_MINUTES_VAR)] = raw
+                self.assertEqual(
+                    slot_lease.active_idle_limit_minutes(api, REPO),
+                    slot_lease.DEFAULT_ACTIVE_IDLE_MINUTES,
+                )
+                self.assertEqual(
+                    slot_lease.lease_ttl_seconds(api, REPO),
+                    int(slot_lease.DEFAULT_ACTIVE_IDLE_MINUTES * 60),
+                )
+
+                env_api = FakeApi()
+                with mock.patch.dict(
+                    os.environ, {slot_lease.ACTIVE_IDLE_MINUTES_VAR: raw}, clear=False
+                ):
+                    self.assertEqual(
+                        slot_lease.active_idle_limit_minutes(env_api, REPO),
+                        slot_lease.DEFAULT_ACTIVE_IDLE_MINUTES,
+                    )
+                    self.assertEqual(
+                        slot_lease.lease_ttl_seconds(env_api, REPO),
+                        int(slot_lease.DEFAULT_ACTIVE_IDLE_MINUTES * 60),
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

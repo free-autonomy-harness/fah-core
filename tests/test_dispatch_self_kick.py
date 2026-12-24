@@ -14,6 +14,8 @@ Org-wide cron starvation: расписание `core / dispatch` (`*/15`) отд
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import sys
 import unittest
@@ -346,6 +348,66 @@ class MainBehaviourTest(unittest.TestCase):
             self.assertEqual(dispatch_self_kick.kick_interval_minutes(), 15.0)
         with mock.patch.dict(os.environ, {"DISPATCH_KICK_MINUTES": "42"}):
             self.assertEqual(dispatch_self_kick.kick_interval_minutes(), 42.0)
+
+    def test_exception_logs_redact_secrets(self) -> None:
+        env_secret = "env_secret_value_123456"
+        pattern_secret = "ghp_1234567890abcdefghij123456"
+        msg = f"failed with {env_secret} and {pattern_secret}"
+
+        cases = [
+            (
+                "client_init",
+                mock.patch.object(
+                    dispatch_self_kick, "GitHub", side_effect=RuntimeError(msg)
+                ),
+                None,
+            ),
+            (
+                "runs_error",
+                None,
+                FakeGitHub(runs_error=GitHubError(500, msg, "u")),
+            ),
+            (
+                "dispatch_error",
+                None,
+                FakeGitHub(runs=[], dispatch_error=GitHubError(500, msg, "u")),
+            ),
+            (
+                "unexpected_main_error",
+                mock.patch.object(
+                    dispatch_self_kick, "_run", side_effect=RuntimeError(msg)
+                ),
+                None,
+            ),
+        ]
+        for label, patcher, fake in cases:
+            with self.subTest(label=label):
+                out = io.StringIO()
+                err = io.StringIO()
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "GH_TOKEN": env_secret,
+                        "GITHUB_REPOSITORY": "o/core",
+                        "HEALTH_TRIGGER_WORKFLOW": "",
+                    },
+                    clear=False,
+                ):
+                    with (
+                        contextlib.redirect_stdout(out),
+                        contextlib.redirect_stderr(err),
+                    ):
+                        if patcher is not None:
+                            with patcher:
+                                rc = dispatch_self_kick.main()
+                        else:
+                            assert fake is not None
+                            rc = run_kick(fake)
+                combined = out.getvalue() + err.getvalue()
+                self.assertEqual(rc, 0)
+                self.assertNotIn(env_secret, combined)
+                self.assertNotIn(pattern_secret, combined)
+                self.assertIn("***", combined)
 
 
 class WorkflowWiringTest(unittest.TestCase):
