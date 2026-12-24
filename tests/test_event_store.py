@@ -91,6 +91,14 @@ class EventStoreTest(unittest.TestCase):
         events = read_events(self.path, limit=2)
         self.assertEqual([item["run_id"] for item in events], ["1002", "1003"])
 
+    def test_read_skips_deeply_nested_line(self) -> None:
+        self.path.parent.mkdir(parents=True)
+        valid = json.dumps({"schema": SCHEMA, "id": "ok"}) + "\n"
+        self.path.write_bytes(
+            b"[" * 100_000 + b"]" * 100_000 + b"\n" + valid.encode("utf-8")
+        )
+        self.assertEqual([item["id"] for item in read_events(self.path)], ["ok"])
+
     def test_after_id_returns_only_newer_records(self) -> None:
         for run_id in ("1", "2", "3"):
             append_event(self.path, self.event(run_id=run_id))
