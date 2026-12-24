@@ -951,6 +951,51 @@ class DayFileTest(unittest.TestCase):
         self.assertIsNotNone(parsed)
         self.assertEqual(parsed["repos"][0]["tasks"][0]["number"], 24)
 
+    def test_multiple_markers_picks_last_valid_block(self) -> None:
+        """T57: при нескольких маркерах в файле дня берётся последний валидный блок."""
+        old_facts = {"version": 1, "date": "2026-12-07", "tasks": [{"number": 1}]}
+        new_facts = {"version": 2, "date": "2026-12-07", "repos": [{"alias": "sandbox", "tasks": [{"number": 2}]}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "2026-12-07.md"
+            path.write_text(
+                "# Хроника\n\n"
+                + chronicle.LEGACY_DAY_MARKER
+                + "\n\n```json\n"
+                + json.dumps(old_facts)
+                + "\n```\n\n"
+                + chronicle.DAY_MARKER
+                + "\n\n```json\n"
+                + json.dumps(new_facts)
+                + "\n```\n",
+                encoding="utf-8",
+            )
+            day, parsed, _raw = chronicle.parse_day_file(path)
+        self.assertEqual(day, "2026-12-07")
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["version"], 2)
+        self.assertEqual(parsed["repos"][0]["tasks"][0]["number"], 2)
+
+    def test_quoted_or_trailing_marker_does_not_override_actual_block(self) -> None:
+        """T57: маркер в цитате/теле или хвостовом тексте без json не ломает разбор."""
+        facts = {"version": 2, "date": "2026-12-07", "repos": [{"alias": "core", "tasks": [{"number": 9}]}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "2026-12-07.md"
+            path.write_text(
+                "# Хроника\n\n"
+                "Старый блок:\n"
+                f"> {chronicle.LEGACY_DAY_MARKER}\n\n"
+                f"{chronicle.LEGACY_DAY_MARKER}\n\n"
+                f"{chronicle.DAY_MARKER}\n\n```json\n"
+                + json.dumps(facts)
+                + "\n```\n\n"
+                + f"Примечание:\n{chronicle.LEGACY_DAY_MARKER}\n",
+                encoding="utf-8",
+            )
+            day, parsed, _raw = chronicle.parse_day_file(path)
+        self.assertEqual(day, "2026-12-07")
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["repos"][0]["tasks"][0]["number"], 9)
+
     def test_old_v2_day_without_new_fields_still_renders(self) -> None:
         """Старый v2-JSON (без merge-полей и details) читается новым сайтом."""
         old = {
@@ -1848,6 +1893,37 @@ class DayReposV1Test(unittest.TestCase):
     def test_v1_no_content_returns_empty(self) -> None:
         facts = {"version": 1, "date": "2026-12-01", "issue_repo": "o/core"}
         self.assertEqual(chronicle.day_repos({"date": "2026-12-01", "facts": facts}), [])
+
+    def test_v1_legacy_project_alias_is_canonicalized(self) -> None:
+        """T57: v1-вердикты с legacy alias'ом попадают в canonical-секцию."""
+        facts = {
+            "version": 1,
+            "date": "2026-12-01",
+            "issue_repo": "o/core",
+            "tasks": [],
+            "failures": [],
+            "verdicts": [
+                {"verdict": "done ✅", "project": "oauth-worker", "at": "2026-12-01T09:00:00Z"},
+                {"verdict": "done ✅", "project": "connection", "at": "2026-12-01T10:00:00Z"},
+            ],
+        }
+        entry = {"date": "2026-12-01", "facts": facts, "raw": ""}
+        repos = chronicle.day_repos(entry)
+        aliases = [group["alias"] for group in repos]
+        self.assertEqual(aliases, ["integrations", "oauth-worker-tool"])
+        html_out = chronicle.render_site([entry])
+        self.assertIn('id="r-integrations"', html_out)
+        self.assertIn('id="r-oauth-worker-tool"', html_out)
+        self.assertNotIn('id="r-connection"', html_out)
+        self.assertNotIn('id="r-oauth-worker"', html_out)
+
+    def test_task_done_conditions(self) -> None:
+        """T57: _task_done возвращает True при is_done или status закрыта/смержена."""
+        self.assertTrue(chronicle._task_done({"is_done": True, "status": "в работе"}))
+        self.assertTrue(chronicle._task_done({"is_done": False, "status": "закрыта"}))
+        self.assertTrue(chronicle._task_done({"status": "смержена"}))
+        self.assertFalse(chronicle._task_done({"is_done": False, "status": "PR"}))
+        self.assertFalse(chronicle._task_done({}))
 
 
 class SiteAuditOnceTest(unittest.TestCase):
