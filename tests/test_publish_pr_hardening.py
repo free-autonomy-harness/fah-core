@@ -1012,5 +1012,148 @@ class PublishIntegrationTest(unittest.TestCase):
         outcome.success.assert_not_called()
 
 
+class EmptyPrGuardTest(unittest.TestCase):
+    """A-16: empty-PR guard blocks reuse/push/merge when pr.head.sha == tip(base)."""
+
+    def test_guard_blocks_when_head_equals_base_tip(self) -> None:
+        from publish.pr import HeadSyncError, guard_non_empty_pr
+
+        tip = "a" * 40
+        api = mock.Mock()
+        api.branch_sha.return_value = tip
+        pr = {
+            "number": 24,
+            "head": {"sha": tip, "ref": "harness/issue-24-continue"},
+            "base": {"ref": "main"},
+        }
+        with self.assertRaises(HeadSyncError) as ctx:
+            guard_non_empty_pr(api, "o/target", pr, base_branch="main")
+        self.assertEqual(ctx.exception.classification, "empty_pr")
+        self.assertEqual(ctx.exception.head, tip)
+
+    def test_publish_reuse_empty_pr_triggers_guard_and_never_merges(self) -> None:
+        from contextlib import ExitStack
+        import tempfile
+        from types import SimpleNamespace
+
+        from publish import run as publish_run
+
+        tip = "a" * 40
+        core = mock.Mock()
+        core.issue_comments.return_value = []
+        core.get_issue.return_value = {
+            "number": 66,
+            "title": "[console] P6.4",
+            "body": "",
+            "labels": [{"name": "harness:continue"}, {"name": "target:sandbox"}],
+        }
+        target = mock.Mock()
+        target.branch_sha.return_value = tip
+        empty_pr = {
+            "number": 24,
+            "head": {"sha": tip, "ref": "harness/issue-66-continue"},
+            "base": {"ref": "main", "sha": tip},
+            "mergeable_state": "clean",
+            "html_url": "https://github.com/o/target/pull/24",
+        }
+        args = SimpleNamespace(
+            artifact_dir="artifact", target="sandbox", issue=66, run_id="777"
+        )
+        env = {
+            "ISSUE_REPO": "o/core",
+            "TARGET_REPO": "free-autonomy-harness/harness-sandbox",
+            "TARGET_TOKEN": "target-token",
+            "CORE_TOKEN": "core-token",
+        }
+        with ExitStack() as stack:
+            tmpdir = stack.enter_context(tempfile.TemporaryDirectory())
+            patch_file = Path(tmpdir) / "patch.diff"
+            patch_file.write_text("diff --git a/x.py b/x.py\n", encoding="utf-8")
+            stack.enter_context(mock.patch.dict(os.environ, env, clear=True))
+            stack.enter_context(
+                mock.patch.object(publish_run, "GitHub", side_effect=[core, target])
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    publish_run,
+                    "load_meta",
+                    return_value={"base_sha": tip, "route": "test"},
+                )
+            )
+            stack.enter_context(mock.patch.object(publish_run, "validate_meta"))
+            stack.enter_context(
+                mock.patch.object(
+                    publish_run, "load_patch", return_value=patch_file
+                )
+            )
+            stack.enter_context(mock.patch.object(publish_run, "clone_target"))
+            stack.enter_context(mock.patch.object(publish_run, "apply_patch"))
+            stack.enter_context(
+                mock.patch.object(
+                    publish_run,
+                    "take_state",
+                    return_value={"iteration": 2, "finished": True, "plan": []},
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(publish_run, "has_staged_changes", return_value=True)
+            )
+            stack.enter_context(
+                mock.patch.object(publish_run, "changed_files", return_value=["x.py"])
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    publish_run, "git", return_value=mock.Mock(stdout="")
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    publish_run,
+                    "guard_check",
+                    return_value={
+                        "ok": True,
+                        "violations": [],
+                        "requires_approval": False,
+                        "approval_paths": [],
+                        "files": ["x.py"],
+                    },
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    publish_run,
+                    "verify_in_copy",
+                    return_value={"ok": True, "checks": [{"name": "t", "ok": True}]},
+                )
+            )
+            stack.enter_context(mock.patch.object(publish_run, "commit_all"))
+            stack.enter_context(
+                mock.patch.object(publish_run, "head_sha", return_value="b" * 40)
+            )
+            stack.enter_context(
+                mock.patch.object(publish_run, "find_open_pr", return_value=empty_pr)
+            )
+            push = stack.enter_context(
+                mock.patch.object(publish_run, "push_branch")
+            )
+            merge = stack.enter_context(
+                mock.patch.object(publish_run, "merge_pr")
+            )
+            transient = stack.enter_context(
+                mock.patch.object(publish_run, "record_transient", return_value=1)
+            )
+            failure = stack.enter_context(
+                mock.patch.object(publish_run, "record_failure", return_value=1)
+            )
+            result = publish_run.publish(args)
+
+        self.assertEqual(result, 1)
+        push.assert_not_called()
+        merge.assert_not_called()
+        failure.assert_not_called()
+        transient.assert_called_once()
+        self.assertIn("empty PR guard", transient.call_args.args[3])
+
+
 if __name__ == "__main__":
     unittest.main()

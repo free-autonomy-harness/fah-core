@@ -57,6 +57,7 @@ from publish.pr import (  # noqa: E402
     close_pr,
     create_pr,
     find_open_pr,
+    guard_non_empty_pr,
     pr_body,
     refresh_pr_body,
     resolve_authoritative_head,
@@ -2964,6 +2965,9 @@ def publish(args: argparse.Namespace) -> int:
                 # а main не получил ни одного файла.
                 existing = find_open_pr(target_api, target_repo, head=branch, base=branch_name)
                 if existing:
+                    guard_non_empty_pr(
+                        target_api, target_repo, existing, base_branch=branch_name
+                    )
                     head = str(existing.get("head", {}).get("sha") or "")
                     # Финальные тесты на НАКОПЛЕННОМ коде: клон стоит на base,
                     # и без этого verify гонялся бы вхолостую на пустой базе,
@@ -3202,6 +3206,9 @@ def publish(args: argparse.Namespace) -> int:
             )
             existing = find_open_pr(target_api, target_repo, head=branch, base=branch_name)
             if existing:
+                guard_non_empty_pr(
+                    target_api, target_repo, existing, base_branch=branch_name
+                )
                 log(f"reusing open PR #{existing['number']} for {branch}")
                 # Resume: удалённая continue-ветка могла уйти вперёд после
                 # прошлой попытки. push_branch совмещает истории и возвращает
