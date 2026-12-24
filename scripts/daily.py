@@ -97,10 +97,47 @@ TEST_USER_MARKER = "<!-- test-user:verdict -->"
 # Сколько строк таблицы «Тестирующий юзер» показывает рендер; сборщик
 # отдаёт все сводки дневника (иначе часть вердиктов терялась бы по пути).
 TEST_USER_LIMIT = 10
-# P4.2: fah-connection (Telegram и др.) — внешний репо-лист, куда
+# A-39: identity-карта owner/repos — в fah.config.yml; канонический
+# загрузчик живёт в scripts/common.py, но этот модуль документированно
+# самодостаточен (только stdlib, без scripts.common), поэтому здесь
+# зеркальный мини-парсер того же блока + тот же хеш-пин карты
+# (REPO_MAP_SHA256 в common.py; расхождение = fail-closed).
+_REPO_MAP_SHA256 = (
+    "610077fd48a4db0ef5d8d0f72ff1cf93118baf4d87a8d18134606542e05fdcc0"
+)
+
+
+def _canonical_repo(role: str) -> str:
+    cfg = Path(__file__).resolve().parents[1] / "fah.config.yml"
+    owner = ""
+    repos: dict[str, str] = {}
+    in_repos = False
+    for raw in cfg.read_text(encoding="utf-8").splitlines():
+        line = raw.split("#", 1)[0].rstrip()
+        if not line.strip():
+            continue
+        if not line.startswith((" ", "\t")):
+            in_repos = line.strip() == "repos:"
+            if line.startswith("owner:"):
+                owner = line.split(":", 1)[1].strip().strip("\"'")
+            continue
+        if in_repos and ":" in line:
+            key, _, val = line.partition(":")
+            repos[key.strip()] = val.strip().strip("\"'")
+    digest = hashlib.sha256(
+        json.dumps(
+            {"owner": owner, "repos": repos}, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+    ).hexdigest()
+    if not owner or role not in repos or digest != _REPO_MAP_SHA256:
+        raise ValueError(f"daily: карта owner/repos в fah.config.yml не сходится с пином (role={role})")
+    return f"{owner}/{repos[role]}"
+
+
+# P4.2: внешний integrations-лист (роль connection в карте), куда
 # daily шлёт repository_dispatch. Отдельный от core токен обязателен:
 # core-scoped GH_TOKEN на внешнем репо отвечает 403.
-INTEGRATIONS_DEFAULT_REPO = "free-autonomy-harness/fah-connection"
+INTEGRATIONS_DEFAULT_REPO = _canonical_repo("connection")
 INTEGRATIONS_EVENT_TYPE = "harness-event"
 
 # A/B-эксперименты (пары памяти) — issue с маркером `<!-- ab-pair:pairN -->`.

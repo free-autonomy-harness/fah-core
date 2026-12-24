@@ -46,6 +46,7 @@ from scripts.common import (  # noqa: E402
     PROJECT_LABEL,
     GitHub,
     TARGETS_DIR,
+    canonical_repo,
     issue_labels,
     load_target,
 )
@@ -303,7 +304,7 @@ def migrate(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo", default="free-autonomy-harness/fah-core")
+    parser.add_argument("--repo", default=canonical_repo("core"))
     parser.add_argument("--alias", action="append", help="только этот target (можно несколько)")
     parser.add_argument("--apply", action="store_true", help="реальная линковка (иначе dry-run)")
     parser.add_argument("--include-closed", action="store_true", help="и закрытые issues (для полноты дерева)")

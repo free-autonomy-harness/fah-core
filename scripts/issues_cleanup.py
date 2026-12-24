@@ -39,6 +39,7 @@ from scripts.common import (  # noqa: E402
     GIVE_UP_LABEL,
     GitHub,
     HarnessError,
+    canonical_repo,
     redact_obj,
 )
 
@@ -441,7 +442,7 @@ def _threshold(value: str) -> float:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo", default="free-autonomy-harness/fah-core")
+    parser.add_argument("--repo", default=canonical_repo("core"))
     parser.add_argument("--ab-age-hours", type=_threshold, default=24.0)
     parser.add_argument("--failed-age-days", type=_threshold, default=3.0)
     parser.add_argument("--dry-age-days", type=_threshold, default=3.0)

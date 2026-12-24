@@ -82,7 +82,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.common import DEFAULT_API, GitHub, GitHubError, HarnessError, issue_labels, load_target  # noqa: E402
+from scripts.common import DEFAULT_API, GitHub, GitHubError, HarnessError, canonical_repo, issue_labels, load_target  # noqa: E402
 from scripts.slot_lease import (  # noqa: E402
     SlotBusyError,
     acquire_slot_lease,
@@ -1966,6 +1966,18 @@ class Batch:
         self.report["status"] = self.status
         write_report(self.report_path, self.report)
 
+def _resolve_repo_role(value: Any) -> str:
+    """Манифест A-39: значение — роль карты (core/work/…) или готовый
+    owner/name (обратная совместимость со старыми манифестами)."""
+    text = str(value or "").strip()
+    if "/" not in text and text:
+        try:
+            return canonical_repo(text)
+        except Exception:
+            return text
+    return text
+
+
 def build_config(args: argparse.Namespace) -> dict[str, Any]:
     manifest: dict[str, Any] = {}
     if args.pairs_file:
@@ -2010,14 +2022,14 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
         raise HarnessError("нужен --model-route (или model_route в манифесте)")
     issue_repo = (
         args.issue_repo
-        or manifest.get("issue_repo")
+        or _resolve_repo_role(manifest.get("issue_repo"))
         or os.environ.get("HARNESS_CORE_REPO", "").strip()
         or os.environ.get("GITHUB_REPOSITORY", "").strip()
     )
     if not issue_repo:
         raise HarnessError("issue repo не задан: --issue-repo, model в манифесте или env HARNESS_CORE_REPO/GITHUB_REPOSITORY")
     owner = issue_repo.split("/", 1)[0]
-    work_repo = args.work_repo or manifest.get("work_repo") or os.environ.get("WORK_REPO", "").strip() or f"{owner}/fah-work"
+    work_repo = args.work_repo or _resolve_repo_role(manifest.get("work_repo")) or os.environ.get("WORK_REPO", "").strip() or f"{owner}/fah-work"
     target_manifest = load_target(target)
     target_repo = target_manifest["repo"]
 

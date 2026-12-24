@@ -25,13 +25,13 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.common import GitHub, HarnessError, redact_obj  # noqa: E402
+from scripts.common import GitHub, HarnessError, canonical_repo, redact_obj  # noqa: E402
 
 HARNESS_REPOS = [
-    "free-autonomy-harness/fah-core",
-    "free-autonomy-harness/fah-work",
-    "free-autonomy-harness/fah-verify",
-    "free-autonomy-harness/fah-manage-settings",
+    canonical_repo("core"),
+    canonical_repo("work"),
+    canonical_repo("verify"),
+    canonical_repo("manage"),
 ]
 PR_MERGE_RE = re.compile(r"merge pull request|\(#\d+\)", re.IGNORECASE)
 TARGET_RE = re.compile(r"target:([a-z0-9_-]+)")
@@ -47,7 +47,7 @@ def audit(
     days: int,
     now: datetime | None = None,
     diary_issue: int = 15,
-    issue_repo: str = "free-autonomy-harness/fah-core",
+    issue_repo: str = canonical_repo("core"),
 ) -> dict[str, Any]:
     now = now or datetime.now(timezone.utc)
     since = now - timedelta(days=days)
@@ -176,7 +176,7 @@ def render_markdown(report: dict[str, Any]) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--days", type=int, default=7)
-    parser.add_argument("--issue-repo", default="free-autonomy-harness/fah-core")
+    parser.add_argument("--issue-repo", default=canonical_repo("core"))
     parser.add_argument("--diary-issue", type=int, default=15)
     parser.add_argument("--out", type=Path, default=Path("audit-autonomy.json"))
     parser.add_argument("--markdown", type=Path, default=Path("audit-autonomy.md"))
