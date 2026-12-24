@@ -71,6 +71,7 @@ from scripts.slot_lease import (  # noqa: E402
 from scripts import subissues  # noqa: E402
 from scripts import target_register  # noqa: E402
 from scripts.deps import DependencyChecker, DepStatus, dep_status_detail  # noqa: E402
+from scripts.nvidia_key import select_secret_name  # noqa: E402
 from scripts.target_register import new_target_manifest  # noqa: E402
 # merge-failure (U3): сигнал merger'а планируется теми же чистыми функциями,
 # что и U1/U4 unconfirmed-issue. Импорт не тянет сеть: модули чистые.
@@ -2507,7 +2508,7 @@ def call_triage_model(
 ) -> str:
     """Один вызов chat-completions для triage; текст ответа или HarnessError."""
     if not api_key:
-        raise HarnessError("NVIDIA_API_KEY is not set")
+        raise HarnessError("NVIDIA API key is not set")
     data = _nim_post(
         NVIDIA_TRIAGE_URL,
         {
@@ -4101,17 +4102,28 @@ def _triage_create_repo(
     return TRIAGE_DEFERRED
 
 
-def _llm_triage(text: str) -> dict[str, Any] | None:
+def _llm_triage(text: str, *, discriminator: int = 0) -> dict[str, Any] | None:
     """Спросить модель triage; любой сбой → None (fail-soft к clarify)."""
-    api_key = os.environ.get("NVIDIA_API_KEY", "").strip()
+    try:
+        secret_name = select_secret_name(
+            _load_fah_config(), os.environ, "issue", discriminator=discriminator
+        )
+    except ValueError as exc:
+        log(
+            "triage: ключ Q1 не выбран "
+            f"({redact_secret_values(str(exc))}) — fail-soft к clarify"
+        )
+        return None
+    api_key = os.environ.get(secret_name, "").strip()
     if not api_key:
-        log("triage: NVIDIA_API_KEY не задан — fail-soft к clarify")
+        log(f"triage: {secret_name} не задан — fail-soft к clarify")
         return None
     model = os.environ.get(TRIAGE_MODEL_ENV, "").strip() or DEFAULT_TRIAGE_MODEL
     try:
         raw = call_triage_model(text, model=model, api_key=api_key)
     except HarnessError as exc:
-        log(f"triage: модель недоступна: {_triage_short(redact_secret_values(str(exc)), 160)}")
+        detail = str(exc).replace(api_key, "***")
+        log(f"triage: модель недоступна: {_triage_short(redact_secret_values(detail), 160)}")
         return None
     decision = parse_triage_response(raw)
     if decision is None:
@@ -4181,7 +4193,7 @@ def triage_issue(
         }
         source = "детерминированная фраза"
     else:
-        decision = _llm_triage(text)
+        decision = _llm_triage(text, discriminator=number)
         source = "LLM"
         if decision is None:
             # Без NVIDIA_API_KEY/сети очевидные задачи не должны вставать:

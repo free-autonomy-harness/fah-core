@@ -7,6 +7,8 @@
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import sys
@@ -365,21 +367,126 @@ class DeterministicTargetTest(unittest.TestCase):
 
 
 class LlmTriageTest(unittest.TestCase):
+    @staticmethod
+    def _clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+        blocked = {
+            "NVIDIA_API_KEY",
+            "CORE_NVIDIA_API_KEY",
+            *(f"NVIDIA_API_KEY_{i}" for i in range(1, 17)),
+        }
+        env = {k: v for k, v in os.environ.items() if k not in blocked}
+        if extra:
+            env.update(extra)
+        return env
+
     def test_no_api_key_fails_soft(self) -> None:
-        env = {k: v for k, v in os.environ.items() if k != "NVIDIA_API_KEY"}
-        with mock.patch.dict(os.environ, env, clear=True):
+        with mock.patch.dict(os.environ, self._clean_env(), clear=True):
             self.assertIsNone(dispatch._llm_triage("Задача"))
 
     def test_model_error_fails_soft(self) -> None:
-        with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "k"}, clear=False), \
+        with mock.patch.dict(os.environ, self._clean_env({"NVIDIA_API_KEY": "k"}), clear=True), \
              mock.patch.object(dispatch, "call_triage_model", side_effect=HarnessError("451")):
             self.assertIsNone(dispatch._llm_triage("Задача"))
 
     def test_valid_json_passes(self) -> None:
-        with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "k"}, clear=False), \
+        with mock.patch.dict(os.environ, self._clean_env({"NVIDIA_API_KEY": "k"}), clear=True), \
              mock.patch.object(dispatch, "call_triage_model", return_value='{"action": "clarify"}'):
             decision = dispatch._llm_triage("Задача")
         self.assertEqual(decision["action"], "clarify")
+
+    def test_selects_q1_odd_key_by_discriminator(self) -> None:
+        seen: list[str] = []
+
+        def fake_call(text: str, *, model: str, api_key: str) -> str:
+            seen.append(api_key)
+            return '{"action": "clarify"}'
+
+        env = self._clean_env({
+            "NVIDIA_API_KEY_1": "vk-odd-1-secret",
+            "NVIDIA_API_KEY_2": "vk-even-2-secret",
+            "NVIDIA_API_KEY_3": "vk-odd-3-secret",
+        })
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(dispatch, "call_triage_model", side_effect=fake_call):
+            dispatch._llm_triage("Задача", discriminator=0)
+            dispatch._llm_triage("Задача", discriminator=1)
+        self.assertEqual(seen, ["vk-odd-1-secret", "vk-odd-3-secret"])
+
+    def test_config_alias_takes_priority_over_odd_keys(self) -> None:
+        seen: list[str] = []
+
+        def fake_call(text: str, *, model: str, api_key: str) -> str:
+            seen.append(api_key)
+            return '{"action": "clarify"}'
+
+        env = self._clean_env({
+            "NVIDIA_API_KEY": "vk-alias-base-secret",
+            "NVIDIA_API_KEY_1": "vk-odd-1-secret",
+            "NVIDIA_API_KEY_3": "vk-odd-3-secret",
+        })
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(dispatch, "call_triage_model", side_effect=fake_call):
+            dispatch._llm_triage("Задача", discriminator=1)
+        self.assertEqual(seen, ["vk-alias-base-secret"])
+
+    def test_q2_only_key_is_ignored_and_fails_soft(self) -> None:
+        env = self._clean_env({"NVIDIA_API_KEY_2": "vk-even-2-secret"})
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(dispatch, "call_triage_model") as call_mock, \
+             contextlib.redirect_stdout(buf):
+            decision = dispatch._llm_triage("Задача")
+        self.assertIsNone(decision)
+        call_mock.assert_not_called()
+        self.assertNotIn("vk-even-2-secret", buf.getvalue())
+
+    def test_invalid_config_fails_soft_without_crashing(self) -> None:
+        env = self._clean_env({"NVIDIA_API_KEY_1": "vk-odd-1-secret"})
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(
+                 dispatch,
+                 "_load_fah_config",
+                 return_value={"providers": {"nvidia": {"queue": "service"}}},
+             ), \
+             mock.patch.object(dispatch, "call_triage_model") as call_mock, \
+             contextlib.redirect_stdout(buf):
+            decision = dispatch._llm_triage("Задача")
+        self.assertIsNone(decision)
+        call_mock.assert_not_called()
+        self.assertNotIn("vk-odd-1-secret", buf.getvalue())
+
+    def test_no_secret_value_leak_on_selector_or_model_error(self) -> None:
+        q2_secret = "vk-secret-q2-do-not-leak"
+        q1_secret = "vk-secret-q1-do-not-leak"
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, self._clean_env({"NVIDIA_API_KEY_2": q2_secret}), clear=True), \
+             contextlib.redirect_stdout(buf):
+            self.assertIsNone(dispatch._llm_triage("Задача"))
+        with mock.patch.dict(os.environ, self._clean_env({"NVIDIA_API_KEY_1": q1_secret}), clear=True), \
+             mock.patch.object(dispatch, "call_triage_model", side_effect=HarnessError(f"bad {q1_secret}")), \
+             contextlib.redirect_stdout(buf):
+            self.assertIsNone(dispatch._llm_triage("Задача"))
+        output = buf.getvalue()
+        self.assertNotIn(q2_secret, output)
+        self.assertNotIn(q1_secret, output)
+
+    def test_triage_issue_passes_number_as_discriminator(self) -> None:
+        api = mock.MagicMock()
+        seen: list[str] = []
+
+        def fake_call(text: str, *, model: str, api_key: str) -> str:
+            seen.append(api_key)
+            return '{"action": "clarify"}'
+
+        env = self._clean_env({
+            "NVIDIA_API_KEY_1": "vk-odd-1-secret",
+            "NVIDIA_API_KEY_3": "vk-odd-3-secret",
+        })
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(dispatch, "call_triage_model", side_effect=fake_call):
+            dispatch.triage_issue(api, "o/core", 41, issue(41, body="неоднозначно"), [])
+        self.assertEqual(seen, ["vk-odd-3-secret"])
 
 
 class TriageCreateRepoGatesTest(unittest.TestCase):
