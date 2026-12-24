@@ -56,7 +56,7 @@ class ChronicleWorkflowTest(unittest.TestCase):
         self.assertIn('--date "$DAY"', step["run"])
         self.assertIn('--out "$OUT"', step["run"])
         env = step["env"]
-        self.assertEqual(env["ISSUE_REPO"], "${{ github.event.inputs.issue_repo || 'free-autonomy-harness/fah-core' }}")
+        self.assertEqual(env["ISSUE_REPO"], "${{ github.event.inputs.issue_repo || format('{0}/fah-core', github.repository_owner) }}")
         self.assertEqual(env["DIARY_ISSUE"], "${{ github.event.inputs.diary_issue || '15' }}")
         self.assertEqual(env["DAY"], "${{ github.event.inputs.date || '' }}")
         self.assertIn("GH_TOKEN", env)

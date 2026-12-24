@@ -50,7 +50,7 @@ on:
         description: "owner/fah-core (источник фактов)"
         required: false
         type: string
-        default: "free-autonomy-harness/fah-core"
+        default: ""
       diary_issue:
         description: "issue-дневник в fah-core"
         required: false
@@ -60,7 +60,7 @@ on:
         description: "owner/fah-chronicle (куда публикуем)"
         required: false
         type: string
-        default: "free-autonomy-harness/fah-chronicle"
+        default: ""
       base_branch:
         description: "base-ветка репозитория-хроники"
         required: false
@@ -107,7 +107,7 @@ jobs:
       - name: Resolve repo names
         id: repos
         env:
-          CHRONICLE_REPO: ${{ github.event.inputs.chronicle_repo || 'free-autonomy-harness/fah-chronicle' }}
+          CHRONICLE_REPO: ${{ github.event.inputs.chronicle_repo || format('{0}/fah-chronicle', github.repository_owner) }}
         run: |
           echo "name=${CHRONICLE_REPO##*/}" >> "$GITHUB_OUTPUT"
           echo "full=$CHRONICLE_REPO" >> "$GITHUB_OUTPUT"
@@ -193,7 +193,7 @@ jobs:
       - name: Collect day (fah-core → YYYY-MM/YYYY-MM-DD.md)
         env:
           GH_TOKEN: ${{ steps.core-token.outputs.token }}
-          ISSUE_REPO: ${{ github.event.inputs.issue_repo || 'free-autonomy-harness/fah-core' }}
+          ISSUE_REPO: ${{ github.event.inputs.issue_repo || format('{0}/fah-core', github.repository_owner) }}
           DIARY_ISSUE: ${{ github.event.inputs.diary_issue || '15' }}
           DAY: ${{ github.event.inputs.date || '' }}
           OUT: chronicle

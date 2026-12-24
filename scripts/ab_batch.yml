@@ -42,8 +42,10 @@ arm_profiles:
 
 target: fain
 model_route: nemotron-super-vl-nvidia
-issue_repo: free-autonomy-harness/fah-core
-work_repo: free-autonomy-harness/fah-work
+# A-39: роли из карты owner/repos (fah.config.yml), не литералы;
+# ab_batch.py резолвит роль через canonical_repo().
+issue_repo: core
+work_repo: work
 
 pairs:
   - { pair: pair11, baseline: 46, retrieved: 47 }

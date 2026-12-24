@@ -81,6 +81,7 @@ from scripts.common import (  # noqa: E402
     GitHub,
     HarnessError,
     TARGETS_DIR,
+    canonical_repo,
     TARGET_ALIAS_DRIFT,
     contains_secret_value,
     env,
@@ -101,7 +102,7 @@ from scripts.premerge_gate import (  # noqa: E402
 )
 from scripts.daily import TEST_USER_MARKER, parse_test_user_fields  # noqa: E402
 
-DEFAULT_ISSUE_REPO = "free-autonomy-harness/fah-core"
+DEFAULT_ISSUE_REPO = canonical_repo("core")
 DEFAULT_DIARY_ISSUE = 15
 DEFAULT_CHRONICLE_REPO = "fah-chronicle"
 CHRONICLE_REPO_ENV = "HARNESS_CHRONICLE_REPO"

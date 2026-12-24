@@ -56,7 +56,7 @@ class AbCompareWorkflowTest(unittest.TestCase):
         self.assertFalse(core[0]["with"]["persist-credentials"])
         self.assertEqual(len(leaf), 1)
         with_block = leaf[0]["with"]
-        self.assertEqual(with_block["repository"], "free-autonomy-harness/fah-shell")
+        self.assertEqual(with_block["repository"], "${{ format('{0}/fah-shell', github.repository_owner) }}")
         self.assertEqual(with_block["ref"], "main")
         self.assertEqual(with_block["path"], "fah-shell")
         self.assertEqual(

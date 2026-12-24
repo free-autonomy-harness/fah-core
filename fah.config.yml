@@ -1,3 +1,20 @@
+# Identity репозиториев харнеса (A-39): плоские owner + repos (роль →
+# каноническое имя БЕЗ owner). Единый источник сверки имён в коде —
+# canonical_repo() лоадера (scripts/common.py): карта сверяется с
+# REPO_ANCHOR-пином там и в остальных репо, дрейф = fail-closed.
+# Rename fah-manage-settings → fah-manage делается правкой ЭТОГО блока
+# (и пина) во всех репо одним проходом, не поиском литералов по коду.
+owner: free-autonomy-harness
+repos:
+  core: fah-core
+  manage: fah-manage-settings
+  verify: fah-verify
+  work: fah-work
+  shell: fah-shell
+  docs: fah-docs
+  connection: fah-connection
+  console: fah-console
+
 # Декларативный конфиг репозитория (секретных значений здесь нет).
 # models.<alias> описывает decision-модель Nemotron (NVIDIA): key_env — ИМЯ
 # env-переменной с ключом (сам ключ в репозиторий не попадает), queue —

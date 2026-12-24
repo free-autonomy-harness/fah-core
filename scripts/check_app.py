@@ -17,7 +17,13 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-DEFAULT_REPO = "free-autonomy-harness/fah-core"
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.common import canonical_repo  # noqa: E402
+
+DEFAULT_REPO = canonical_repo("core")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 

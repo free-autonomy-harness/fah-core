@@ -108,7 +108,7 @@ jobs:
       - name: Resolve integrations repo (P4.2)
         id: integrations
         env:
-          INTEGRATIONS_REPO: ${{ vars.INTEGRATIONS_REPO || 'free-autonomy-harness/fah-connection' }}
+          INTEGRATIONS_REPO: ${{ vars.INTEGRATIONS_REPO || format('{0}/fah-connection', github.repository_owner) }}
         run: |
           name="${INTEGRATIONS_REPO#*/}"
           if [ -z "$name" ]; then
@@ -142,7 +142,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.core-token.outputs.token }}
           INTEGRATIONS_GH_TOKEN: ${{ steps.integrations-token.outputs.token }}
-          INTEGRATIONS_REPO: ${{ vars.INTEGRATIONS_REPO || 'free-autonomy-harness/fah-connection' }}
+          INTEGRATIONS_REPO: ${{ vars.INTEGRATIONS_REPO || format('{0}/fah-connection', github.repository_owner) }}
           DIARY_ISSUE: ${{ github.event.inputs.diary_issue || '15' }}
           # A3+: стоимость дня читает usage-артефакты прогонов work-репо.
           # Токен core имеет scope только на core, поэтому артефакты work

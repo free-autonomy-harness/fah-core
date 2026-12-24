@@ -240,7 +240,7 @@ class AbBatchWorkflowTest(unittest.TestCase):
             s for s in self.steps
             if s.get("uses") == "actions/checkout@v4" and (s.get("with") or {}).get("repository")
         )
-        self.assertEqual(checkout["with"]["repository"], "free-autonomy-harness/fah-shell")
+        self.assertEqual(checkout["with"]["repository"], "${{ format('{0}/fah-shell', github.repository_owner) }}")
         self.assertEqual(checkout["with"]["ref"], "main")
         self.assertEqual(checkout["with"]["path"], "fah-shell")
         self.assertEqual(

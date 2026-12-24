@@ -255,7 +255,7 @@ jobs:
       - name: Checkout fah-shell (probe_budget)
         uses: actions/checkout@v4
         with:
-          repository: free-autonomy-harness/fah-shell
+          repository: ${{ format('{0}/fah-shell', github.repository_owner) }}
           ref: main
           token: ${{ steps.fah-shell-token.outputs.token }}
           path: fah-shell
