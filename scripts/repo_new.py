@@ -55,6 +55,18 @@ MAX_ERROR_BODY = 64 * 1024
 # URL в тексте ошибки: path caller-controlled (2MB path → 2MB сообщение),
 # в отчёт/лог показываем только начало.
 MAX_ERROR_URL = 300
+# reason/timeout/текст HTTPException тоже внешние: та же редакция токена и cap.
+MAX_ERROR_REASON = 300
+# Имя репо, шаблон и full_name в тексте ошибки тоже caller-controlled
+# (2MB имя → 2MB сообщение): тот же cap, что у URL.
+MAX_ERROR_FIELD = 300
+# Сниппет невалидного JSON: repr(200 байт) раздувается до 800 символов
+# (\xNN escapes). Вместе с capped URL и префиксом сообщение должно
+# оставаться ≤1000 символов.
+MAX_ERROR_SNIPPET = 500
+# Финальный cap сообщения RepoError: несколько capped полей вместе
+# (full_name + branch + path) не должны давать больше 1000 символов.
+MAX_ERROR_MESSAGE = 1000
 
 
 def _clip(text: str, limit: int) -> str:
@@ -62,6 +74,41 @@ def _clip(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return text[:limit] + f"...[{len(text) - limit} chars clipped]"
+
+
+def _cap_message(text: str, limit: int = MAX_ERROR_MESSAGE) -> str:
+    """Финальный cap сообщения: суффикс входит в лимит, len(result) ≤ limit."""
+    if len(text) <= limit:
+        return text
+    suffix = "...[truncated]"
+    return text[: limit - len(suffix)] + suffix
+
+
+# Минимальный хвостовой префикс секрета, который считаем утечкой: короткие
+# совпадения (1-3 символа) слишком вероятны в обычном тексте.
+MIN_SECRET_TAIL = 4
+
+
+def _secret_tail_size(text: str | bytes, secret: str | bytes) -> int:
+    """Длина хвоста text, совпадающего с префиксом секрета (0 — нет)."""
+    limit = min(len(secret) - 1, len(text))
+    for size in range(limit, MIN_SECRET_TAIL - 1, -1):
+        if text.endswith(secret[:size]):
+            return size
+    return 0
+
+
+def _mask_secret_tail(text: str, secret: str) -> str:
+    """Замаскировать хвост text, если это префикс секрета (токен разрезан cap'ом).
+
+    Тело ответа читается с лимитом MAX_ERROR_BODY: токен на границе может
+    выжить частично (например, первые 8 символов). Полное вхождение к этому
+    моменту уже заменено; здесь добиваем именно хвостовой огрызок.
+    """
+    if not secret:
+        return text
+    size = _secret_tail_size(text, secret)
+    return text[:-size] + "***" if size else text
 
 
 REPO_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,38}$")
@@ -89,7 +136,7 @@ class RepoError(RuntimeError):
     def __init__(
         self, message: str, *, status: int = 0, body: str = "", url: str = ""
     ) -> None:
-        super().__init__(message)
+        super().__init__(_cap_message(message))
         self.status = status
         self.body = body
         self.url = url
@@ -118,11 +165,15 @@ class GitHub:
         self.api = api.rstrip("/")
 
     # ------------------------------------------------------------------ HTTP
+    def _redact(self, text: str) -> str:
+        """Убрать токен из внешнего текста ошибки (defense-in-depth)."""
+        if self.token:
+            return text.replace(self.token, "***")
+        return text
+
     def _display_url(self, url: str) -> str:
         """URL для текста ошибки: без токена и с cap (path caller-controlled)."""
-        if self.token:
-            url = url.replace(self.token, "***")
-        return _clip(url, MAX_ERROR_URL)
+        return _clip(self._redact(url), MAX_ERROR_URL)
 
     def request(self, method: str, path: str, data: Any = None) -> Any:
         """Один запрос к API; JSON-ответ или RepoError со статусом."""
@@ -145,23 +196,58 @@ class GitHub:
                 payload = resp.read()
         except urllib.error.HTTPError as exc:
             # Тело ошибки читаем с cap: оно внешнее и может быть любого размера.
-            body = exc.read(MAX_ERROR_BODY).decode("utf-8", "replace")
+            try:
+                raw_body = exc.read(MAX_ERROR_BODY)
+            except (http.client.IncompleteRead, OSError, ValueError) as read_exc:
+                # Усечённое/битое тело не должно вылетать наружу сырым
+                # исключением: короткий RepoError. Статус сохраняем — на него
+                # смотрят идемпотентные ветки ensure_*/put_repo_variable.
+                raise RepoError.api(
+                    exc.code,
+                    f"<error body unreadable: {type(read_exc).__name__}>",
+                    shown_url,
+                ) from exc
+            body = raw_body.decode("utf-8", "replace")
             if self.token:
                 # Тело ответа внешнее: токен не должен попасть в текст ошибки.
                 body = body.replace(self.token, "***")
+                # Cap мог разрезать токен на границе чтения: хвостовой
+                # префикс секрета тоже не показываем.
+                body = _mask_secret_tail(body, self.token)
             raise RepoError.api(exc.code, body, shown_url) from exc
         except urllib.error.URLError as exc:
+            # reason внешний: редактируем токен и обрезаем, как URL.
+            reason = _clip(self._redact(str(exc.reason)), MAX_ERROR_REASON)
             raise RepoError(
-                f"GitHub API network error for {shown_url}: {exc.reason}",
+                f"GitHub API network error for {shown_url}: {reason}",
                 url=shown_url,
             ) from exc
         except TimeoutError as exc:
             # socket timeout (urllib может не завернуть его в URLError).
-            raise RepoError(f"GitHub API timeout for {shown_url}: {exc}", url=shown_url) from exc
-        except http.client.HTTPException as exc:
-            # RemoteDisconnected/IncompleteRead/BadStatusLine и т.п.
+            detail = _clip(self._redact(str(exc)), MAX_ERROR_REASON)
             raise RepoError(
-                f"GitHub API protocol error for {shown_url}: {exc!r}", url=shown_url
+                f"GitHub API timeout for {shown_url}: {detail}", url=shown_url
+            ) from exc
+        except http.client.HTTPException as exc:
+            # RemoteDisconnected/IncompleteRead/BadStatusLine/InvalidURL и т.п.
+            # str(exc) внешний: у InvalidURL он несёт весь URL (path
+            # caller-controlled). Поэтому не {exc!r} целиком, а редакция
+            # токена + cap, как у URL.
+            detail = _clip(self._redact(str(exc)), MAX_ERROR_REASON)
+            raise RepoError(
+                f"GitHub API protocol error for {shown_url}: "
+                f"{type(exc).__name__}: {detail}",
+                url=shown_url,
+            ) from exc
+        except OSError as exc:
+            # ConnectionResetError и прочие OSError на resp.read() успешного
+            # ответа: соединение может оборваться уже после заголовков.
+            # URLError/TimeoutError (тоже OSError) пойманы выше.
+            detail = _clip(self._redact(str(exc)), MAX_ERROR_REASON)
+            raise RepoError(
+                f"GitHub API network error for {shown_url}: "
+                f"{type(exc).__name__}: {detail}",
+                url=shown_url,
             ) from exc
         if not payload:
             return None
@@ -170,11 +256,22 @@ class GitHub:
         except (ValueError, RecursionError) as exc:
             # ValueError покрывает JSONDecodeError и лимит 4300 цифр у int;
             # RecursionError — глубокая вложенность. Ответ API внешний.
-            snippet = repr(payload[:200])
+            prefix = payload[:200]
+            if self.token:
+                # Cap 200 мог разрезать токен на границе: хвостовой префикс
+                # секрета прячем до repr (как _mask_secret_tail для тела).
+                secret = self.token.encode("utf-8", "replace")
+                size = _secret_tail_size(prefix, secret)
+                if size:
+                    prefix = prefix[:-size] + b"***"
+            snippet = repr(prefix)
             if self.token:
                 # Обрезок тела внешний: токен не должен попасть в текст ошибки.
                 snippet = snippet.replace(self.token, "***")
-            raise RepoError(f"invalid JSON from {shown_url}: {snippet}", url=shown_url) from exc
+            snippet = _clip(snippet, MAX_ERROR_SNIPPET)
+            raise RepoError(
+                f"invalid JSON from {shown_url}: {snippet}", url=shown_url
+            ) from exc
 
     def get(self, path: str) -> Any:
         return self.request("GET", path)
@@ -247,7 +344,8 @@ class GitHub:
         expected = str(homepage or "").strip()
         if not expected:
             raise RepoError(
-                f"ensure_homepage {full_name}: пустой homepage — "
+                f"ensure_homepage {_clip(str(full_name), MAX_ERROR_FIELD)}: "
+                "пустой homepage — "
                 "Pages URL неизвестен (owner пуст), ставить нечего"
             )
         current = str((self.get_repo(full_name) or {}).get("homepage") or "").strip()
@@ -279,8 +377,11 @@ class GitHub:
         current = self.get(f"/repos/{full_name}/pages") or {}
         if str(current.get("build_type") or "") == "workflow":
             raise RepoError(
-                f"Pages для {full_name} уже на workflow-сборке: branch-деплой "
-                f"({branch}{path}) включить нельзя — отключите workflow Pages "
+                f"Pages для {_clip(str(full_name), MAX_ERROR_FIELD)} уже на "
+                f"workflow-сборке: branch-деплой "
+                f"({_clip(str(branch), MAX_ERROR_FIELD)}"
+                f"{_clip(str(path), MAX_ERROR_FIELD)}) включить нельзя — "
+                "отключите workflow Pages "
                 "или выберите другой репозиторий/имя"
             )
         source = current.get("source") or {}
@@ -814,22 +915,28 @@ def plan_repo_bootstrap(
     """
     if template not in (TEMPLATE_VITE, TEMPLATE_LEAF):
         raise RepoError(
-            f"unsupported template {template!r}: expected "
+            f"unsupported template {_clip(repr(template), MAX_ERROR_FIELD)}: "
+            f"expected "
             f"'{TEMPLATE_VITE}' or '{TEMPLATE_LEAF}' (#228: template обязателен "
             "и валидируется до плана)"
         )
     name = validate_repo_name(name)
     if template not in ("vite", TEMPLATE_LEAF):
         raise RepoError(
-            f"invalid template {template!r}: ожидается 'vite' или 'leaf'"
+            f"invalid template {_clip(repr(template), MAX_ERROR_FIELD)}: "
+            "ожидается 'vite' или 'leaf'"
         )
     if template == TEMPLATE_LEAF:
         leaf_alias = str(alias or "").strip()
         if leaf_alias and not ALIAS_RE.fullmatch(leaf_alias):
-            raise RepoError(f"invalid target alias {alias!r}")
+            raise RepoError(
+                f"invalid target alias {_clip(repr(alias), MAX_ERROR_FIELD)}"
+            )
         return _leaf_plan(name, org=org, alias=leaf_alias or name)
     if not ALIAS_RE.fullmatch(str(alias or "")):
-        raise RepoError(f"invalid target alias {alias!r}")
+        raise RepoError(
+            f"invalid target alias {_clip(repr(alias), MAX_ERROR_FIELD)}"
+        )
     full_name = f"{org}/{name}" if org else name
     issue_repo = str(issue_repo or "").strip() or (
         f"{org}/fah-core" if org else "fah-core"
@@ -910,7 +1017,8 @@ def validate_repo_name(name: str) -> str:
     cleaned = str(name or "").strip()
     if not REPO_NAME_RE.fullmatch(cleaned):
         raise RepoError(
-            f"invalid repo name {name!r}: ожидается lowercase "
+            f"invalid repo name {_clip(repr(name), MAX_ERROR_FIELD)}: "
+            "ожидается lowercase "
             "^[a-z0-9][a-z0-9._-]{1,38}$"
         )
     return cleaned
