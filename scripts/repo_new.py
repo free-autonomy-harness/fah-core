@@ -52,6 +52,11 @@ USER_AGENT = "free-autonomy-harness"
 # (в сообщение попадают первые 600 символов), поэтому читаем не больше
 # 64 KiB — гигабайтное тело не должно съесть память до редакции токена.
 MAX_ERROR_BODY = 64 * 1024
+# Лимит тела 2xx-ответа API: гигабайтный ответ не должен съесть память.
+MAX_RESPONSE_BODY = 10 * 1024 * 1024
+# Лимит страниц пагинации в list_labels / list_open_issues (защита от
+# бесконечного цикла при баге/атаке со стороны API).
+MAX_LIST_PAGES = 100
 # URL в тексте ошибки: path caller-controlled (2MB path → 2MB сообщение),
 # в отчёт/лог показываем только начало.
 MAX_ERROR_URL = 300
@@ -112,6 +117,7 @@ def _mask_secret_tail(text: str, secret: str) -> str:
 
 
 REPO_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,38}$")
+FULL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 # Единственный канонический формат target alias: lowercase slug без пробелов.
 # Его же импортирует scripts/common.py (load_target) и target_register.py.
 ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
@@ -177,7 +183,28 @@ class GitHub:
 
     def request(self, method: str, path: str, data: Any = None) -> Any:
         """Один запрос к API; JSON-ответ или RepoError со статусом."""
-        url = path if path.startswith("http") else self.api + path
+        if path.lower().startswith(("http://", "https://")):
+            api_parts = urllib.parse.urlsplit(self.api)
+            url_parts = urllib.parse.urlsplit(path)
+            api_path = api_parts.path.rstrip("/")
+            same_origin = (
+                url_parts.scheme.lower() == api_parts.scheme.lower()
+                and url_parts.netloc.lower() == api_parts.netloc.lower()
+            )
+            same_prefix = not api_path or (
+                url_parts.path == api_path
+                or url_parts.path.startswith(api_path + "/")
+            )
+            if not (same_origin and same_prefix):
+                shown_path = self._display_url(path)
+                raise RepoError(
+                    f"refusing request to untrusted URL {shown_path}: "
+                    f"expected {api_parts.scheme}://{api_parts.netloc}",
+                    url=shown_path,
+                )
+            url = path
+        else:
+            url = self.api + path
         shown_url = self._display_url(url)
         headers = {
             "Accept": "application/vnd.github+json",
@@ -193,7 +220,7 @@ class GitHub:
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=60) as resp:
-                payload = resp.read()
+                payload = resp.read(MAX_RESPONSE_BODY + 1)
         except urllib.error.HTTPError as exc:
             # Тело ошибки читаем с cap: оно внешнее и может быть любого размера.
             try:
@@ -249,6 +276,12 @@ class GitHub:
                 f"{type(exc).__name__}: {detail}",
                 url=shown_url,
             ) from exc
+        if len(payload) > MAX_RESPONSE_BODY:
+            raise RepoError(
+                f"GitHub API response too large for {shown_url}: "
+                f">{MAX_RESPONSE_BODY} bytes",
+                url=shown_url,
+            )
         if not payload:
             return None
         try:
@@ -258,17 +291,15 @@ class GitHub:
             # RecursionError — глубокая вложенность. Ответ API внешний.
             prefix = payload[:200]
             if self.token:
-                # Cap 200 мог разрезать токен на границе: хвостовой префикс
-                # секрета прячем до repr (как _mask_secret_tail для тела).
+                # Редактируем токен в bytes ДО repr(prefix), чтобы спецсимволы
+                # (кавычки, обратный слэш, не-ASCII) не ломали замену после
+                # repr, и прячем хвостовой префикс секрета на границе 200 байт.
                 secret = self.token.encode("utf-8", "replace")
+                prefix = prefix.replace(secret, b"***")
                 size = _secret_tail_size(prefix, secret)
                 if size:
                     prefix = prefix[:-size] + b"***"
-            snippet = repr(prefix)
-            if self.token:
-                # Обрезок тела внешний: токен не должен попасть в текст ошибки.
-                snippet = snippet.replace(self.token, "***")
-            snippet = _clip(snippet, MAX_ERROR_SNIPPET)
+            snippet = _clip(repr(prefix), MAX_ERROR_SNIPPET)
             raise RepoError(
                 f"invalid JSON from {shown_url}: {snippet}", url=shown_url
             ) from exc
@@ -328,6 +359,7 @@ class GitHub:
 
     def get_repo(self, full_name: str) -> dict[str, Any]:
         """Получить репозиторий по full_name (owner/name)."""
+        full_name = _validate_full_name(full_name)
         return self.get(f"/repos/{full_name}") or {}
 
     def ensure_homepage(self, full_name: str, homepage: str) -> str:
@@ -348,6 +380,7 @@ class GitHub:
                 "пустой homepage — "
                 "Pages URL неизвестен (owner пуст), ставить нечего"
             )
+        full_name = _validate_full_name(full_name)
         current = str((self.get_repo(full_name) or {}).get("homepage") or "").strip()
         if current.rstrip("/") == expected.rstrip("/"):
             return "exists"
@@ -367,6 +400,7 @@ class GitHub:
         молча: для leaf-репо branch-деплой обязателен, поэтому это ошибка
         (fail-closed), а не тихий 'kept'. Прочие ошибки — RepoError.
         """
+        full_name = _validate_full_name(full_name)
         body = {"source": {"branch": branch, "path": path}}
         try:
             self.post(f"/repos/{full_name}/pages", body)
@@ -405,7 +439,7 @@ class GitHub:
         HARNESS_MAX_ITERATIONS. Возвращает 'created', 'updated' или
         'exists' (create-only и переменная уже есть).
         """
-        create_path = f"/repos/{full_name}/actions/variables"
+        create_path = f"/repos/{_validate_full_name(full_name)}/actions/variables"
         try:
             self.post(create_path, {"name": name, "value": value})
             return "created"
@@ -422,11 +456,13 @@ class GitHub:
             return "updated"
 
     # ----------------------------------------------------------------- labels
-    def list_labels(self, full_name: str) -> list[dict[str, Any]]:
+    def list_labels(
+        self, full_name: str, *, max_pages: int = MAX_LIST_PAGES
+    ) -> list[dict[str, Any]]:
         """Все лейблы репозитория (по страницам, per_page=100)."""
+        full_name = _validate_full_name(full_name)
         out: list[dict[str, Any]] = []
-        page = 1
-        while True:
+        for page in range(1, max_pages + 1):
             batch = (
                 self.get(f"/repos/{full_name}/labels?per_page=100&page={page}")
                 or []
@@ -434,7 +470,10 @@ class GitHub:
             out.extend(batch)
             if len(batch) < 100:
                 return out
-            page += 1
+        raise RepoError(
+            f"list_labels {_clip(full_name, MAX_ERROR_FIELD)}: "
+            f"exceeded max_pages={max_pages}"
+        )
 
     def ensure_label(
         self, full_name: str, name: str, color: str, description: str = ""
@@ -446,6 +485,7 @@ class GitHub:
         даёт 'exists'; 404 (лейбла нет) и прочие ошибки пробрасывают
         исходную ошибку создания. Успех → 'created'.
         """
+        full_name = _validate_full_name(full_name)
         try:
             self.post(
                 f"/repos/{full_name}/labels",
@@ -473,13 +513,18 @@ class GitHub:
         labels: list[str] | None = None,
     ) -> dict[str, Any]:
         """Создать issue (с лейблами, если они переданы)."""
+        full_name = _validate_full_name(full_name)
         payload: dict[str, Any] = {"title": title, "body": body}
         if labels:
             payload["labels"] = list(labels)
         return self.post(f"/repos/{full_name}/issues", payload) or {}
 
     def list_open_issues(
-        self, full_name: str, labels: list[str] | None = None
+        self,
+        full_name: str,
+        labels: list[str] | None = None,
+        *,
+        max_pages: int = MAX_LIST_PAGES,
     ) -> list[dict[str, Any]]:
         """Открытые issues, у которых есть все указанные label'ы (пагинация).
 
@@ -487,12 +532,12 @@ class GitHub:
         лишние лейблы (harness:active и т.п.) у ишью остаются. Точное
         совпадение набора проверяет вызывающий.
         """
+        full_name = _validate_full_name(full_name)
         query = ["state=open", "per_page=100"]
         if labels:
             query.append("labels=" + urllib.parse.quote(",".join(labels), safe=","))
         out: list[dict[str, Any]] = []
-        page = 1
-        while True:
+        for page in range(1, max_pages + 1):
             batch = (
                 self.get(f"/repos/{full_name}/issues?{'&'.join(query)}&page={page}")
                 or []
@@ -501,12 +546,16 @@ class GitHub:
             out.extend(item for item in batch if isinstance(item, dict) and "pull_request" not in item)
             if len(batch) < 100:
                 return out
-            page += 1
+        raise RepoError(
+            f"list_open_issues {_clip(full_name, MAX_ERROR_FIELD)}: "
+            f"exceeded max_pages={max_pages}"
+        )
 
     def update_issue(
         self, full_name: str, number: int, body: str | None = None, **fields: Any
     ) -> dict[str, Any]:
         """PATCH issue: тело и/или другие поля (лейблы, состояние)."""
+        full_name = _validate_full_name(full_name)
         payload = dict(fields)
         if body is not None:
             payload["body"] = body
@@ -514,6 +563,7 @@ class GitHub:
 
     def close_issue(self, full_name: str, number: int, body: str) -> None:
         """Закрыть issue как дубликат и оставить объяснение в комментарии."""
+        full_name = _validate_full_name(full_name)
         self.post(f"/repos/{full_name}/issues/{number}/comments", {"body": body})
         self.patch(
             f"/repos/{full_name}/issues/{number}",
@@ -537,6 +587,7 @@ def create_initial_commit(gh: GitHub, full_name: str, step: dict[str, Any]) -> s
     идемпотентный пропуск ('exists'), иначе пробрасываем исходную ошибку.
     Успех → 'created'; прочие ошибки — RepoError (fail-closed).
     """
+    full_name = _validate_full_name(full_name)
     path = str(step.get("path") or "README.md").strip().lstrip("/")
     content = str(step.get("content") or "")
     message = str(step.get("message") or "bootstrap: initial commit").strip()
@@ -1006,6 +1057,23 @@ def plan_repo_bootstrap(
         "first_issue": issue,
         "initial_commit": dict(initial_commit),
     }
+
+
+def _validate_full_name(full_name: str) -> str:
+    """Проверить формат owner/repo без path traversal (..)."""
+    value = str(full_name or "")
+    if not FULL_NAME_RE.fullmatch(value) or ".." in value:
+        raise RepoError(
+            f"invalid repo full_name {_clip(repr(full_name), MAX_ERROR_FIELD)}: "
+            "expected owner/repo"
+        )
+    owner, repo = value.split("/", 1)
+    if owner in (".", "..") or repo in (".", ".."):
+        raise RepoError(
+            f"invalid repo full_name {_clip(repr(full_name), MAX_ERROR_FIELD)}: "
+            "expected owner/repo"
+        )
+    return value
 
 
 def validate_repo_name(name: str) -> str:
