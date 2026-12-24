@@ -1010,26 +1010,31 @@ def parse_day_file(path: Path) -> tuple[str, dict[str, Any] | None, str]:
     """
     raw = Path(path).read_text(encoding="utf-8")
     day = Path(path).stem
-    marker = DAY_MARKER_RE.search(raw)
-    if not marker:
+    haystack = raw
+    matches = list(DAY_MARKER_RE.finditer(haystack))
+    if not matches:
         return day, None, raw
-    payload = raw[marker.end():]
+    # Берём последний валидный маркер в haystack: цитата старого маркера в теле
+    # дня или несколько маркеров в одном файле не перебивают актуальный блок.
     # JSONDecoder читает ровно один объект и знает границы строк: ``` внутри
     # JSON не обрезает payload, а текст после closing fence (есть у части v1)
     # не попадает в json.loads. Closing fence обязателен, но не обязан быть EOF.
-    opening = re.search(r"(?m)^[^\S\r\n]*```json[^\S\r\n]*\r?\n", payload)
-    if not opening:
-        return day, None, raw
-    start = opening.end() + len(re.match(r"\s*", payload[opening.end():]).group(0))
-    try:
-        facts, end = json.JSONDecoder().raw_decode(payload, start)
-    except json.JSONDecodeError:
-        return day, None, raw
-    if not isinstance(facts, dict):
-        return day, None, raw
-    if not re.match(r"\s*```[^\S\r\n]*(?:\r?\n|$)", payload[end:]):
-        return day, None, raw
-    return day, facts, raw
+    for marker in reversed(matches):
+        payload = haystack[marker.end():]
+        opening = re.search(r"(?m)^[^\S\r\n]*```json[^\S\r\n]*\r?\n", payload)
+        if not opening:
+            continue
+        start = opening.end() + len(re.match(r"\s*", payload[opening.end():]).group(0))
+        try:
+            facts, end = json.JSONDecoder().raw_decode(payload, start)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(facts, dict):
+            continue
+        if not re.match(r"\s*```[^\S\r\n]*(?:\r?\n|$)", payload[end:]):
+            continue
+        return day, facts, raw
+    return day, None, raw
 
 
 # ------------------------------------------------------------------------ сайт
@@ -1085,7 +1090,9 @@ def _issue_ref(url: str) -> str:
     return f"#{int(match.group(3))}" if match else ""
 
 
-def day_repos(entry: dict[str, Any]) -> list[dict[str, Any]]:
+def day_repos(
+    entry: dict[str, Any], *, known: Any = None
+) -> list[dict[str, Any]]:
     """Секции репозиториев одного дня.
 
     v2-файлы уже сгруппированы по репозиториям. Старые (v1) дни приводим
@@ -1129,7 +1136,8 @@ def day_repos(entry: dict[str, Any]) -> list[dict[str, Any]]:
     for verdict in verdicts:
         if not isinstance(verdict, dict):
             continue
-        alias = str(verdict.get("project") or "").strip() or TARGET_CORE_ALIAS
+        project = str(verdict.get("project") or "").strip() or TARGET_CORE_ALIAS
+        alias = canonical_alias(project, known)
         _group(alias)["verdicts"].append(verdict)
     groups = {
         alias: group for alias, group in groups.items()
@@ -1138,7 +1146,7 @@ def day_repos(entry: dict[str, Any]) -> list[dict[str, Any]]:
     return [groups[alias] for alias in sorted(groups)]
 
 
-def render_site(days: list[dict[str, Any]]) -> str:
+def render_site(days: list[dict[str, Any]], *, known: Any = None) -> str:
     """Единый статический ``index.html``: репозитории → дни + поиск.
 
     ``days`` — список словарей ``{"date", "facts", "raw"}`` (см.
@@ -1154,7 +1162,7 @@ def render_site(days: list[dict[str, Any]]) -> str:
     repo_days: dict[str, list[dict[str, Any]]] = {}
     repo_meta: dict[str, dict[str, Any]] = {}
     for entry in days:
-        for group in day_repos(entry):
+        for group in day_repos(entry, known=known):
             alias = str(group.get("alias") or TARGET_CORE_ALIAS)
             repo_meta.setdefault(alias, group)
             repo_days.setdefault(alias, []).append({
@@ -1288,7 +1296,11 @@ code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 
 
 
 def _task_done(task: dict[str, Any]) -> bool:
-    """Задача выполнена: закрыта с ``harness:done`` или уже смержена."""
+    """Вернуть ``True``, если задача выполнена.
+
+    Условие: истинное ``task["is_done"]`` (метка ``harness:done``) либо
+    ``task["status"]`` равно ``"закрыта"`` или ``"смержена"``; иначе ``False``.
+    """
     if task.get("is_done"):
         return True
     return str(task.get("status") or "") in ("закрыта", "смержена")
