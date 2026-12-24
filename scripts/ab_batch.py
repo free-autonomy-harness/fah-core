@@ -460,6 +460,17 @@ def _b64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
+def mask_github_secret(secret: str) -> None:
+    """Маскировать секрет в логах GitHub Actions, если запущено в GHA."""
+    if (
+        secret
+        and "\n" not in secret
+        and "\r" not in secret
+        and os.environ.get("GITHUB_ACTIONS") == "true"
+    ):
+        print(f"::add-mask::{secret}", flush=True)
+
+
 class AppTokenSource:
     """Перевыпуск installation-токена GitHub App из окружения батча.
 
@@ -558,6 +569,7 @@ class AppTokenSource:
             raise HarnessError(
                 f"AppTokenSource: GitHub не вернул token для installation {installation_id}"
             )
+        mask_github_secret(token)
         return token
 
 
@@ -720,6 +732,19 @@ def log(message: str) -> None:
 
 
 # ---------------------------------------------------------------- pairs
+PAIR_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+")
+
+
+def validate_pair_name(raw: Any, where: str = "pair") -> str:
+    """Проверить имя пары: [A-Za-z0-9_.-]+, без '.'/'..' и разделителей пути."""
+    if isinstance(raw, bool) or raw is None:
+        raise HarnessError(f"{where}: некорректное имя пары {raw!r}")
+    name = str(raw).strip()
+    if not PAIR_NAME_RE.fullmatch(name) or name in {".", ".."}:
+        raise HarnessError(f"{where}: некорректное имя пары {raw!r}")
+    return name
+
+
 def parse_pairs_spec(spec: str) -> list[dict[str, Any]]:
     """`pair11=46:47,pair12=70:71` → [{pair, baseline, retrieved}, ...]."""
     pairs: list[dict[str, Any]] = []
@@ -728,7 +753,7 @@ def parse_pairs_spec(spec: str) -> list[dict[str, Any]]:
         if not chunk:
             continue
         match = re.fullmatch(r"([A-Za-z0-9_.-]+)=(\d+):(\d+)", chunk)
-        if not match:
+        if not match or match.group(1) in {".", ".."}:
             raise HarnessError(f"некорректная пара {chunk!r}: ожидается pairN=BASELINE:RETRIEVED, напр. pair11=46:47")
         name, baseline, retrieved = match.groups()
         pairs.append({"pair": name, "baseline": int(baseline), "retrieved": int(retrieved)})
@@ -775,9 +800,7 @@ def parse_new_pairs(
     for item in raw:
         if not isinstance(item, dict):
             raise HarnessError(f"манифест {path}: элемент new_pairs должен быть mapping, есть {item!r}")
-        pair = str(item.get("pair") or "").strip()
-        if not re.fullmatch(r"[A-Za-z0-9_.-]+", pair):
-            raise HarnessError(f"манифест {path}: некорректное имя пары {pair!r} в new_pairs")
+        pair = validate_pair_name(item.get("pair"), f"манифест {path}: new_pairs")
         if pair in seen:
             raise HarnessError(f"манифест {path}: пара {pair} повторяется в new_pairs")
         seen.add(pair)
@@ -865,9 +888,12 @@ def load_pairs_file(path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         for item in raw_pairs:
             if not isinstance(item, dict):
                 raise HarnessError(f"манифест {path}: элемент pairs должен быть mapping, есть {item!r}")
+            if "pair" not in item:
+                raise HarnessError(f"манифест {path}: пара должна иметь pair/baseline/retrieved: {item!r}")
+            pair_name = validate_pair_name(item["pair"], f"манифест {path}: pairs")
             try:
                 pair = {
-                    "pair": str(item["pair"]),
+                    "pair": pair_name,
                     "baseline": int(item["baseline"]),
                     "retrieved": int(item["retrieved"]),
                 }
@@ -1153,6 +1179,16 @@ class Batch:
         log("preflight OK")
         return True
 
+    @staticmethod
+    def _ensure_probe_dir_contained(probe_dir: Path, base_dir: str | Path) -> None:
+        """Fail-closed: probe_dir должен оставаться строго внутри probe_artifacts_dir."""
+        resolved_base = Path(base_dir).resolve()
+        resolved_probe = probe_dir.resolve()
+        if resolved_probe == resolved_base or not resolved_probe.is_relative_to(resolved_base):
+            raise HarnessError(
+                f"небезопасный probe_dir {probe_dir!r}: выходит за пределы {resolved_base!r}"
+            )
+
     # ---- метрики из артефакта ------------------------------------------
     def collect_metrics(
         self, run_id: int, probe_dir: Path | None = None
@@ -1169,6 +1205,10 @@ class Batch:
         if probe_dir is None:
             with tempfile.TemporaryDirectory(prefix=f"ab-run-{run_id}-") as tmp:
                 return self._collect_metrics(Path(tmp) / "harness-output", run_id)
+        if self.cfg.get("probe_artifacts_dir"):
+            self._ensure_probe_dir_contained(probe_dir, self.cfg["probe_artifacts_dir"])
+        if probe_dir.is_symlink():
+            raise HarnessError(f"небезопасный probe_dir (symlink): {probe_dir!r}")
         # Перезапуск пары/режима не должен смешивать старый артефакт с новым.
         if probe_dir.exists():
             shutil.rmtree(probe_dir)
@@ -1452,7 +1492,9 @@ class Batch:
         # артефактам; без --probe-artifacts-dir артефакт остаётся временным.
         probe_dir = None
         if self.cfg.get("probe_artifacts_dir"):
-            probe_dir = Path(self.cfg["probe_artifacts_dir"]) / f"{pair['pair']}-{mode}"
+            pair_name = validate_pair_name(pair.get("pair"), "probe_dir")
+            probe_dir = Path(self.cfg["probe_artifacts_dir"]) / f"{pair_name}-{mode}"
+            self._ensure_probe_dir_contained(probe_dir, self.cfg["probe_artifacts_dir"])
         if probe_dir is not None:
             metrics = self.collect_metrics(run_id, probe_dir=probe_dir)
         else:
