@@ -50,6 +50,8 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
+from scripts.nvidia_key import select_secret_name
+
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = ROOT / "fah.config.yml"
 
@@ -348,6 +350,29 @@ def resolve_config(alias: str = DEFAULT_ALIAS) -> dict[str, Any]:
         "timeout": timeout,
         "queue": str(entry.get("queue") or "").strip(),
     }
+
+
+def _select_key_env(config: dict[str, Any], discriminator: int = 0) -> str:
+    """Выбрать имя env-переменной ключа с учётом queue из конфига модели."""
+    key_env = config["key_env"]
+    queue = config.get("queue", "")
+    if not queue:
+        return key_env
+    nvidia_cfg: dict[str, str] = {"queue": queue}
+    # В fah.config.yml models.snap может наследовать дефолтный key_env=NVIDIA_API_KEY
+    # при queue=service: не передаём Q1-дефолт как явный alias, чтобы Q2-очередь
+    # выбирала чётные NVIDIA_API_KEY_2/4... даже если в env есть Q1-ключ.
+    if key_env and not (queue == "service" and key_env == DEFAULT_KEY_ENV):
+        nvidia_cfg["secret"] = key_env
+    try:
+        return select_secret_name(
+            {"providers": {"nvidia": nvidia_cfg}},
+            os.environ,
+            queue,
+            discriminator=discriminator,
+        )
+    except ValueError as exc:
+        raise DecisionModelError(f"decision model key selection failed: {exc}") from exc
 
 
 def _api_key(key_env: str) -> str:
@@ -837,6 +862,7 @@ def decide(
     *,
     alias: str = DEFAULT_ALIAS,
     timeout: float | None = None,
+    discriminator: int = 0,
 ) -> dict[str, Any]:
     """Один decision-запрос к Nemotron → санитизированные answers.
 
@@ -848,7 +874,7 @@ def decide(
     validated = _validate_questions(questions)
     _validate_state(state)
     config = resolve_config(alias)
-    key = _api_key(config["key_env"])
+    key = _api_key(_select_key_env(config, discriminator=discriminator))
     budget = config["timeout"] if timeout is None else _number(timeout)
     if budget is None or budget <= 0:
         raise DecisionModelError("timeout must be a positive number")
