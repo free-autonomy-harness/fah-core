@@ -744,6 +744,129 @@ def _verified_polled_head(
     return resolved, fresh
 
 
+def _is_transient_github_error(exc: GitHubError) -> bool:
+    if exc.status in TRANSIENT_HTTP or exc.status >= 500:
+        return True
+    if exc.status == 403:
+        body = str(exc.body or "").lower()
+        return any(
+            marker in body
+            for marker in ("secondary rate limit", "rate limit", "abuse")
+        )
+    return False
+
+
+def _poll_pull(
+    api: GitHub,
+    repo: str,
+    number: int,
+    *,
+    deadline: float,
+    poll: float,
+    op: str,
+    head: str,
+    initial: dict[str, Any],
+    should_stop: Callable[[dict[str, Any]], bool],
+) -> dict[str, Any]:
+    """Poll ``api.get_pull`` until ``should_stop`` or ``deadline``.
+
+    Transient API/network/timeout errors are retried with bounded backoff
+    inside ``deadline``.  Fatal HTTP errors (401/403/404) fail immediately
+    with :class:`HarnessError`; never let a raw :class:`GitHubError` escape.
+    """
+    current = initial
+    base_poll = max(0.0, float(poll))
+    backoff = base_poll
+    last_transient: Exception | None = None
+    while not should_stop(current) and time.monotonic() < deadline:
+        delay = (
+            min(backoff, max(0.0, deadline - time.monotonic()))
+            if backoff > 0
+            else 0.0
+        )
+        time.sleep(delay)
+        try:
+            polled = api.get_pull(repo, number) or {}
+        except GitHubError as exc:
+            if not _is_transient_github_error(exc):
+                raise HarnessError(
+                    f"PR {repo}#{number}: {op} failed (HTTP {exc.status}): "
+                    f"{str(exc.body or '')[:300]}"
+                ) from exc
+            last_transient = exc
+            if backoff > 0:
+                backoff = min(backoff * 2, 30.0)
+            continue
+        except (TimeoutError, OSError, HarnessError) as exc:
+            last_transient = exc
+            if backoff > 0:
+                backoff = min(backoff * 2, 30.0)
+            continue
+        last_transient = None
+        backoff = base_poll
+        current = polled
+    if last_transient is not None:
+        raise HeadSyncError(
+            f"PR {repo}#{number}: {op} failed after transient GitHub errors: "
+            f"{last_transient}",
+            classification="api_error",
+            head=head,
+        ) from last_transient
+    return current
+
+
+def guard_non_empty_pr(
+    api: GitHub,
+    repo: str,
+    pr: Mapping[str, Any],
+    *,
+    base_branch: str = "",
+) -> str:
+    """Reject reusing an open PR whose head SHA equals the base branch tip.
+
+    An empty PR (``pr.head.sha == tip(base)``) cannot be safely pushed,
+    reused, or merged blindly (EXACT_SHA_RACE_SPEC §1.3).
+    """
+    number = pr.get("number", "?")
+    pr_head = str((pr.get("head") or {}).get("sha") or "").strip().lower()
+    if not pr_head:
+        return ""
+    base_node = pr.get("base") or {}
+    resolved_base_branch = base_branch or str(base_node.get("ref") or "").strip()
+    base_tips: list[str] = []
+    pr_base_sha = str(base_node.get("sha") or "").strip().lower()
+    if re.fullmatch(r"[0-9a-f]{40}", pr_base_sha):
+        base_tips.append(pr_base_sha)
+    if resolved_base_branch and hasattr(api, "branch_sha"):
+        try:
+            live_tip = api.branch_sha(repo, resolved_base_branch)
+        except (GitHubError, HarnessError) as exc:
+            print(
+                f"[pr] PR #{number}: cannot read tip({resolved_base_branch}) "
+                f"for empty-PR guard: {exc}",
+                file=sys.stderr,
+            )
+        else:
+            if isinstance(live_tip, str):
+                live_sha = live_tip.strip().lower()
+                if re.fullmatch(r"[0-9a-f]{40}", live_sha):
+                    base_tips.append(live_sha)
+    if pr_head in base_tips:
+        print(
+            f"[pr] PR #{number}: empty-PR guard triggered "
+            f"(head={pr_head[:12]} == tip({resolved_base_branch or 'base'}))",
+            file=sys.stderr,
+        )
+        raise HeadSyncError(
+            f"PR {repo}#{number}: empty PR guard triggered — "
+            f"PR head {pr_head[:12]} equals base tip "
+            f"{resolved_base_branch or 'base'}; refusing reuse/push/merge",
+            classification="empty_pr",
+            head=pr_head,
+        )
+    return pr_head
+
+
 def ensure_up_to_date_branch(
     api: GitHub,
     repo: str,
@@ -780,6 +903,17 @@ def ensure_up_to_date_branch(
         ) from exc
     try:
         current = api.get_pull(repo, number)
+    except GitHubError as exc:
+        if not _is_transient_github_error(exc):
+            raise HarnessError(
+                f"PR {repo}#{number}: cannot read PR for head sync "
+                f"(HTTP {exc.status}): {str(exc.body or '')[:300]}"
+            ) from exc
+        raise HeadSyncError(
+            f"cannot read PR {repo}#{number} for head sync: {exc}",
+            classification="api_error",
+            head=head,
+        ) from exc
     except Exception as exc:  # noqa: BLE001 — API failure is transient, not task failure
         raise HeadSyncError(
             f"cannot read PR {repo}#{number} for head sync: {exc}",
@@ -819,11 +953,18 @@ def ensure_up_to_date_branch(
             ls_remote=ls_remote,
         )
     deadline = time.monotonic() + timeout
+    current = _poll_pull(
+        api,
+        repo,
+        number,
+        deadline=deadline,
+        poll=poll,
+        op="polling mergeable_state",
+        head=head,
+        initial=current,
+        should_stop=lambda pr_data: _mergeable_state(pr_data) not in ("", "unknown"),
+    )
     state = _mergeable_state(current)
-    while state in ("", "unknown") and time.monotonic() < deadline:
-        time.sleep(poll)
-        current = api.get_pull(repo, number) or {}
-        state = _mergeable_state(current)
     if state in ("", "unknown"):
         print(
             f"[pr] PR #{number}: mergeable_state unknown after {timeout}s; "
@@ -899,26 +1040,35 @@ def ensure_up_to_date_branch(
             "обновление ветки недоступно — обновите ветку вручную (merge/rebase main) "
             "и перезапустите publish (`/harness publish`)."
         ) from exc
-    fresh = current
-    while time.monotonic() < deadline:
-        time.sleep(poll)
-        fresh = api.get_pull(repo, number) or {}
-        new_head = pull_head_sha(fresh)
-        if new_head and new_head != head_sha:
-            new_state = _mergeable_state(fresh) or "unknown"
-            print(
-                f"[pr] PR #{number} updated to {new_head[:12]} "
-                f"(mergeable_state={new_state})",
-                file=sys.stderr,
-            )
-            # dirty/unknown на новом head не конфликт: head уже обновлён,
-            # mergeability GitHub ещё не пересчитал.
-            if ls_remote is not None:
-                return resolve_authoritative_head(
-                    api, repo, fresh, pushed_sha=new_head, branch=branch,
-                    timeout=timeout, poll=poll, ls_remote=ls_remote,
-                )[:2]
-            return new_head, fresh
+    fresh = _poll_pull(
+        api,
+        repo,
+        number,
+        deadline=deadline,
+        poll=poll,
+        op="polling updated head",
+        head=head_sha,
+        initial=current,
+        should_stop=lambda pr_data: bool(
+            pull_head_sha(pr_data) and pull_head_sha(pr_data) != head_sha
+        ),
+    )
+    new_head = pull_head_sha(fresh)
+    if new_head and new_head != head_sha:
+        new_state = _mergeable_state(fresh) or "unknown"
+        print(
+            f"[pr] PR #{number} updated to {new_head[:12]} "
+            f"(mergeable_state={new_state})",
+            file=sys.stderr,
+        )
+        # dirty/unknown на новом head не конфликт: head уже обновлён,
+        # mergeability GitHub ещё не пересчитал.
+        if ls_remote is not None:
+            return resolve_authoritative_head(
+                api, repo, fresh, pushed_sha=new_head, branch=branch,
+                timeout=timeout, poll=poll, ls_remote=ls_remote,
+            )[:2]
+        return new_head, fresh
     final_state = _mergeable_state(fresh or {}) or "unknown"
     if force:
         # Retry-цикл после 405/409 best-effort: если head не сменился,

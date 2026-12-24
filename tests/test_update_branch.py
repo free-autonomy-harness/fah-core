@@ -17,7 +17,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from publish import run as publish_run  # noqa: E402
-from publish.pr import ensure_up_to_date_branch  # noqa: E402
+from publish.pr import HeadSyncError, ensure_up_to_date_branch  # noqa: E402
 from scripts.common import GitHubError, HarnessError  # noqa: E402
 
 
@@ -170,6 +170,139 @@ class EnsureUpToDateBranchTest(unittest.TestCase):
                     head="a" * 40, timeout=0, poll=0,
                 )
         self.assertIn("dirty", str(ctx.exception))
+
+    def test_poll_mergeable_500_retries_until_success(self) -> None:
+        responses = [
+            pull(7, "a" * 40, "unknown"),
+            GitHubError(500, "internal server error", "url"),
+            pull(7, "a" * 40, "clean"),
+        ]
+
+        class PollApi(FakeApi):
+            def get_pull(self, repo, number):
+                self.get_calls += 1
+                item = responses.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+        api = PollApi([])
+        with mock.patch("publish.pr.time.sleep"):
+            head, pr = ensure_up_to_date_branch(
+                api, "o/target", pull(7, "a" * 40, "unknown"),
+                head="a" * 40, timeout=5, poll=1,
+            )
+        self.assertEqual(head, "a" * 40)
+        self.assertEqual(pr["mergeable_state"], "clean")
+        self.assertEqual(api.get_calls, 3)
+
+    def test_poll_updated_head_500_retries_until_success(self) -> None:
+        responses = [
+            pull(7, "a" * 40, "dirty"),
+            GitHubError(500, "internal server error", "url"),
+            pull(7, "b" * 40, "clean"),
+        ]
+
+        class PollApi(FakeApi):
+            def get_pull(self, repo, number):
+                self.get_calls += 1
+                item = responses.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+        api = PollApi([])
+        with mock.patch("publish.pr.time.sleep"):
+            head, pr = ensure_up_to_date_branch(
+                api, "o/target", pull(7, "a" * 40, "dirty"),
+                head="a" * 40, timeout=5, poll=1,
+            )
+        self.assertEqual(head, "b" * 40)
+        self.assertEqual(pr["mergeable_state"], "clean")
+        self.assertEqual(api.get_calls, 3)
+
+    def test_poll_502_for_entire_deadline_raises_harness_error_without_closing_pr(self) -> None:
+        class Failing502Api(FakeApi):
+            def __init__(self):
+                super().__init__([])
+                self.update_pull_calls = 0
+
+            def get_pull(self, repo, number):
+                self.get_calls += 1
+                if self.get_calls == 1:
+                    return pull(7, "a" * 40, "unknown")
+                raise GitHubError(502, "bad gateway", "url")
+
+            def update_pull(self, *args, **kwargs):
+                self.update_pull_calls += 1
+                return {}
+
+        api = Failing502Api()
+        with mock.patch("publish.pr.time.sleep"), mock.patch(
+            "publish.pr.time.monotonic", side_effect=[0.0, 0.5, 1.0, 2.5]
+        ):
+            with self.assertRaises(HarnessError) as ctx:
+                ensure_up_to_date_branch(
+                    api, "o/target", pull(7, "a" * 40, "unknown"),
+                    head="a" * 40, timeout=2, poll=1,
+                )
+        self.assertNotIsInstance(ctx.exception, GitHubError)
+        self.assertIsInstance(ctx.exception, HeadSyncError)
+        self.assertEqual(api.update_pull_calls, 0)
+
+    def test_poll_404_raises_harness_error_immediately(self) -> None:
+        responses = [
+            pull(7, "a" * 40, "unknown"),
+            GitHubError(404, "Not Found", "url"),
+            pull(7, "a" * 40, "clean"),
+        ]
+
+        class PollApi(FakeApi):
+            def get_pull(self, repo, number):
+                self.get_calls += 1
+                item = responses.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+        api = PollApi([])
+        with mock.patch("publish.pr.time.sleep"):
+            with self.assertRaises(HarnessError) as ctx:
+                ensure_up_to_date_branch(
+                    api, "o/target", pull(7, "a" * 40, "unknown"),
+                    head="a" * 40, timeout=10, poll=1,
+                )
+        self.assertNotIsInstance(ctx.exception, GitHubError)
+        self.assertNotIsInstance(ctx.exception, HeadSyncError)
+        self.assertEqual(api.get_calls, 2)
+        self.assertIn("404", str(ctx.exception))
+
+    def test_poll_429_secondary_rate_limit_and_timeout_retry(self) -> None:
+        responses = [
+            pull(7, "a" * 40, "unknown"),
+            GitHubError(429, "rate limit", "url"),
+            GitHubError(403, "You have exceeded a secondary rate limit", "url"),
+            TimeoutError("read timed out"),
+            pull(7, "a" * 40, "clean"),
+        ]
+
+        class PollApi(FakeApi):
+            def get_pull(self, repo, number):
+                self.get_calls += 1
+                item = responses.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+        api = PollApi([])
+        with mock.patch("publish.pr.time.sleep"):
+            head, pr = ensure_up_to_date_branch(
+                api, "o/target", pull(7, "a" * 40, "unknown"),
+                head="a" * 40, timeout=10, poll=1,
+            )
+        self.assertEqual(head, "a" * 40)
+        self.assertEqual(pr["mergeable_state"], "clean")
+        self.assertEqual(api.get_calls, 5)
 
 
 class DirtyPrFlowTest(unittest.TestCase):
