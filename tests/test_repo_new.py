@@ -410,7 +410,7 @@ class CallerStringErrorMessageTest(unittest.TestCase):
         current = _mock_response(b'{"build_type": "workflow"}')
         with mock.patch("urllib.request.urlopen", side_effect=[err, current]):
             with self.assertRaises(RepoError) as caught:
-                gh.enable_pages_from_branch(self.HUGE)
+                gh.enable_pages_from_branch(f"{self.HUGE}/{self.HUGE}")
         message = str(caught.exception)
         self.assertLessEqual(len(message), 1000)
         self.assertIn("workflow-сборке", message)
@@ -438,7 +438,9 @@ class CallerStringErrorMessageTest(unittest.TestCase):
         current = _mock_response(b'{"build_type": "workflow"}')
         with mock.patch("urllib.request.urlopen", side_effect=[err, current]):
             with self.assertRaises(RepoError) as caught:
-                gh.enable_pages_from_branch(self.HUGE, self.HUGE, self.HUGE)
+                gh.enable_pages_from_branch(
+                    f"{self.HUGE}/{self.HUGE}", self.HUGE, self.HUGE
+                )
         message = str(caught.exception)
         self.assertLessEqual(len(message), 1000)
         self.assertIn("workflow-сборке", message)
@@ -1700,6 +1702,118 @@ class GitHubHttpTest(unittest.TestCase):
         ):
             with self.assertRaisesRegex(RepoError, "protocol error"):
                 gh.get_repo("o/r")
+
+
+class SecurityHardeningTest(unittest.TestCase):
+    """Тесты hardening-правок: bytes-редакция, SSRF, full_name, лимиты."""
+
+    def test_invalid_json_redacts_token_with_special_chars_before_repr(self) -> None:
+        # Токен с кавычкой, обратным слэшем и не-ASCII при repr(bytes)
+        # экранируется; редакция в bytes до repr не даёт ему утечь.
+        token = "ghp'\\я-secret"
+        gh = GitHub(token=token)
+        raw = b"not json " + token.encode("utf-8") + b" tail"
+        resp = _mock_response(raw)
+        with mock.patch("urllib.request.urlopen", return_value=resp):
+            with self.assertRaisesRegex(RepoError, "invalid JSON") as caught:
+                gh.request("GET", "/x")
+        message = str(caught.exception)
+        self.assertNotIn("secret", message)
+        self.assertNotIn("ghp", message)
+        self.assertIn("***", message)
+
+    def test_request_rejects_untrusted_absolute_urls_without_network(self) -> None:
+        gh = GitHub(token="ghp-secret")
+        bad_urls = [
+            "https://evil.com/repos/o/r",
+            "http://evil.com/repos/o/r",
+            "HTTP://evil.com/repos/o/r",
+            "http://api.github.com/repos/o/r",
+            "https://api.github.com.evil.com/repos/o/r",
+            "https://user@api.github.com/repos/o/r",
+            "https://api.github.com:8443/repos/o/r",
+        ]
+        for url in bad_urls:
+            with self.subTest(url=url):
+                with mock.patch("urllib.request.urlopen") as urlopen:
+                    with self.assertRaisesRegex(RepoError, "untrusted URL"):
+                        gh.request("GET", url)
+                urlopen.assert_not_called()
+
+    def test_request_rejects_prefix_mismatch_for_api_with_path(self) -> None:
+        gh = GitHub(token="ghp-secret", api="https://ghe.internal/api/v3")
+        with mock.patch("urllib.request.urlopen") as urlopen:
+            with self.assertRaisesRegex(RepoError, "untrusted URL"):
+                gh.request("GET", "https://ghe.internal/other/endpoint")
+        urlopen.assert_not_called()
+
+    def test_request_allows_matching_api_url(self) -> None:
+        gh = GitHub(token="ghp-secret")
+        resp = _mock_response(b'{"ok": true}')
+        with mock.patch("urllib.request.urlopen", return_value=resp) as urlopen:
+            result = gh.request("GET", "https://api.github.com/repos/o/r")
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(
+            urlopen.call_args.args[0].full_url,
+            "https://api.github.com/repos/o/r",
+        )
+
+    def test_full_name_rejects_traversal_and_invalid_formats(self) -> None:
+        gh = GitHub(token="t0k")
+        bad_names = [
+            "",
+            "owner",
+            "../evil",
+            "owner/../evil",
+            "owner/repo..x",
+            "./repo",
+            "owner/.",
+            "owner/repo/extra",
+            "owner/repo?x=1",
+            "owner/repo#frag",
+            "owner/repo ",
+        ]
+        for bad in bad_names:
+            calls = [
+                lambda b=bad: gh.get_repo(b),
+                lambda b=bad: gh.ensure_homepage(b, "https://example.com"),
+                lambda b=bad: gh.enable_pages_from_branch(b),
+                lambda b=bad: gh.put_repo_variable(b, "K", "V"),
+                lambda b=bad: gh.list_labels(b),
+                lambda b=bad: gh.ensure_label(b, "lbl", "ffffff"),
+                lambda b=bad: gh.create_issue(b, "T", "B"),
+                lambda b=bad: gh.list_open_issues(b),
+                lambda b=bad: gh.update_issue(b, 1, body="B"),
+                lambda b=bad: gh.close_issue(b, 1, "dup"),
+                lambda b=bad: create_initial_commit(gh, b, {"path": "README.md"}),
+            ]
+            for fn in calls:
+                with self.subTest(bad=bad):
+                    with mock.patch("urllib.request.urlopen") as urlopen:
+                        with self.assertRaisesRegex(RepoError, "full_name"):
+                            fn()
+                    urlopen.assert_not_called()
+
+    def test_response_body_exceeding_max_raises_repo_error(self) -> None:
+        gh = GitHub(token="t0k")
+        oversized = b"{" + b" " * repo_new.MAX_RESPONSE_BODY
+        resp = _mock_response(oversized)
+        with mock.patch("urllib.request.urlopen", return_value=resp):
+            with self.assertRaisesRegex(RepoError, "response too large"):
+                gh.request("GET", "/x")
+        resp.read.assert_called_once_with(repo_new.MAX_RESPONSE_BODY + 1)
+
+    def test_list_labels_and_issues_enforce_max_pages(self) -> None:
+        self.assertEqual(repo_new.MAX_LIST_PAGES, 100)
+        gh = GitHub(token="t0k")
+        full_label_page = [{"name": "lbl"}] * 100
+        with mock.patch.object(gh, "get", return_value=full_label_page):
+            with self.assertRaisesRegex(RepoError, "exceeded max_pages=2"):
+                gh.list_labels("o/r", max_pages=2)
+        full_issue_page = [{"number": 1}] * 100
+        with mock.patch.object(gh, "get", return_value=full_issue_page):
+            with self.assertRaisesRegex(RepoError, "exceeded max_pages=2"):
+                gh.list_open_issues("o/r", max_pages=2)
 
 
 if __name__ == "__main__":
