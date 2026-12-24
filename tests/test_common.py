@@ -15,9 +15,13 @@ from scripts.common import (
     GitHubError,
     HarnessError,
     canonical_target_alias,
+    contains_secret_value,
     extract_marked_json,
     load_target,
+    redact_obj,
+    redact_secret_values,
     redact_secrets,
+    secret_env_base,
     state_comment,
     state_extra,
     target_alias,
@@ -598,6 +602,99 @@ class RedactSecretsTest(unittest.TestCase):
     def test_short_or_empty_values_are_left_alone(self) -> None:
         env = {"DEMO_API_KEY_2": "short", "DEMO_API_KEY": ""}
         self.assertEqual(self.redact("short", env), "short")
+
+    def test_numbered_token_secret_and_private_key_suffixes_are_redacted(self) -> None:
+        env = {
+            "SERVICE_TOKEN_2": "service-token-two",
+            "WEBHOOK_SECRET_3": "webhook-secret-three",
+            "SIGNING_PRIVATE_KEY_2": "signing-private-key-two",
+        }
+        text = (
+            "tok=service-token-two sec=webhook-secret-three "
+            "pk=signing-private-key-two"
+        )
+        out = self.redact(text, env)
+        for value in env.values():
+            self.assertNotIn(value, out)
+        self.assertEqual(out.count("***"), 3)
+
+    def test_indexed_secret_env_names_are_redacted(self) -> None:
+        env = {
+            "GH_TOKEN_2": "gh-token-two-secret",
+            "GITHUB_TOKEN_2": "github-token-two-secret",
+            "APP_PRIVATE_KEY_2": "app-private-key-two-secret",
+        }
+        text = (
+            "gh=gh-token-two-secret github=github-token-two-secret "
+            "app=app-private-key-two-secret"
+        )
+        out = self.redact(text, env)
+        for value in env.values():
+            self.assertNotIn(value, out)
+        self.assertEqual(out.count("***"), 3)
+
+    def test_secret_env_base_recognizes_bases_and_rejects_non_secrets(self) -> None:
+        cases = {
+            "GH_TOKEN": "GH_TOKEN",
+            "gh_token_2": "GH_TOKEN",
+            "GITHUB_TOKEN_2": "GITHUB_TOKEN",
+            "APP_PRIVATE_KEY_2": "APP_PRIVATE_KEY",
+            "NVIDIA_API_KEY_2": "NVIDIA_API_KEY",
+            "SERVICE_TOKEN_10": "SERVICE_TOKEN",
+            "WEBHOOK_SECRET_3": "WEBHOOK_SECRET",
+            "SIGNING_PRIVATE_KEY_4": "SIGNING_PRIVATE_KEY",
+            "HTTP_PORT_2": None,
+            "MAX_TOKENS_2": None,
+            "DEMO_API_KEY_x": None,
+            "PATH": None,
+        }
+        for name, expected in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(secret_env_base(name), expected)
+
+    def test_contains_secret_value_detects_known_patterns(self) -> None:
+        positives = [
+            "nvapi-" + "a" * 20,
+            "ghp_" + "B" * 20,
+            "github_pat_" + "c_" * 10,
+            "sk-" + "D" * 20,
+            "xoxb-" + "1" * 10,
+            "AKIA" + "0" * 16,
+            "-----BEGIN RSA PRIVATE KEY-----",
+        ]
+        for sample in positives:
+            with self.subTest(sample=sample):
+                self.assertTrue(contains_secret_value(f"prefix {sample} suffix"))
+        for clean in ("normal log line", "nvapi-short", "AKIA123", ""):
+            with self.subTest(clean=clean):
+                self.assertFalse(contains_secret_value(clean))
+
+    def test_redact_secret_values_masks_patterns_without_env(self) -> None:
+        token = "ghp_" + "Z" * 24
+        key = "AKIA" + "9" * 16
+        with mock.patch.dict(os.environ, {}, clear=True):
+            out = redact_secret_values(f"token={token} aws={key} ok=plain")
+        self.assertNotIn(token, out)
+        self.assertNotIn(key, out)
+        self.assertEqual(out, "token=*** aws=*** ok=plain")
+        self.assertEqual(redact_secret_values("clean text"), "clean text")
+
+    def test_redact_obj_recurses_and_applies_both_redactors(self) -> None:
+        pattern_secret = "sk-" + "X" * 22
+        env = {"GH_TOKEN_2": "env-gh-token-two"}
+        payload = {
+            "env": "val=env-gh-token-two",
+            "nested": [f"pat={pattern_secret}", {"num": 42, "flag": True, "none": None}],
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            out = redact_obj(payload)
+        self.assertEqual(
+            out,
+            {
+                "env": "val=***",
+                "nested": ["pat=***", {"num": 42, "flag": True, "none": None}],
+            },
+        )
 
 
 if __name__ == "__main__":
