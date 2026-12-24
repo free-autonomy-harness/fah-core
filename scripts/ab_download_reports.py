@@ -19,7 +19,14 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.common import GitHub, HarnessError  # noqa: E402
+from scripts.common import (  # noqa: E402
+    GitHub,
+    GitHubError,
+    HarnessError,
+    redact,
+    redact_secret_values,
+    redact_secrets,
+)
 
 
 def list_workflow_runs(api: GitHub, repo: str, workflow: str, limit: int) -> list[dict[str, Any]]:
@@ -52,6 +59,11 @@ def download_reports(
             continue
         try:
             api.download_artifact_named(repo, run_id, "ab-batch-report", target)
+        except GitHubError as exc:
+            if exc.status not in (404, 410):
+                raise
+            missing.append(run_id)
+            continue
         except (HarnessError, OSError):
             missing.append(run_id)
             continue
@@ -70,6 +82,13 @@ def download_reports(
     }
 
 
+def _format_error(exc: Exception, token: str = "") -> str:
+    msg = redact_secret_values(redact_secrets(str(exc)))
+    if token:
+        msg = redact(msg, [token])
+    return msg
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True, help="owner/repo с core / ab-batch")
@@ -77,7 +96,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, default=Path(".harness-state/ab-reports"))
     parser.add_argument("--limit", type=int, default=100)
     args = parser.parse_args(argv)
-    result = download_reports(GitHub(), args.repo, args.workflow, args.out, limit=args.limit)
+    api = GitHub()
+    try:
+        result = download_reports(api, args.repo, args.workflow, args.out, limit=args.limit)
+    except (GitHubError, HarnessError) as exc:
+        print(
+            f"ab_download_reports: failed: {_format_error(exc, getattr(api, 'token', ''))}",
+            file=sys.stderr,
+        )
+        return 1
     print(json.dumps(result, ensure_ascii=False))
     return 0
 
