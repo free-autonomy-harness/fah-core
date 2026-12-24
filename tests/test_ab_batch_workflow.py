@@ -195,6 +195,23 @@ class AbBatchWorkflowTest(unittest.TestCase):
         self.assertNotIn("continue-on-error", gate)
         self.assertNotIn("|| true", gate["run"])
 
+    def test_probe_budget_gate_runs_even_if_batch_failed(self) -> None:
+        # P-H2.6: отчёт о бюджете нужен и при падении/частичном батче, поэтому
+        # токен, checkout leaf и сам гейт не должны пропускаться после failed.
+        # Guard исключает skipped: без confirm/при раннем отказе батч не шёл,
+        # и токен/checkout до него не выдаются (fail-fast гейтов).
+        guard = "always() && steps.batch.outcome != 'skipped'"
+        token = next(s for s in self.steps if s.get("id") == "fah-shell-token")
+        checkout = next(
+            s for s in self.steps if s.get("uses") == "actions/checkout@v4"
+            and (s.get("with") or {}).get("path") == "fah-shell"
+        )
+        gate = self._gate_step()
+        for step in (token, checkout, gate):
+            self.assertEqual(step.get("if"), guard, step.get("name"))
+        names = [s.get("name") for s in self.steps]
+        self.assertLess(names.index("Run ab-batch"), names.index(gate["name"]))
+
     def test_probe_budget_gate_propagates_exit_codes(self) -> None:
         # Integration по wiring: шаг запускается настоящим bash, leaf-скрипт
         # подменён стабом с контрактом probe_budget (0/1/2). Семантика бюджета
