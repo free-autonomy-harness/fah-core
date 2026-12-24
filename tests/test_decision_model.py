@@ -25,6 +25,10 @@ from scripts.decision_model import DecisionModelError, decide
 API_KEY = "nvidia-test-key-do-not-log-0123456789"
 ENV_NAMES = (
     "NVIDIA_API_KEY",
+    "NVIDIA_API_KEY_1",
+    "NVIDIA_API_KEY_2",
+    "NVIDIA_API_KEY_3",
+    "NVIDIA_API_KEY_4",
     "HARNESS_DECISION_BASE_URL",
     "HARNESS_DECISION_MODEL",
     "HARNESS_DECISION_TIMEOUT",
@@ -1203,6 +1207,120 @@ class SecretLeakTest(DecisionTestCase):
         with self.assertRaises(DecisionModelError) as caught:
             decide("s", [_noul_question()])
         self.assertNotIn(API_KEY, str(caught.exception))
+
+
+class QueueKeySelectionTest(DecisionTestCase):
+    def _write_config(self, text: str) -> Path:
+        directory = tempfile.mkdtemp(prefix="fah-queue-config-")
+        path = Path(directory) / "fah.config.yml"
+        path.write_text(text, encoding="utf-8")
+        self.addCleanup(lambda: path.unlink(missing_ok=True))
+        return path
+
+    def test_service_queue_selects_even_keys_and_ignores_q1(self) -> None:
+        path = self._write_config(
+            "models:\n"
+            "  snap:\n"
+            "    provider: nvidia\n"
+            "    key_env: NVIDIA_API_KEY\n"
+            "    queue: service\n"
+        )
+        os.environ["NVIDIA_API_KEY"] = "q1-base-secret-value"
+        os.environ["NVIDIA_API_KEY_1"] = "q1-odd-secret-value"
+        os.environ["NVIDIA_API_KEY_2"] = "q2-even2-secret-value"
+        os.environ["NVIDIA_API_KEY_4"] = "q2-even4-secret-value"
+        with mock.patch.object(decision_model, "CONFIG_PATH", path):
+            fake = self.urlopen(_response(_noul_payload()), _response(_noul_payload()))
+            decide("s", [_noul_question()], discriminator=0)
+            decide("s", [_noul_question()], discriminator=1)
+        self.assertEqual(
+            fake.call_args_list[0][0][0].get_header("Authorization"),
+            "Bearer q2-even2-secret-value",
+        )
+        self.assertEqual(
+            fake.call_args_list[1][0][0].get_header("Authorization"),
+            "Bearer q2-even4-secret-value",
+        )
+
+    def test_service_queue_rejects_q1_only_without_leak(self) -> None:
+        path = self._write_config(
+            "models:\n"
+            "  snap:\n"
+            "    provider: nvidia\n"
+            "    key_env: NVIDIA_API_KEY\n"
+            "    queue: service\n"
+        )
+        q1_base = "q1-base-secret-do-not-leak"
+        q1_odd = "q1-odd-secret-do-not-leak"
+        os.environ["NVIDIA_API_KEY"] = q1_base
+        os.environ["NVIDIA_API_KEY_1"] = q1_odd
+        os.environ["NVIDIA_API_KEY_3"] = "q1-odd3-secret-do-not-leak"
+        with mock.patch.object(decision_model, "CONFIG_PATH", path):
+            fake = self.urlopen(AssertionError("no network expected"))
+            with self.assertRaises(DecisionModelError) as caught:
+                decide("s", [_noul_question()])
+        fake.assert_not_called()
+        msg = str(caught.exception)
+        self.assertIn("service", msg)
+        self.assertNotIn(q1_base, msg)
+        self.assertNotIn(q1_odd, msg)
+        self.assertNotIn("q1-odd3-secret-do-not-leak", msg)
+
+    def test_service_queue_rejects_explicit_odd_alias_without_leak(self) -> None:
+        path = self._write_config(
+            "models:\n"
+            "  snap:\n"
+            "    provider: nvidia\n"
+            "    key_env: NVIDIA_API_KEY_1\n"
+            "    queue: service\n"
+        )
+        q1_odd = "q1-explicit-secret-do-not-leak"
+        os.environ["NVIDIA_API_KEY_1"] = q1_odd
+        os.environ["NVIDIA_API_KEY_2"] = "q2-even2-secret-value"
+        with mock.patch.object(decision_model, "CONFIG_PATH", path):
+            fake = self.urlopen(AssertionError("no network expected"))
+            with self.assertRaisesRegex(DecisionModelError, "another queue") as caught:
+                decide("s", [_noul_question()])
+        fake.assert_not_called()
+        self.assertNotIn(q1_odd, str(caught.exception))
+
+    def test_issue_queue_selects_odd_and_rejects_q2_only(self) -> None:
+        path = self._write_config(
+            "models:\n"
+            "  snap:\n"
+            "    provider: nvidia\n"
+            "    queue: issue\n"
+        )
+        os.environ.pop("NVIDIA_API_KEY", None)
+        q2_even = "q2-even-secret-do-not-leak"
+        os.environ["NVIDIA_API_KEY_2"] = q2_even
+        with mock.patch.object(decision_model, "CONFIG_PATH", path):
+            fake = self.urlopen(AssertionError("no network expected"))
+            with self.assertRaises(DecisionModelError) as caught:
+                decide("s", [_noul_question()])
+            fake.assert_not_called()
+            self.assertNotIn(q2_even, str(caught.exception))
+
+            os.environ["NVIDIA_API_KEY_1"] = "q1-odd1-secret-value"
+            fake2 = self.urlopen(_response(_noul_payload()))
+            decide("s", [_noul_question()])
+            self.assertEqual(
+                fake2.call_args[0][0].get_header("Authorization"),
+                "Bearer q1-odd1-secret-value",
+            )
+
+    def test_invalid_queue_fails_closed(self) -> None:
+        path = self._write_config(
+            "models:\n"
+            "  snap:\n"
+            "    provider: nvidia\n"
+            "    queue: unknown\n"
+        )
+        with mock.patch.object(decision_model, "CONFIG_PATH", path):
+            fake = self.urlopen(AssertionError("no network expected"))
+            with self.assertRaisesRegex(DecisionModelError, "issue or service"):
+                decide("s", [_noul_question()])
+            fake.assert_not_called()
 
 
 if __name__ == "__main__":
