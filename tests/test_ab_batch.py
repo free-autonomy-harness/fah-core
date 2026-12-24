@@ -366,6 +366,40 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(pairs[2]["seed"], 7)
         self.assertEqual(defaults["seed"], 42)
 
+    def test_load_pairs_file_rejects_traversal_and_invalid_pair_names(self):
+        bad_names = ["../outside", "a/b", "a\\b", ".", "..", "", None, True]
+        for bad in bad_names:
+            with self.subTest(pair=bad), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "m.json"
+                path.write_text(
+                    json.dumps({
+                        "target": "fain",
+                        "model_route": "nemotron-super-vl-nvidia",
+                        "pairs": [{"pair": bad, "baseline": 46, "retrieved": 47}],
+                    }),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(HarnessError):
+                    ab_batch.load_pairs_file(path)
+
+    def test_parse_pairs_spec_and_new_pairs_reject_dot_segments(self):
+        for bad in (".", ".."):
+            with self.subTest(spec=bad):
+                with self.assertRaises(HarnessError):
+                    ab_batch.parse_pairs_spec(f"{bad}=46:47")
+            with self.subTest(new_pair=bad), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "m.json"
+                path.write_text(
+                    json.dumps({
+                        "target": "fain",
+                        "model_route": "nemotron-super-vl-nvidia",
+                        "new_pairs": [{"pair": bad, "title": "t", "body": "b"}],
+                    }),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(HarnessError):
+                    ab_batch.load_pairs_file(path)
+
 
 class LoadReportTest(unittest.TestCase):
     """Отчёт прошлого прогона: битый файл пропускается с warning, не роняя батч."""
@@ -1839,6 +1873,89 @@ class ProbeArtifactsRetentionTest(unittest.TestCase):
             pair = {"pair": "pairX", "baseline": 1, "retrieved": 2, "target": "fain"}
             batch.run_mode(pair, "retrieved", 2, "abc123def456", {})
             self.assertEqual(seen, [Path(tmp) / "probes" / "pairX-retrieved"])
+
+    def test_collect_metrics_rejects_probe_dir_outside_base_without_rmtree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            probes = Path(tmp) / "probes"
+            probes.mkdir()
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            sentinel = outside / "keep.txt"
+            sentinel.write_text("precious", encoding="utf-8")
+
+            api = FakeGitHub()
+            api.artifacts[558] = fake_artifact(make_meta())
+            batch = ab_batch.Batch(api, make_config(tmp, pairs=[], probe_artifacts_dir=str(probes)))
+
+            with self.assertRaises(HarnessError):
+                batch.collect_metrics(558, probe_dir=probes / ".." / "outside")
+            self.assertTrue(sentinel.exists())
+
+    def test_collect_metrics_rejects_symlink_probe_dir_without_rmtree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            probes = Path(tmp) / "probes"
+            probes.mkdir()
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            sentinel = outside / "keep.txt"
+            sentinel.write_text("precious", encoding="utf-8")
+            link = probes / "pair11-retrieved"
+            link.symlink_to(outside, target_is_directory=True)
+
+            api = FakeGitHub()
+            api.artifacts[559] = fake_artifact(make_meta())
+            batch = ab_batch.Batch(api, make_config(tmp, pairs=[], probe_artifacts_dir=str(probes)))
+
+            with self.assertRaises(HarnessError):
+                batch.collect_metrics(559, probe_dir=link)
+            self.assertTrue(sentinel.exists())
+
+    def test_run_mode_rejects_pair_traversal_without_deleting_outside_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            probes = Path(tmp) / "probes"
+            probes.mkdir()
+            outside = Path(tmp) / "outside-retrieved"
+            outside.mkdir()
+            sentinel = outside / "keep.txt"
+            sentinel.write_text("precious", encoding="utf-8")
+
+            api = FakeGitHub()
+            api.artifacts[1] = fake_artifact(make_meta())
+            cfg = make_config(tmp, pairs=[], probe_artifacts_dir=str(probes))
+            batch = ab_batch.Batch(api, cfg)
+            batch.dispatch_and_wait = lambda *a, **k: {
+                "id": 1,
+                "conclusion": "success",
+                "created_at": "2026-12-12T10:00:00Z",
+                "updated_at": "2026-12-12T10:10:00Z",
+            }
+            for bad_pair in ("../outside", "sub/dir"):
+                with self.subTest(pair=bad_pair):
+                    with self.assertRaises(HarnessError):
+                        batch.run_mode(
+                            {"pair": bad_pair, "baseline": 1, "retrieved": 2, "target": "fain"},
+                            "retrieved",
+                            2,
+                            "abc123def456",
+                            {},
+                        )
+            self.assertTrue(sentinel.exists())
+
+    def test_mask_github_secret_emits_add_mask_only_in_github_actions(self):
+        import io
+        from contextlib import redirect_stdout
+
+        buf = io.StringIO()
+        with mock.patch.dict(ab_batch.os.environ, {"GITHUB_ACTIONS": "true"}, clear=False):
+            with redirect_stdout(buf):
+                ab_batch.mask_github_secret("ghs_secret123")
+        self.assertEqual(buf.getvalue().strip(), "::add-mask::ghs_secret123")
+
+        buf2 = io.StringIO()
+        with mock.patch.dict(ab_batch.os.environ, {"GITHUB_ACTIONS": "false"}, clear=False):
+            with redirect_stdout(buf2):
+                ab_batch.mask_github_secret("ghs_secret123")
+        self.assertEqual(buf2.getvalue(), "")
 
 
 class ArmFeaturesConfigTest(unittest.TestCase):
