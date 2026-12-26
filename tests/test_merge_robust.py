@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import contextlib
 import io
+import os
 import subprocess
 import sys
 import tempfile
@@ -418,6 +419,27 @@ class LocalRebaseTest(unittest.TestCase):
                 text=True, capture_output=True, check=True,
             ).stdout.strip(),
             self.main_sha,
+        )
+
+    def test_rebase_survives_false_editor_env(self) -> None:
+        """Воспроизведение находки 2026-12-26: демоны экспортируют
+        GIT_EDITOR=false / GIT_SEQUENCE_EDITOR=false; core.editor=true из
+        `-c` не перекрывает sequence-editor, и `rebase --continue` умирал с
+        «there was a problem with the editor 'false'». Rebase обязан
+        проходить независимо от ambient-редактора.
+        """
+        broken_env = {
+            **os.environ,
+            "GIT_EDITOR": "false",
+            "GIT_SEQUENCE_EDITOR": "false",
+        }
+        with mock.patch.dict(os.environ, broken_env, clear=False):
+            new_head = rebase_pr_branch(self.work, self.branch, "main", "")
+        self.assertIsNotNone(new_head)
+        self.assertEqual(len(new_head or ""), 40)
+        self.assertEqual(self._branch_news(), self.main_news)
+        self.assertEqual(
+            [item["id"] for item in self._branch_news()["items"]], [1, 2, 3]
         )
 
     def test_unresolvable_conflict_returns_none_and_keeps_branch(self) -> None:
