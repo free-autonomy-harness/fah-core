@@ -818,7 +818,9 @@ def audit_facts(
     except Exception as exc:  # noqa: BLE001 — аудит не должен ронять хронику
         return {
             "status": "error",
-            "error": str(exc)[:200],
+            # redact до усечения: секрет, наезжающий на границу [:200],
+            # иначе остаётся в префиксе частично (и уходит в md файла дня).
+            "error": redact_text(str(exc))[:200],
             "cap_violations": [],
             "kernel_pushes": [],
             "passed": False,
