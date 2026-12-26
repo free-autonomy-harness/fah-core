@@ -139,6 +139,53 @@ class MetricsErrorRedactTest(unittest.TestCase):
         for raw in secrets.values():
             self.assertNotIn(raw, metrics["error"])
 
+    def _collect_with_read_text_error(self, failing_name: str, secrets):
+        """Артефакт с файлом, чтение которого падает OSError с секретом."""
+        message = f"read failed {secrets['SK']} {secrets['ENV_TOKEN']}"
+
+        class Downloading:
+            def get_variable(self, repo, name):
+                return None
+
+            def download_artifact_named(self, repo, run_id, name, dest):
+                dest = Path(dest)
+                dest.mkdir(parents=True, exist_ok=True)
+                (dest / "meta.json").write_text("{}", encoding="utf-8")
+                (dest / "memory.json").write_text("{}", encoding="utf-8")
+
+        real_read_text = Path.read_text
+
+        def fake_read_text(path_self, *args, **kwargs):
+            if path_self.name == failing_name:
+                raise OSError(5, message)
+            return real_read_text(path_self, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"FAKE_BATCH_TOKEN": secrets["ENV_TOKEN"]}), \
+                    mock.patch.object(Path, "read_text", fake_read_text):
+                batch = ab_batch.Batch(Downloading(), make_config(tmp, pairs=[]))
+                return batch.collect_metrics(123)
+
+    def test_meta_json_oserror_masked(self):
+        secrets = runtime_secrets()
+        metrics = self._collect_with_read_text_error("meta.json", secrets)
+        error = metrics["error"]
+        self.assertIsNotNone(error)
+        self.assertIn("artifact: meta.json:", error)
+        self.assertIn("***", error)
+        for raw in secrets.values():
+            self.assertNotIn(raw, error)
+
+    def test_memory_json_oserror_masked(self):
+        secrets = runtime_secrets()
+        metrics = self._collect_with_read_text_error("memory.json", secrets)
+        error = metrics["error"]
+        self.assertIsNotNone(error)
+        self.assertIn("artifact: memory.json:", error)
+        self.assertIn("***", error)
+        for raw in secrets.values():
+            self.assertNotIn(raw, error)
+
 
 class StderrRedactTest(unittest.TestCase):
     """F2: wait_only печатает в stderr ошибку GitHub без секрета."""
