@@ -4184,6 +4184,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--issue", required=True, type=int)
     parser.add_argument("--run-id", required=True)
     args = parser.parse_args(argv)
+    # run_id — это Actions run id, всегда число; он попадает в имена refs
+    # `harness/issue-{n}-{run_id}`, поэтому валидируем fail-closed сразу здесь.
+    # Само значение не печатаем: оно приходит из workflow_dispatch и может быть произвольным.
+    if not re.fullmatch(r"[0-9]+", args.run_id):
+        print(
+            "ошибка: --run-id должен быть числовым идентификатором Actions run; "
+            "получено пустое или нечисловое значение",
+            file=sys.stderr,
+        )
+        return 2
     try:
         return publish(args)
     except Exception as exc:  # noqa: BLE001
