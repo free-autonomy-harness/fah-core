@@ -239,7 +239,7 @@ class SelfKickLogicTest(unittest.TestCase):
 
     def test_exception_logs_redact_secrets(self) -> None:
         env_secret = "env_secret_value_123456"
-        pattern_secret = "ghp_1234567890abcdefghij123456"
+        pattern_secret = "ghp_" + "A" * 30
         msg = f"failed with {env_secret} and {pattern_secret}"
 
         cases = [
