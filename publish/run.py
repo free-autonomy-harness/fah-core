@@ -4149,7 +4149,7 @@ def publish(args: argparse.Namespace) -> int:
             log(
                 "unhandled exception: "
                 f"{type(exc).__name__}: "
-                f"{redact_secrets(truncate(str(exc), 2000))}"
+                f"{truncate(redact_secrets(str(exc)), 2000)}"
             )
         if isinstance(exc, (HeadSyncError, ReviewerUnavailableError)):
             if getattr(exc, "head", ""):

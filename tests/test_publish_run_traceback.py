@@ -2,7 +2,8 @@
 
 Сырой ``traceback.print_exc()`` печатал в лог URL/пути/фрагменты внешних
 данных и секреты мимо ``redact_secrets``. Теперь печатается тип +
-``redact_secrets(truncate(str(exc), 2000))``, а полный traceback — только
+``truncate(redact_secrets(str(exc)), 2000)`` (сначала redact, потом усечение,
+чтобы секрет на границе 2000 не оставил сырой префикс), а полный traceback — только
 под явным ``FAH_DEBUG_TRACEBACK=1``.
 """
 from __future__ import annotations
@@ -92,6 +93,26 @@ class UnhandledTracebackRedactTest(unittest.TestCase):
         rf.assert_called_once()
         self.assertIn("Traceback (most recent call last)", err)
         self.assertIn("RuntimeError: boom", err)
+
+    def test_secret_on_truncation_boundary_is_fully_redacted(self) -> None:
+        # Гейт-нит (класс #160): сначала redact, потом truncate. Иначе секрет,
+        # попавший на границу 2000, оставляет сырой префикс в выводе.
+        secret = "ghp_" + "q" * 36
+        exc = RuntimeError("x" * 1990 + secret)
+        rc, out, err, rf = self._run_publish_raising(
+            exc, env=_env(TARGET_TOKEN=secret)
+        )
+        self.assertEqual(rc, 1)
+        rf.assert_called_once()
+        self.assertIn("***", out)
+        self.assertNotIn(secret, out)
+        self.assertNotIn("ghp_", out)
+        # Хвост секрета (за границей 2000) и его префикс не должны остаться.
+        self.assertNotIn(secret[:6], out)
+        self.assertNotIn("qqqqqq", out)
+        self.assertLess(len(out), 3000)
+        self.assertNotIn("Traceback (most recent call last)", out)
+        self.assertNotIn("Traceback (most recent call last)", err)
 
     def test_unhandled_message_is_truncated(self) -> None:
         exc = RuntimeError("x" * 5000)
