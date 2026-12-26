@@ -1423,6 +1423,41 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(len(gh.created_pulls), 1)
 
+    def test_sync_merge_blocked_message_is_redacted(self) -> None:
+        """F3 P3: HarnessError от gate может нести тело GitHub API —
+        ``merge_blocked`` печатается json.dumps-ом в stdout прогона, поэтому
+        редактится ``redact_text``-ом, как весь остальной вывод хроники."""
+        import secrets as secret_ops
+        import string
+
+        token = "ghp_" + "".join(
+            secret_ops.choice(string.ascii_uppercase + string.digits)
+            for _ in range(30)
+        )
+        gh = FakeGitHub()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._tree(root)
+            buffer = io.StringIO()
+            with mock.patch.object(chronicle, "GitHub", return_value=gh), \
+                mock.patch.object(
+                    chronicle, "merge_chronicle_pr",
+                    side_effect=HarnessError(
+                        f"chronicle merge blocked: GitHub API said {token}"
+                    ),
+                ), \
+                contextlib.redirect_stdout(buffer):
+                rc = chronicle.main([
+                    "sync", "--out", str(root), "--repo", "o/chronicle", "--merge",
+                ])
+        self.assertEqual(rc, 0)
+        payload = json.loads(buffer.getvalue())
+        self.assertFalse(payload.get("merged"))
+        blocked = str(payload.get("merge_blocked") or "")
+        self.assertIn("***", blocked)
+        self.assertNotIn(token, blocked)
+        self.assertNotIn(token, buffer.getvalue())
+
     def test_sync_does_not_publish_unmanaged_files(self) -> None:
         """В репозиторий-хронику идут только месячные md и index.html."""
         gh = FakeGitHub()
