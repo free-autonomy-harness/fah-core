@@ -214,6 +214,38 @@ class KeyCapacityUnitTest(unittest.TestCase):
         self.assertEqual(dispatch.nvidia_key_names(env, bad_cfg), [])
         self.assertEqual(dispatch.dispatch_slot_capacity(env=env, config=bad_cfg), 1)
 
+    def test_service_queue_logs_q1_keys_excluded_from_q2_capacity(self) -> None:
+        # Gate-ревью #436 N1: зеркальный лог — при queue=service base и
+        # нечётные Q1-ключи не входят в Q2-ёмкость; логируются только имена.
+        env = {
+            "NVIDIA_API_KEY": "secret-base",
+            "NVIDIA_API_KEY_2": "k2",
+            "NVIDIA_API_KEY_3": "secret-q1-3",
+            "NVIDIA_API_KEY_4": "k4",
+        }
+        config = {"providers": {"nvidia": {"limit": 5, "queue": "service"}}}
+        out = io.StringIO()
+        with redirect_stdout(out):
+            capacity = dispatch.dispatch_slot_capacity(env=env, config=config)
+        # Живые Q2-ключи _2 и _4 → 2 слота; base/_3 (Q1) в ёмкость не входят.
+        self.assertEqual(capacity, 2)
+        self.assertIn("Q1", out.getvalue())
+        self.assertIn("NVIDIA_API_KEY_3", out.getvalue())
+        # Базовый ключ жив, но имя в лог может не попасть только если он
+        # пуст; здесь он жив → тоже логируется (base = Q1-ключ).
+        self.assertIn("NVIDIA_API_KEY", out.getvalue())
+        for secret in ("secret-base", "secret-q1-3", "k2", "k4"):
+            self.assertNotIn(secret, out.getvalue())
+
+        # Живых Q1-ключей нет (только чётные) → зеркального лога нет.
+        out2 = io.StringIO()
+        with redirect_stdout(out2):
+            dispatch.dispatch_slot_capacity(
+                env={"NVIDIA_API_KEY_2": "a", "NVIDIA_API_KEY_4": "b"},
+                config=config,
+            )
+        self.assertNotIn("Q1-ключи", out2.getvalue())
+
     def test_nvidia_slot_indices_use_real_key_names(self) -> None:
         # Meta-review #1: слот указывает на РЕАЛЬНОЕ env-имя живого ключа.
         # Разреженный Q1-индекс: жив только _15 (раньше слот 1 → несуществующий _1).

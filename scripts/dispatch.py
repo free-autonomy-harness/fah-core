@@ -71,7 +71,10 @@ from scripts.slot_lease import (  # noqa: E402
 from scripts import subissues  # noqa: E402
 from scripts import target_register  # noqa: E402
 from scripts.deps import DependencyChecker, DepStatus, dep_status_detail  # noqa: E402
-from scripts.nvidia_key import select_secret_name  # noqa: E402
+from scripts.nvidia_key import (  # noqa: E402
+    _QUEUES as NVIDIA_QUEUES,
+    select_secret_name,
+)
 from scripts.target_register import new_target_manifest  # noqa: E402
 # merge-failure (U3): сигнал merger'а планируется теми же чистыми функциями,
 # что и U1/U4 unconfirmed-issue. Импорт не тянет сеть: модули чистые.
@@ -413,7 +416,8 @@ def _live_numbered_key_names(
 
 # Очередь NVIDIA-ключей core-контура из fah.config.yml:
 # issue = Q1 (base + нечётные 1..16), service = Q2 (чётные 2..16).
-NVIDIA_QUEUES = ("issue", "service")
+# Единый источник списка — scripts/nvidia_key.py:_QUEUES
+# (gate-ревью #436 N2: дублирование литерала — дрейф-риск).
 
 
 def nvidia_key_queue(config: Mapping[str, Any] | None = None) -> str | None:
@@ -426,6 +430,9 @@ def nvidia_key_queue(config: Mapping[str, Any] | None = None) -> str | None:
     providers = cfg.get("providers") if isinstance(cfg, Mapping) else None
     nvidia = providers.get("nvidia") if isinstance(providers, Mapping) else None
     queue = nvidia.get("queue") if isinstance(nvidia, Mapping) else None
+    # Явно пустой queue: (→ None) трактуется как «не задан» → прежний
+    # контракт Q1 (issue), а не fail-closed: безопасная интерпретация
+    # (gate-ревью #436 N4), сохраняющая Q1-ёмкость у существующих конфигов.
     if queue is None:
         return "issue"
     if isinstance(queue, str) and queue.strip() in NVIDIA_QUEUES:
@@ -573,6 +580,24 @@ def dispatch_slot_capacity(
         ]
         if q2_live:
             log(f"NVIDIA Q2-ключи {q2_live} не входят в Q1-ёмкость (queue=issue)")
+    elif queue == "service":
+        # Зеркальный лог (gate-ревью #436 N1): base и нечётные Q1-ключи при
+        # queue=service не входят в Q2-ёмкость; только имена, без значений.
+        q1_live = [
+            name
+            for name in (
+                [NVIDIA_API_KEY_ENV]
+                + _live_numbered_key_names(
+                    NVIDIA_API_KEY_PREFIX, NVIDIA_MAX_KEY_INDEX, source, parity=1
+                )
+            )
+            if (source.get(name) or "").strip()
+        ]
+        if q1_live:
+            log(
+                f"NVIDIA Q1-ключи {q1_live} не входят в Q2-ёмкость "
+                "(queue=service)"
+            )
     subq_names = subq_configured_key_names(source)
     subq_live = len(subq_names)
     if not subq_live:
