@@ -33,6 +33,7 @@ from scripts.common import (  # noqa: E402
     HarnessError,
     git,
     git_env,
+    redact_secret_values,
     run,
 )
 from verify.run import verify  # noqa: E402
@@ -774,7 +775,10 @@ def rebase_pr_branch(
         token=token or None, check=False, timeout=timeout,
     )
     if fetch.returncode != 0:
-        print(f"[merge] cannot fetch {base}/{branch} for rebase: {fetch.stderr[-600:]}",
+        # stderr git'а может содержать пути/хосты, а при утечке env — и
+        # секреты: печатаем через redact, как остальные ветки ошибок.
+        print(f"[merge] cannot fetch {base}/{branch} for rebase: "
+              f"{redact_secret_values(fetch.stderr[-600:])}",
               file=sys.stderr)
         return None
     base_head = _rev(repo_dir, f"refs/remotes/origin/{base}")
@@ -855,7 +859,8 @@ def rebase_pr_branch(
             token=token or None, check=False, timeout=timeout,
         )
         if push.returncode != 0:
-            print(f"[merge] cannot push rebased {branch}: {push.stderr[-600:]}",
+            print(f"[merge] cannot push rebased {branch}: "
+                  f"{redact_secret_values(push.stderr[-600:])}",
                   file=sys.stderr)
             return None
         return new_head
