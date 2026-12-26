@@ -1423,6 +1423,41 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(len(gh.created_pulls), 1)
 
+    def test_sync_merge_blocked_message_is_redacted(self) -> None:
+        """F3 P3: HarnessError от gate может нести тело GitHub API —
+        ``merge_blocked`` печатается json.dumps-ом в stdout прогона, поэтому
+        редактится ``redact_text``-ом, как весь остальной вывод хроники."""
+        import secrets as secret_ops
+        import string
+
+        token = "ghp_" + "".join(
+            secret_ops.choice(string.ascii_uppercase + string.digits)
+            for _ in range(30)
+        )
+        gh = FakeGitHub()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._tree(root)
+            buffer = io.StringIO()
+            with mock.patch.object(chronicle, "GitHub", return_value=gh), \
+                mock.patch.object(
+                    chronicle, "merge_chronicle_pr",
+                    side_effect=HarnessError(
+                        f"chronicle merge blocked: GitHub API said {token}"
+                    ),
+                ), \
+                contextlib.redirect_stdout(buffer):
+                rc = chronicle.main([
+                    "sync", "--out", str(root), "--repo", "o/chronicle", "--merge",
+                ])
+        self.assertEqual(rc, 0)
+        payload = json.loads(buffer.getvalue())
+        self.assertFalse(payload.get("merged"))
+        blocked = str(payload.get("merge_blocked") or "")
+        self.assertIn("***", blocked)
+        self.assertNotIn(token, blocked)
+        self.assertNotIn(token, buffer.getvalue())
+
     def test_sync_does_not_publish_unmanaged_files(self) -> None:
         """В репозиторий-хронику идут только месячные md и index.html."""
         gh = FakeGitHub()
@@ -1844,6 +1879,28 @@ class AuditFactsTest(unittest.TestCase):
             chronicle.write_day(root, facts)
             card = chronicle.build_site(root).read_text(encoding="utf-8")
         self.assertIn("ОШИБКА", card)
+
+    def test_audit_error_redacts_runtime_token(self) -> None:
+        secret = "ghp_" + "a" * 36
+        # Секрет наезжает на границу усечения [:200]: префикс до него короче
+        # 200 — при усечении ДО redact секрет остался бы частично.
+        exc = RuntimeError("audit failed: " + "x" * 170 + " " + secret)
+        with mock.patch("scripts.audit_autonomy.audit", side_effect=exc):
+            facts = facts_for_day(self.gh)
+        audit = facts["audit"]
+        self.assertEqual(audit["status"], "error")
+        self.assertFalse(audit["passed"])
+        self.assertNotIn(secret, audit["error"])
+        self.assertIn("***", audit["error"])
+        self.assertLessEqual(len(audit["error"]), 200)
+        # Тот же error уходит в md файла дня и в json-блок фактов.
+        md = chronicle.render_day_markdown(facts)
+        self.assertNotIn(secret, md)
+        self.assertIn("***", md)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            day_file = chronicle.write_day(root, facts)
+            self.assertNotIn(secret, day_file.read_text(encoding="utf-8"))
 
 
 class DayReposV1Test(unittest.TestCase):

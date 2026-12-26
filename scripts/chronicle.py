@@ -818,7 +818,9 @@ def audit_facts(
     except Exception as exc:  # noqa: BLE001 — аудит не должен ронять хронику
         return {
             "status": "error",
-            "error": str(exc)[:200],
+            # redact до усечения: секрет, наезжающий на границу [:200],
+            # иначе остаётся в префиксе частично (и уходит в md файла дня).
+            "error": redact_text(str(exc))[:200],
             "cap_violations": [],
             "kernel_pushes": [],
             "passed": False,
@@ -1901,7 +1903,10 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             result["premerge_gate"] = gate_result.get("premerge_gate")
         except HarnessError as exc:
             result["merged"] = False
-            result["merge_blocked"] = str(exc)
+            # F3 P3 (2026-12-26): merge_blocked печатается json.dumps-ом в
+            # stdout прогона, а HarnessError может нести тело GitHub API —
+            # редактим секреты, как весь остальной вывод модуля (redact_text).
+            result["merge_blocked"] = redact_text(str(exc))
             print(f"chronicle merge PR #{pr_number} не выполнен: {exc}", file=sys.stderr)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
