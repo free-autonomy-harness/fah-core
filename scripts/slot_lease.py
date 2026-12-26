@@ -20,6 +20,7 @@ than ``HARNESS_ACTIVE_IDLE_MINUTES``) and may be taken over.
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 import uuid
@@ -124,7 +125,7 @@ def active_idle_limit_minutes(api: Any, repo: str) -> float:
         value = float(str(raw or "").strip())
     except (TypeError, ValueError):
         return DEFAULT_ACTIVE_IDLE_MINUTES
-    return value if value > 0 else DEFAULT_ACTIVE_IDLE_MINUTES
+    return value if math.isfinite(value) and value > 0 else DEFAULT_ACTIVE_IDLE_MINUTES
 
 
 def lease_ttl_seconds(api: Any, repo: str) -> int:

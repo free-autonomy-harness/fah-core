@@ -48,7 +48,17 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.common import GitHub, GitHubError, HarnessError  # noqa: E402
+from scripts.common import (  # noqa: E402
+    GitHub,
+    GitHubError,
+    HarnessError,
+    redact_secret_values,
+    redact_secrets,
+)
+
+
+def _safe_exc(exc: BaseException) -> str:
+    return redact_secret_values(redact_secrets(str(exc)))
 
 DISPATCH_WORKFLOW = "dispatch.yml"
 DISPATCH_WORKFLOW_NAME = "core / dispatch"
@@ -187,7 +197,7 @@ def _run() -> int:
     try:
         api = GitHub()
     except Exception as exc:  # noqa: BLE001 — fail-soft: health не должен падать
-        print(f"dispatch-kick: GitHub-клиент недоступен ({exc}) — пропуск")
+        print(f"dispatch-kick: GitHub-клиент недоступен ({_safe_exc(exc)}) — пропуск")
         return 0
 
     try:
@@ -195,7 +205,7 @@ def _run() -> int:
     except (GitHubError, HarnessError) as exc:
         # Fail-closed: без списка прогонов не доказать, что дубля нет.
         print(
-            f"dispatch-kick: прогоны `{DISPATCH_WORKFLOW_NAME}` недоступны ({exc}) — "
+            f"dispatch-kick: прогоны `{DISPATCH_WORKFLOW_NAME}` недоступны ({_safe_exc(exc)}) — "
             "kick пропущен (fail-soft)"
         )
         return 0
@@ -215,7 +225,7 @@ def _run() -> int:
         api.dispatch_workflow(repo, DISPATCH_WORKFLOW, ref, {"reason": KICK_REASON})
     except (GitHubError, HarnessError) as exc:
         print(
-            f"dispatch-kick: dispatch {DISPATCH_WORKFLOW} не принят ({exc}) — "
+            f"dispatch-kick: dispatch {DISPATCH_WORKFLOW} не принят ({_safe_exc(exc)}) — "
             "fail-soft, очередь подхватят cron/events"
         )
         return 0
@@ -228,7 +238,7 @@ def main() -> int:
     try:
         return _run()
     except Exception as exc:  # noqa: BLE001 — fail-soft по построению
-        print(f"dispatch-kick: fail-soft: {exc}", file=sys.stderr)
+        print(f"dispatch-kick: fail-soft: {_safe_exc(exc)}", file=sys.stderr)
         return 0
 
 
