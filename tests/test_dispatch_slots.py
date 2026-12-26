@@ -146,20 +146,82 @@ class KeyCapacityUnitTest(unittest.TestCase):
         self.assertEqual(dispatch.dispatch_slot_capacity(env=env), 5)
 
     def test_numbered_nvidia_keys_add_slots(self) -> None:
-        env = {"NVIDIA_API_KEY": "a", "NVIDIA_API_KEY_2": "b"}
+        # Q1 = base + нечётные (providers.nvidia.queue: issue).
+        env = {"NVIDIA_API_KEY": "a", "NVIDIA_API_KEY_3": "b"}
         config = {"providers": {"nvidia": {"limit": 1}}}
         self.assertEqual(
-            dispatch.dispatch_slot_capacity(env=env), 2
+            dispatch.dispatch_slot_capacity(env=env, config=config), 2
         )
+
+    def test_even_q2_nvidia_keys_do_not_count_as_q1_slots(self) -> None:
+        # A-37: чётные ключи принадлежат Q2 (service) и не расширяют Q1-ёмкость.
+        q1_env = {
+            "NVIDIA_API_KEY": "secret-base",
+            "NVIDIA_API_KEY_2": "secret-q2-2",
+            "NVIDIA_API_KEY_3": "k3",
+            "NVIDIA_API_KEY_4": "secret-q2-4",
+        }
+        config = {"providers": {"nvidia": {"limit": 5, "queue": "issue"}}}
+        out = io.StringIO()
+        with redirect_stdout(out):
+            names = dispatch.nvidia_key_names(q1_env, config)
+            indices = dispatch.nvidia_key_indices(q1_env, config)
+            capacity = dispatch.dispatch_slot_capacity(env=q1_env, config=config)
+        self.assertEqual(names, ["NVIDIA_API_KEY", "NVIDIA_API_KEY_3"])
+        self.assertEqual(indices, [1, 3])
+        self.assertEqual(capacity, 2)
+        self.assertIn("Q2", out.getvalue())
+        for secret in ("secret-base", "secret-q2-2", "secret-q2-4"):
+            self.assertNotIn(secret, out.getvalue())
+
+        # Только Q2-ключи → живых Q1-ключей нет, остаётся HARNESS_KEY_SLOTS fallback.
+        q2_only = {"NVIDIA_API_KEY_2": "b", "NVIDIA_API_KEY_4": "d"}
+        self.assertEqual(dispatch.nvidia_key_names(q2_only, config), [])
+        self.assertEqual(
+            dispatch.dispatch_slot_capacity(env=q2_only, config=config), 1
+        )
+        self.assertEqual(
+            dispatch.dispatch_slot_capacity(
+                env={**q2_only, "HARNESS_KEY_SLOTS": "3"}, config=config
+            ),
+            3,
+        )
+
+    def test_nvidia_queue_from_config_drives_key_filter(self) -> None:
+        # Источник очереди — fah.config.yml providers.nvidia.queue.
+        env = {
+            "NVIDIA_API_KEY": "base",
+            "NVIDIA_API_KEY_1": "k1",
+            "NVIDIA_API_KEY_2": "k2",
+            "NVIDIA_API_KEY_3": "k3",
+            "NVIDIA_API_KEY_4": "k4",
+        }
+        issue_cfg = {"providers": {"nvidia": {"limit": 5, "queue": "issue"}}}
+        service_cfg = {"providers": {"nvidia": {"limit": 5, "queue": "service"}}}
+        self.assertEqual(
+            dispatch.nvidia_key_names(env, issue_cfg),
+            ["NVIDIA_API_KEY", "NVIDIA_API_KEY_1", "NVIDIA_API_KEY_3"],
+        )
+        self.assertEqual(
+            dispatch.nvidia_key_names(env, service_cfg),
+            ["NVIDIA_API_KEY_2", "NVIDIA_API_KEY_4"],
+        )
+        self.assertEqual(
+            dispatch.dispatch_slot_capacity(env=env, config=service_cfg), 2
+        )
+        # Невалидная очередь — fail-closed: ни один ключ не считается слотом.
+        bad_cfg = {"providers": {"nvidia": {"limit": 5, "queue": "chat"}}}
+        self.assertEqual(dispatch.nvidia_key_names(env, bad_cfg), [])
+        self.assertEqual(dispatch.dispatch_slot_capacity(env=env, config=bad_cfg), 1)
 
     def test_nvidia_slot_indices_use_real_key_names(self) -> None:
         # Meta-review #1: слот указывает на РЕАЛЬНОЕ env-имя живого ключа.
-        # Разреженный индекс: жив только _16 (раньше слот 1 → несуществующий _1).
+        # Разреженный Q1-индекс: жив только _15 (раньше слот 1 → несуществующий _1).
         self.assertEqual(
             dispatch.nvidia_key_indices(
-                {"NVIDIA_API_KEY_16": "k"}
+                {"NVIDIA_API_KEY_15": "k"}
             ),
-            [16],
+            [15],
         )
         # Дыра в нумерации: _1 и _3 без _2.
         self.assertEqual(
@@ -187,9 +249,9 @@ class KeyCapacityUnitTest(unittest.TestCase):
         # — work-agent-slot-K (fah-work/.github/workflows/agent.yml:89),
         # поэтому дубли key_slot отменили бы часть прогонов. NVIDIA-лимит >1
         # параллельных слотов не даёт: mapping без дублей имён.
-        env = {"NVIDIA_API_KEY_2": "a", "NVIDIA_API_KEY_5": "b"}
-        config = {"providers": {"nvidia": {"limit": 2}}}
-        self.assertEqual(dispatch.nvidia_key_indices(env), [2, 5])
+        env = {"NVIDIA_API_KEY_3": "a", "NVIDIA_API_KEY_5": "b"}
+        config = {"providers": {"nvidia": {"limit": 2, "queue": "issue"}}}
+        self.assertEqual(dispatch.nvidia_key_indices(env, config), [3, 5])
         out = io.StringIO()
         with redirect_stdout(out):
             capacity = dispatch.dispatch_slot_capacity(env=env, config=config)
@@ -219,10 +281,10 @@ class KeyCapacityUnitTest(unittest.TestCase):
         # применяется (иначе слот указывал бы на чужой/несуществующий ключ).
         env = {
             "NVIDIA_API_KEY": "base",
-            "NVIDIA_API_KEY_2": "b",
+            "NVIDIA_API_KEY_3": "b",
             "HARNESS_KEY_SLOTS": "9",
         }
-        self.assertEqual(dispatch.nvidia_key_indices(env), [1, 2])
+        self.assertEqual(dispatch.nvidia_key_indices(env), [1, 3])
         self.assertEqual(dispatch.dispatch_slot_capacity(env=env), 2)
 
     def test_without_keys_capacity_is_fixed_corridor(self) -> None:
@@ -1475,21 +1537,50 @@ class DispatchSlotsTest(unittest.TestCase):
         self.assertEqual(api.dispatch_workflow.call_args.args[3]["key_slot"], "1")
 
     def test_sparse_nvidia_key_index_reaches_work(self) -> None:
-        # Жив только _16: work должен получить key_slot=16, а не 1.
+        # Жив только _15 (Q1): work должен получить key_slot=15, а не 1.
         api = self._api(
             {"harness:task": [make_issue(1, ["harness:task", "target:sandbox"])]}
         )
         code, _ = self._run_dispatch(
-            api, "16", extra_env={"NVIDIA_API_KEY_16": "k16"}
+            api, "15", extra_env={"NVIDIA_API_KEY_15": "k15"}
         )
         self.assertEqual(code, 0)
         api.dispatch_workflow.assert_called_once()
-        self.assertEqual(api.dispatch_workflow.call_args.args[3]["key_slot"], "16")
+        self.assertEqual(api.dispatch_workflow.call_args.args[3]["key_slot"], "15")
+
+    def test_even_q2_nvidia_key_is_not_a_q1_dispatch_slot(self) -> None:
+        # A-37: Q2-ключи (_2/_4) present в env, но не добавляют слотов Q1.
+        api = self._api(
+            {
+                "harness:task": [
+                    make_issue(n, ["harness:task", "target:sandbox"])
+                    for n in (1, 2, 3)
+                ]
+            }
+        )
+        code, out = self._run_dispatch(
+            api,
+            None,
+            extra_env={
+                "NVIDIA_API_KEY": "secret-base",
+                "NVIDIA_API_KEY_2": "secret-q2-2",
+                "NVIDIA_API_KEY_3": "k3",
+                "NVIDIA_API_KEY_4": "secret-q2-4",
+            },
+        )
+        self.assertEqual(code, 0)
+        keys = [
+            call.args[3]["key_slot"] for call in api.dispatch_workflow.call_args_list
+        ]
+        self.assertEqual(keys, ["1", "3"])
+        self.assertIn("Q2", out)
+        for secret in ("secret-base", "secret-q2-2", "secret-q2-4"):
+            self.assertNotIn(secret, out)
 
     def test_nvidia_limit_gt_one_keeps_one_run_per_key_group(self) -> None:
         # 2 ключа с limit 2: concurrency-группа work по key_slot
         # (fah-work/.github/workflows/agent.yml:89) не даёт двум прогонам
-        # делить один ключ, поэтому tokens = [2, 5], а не [2, 2, 5, 5].
+        # делить один ключ, поэтому tokens = [3, 5], а не [3, 3, 5, 5].
         api = self._api(
             {
                 "harness:task": [
@@ -1502,7 +1593,7 @@ class DispatchSlotsTest(unittest.TestCase):
             api,
             None,
             extra_env={
-                "NVIDIA_API_KEY_2": "k2",
+                "NVIDIA_API_KEY_3": "k3",
                 "NVIDIA_API_KEY_5": "k5",
                 "HARNESS_KEY_LIMIT_NVIDIA": "2",
             },
@@ -1511,7 +1602,7 @@ class DispatchSlotsTest(unittest.TestCase):
         keys = [
             call.args[3]["key_slot"] for call in api.dispatch_workflow.call_args_list
         ]
-        self.assertEqual(keys, ["2", "5"])
+        self.assertEqual(keys, ["3", "5"])
         self.assertEqual(len(keys), len(set(keys)))
 
     def test_nvidia_numbering_gap_maps_to_live_names(self) -> None:

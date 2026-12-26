@@ -396,24 +396,71 @@ def provider_key_limit(
 
 
 def _live_numbered_key_names(
-    prefix: str, max_index: int, env: Mapping[str, str]
+    prefix: str, max_index: int, env: Mapping[str, str], parity: int | None = None
 ) -> list[str]:
-    """Имена непустых <prefix><N> для N=1..max_index (значения не возвращаются)."""
+    """Имена непустых <prefix><N> для N=1..max_index (значения не возвращаются).
+
+    parity=1 (Q1/issue) → только нечётные, parity=0 (Q2/service) → только
+    чётные; None → все индексы.
+    """
     return [
         f"{prefix}{index}"
         for index in range(1, max_index + 1)
-        if (env.get(f"{prefix}{index}") or "").strip()
+        if (parity is None or index % 2 == parity)
+        and (env.get(f"{prefix}{index}") or "").strip()
     ]
 
 
-def nvidia_key_names(env: Mapping[str, str] | None = None) -> list[str]:
-    """Имена живых NVIDIA-ключей: legacy/base + нумерованные 1..16."""
+# Очередь NVIDIA-ключей core-контура из fah.config.yml:
+# issue = Q1 (base + нечётные 1..16), service = Q2 (чётные 2..16).
+NVIDIA_QUEUES = ("issue", "service")
+
+
+def nvidia_key_queue(config: Mapping[str, Any] | None = None) -> str | None:
+    """Очередь из ``providers.nvidia.queue``; None при невалидном значении.
+
+    Без блока queue сохраняется прежний контракт Q1 (issue). Невалидная
+    очередь — fail-closed: ни один ключ не считается слотом Q1.
+    """
+    cfg = _load_fah_config() if config is None else config
+    providers = cfg.get("providers") if isinstance(cfg, Mapping) else None
+    nvidia = providers.get("nvidia") if isinstance(providers, Mapping) else None
+    queue = nvidia.get("queue") if isinstance(nvidia, Mapping) else None
+    if queue is None:
+        return "issue"
+    if isinstance(queue, str) and queue.strip() in NVIDIA_QUEUES:
+        return queue.strip()
+    log(
+        f"providers.nvidia.queue={queue!r} не issue/service — "
+        "NVIDIA-ключи не считаются слотами"
+    )
+    return None
+
+
+def nvidia_key_names(
+    env: Mapping[str, str] | None = None,
+    config: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Имена ЖИВЫХ NVIDIA-ключей очереди из fah.config.yml (Q1: base + нечётные).
+
+    ``providers.nvidia.queue: issue`` задаёт Q1: legacy/base ``NVIDIA_API_KEY``
+    и нечётные ``NVIDIA_API_KEY_1/3/5…``; чётные ключи принадлежат Q2
+    (service) и слотами Q1 не считаются (та же граница, что в
+    scripts/nvidia_key.py). Значения ключей не возвращаются и не логируются.
+    """
     source = os.environ if env is None else env
+    queue = nvidia_key_queue(config)
+    if queue is None:
+        return []
+    parity = 1 if queue == "issue" else 0
     names: list[str] = []
-    if (source.get(NVIDIA_API_KEY_ENV) or "").strip():
+    # Базовое имя относится только к Q1 (scripts/nvidia_key.py:_alias_queue).
+    if parity == 1 and (source.get(NVIDIA_API_KEY_ENV) or "").strip():
         names.append(NVIDIA_API_KEY_ENV)
     names.extend(
-        _live_numbered_key_names(NVIDIA_API_KEY_PREFIX, NVIDIA_MAX_KEY_INDEX, source)
+        _live_numbered_key_names(
+            NVIDIA_API_KEY_PREFIX, NVIDIA_MAX_KEY_INDEX, source, parity
+        )
     )
     return names
 
@@ -429,13 +476,17 @@ def _nvidia_key_index(name: str) -> int:
     return int(name[len(NVIDIA_API_KEY_PREFIX):])
 
 
-def nvidia_key_indices(env: Mapping[str, str] | None = None) -> list[int]:
+def nvidia_key_indices(
+    env: Mapping[str, str] | None = None,
+    config: Mapping[str, Any] | None = None,
+) -> list[int]:
     """Токен ёмкости NVIDIA-режима → РЕАЛЬНЫЙ индекс ``NVIDIA_API_KEY_<N>``.
 
     Слот, который уходит в work, не должен указывать на несуществующий
-    секрет: индексы берутся из имён ЖИВЫХ ключей (а не из их количества),
-    поэтому разреженные индексы (жив только ``_16``) и дыры в нумерации
-    (_1 и _3 без _2) резолвятся в реальные env-имена.
+    секрет: индексы берутся из имён ЖИВЫХ ключей нужной очереди
+    (``providers.nvidia.queue``, Q1 = base + нечётные), а не из их
+    количества, поэтому разреженные индексы (жив только ``_15``) и дыры в
+    нумерации (_1 и _3 без _2) резолвятся в реальные env-имена.
 
     Формула:
     - живых ключей (различных индексов) больше одного → по одному слоту на
@@ -454,8 +505,9 @@ def nvidia_key_indices(env: Mapping[str, str] | None = None) -> list[int]:
     же секрет (work предпочитает _1), поэтому индекс дедуплицируется.
     """
     source = os.environ if env is None else env
+    cfg = _load_fah_config() if config is None else config
     corridor = _slots_from_raw((source.get("HARNESS_KEY_SLOTS") or "1").strip())
-    names = nvidia_key_names(source)
+    names = nvidia_key_names(source, cfg)
     if not names:
         return list(range(1, corridor + 1))
     indices: list[int] = []
@@ -496,7 +548,9 @@ def dispatch_slot_capacity(
     ёмкость считается только по SubQ-ключам. NVIDIA-слоты в этом режиме не
     обслуживаются и складывать их нельзя: иначе ёмкость превысит лимит
     SubQ-ключа. Без живых SubQ-ключей работает NVIDIA-режим (по одному слоту
-    на живой ключ); ключей нет вовсе → прежний коридор HARNESS_KEY_SLOTS
+    на живой ключ очереди из ``providers.nvidia.queue`` (при ``issue`` / Q1 —
+    base + нечётные, чётные Q2-ключи не считаются слотами Q1);
+    ключей нужной очереди нет вовсе → прежний коридор HARNESS_KEY_SLOTS
     (default 1), мусор/0 там по-прежнему → 1.
 
     Очередь и active НЕ раздувают ёмкость: лимит на ключ священен,
@@ -505,7 +559,20 @@ def dispatch_slot_capacity(
     стартует, голодания нет).
     """
     source = os.environ if env is None else env
-    nvidia_live = len(nvidia_key_names(source))
+    cfg = _load_fah_config() if config is None else config
+    queue = nvidia_key_queue(cfg)
+    nvidia_names = nvidia_key_names(source, cfg)
+    nvidia_live = len(nvidia_names)
+    if queue == "issue":
+        # Чётные Q2-ключи не должны считаться слотами Q1: логируем только
+        # имена (значения секретов не раскрываются).
+        q2_live = [
+            f"{NVIDIA_API_KEY_PREFIX}{index}"
+            for index in range(2, NVIDIA_MAX_KEY_INDEX + 1, 2)
+            if (source.get(f"{NVIDIA_API_KEY_PREFIX}{index}") or "").strip()
+        ]
+        if q2_live:
+            log(f"NVIDIA Q2-ключи {q2_live} не входят в Q1-ёмкость (queue=issue)")
     subq_names = subq_configured_key_names(source)
     subq_live = len(subq_names)
     if not subq_live:
@@ -518,7 +585,6 @@ def dispatch_slot_capacity(
             if nvidia_live
             else "живых SubQ-ключей нет → явная деградация на HARNESS_KEY_SLOTS"
         )
-    cfg = _load_fah_config() if config is None else config
     if subq_live:
         # SubQ-режим: считаем только SubQ-слоты (каждый живой ключ = свой
         # лимит из fah.config.yml).
@@ -548,7 +614,7 @@ def dispatch_slot_capacity(
         # Формула — в nvidia_key_indices: >1 живого ключа → по слоту на ключ
         # (concurrency-группа work-agent-slot-K не даёт дублей), жив только
         # базовый → прежний коридор HARNESS_KEY_SLOTS.
-        indices = nvidia_key_indices(source)
+        indices = nvidia_key_indices(source, cfg)
         declared = provider_key_limit("nvidia", source, cfg)
         if declared > 1:
             log(
