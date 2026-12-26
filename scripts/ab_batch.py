@@ -1279,7 +1279,7 @@ class Batch:
             except OSError as exc:
                 # Каталог вместо файла или нет прав на чтение: артефакт битый,
                 # но сбор метрик не падает.
-                metrics["error"] = f"artifact: meta.json: {exc.strerror or exc}"
+                metrics["error"] = _redact_err(f"artifact: meta.json: {exc.strerror or exc}")
             else:
                 if isinstance(loaded_meta, dict):
                     meta = loaded_meta
@@ -1343,7 +1343,7 @@ class Batch:
             except OSError as exc:
                 # Каталог вместо файла или нет прав на чтение: как у meta.json,
                 # фиксируем явную ошибку артефакта, а не глушим её.
-                metrics["error"] = f"artifact: memory.json: {exc.strerror or exc}"
+                metrics["error"] = _redact_err(f"artifact: memory.json: {exc.strerror or exc}")
             if isinstance(memory, dict):
                 lesson_ids = memory.get("lesson_ids")
                 if isinstance(lesson_ids, list):
@@ -2001,7 +2001,7 @@ class Batch:
                 self.report["error"] = _redact_err(f"{TOKEN_EXPIRED_MSG} ({exc})")
                 log(f"ошибка: {self.report['error']}")
             else:
-                self.report["error"] = _redact_err(str(exc))
+                self.report["error"] = _redact_err(exc)
                 log(f"ошибка: {self.report['error']}")
         except HarnessError as exc:
             self.status = "failed"
