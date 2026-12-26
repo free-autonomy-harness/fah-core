@@ -1880,6 +1880,28 @@ class AuditFactsTest(unittest.TestCase):
             card = chronicle.build_site(root).read_text(encoding="utf-8")
         self.assertIn("ОШИБКА", card)
 
+    def test_audit_error_redacts_runtime_token(self) -> None:
+        secret = "ghp_" + "a" * 36
+        # Секрет наезжает на границу усечения [:200]: префикс до него короче
+        # 200 — при усечении ДО redact секрет остался бы частично.
+        exc = RuntimeError("audit failed: " + "x" * 170 + " " + secret)
+        with mock.patch("scripts.audit_autonomy.audit", side_effect=exc):
+            facts = facts_for_day(self.gh)
+        audit = facts["audit"]
+        self.assertEqual(audit["status"], "error")
+        self.assertFalse(audit["passed"])
+        self.assertNotIn(secret, audit["error"])
+        self.assertIn("***", audit["error"])
+        self.assertLessEqual(len(audit["error"]), 200)
+        # Тот же error уходит в md файла дня и в json-блок фактов.
+        md = chronicle.render_day_markdown(facts)
+        self.assertNotIn(secret, md)
+        self.assertIn("***", md)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            day_file = chronicle.write_day(root, facts)
+            self.assertNotIn(secret, day_file.read_text(encoding="utf-8"))
+
 
 class DayReposV1Test(unittest.TestCase):
     """S3: v1-дни — задачи/провалы в core, вердикты по verdict['project']."""
