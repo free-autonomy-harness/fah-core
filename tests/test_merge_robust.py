@@ -54,6 +54,22 @@ def _fake_git_for_push_failure(work: Path, secret: str):
     return fake_git
 
 
+def _fake_git_for_fetch_failure(work: Path, secret: str):
+    """Stub publish.merge.git: fetch всегда падает с секретом в stderr,
+    всё остальное проходит по-настоящему (до rebase/push не доходит)."""
+    real_git = merge_module.git
+
+    def fake_git(repo, *args, **kwargs):
+        args = [str(a) for a in args]
+        if args[:1] == ["fetch"]:
+            return subprocess.CompletedProcess(
+                ["git", "fetch"], 1, "", f"error: {secret}: authentication failed\n"
+            )
+        return real_git(repo, *args, **kwargs)
+
+    return fake_git
+
+
 def pull(number: int, sha: str, state: str) -> dict:
     return {
         "number": number,
@@ -473,6 +489,31 @@ class LocalRebaseTest(unittest.TestCase):
         ) as redact_spy, mock.patch(
             "publish.merge.git",
             side_effect=_fake_git_for_push_failure(work, secret),
+        ):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                result = rebase_pr_branch(work, self.branch, "main", "")
+        self.assertIsNone(result)
+        self.assertGreaterEqual(redact_spy.call_count, 1)
+        out = stderr.getvalue()
+        self.assertIn("***", out)
+        self.assertNotIn(secret, out)
+
+    def test_fetch_failure_stderr_is_redacted(self) -> None:
+        """F5-зеркало (мутационный аудит 2026-12-26): stderr упавшего
+        fetch в rebase_pr_branch печатается через redact_secret_values —
+        та же обёртка, что у push, но отдельная print-ветка (:~781)."""
+        secret = "ghp_" + "a1b2c3d4e5" * 3
+        work = self.root / "work-fetch-fail"
+        subprocess.run(["git", "clone", "--quiet", str(self.origin), str(work)], check=True)
+        git(work, "config", "user.name", "test")
+        git(work, "config", "user.email", "test@local")
+
+        with mock.patch(
+            "publish.merge.redact_secret_values", wraps=redact_secret_values
+        ) as redact_spy, mock.patch(
+            "publish.merge.git",
+            side_effect=_fake_git_for_fetch_failure(work, secret),
         ):
             stderr = io.StringIO()
             with contextlib.redirect_stderr(stderr):
