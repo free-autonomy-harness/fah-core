@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import stat
 import sys
 from pathlib import Path
 
@@ -24,17 +25,51 @@ _REF_RE = re.compile(r"""(?:href|src)\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
 
 def entry_pages(root: Path) -> list[Path]:
     """HTML-страницы в корне репозитория (входные страницы сайта)."""
-    if not root.is_dir():
+    try:
+        # is_dir() на 3.14 глотает EACCES и отдаёт False: stat() явный, чтобы
+        # ошибку доступа не принять за «не директория» (stat не глотает).
+        if not stat.S_ISDIR(root.stat().st_mode):
+            return []
+        entries = list(root.iterdir())
+    except (OSError, ValueError):
+        # Корень (или его предок) нечитаем, либо путь невалиден (NUL,
+        # непредставимое имя): страниц не видно. Трейсбек
+        # PermissionError/ValueError не должен валить весь verify вместо отчёта.
         return []
-    return sorted(
-        path
-        for path in root.iterdir()
-        if path.is_file() and path.suffix.lower() in HTML_SUFFIXES
-    )
+    pages: list[Path] = []
+    for path in entries:
+        if path.suffix.lower() not in HTML_SUFFIXES:
+            continue
+        try:
+            # is_file() на 3.14 глотает EACCES и отдаёт False: страница молча
+            # выпадала из проверки (fail-open). stat() кидает OSError.
+            if stat.S_ISREG(path.stat().st_mode):
+                pages.append(path)
+        except PermissionError:
+            # stat запрещён (нет +x на корне): не отбрасываем молча —
+            # _read_page пометит страницу unreadable (fail-closed).
+            pages.append(path)
+        except OSError:
+            # ELOOP/гонка с удалением: не страница (как is_file() и раньше).
+            continue
+    return sorted(pages)
 
 
 def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="replace")
+
+
+def _read_page(page: Path) -> str | None:
+    """Текст страницы; None — файл нечитаем (права, директория, битый mount).
+
+    ``OSError`` (``PermissionError``, ``IsADirectoryError`` и т.п.) не должен
+    валить весь verify трейсбеком: вызывающая сторона помечает страницу
+    проблемой (fail-closed).
+    """
+    try:
+        return _read(page)
+    except OSError:
+        return None
 
 
 def structure_problems(root: Path, *, strict: bool = False) -> list[str]:
@@ -51,7 +86,10 @@ def structure_problems(root: Path, *, strict: bool = False) -> list[str]:
         return []
     problems: list[str] = []
     for page in pages:
-        text = _read(page)
+        text = _read_page(page)
+        if text is None:
+            problems.append(f"{page.name}: unreadable file")
+            continue
         if not text.strip():
             problems.append(f"{page.name}: empty file")
             continue
@@ -74,28 +112,54 @@ def _local_target(page: Path, ref: str, root: Path) -> Path | None:
         # Абсолютный путь зависит от base path Pages (/<repo>/) — в репозитории
         # такого файла может не быть, проверять нечего.
         return None
-    candidate = (page.parent / target).resolve()
+    try:
+        candidate = (page.parent / target).resolve()
+    except (OSError, ValueError, RuntimeError):
+        # NUL/непредставимое имя: resolve падает, exists() ниже вернёт False.
+        # RuntimeError — symlink-loop на Python <=3.12 (на 3.13+ это OSError).
+        candidate = page.parent / target
     try:
         candidate.relative_to(root)
     except ValueError:
         return Path("/\0outside-repository")
-    if candidate.is_dir():
+    try:
+        is_dir = candidate.is_dir()
+    except OSError:
+        # stat запрещён/имя слишком длинное: не валим verify, exists() ниже
+        # пометит ссылку битой (fail-closed).
+        is_dir = False
+    if is_dir:
         candidate = candidate / "index.html"
     return candidate
 
 
 def link_problems(root: Path) -> list[str]:
     """Битые локальные ссылки (href/src) на входных страницах."""
+    try:
+        root = root.resolve()
+    except (OSError, ValueError, RuntimeError):
+        # RuntimeError — symlink-loop на Python <=3.12 (на 3.13+ это OSError).
+        return []
     problems: list[str] = []
     for page in entry_pages(root):
-        for ref in _REF_RE.findall(_read(page)):
+        text = _read_page(page)
+        if text is None:
+            problems.append(f"{page.name}: unreadable file")
+            continue
+        for ref in _REF_RE.findall(text):
             target = _local_target(page, ref, root)
             if target is None:
                 continue
             if str(target) == "/\0outside-repository":
                 problems.append(f"{page.name}: link leaves the repository: {ref}")
                 continue
-            if not target.exists():
+            try:
+                exists = target.exists()
+            except OSError:
+                # Python <=3.13: exists() на пути в chmod-000 директории кидает
+                # PermissionError. Fail-closed: ссылка считается битой.
+                exists = False
+            if not exists:
                 problems.append(f"{page.name}: broken local link {ref}")
     return problems
 
@@ -116,7 +180,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    root = Path(args.workdir).resolve()
+    try:
+        root = Path(args.workdir).resolve()
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"static-site: invalid --workdir {args.workdir!r}: {exc}", file=sys.stderr)
+        return 2
     if args.check == "structure":
         problems = structure_problems(root, strict=args.strict)
     else:
