@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -26,7 +27,14 @@ from publish.pr import (  # noqa: E402
     git_ls_remote,
     resolve_authoritative_head,
 )
-from scripts.common import GitHub, GitHubError, HarnessError, git  # noqa: E402
+from scripts.common import (  # noqa: E402
+    GitHub,
+    GitHubError,
+    HarnessError,
+    git,
+    git_env,
+    run,
+)
 from verify.run import verify  # noqa: E402
 
 # JSON-файлы, которые генерируются автоматикой target'а и которые можно
@@ -724,9 +732,15 @@ def _apply_main_owned_news_after_rebase(
         git(repo_dir, "add", "--", path, check=False)
         # --allow-empty: после замены blob коммит может стать пустым
         # (родитель уже несёт main-снимок) — это no-op, а не ошибка.
-        amend = git(
-            repo_dir, "-c", "core.editor=true", "commit", "--amend", "--no-edit",
-            "--allow-empty", check=False,
+        # GIT_EDITOR=true в env: нейтральный редактор независимо от
+        # ambient-окружения (GIT_EDITOR=false ломает даже --no-edit).
+        env = git_env()
+        env["GIT_EDITOR"] = "true"
+        env["GIT_SEQUENCE_EDITOR"] = "true"
+        amend = run(
+            ["git", "-C", str(repo_dir), "-c", "core.editor=true",
+             "commit", "--amend", "--no-edit", "--allow-empty"],
+            env=env, check=False,
         )
         if amend.returncode != 0:
             _audit_news_decision(path, "refuse", "amend failed")
@@ -784,11 +798,25 @@ def rebase_pr_branch(
     original = _rev(repo_dir, "HEAD")
     temp_branch = "_publish_merge_rebase"
     git(repo_dir, "checkout", "-B", temp_branch, pr_head, check=False)
-    try:
-        rebase = git(
-            repo_dir, "-c", "core.editor=true", "rebase", base_head,
-            check=False, timeout=timeout,
+
+    def rebase_git(*args: Any) -> subprocess.CompletedProcess[str]:
+        # Rebase вызывает редактор через GIT_SEQUENCE_EDITOR (todo-лист) и
+        # GIT_EDITOR (сообщения коммитов); core.editor=true из -c их НЕ
+        # перекрывает. Демон может экспортировать GIT_EDITOR=false /
+        # GIT_SEQUENCE_EDITOR=false — тогда `rebase --continue` умирает с
+        # «there was a problem with the editor 'false'». Ставим нейтральный
+        # редактор прямо в env подпроцесса (не через `git config`, чтобы не
+        # мутировать репозиторий и не зависеть от ambient-окружения).
+        env = git_env()
+        env["GIT_EDITOR"] = "true"
+        env["GIT_SEQUENCE_EDITOR"] = "true"
+        return run(
+            ["git", "-C", str(repo_dir), *args],
+            env=env, check=False, timeout=timeout,
         )
+
+    try:
+        rebase = rebase_git("rebase", base_head)
         # Продолжаем rebase, пока конфликтуют только генерируемые JSON.
         # Пустые после разрешения коммиты (main уже содержал ту же новость)
         # пропускаем: иначе rebase навсегда встанет на «nothing to commit».
@@ -803,17 +831,11 @@ def rebase_pr_branch(
                     repo_dir, merge_base, base_head, pr_head, regenerable_prefixes
                 ):
                     return None
-                rebase = git(
-                    repo_dir, "-c", "core.editor=true", "rebase", "--continue",
-                    check=False, timeout=timeout,
-                )
+                rebase = rebase_git("rebase", "--continue")
                 continue
             output = (rebase.stdout + rebase.stderr).lower()
             if "nothing to commit" in output or "now empty" in output:
-                rebase = git(
-                    repo_dir, "-c", "core.editor=true", "rebase", "--skip",
-                    check=False, timeout=timeout,
-                )
+                rebase = rebase_git("rebase", "--skip")
                 continue
             return None
         if rebase.returncode != 0:
