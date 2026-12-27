@@ -1880,6 +1880,37 @@ class AuditFactsTest(unittest.TestCase):
             card = chronicle.build_site(root).read_text(encoding="utf-8")
         self.assertIn("ОШИБКА", card)
 
+    def test_audit_error_redacts_runtime_token(self) -> None:
+        """Утечка :821: RuntimeError из audit_autonomy.audit с ghp_-токеном.
+
+        Токен наезжает на границу усечения [:200] (префикс до него короче
+        200 символов): при redact ПОСЛЕ [:200] в результат попал бы сырой
+        префикс секрета, а без redact — весь секрет.
+        """
+        secret = "ghp_" + "a" * 36
+        exc = RuntimeError("audit failed: " + "x" * 170 + " " + secret)
+        with mock.patch("scripts.audit_autonomy.audit", side_effect=exc):
+            facts = facts_for_day(self.gh)
+        audit = facts["audit"]
+        self.assertEqual(audit["status"], "error")
+        self.assertFalse(audit["passed"])
+        self.assertNotIn(secret, audit["error"])
+        self.assertNotIn("ghp_", audit["error"])
+        self.assertIn("***", audit["error"])
+        self.assertLessEqual(len(audit["error"]), 200)
+        # Тот же error уходит в md файла дня и в json-блок фактов.
+        md = chronicle.render_day_markdown(facts)
+        self.assertNotIn(secret, md)
+        self.assertNotIn("ghp_", md)
+        self.assertIn("***", md)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            day_file = chronicle.write_day(root, facts)
+            day_text = day_file.read_text(encoding="utf-8")
+        self.assertNotIn(secret, day_text)
+        self.assertNotIn("ghp_", day_text)
+        self.assertIn("***", day_text)
+
 
 class DayReposV1Test(unittest.TestCase):
     """S3: v1-дни — задачи/провалы в core, вердикты по verdict['project']."""
