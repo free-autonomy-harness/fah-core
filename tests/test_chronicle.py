@@ -582,6 +582,27 @@ class ListIssuesByLabelErrorTest(unittest.TestCase):
         self.assertIn("target:sandbox", text)
         self.assertIn("boom 500", text)
 
+    def test_api_error_token_is_redacted_in_stderr(self) -> None:
+        """Failure #5: токен в тексте HarnessError не течёт в stderr."""
+        token = "ghp_" + "b" * 30
+
+        class Failing(FakeGitHub):
+            def get(self, path: str, **kwargs: Any) -> Any:
+                if "/issues?" in path and "labels=target%3Asandbox" in path:
+                    raise HarnessError(f"boom 500 Authorization: {token}")
+                return super().get(path, **kwargs)
+
+        gh = Failing(issues=[make_issue(24, "Задача", ["target:sandbox"])])
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            issues = chronicle.list_issues_by_label(gh, "o/core", "target:sandbox", DAY)
+        self.assertEqual(issues, [])
+        text = stderr.getvalue()
+        self.assertIn("chronicle:", text)
+        self.assertIn("***", text)
+        self.assertNotIn(token, text)
+        self.assertNotIn("ghp_", text)
+
 
 DRIFT_TARGETS = TARGETS + [{
     "alias": "oauth-worker-tool",
@@ -1439,6 +1460,7 @@ class SyncTest(unittest.TestCase):
             root = Path(tmp)
             self._tree(root)
             buffer = io.StringIO()
+            stderr = io.StringIO()
             with mock.patch.object(chronicle, "GitHub", return_value=gh), \
                 mock.patch.object(
                     chronicle, "merge_chronicle_pr",
@@ -1446,7 +1468,8 @@ class SyncTest(unittest.TestCase):
                         f"chronicle merge blocked: GitHub API said {token}"
                     ),
                 ), \
-                contextlib.redirect_stdout(buffer):
+                contextlib.redirect_stdout(buffer), \
+                contextlib.redirect_stderr(stderr):
                 rc = chronicle.main([
                     "sync", "--out", str(root), "--repo", "o/chronicle", "--merge",
                 ])
@@ -1457,6 +1480,12 @@ class SyncTest(unittest.TestCase):
         self.assertIn("***", blocked)
         self.assertNotIn(token, blocked)
         self.assertNotIn(token, buffer.getvalue())
+        # F3 P3 (2026-12-27): сырой секрет не печатается и в stderr.
+        err = stderr.getvalue()
+        self.assertIn("chronicle merge PR", err)
+        self.assertIn("***", err)
+        self.assertNotIn(token, err)
+        self.assertNotIn("ghp_", err)
 
     def test_sync_does_not_publish_unmanaged_files(self) -> None:
         """В репозиторий-хронику идут только месячные md и index.html."""
@@ -1657,6 +1686,29 @@ class CliTest(unittest.TestCase):
                     "--out", str(Path(tmp) / "chronicle"),
                 ])
         self.assertEqual(code, 1)
+
+    def test_invalid_date_error_token_is_redacted_in_stderr(self) -> None:
+        """Failure #5: main() печатает HarnessError в stderr через redact_text."""
+        token = "ghp_" + "e" * 30
+        gh = self._gh()
+        stderr = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(chronicle, "GitHub", return_value=gh), \
+                    mock.patch.object(
+                        chronicle, "validate_day",
+                        side_effect=HarnessError(f"invalid date: token {token}"),
+                    ), \
+                    contextlib.redirect_stderr(stderr):
+                code = chronicle.main([
+                    "day", "--issue-repo", "o/core", "--date", "07.12.2026",
+                    "--out", str(Path(tmp) / "chronicle"),
+                ])
+        self.assertEqual(code, 1)
+        text = stderr.getvalue()
+        self.assertIn("error:", text)
+        self.assertIn("***", text)
+        self.assertNotIn(token, text)
+        self.assertNotIn("ghp_", text)
 
     def test_missing_subcommand_is_usage_error(self) -> None:
         with self.assertRaises(SystemExit) as ctx:
