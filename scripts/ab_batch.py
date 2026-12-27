@@ -82,7 +82,17 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.common import DEFAULT_API, GitHub, GitHubError, HarnessError, canonical_repo, issue_labels, load_target  # noqa: E402
+from scripts.common import (  # noqa: E402
+    DEFAULT_API,
+    GitHub,
+    GitHubError,
+    HarnessError,
+    canonical_repo,
+    issue_labels,
+    load_target,
+    redact_secret_values,
+    redact_secrets,
+)
 from scripts.slot_lease import (  # noqa: E402
     SlotBusyError,
     acquire_slot_lease,
@@ -456,6 +466,17 @@ def is_auth_error(exc: BaseException) -> bool:
     return isinstance(exc, GitHubError) and exc.status == 401
 
 
+def _redact_err(text: object) -> str:
+    """Текст исключения для отчёта/логов/step summary: без секретов.
+
+    GitHubError.__str__ несёт сырое тело API-ответа (до 800 байт), а отчёт
+    ab_batch_report.json уезжает в артефакт и step summary (всё публично).
+    Маскируются и env-секреты (redact_secrets), и паттерны токенов, которых
+    нет в окружении (redact_secret_values). Статус/факт ошибки не меняются.
+    """
+    return redact_secret_values(redact_secrets(str(text)))
+
+
 def _b64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
@@ -609,7 +630,7 @@ class RefreshingGitHub:
         try:
             token = self._source.mint()
         except Exception as exc:  # noqa: BLE001 — refresh не должен ронять путь вызова
-            log(f"WARN: не удалось выпустить свежий App-токен ({reason}): {exc}")
+            log(f"WARN: не удалось выпустить свежий App-токен ({reason}): {_redact_err(exc)}")
             return False
         finally:
             self._refreshing = False
@@ -948,7 +969,7 @@ def safe_text(value: object, limit: int = REPORT_TEXT_MAX) -> str:
         text = value if isinstance(value, str) else str(value)
     except (ValueError, RecursionError) as exc:
         return f"<{type(value).__name__}: {type(exc).__name__}>"[:limit]
-    return text[:limit]
+    return _redact_err(text)[:limit]
 
 
 def _empty_report(warning: str | None = None) -> dict[str, Any]:
@@ -1064,11 +1085,11 @@ class Batch:
                 self._restore_one(self.api, repo, name, old)
             except GitHubError as exc:
                 if not is_auth_error(exc):
-                    log(f"WARN: не удалось восстановить {name} в {repo}: {exc}")
-                    self.report.setdefault("warnings", []).append(f"restore {repo}/{name}: {exc}")
+                    log(f"WARN: не удалось восстановить {name} в {repo}: {_redact_err(exc)}")
+                    self.report.setdefault("warnings", []).append(_redact_err(f"restore {repo}/{name}: {exc}"))
                     continue
                 # Токен протух: пробуем свежий из env (шаг может дать новый через GitHub()).
-                log(f"WARN: {TOKEN_EXPIRED_MSG} (restore {name} в {repo} через первичного клиента: {exc})")
+                log(f"WARN: {TOKEN_EXPIRED_MSG} (restore {name} в {repo} через первичного клиента: {_redact_err(exc)})")
                 try:
                     fresh = GitHub()  # перечитывает GH_TOKEN/GITHUB_TOKEN из окружения
                     fresh_token = getattr(fresh, "token", None)
@@ -1076,12 +1097,12 @@ class Batch:
                     self._restore_one(fresh, repo, name, old)
                     log(f"{repo}: {name} восстановлена через свежий токен из env{'' if token_changed else ' (тот же токен)'}")
                 except Exception as retry_exc:  # noqa: BLE001 — restore не должен маскировать исходную ошибку
-                    msg = f"{TOKEN_EXPIRED_MSG}; restore {repo}/{name} не удался даже свежим клиентом: {retry_exc}"
+                    msg = _redact_err(f"{TOKEN_EXPIRED_MSG}; restore {repo}/{name} не удался даже свежим клиентом: {retry_exc}")
                     log(f"WARN: {msg}")
                     self.report.setdefault("warnings", []).append(msg)
             except HarnessError as exc:
-                log(f"WARN: не удалось восстановить {name} в {repo}: {exc}")
-                self.report.setdefault("warnings", []).append(f"restore {repo}/{name}: {exc}")
+                log(f"WARN: не удалось восстановить {name} в {repo}: {_redact_err(exc)}")
+                self.report.setdefault("warnings", []).append(_redact_err(f"restore {repo}/{name}: {exc}"))
         self._saved_vars.clear()
 
     # ---- workflow runs ------------------------------------------------
@@ -1168,9 +1189,9 @@ class Batch:
             )
         except HarnessError as exc:
             if is_auth_error(exc):
-                log(f"preflight: {TOKEN_EXPIRED_MSG} ({exc})")
+                log(f"preflight: {TOKEN_EXPIRED_MSG} ({_redact_err(exc)})")
             else:
-                log(f"preflight не завершился: {exc}")
+                log(f"preflight не завершился: {_redact_err(exc)}")
             return False
         conclusion = str(run.get("conclusion") or "")
         if conclusion != "success":
@@ -1242,9 +1263,9 @@ class Batch:
             self.api.download_artifact_named(self.cfg["work_repo"], run_id, ARTIFACT_NAME, dest)
         except Exception as exc:  # noqa: BLE001 — артефакта может не быть
             if is_auth_error(exc):
-                metrics["error"] = f"{TOKEN_EXPIRED_MSG} (artifact: {exc})"
+                metrics["error"] = _redact_err(f"{TOKEN_EXPIRED_MSG} (artifact: {exc})")
             else:
-                metrics["error"] = f"artifact: {exc}"
+                metrics["error"] = _redact_err(f"artifact: {exc}")
             return metrics
         meta_path = dest / "meta.json"
         meta: dict[str, Any] = {}
@@ -1258,7 +1279,7 @@ class Batch:
             except OSError as exc:
                 # Каталог вместо файла или нет прав на чтение: артефакт битый,
                 # но сбор метрик не падает.
-                metrics["error"] = f"artifact: meta.json: {exc.strerror or exc}"
+                metrics["error"] = _redact_err(f"artifact: meta.json: {exc.strerror or exc}")
             else:
                 if isinstance(loaded_meta, dict):
                     meta = loaded_meta
@@ -1322,7 +1343,7 @@ class Batch:
             except OSError as exc:
                 # Каталог вместо файла или нет прав на чтение: как у meta.json,
                 # фиксируем явную ошибку артефакта, а не глушим её.
-                metrics["error"] = f"artifact: memory.json: {exc.strerror or exc}"
+                metrics["error"] = _redact_err(f"artifact: memory.json: {exc.strerror or exc}")
             if isinstance(memory, dict):
                 lesson_ids = memory.get("lesson_ids")
                 if isinstance(lesson_ids, list):
@@ -1448,14 +1469,14 @@ class Batch:
         except (GitHubError, HarnessError) as exc:
             # Without a confirmed lease the slot is unknown — fail closed as
             # slot_busy rather than starting a second active run.
-            raise SlotBusyError(f"slot lease недоступен: {exc}", issue=issue) from exc
+            raise SlotBusyError(f"slot lease недоступен: {_redact_err(exc)}", issue=issue) from exc
         if not lease_is_owned(self.api, self.cfg["issue_repo"], lease):
             try:
                 release_slot_lease(
                     self.api, self.cfg["issue_repo"], issue, holder=holder
                 )
             except Exception as exc:  # noqa: BLE001 — чужой lease не трогаем
-                log(f"WARN: не удалось освободить проигранный slot lease: {exc}")
+                log(f"WARN: не удалось освободить проигранный slot lease: {_redact_err(exc)}")
             raise SlotBusyError(
                 f"slot lease перехвачен другим holder для issue #{issue}",
                 issue=issue,
@@ -1477,13 +1498,13 @@ class Batch:
                     self.cfg["issue_repo"], issue, "harness:active"
                 )
             except Exception as exc:  # noqa: BLE001 — не маскируем исход агента
-                log(f"WARN: не удалось снять harness:active #{issue}: {exc}")
+                log(f"WARN: не удалось снять harness:active #{issue}: {_redact_err(exc)}")
             try:
                 release_slot_lease(
                     self.api, self.cfg["issue_repo"], issue, holder=holder
                 )
             except Exception as exc:  # noqa: BLE001 — TTL освободит lease позже
-                log(f"WARN: не удалось освободить slot lease #{issue}: {exc}")
+                log(f"WARN: не удалось освободить slot lease #{issue}: {_redact_err(exc)}")
         run_id = int(run["id"])
         conclusion = str(run.get("conclusion") or "")
         created = str(run.get("created_at") or "")
@@ -1972,30 +1993,30 @@ class Batch:
             self.report["busy_issues"] = (
                 [exc.issue] if exc.issue is not None else []
             )
-            self.report["error"] = f"{exc}; батч не запущен, переменные восстановлены"
+            self.report["error"] = _redact_err(f"{exc}; батч не запущен, переменные восстановлены")
             log(self.report["error"])
         except GitHubError as exc:
             self.status = "failed"
             if is_auth_error(exc):
-                self.report["error"] = f"{TOKEN_EXPIRED_MSG} ({exc})"
+                self.report["error"] = _redact_err(f"{TOKEN_EXPIRED_MSG} ({exc})")
                 log(f"ошибка: {self.report['error']}")
             else:
-                self.report["error"] = str(exc)
-                log(f"ошибка: {exc}")
+                self.report["error"] = _redact_err(exc)
+                log(f"ошибка: {self.report['error']}")
         except HarnessError as exc:
             self.status = "failed"
-            self.report["error"] = str(exc)
-            log(f"ошибка: {exc}")
+            self.report["error"] = _redact_err(str(exc))
+            log(f"ошибка: {self.report['error']}")
         except Exception as exc:  # noqa: BLE001 — restore в finally обязан выполниться
             self.status = "failed"
-            self.report["error"] = f"unexpected: {exc}"
-            log(f"непредвиденная ошибка: {exc}")
+            self.report["error"] = _redact_err(f"unexpected: {exc}")
+            log(f"непредвиденная ошибка: {self.report['error']}")
         finally:
             try:
                 self.restore_variables()
             except Exception as exc:  # noqa: BLE001 — restore не должен маскировать исходную ошибку
-                log(f"WARN: restore variables: {exc}")
-                self.report.setdefault("warnings", []).append(f"restore: {exc}")
+                log(f"WARN: restore variables: {_redact_err(exc)}")
+                self.report.setdefault("warnings", []).append(_redact_err(f"restore: {exc}"))
             refreshes = getattr(self.api, "refreshes", None)
             if refreshes:
                 self.report["token_refreshes"] = refreshes
@@ -2149,9 +2170,9 @@ def wait_only(args: argparse.Namespace) -> int:
         busy = wait_for_free_slot(api, issue_repo, wait_seconds, args.poll_interval)
     except GitHubError as exc:
         if is_auth_error(exc):
-            print(f"ошибка: {TOKEN_EXPIRED_MSG} ({exc})", file=sys.stderr)
+            print(f"ошибка: {TOKEN_EXPIRED_MSG} ({_redact_err(exc)})", file=sys.stderr)
         else:
-            print(f"ошибка: {exc}", file=sys.stderr)
+            print(f"ошибка: {_redact_err(exc)}", file=sys.stderr)
         return 2
     if busy:
         log(f"слот всё ещё занят после ожидания: {', '.join(f'#{n}' for n in busy)}")
@@ -2204,7 +2225,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         config = build_config(args)
     except HarnessError as exc:
-        print(f"ошибка: {exc}", file=sys.stderr)
+        print(f"ошибка: {_redact_err(exc)}", file=sys.stderr)
         return 2
 
     api = GitHub()
