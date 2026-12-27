@@ -79,6 +79,7 @@ from scripts.common import (  # noqa: E402
     read_json,
     redact_secret_values,
     redact_secrets,
+    truncate,
     utcnow,
     write_json,
 )
@@ -140,6 +141,16 @@ _FAILURE_CLASS_RE = re.compile(r"\[(infra|content)\]\s*$")
 # common.GitHub.create_status режет description[:140]; класс должен
 # пережить эту обрезку, поэтому длину держим сами.
 MAX_STATUS_DESCRIPTION = 140
+
+
+def redact_text(value: Any) -> str:
+    """Секреты (env-значения + известные паттерны) вырезаются до печати/усечения."""
+    return redact_secret_values(redact_secrets(str(value)))
+
+
+def _print_stderr(prefix: str, value: Any, *, limit: int = 500) -> None:
+    """Печать ошибки в stderr: сначала redaction, затем усечение до limit."""
+    print(f"{prefix}{truncate(redact_text(value), limit)}", file=sys.stderr)
 
 
 class _FailurePosted(HarnessError):
@@ -666,13 +677,13 @@ def _run_guard(
         )
         if violations:
             for violation in violations:
-                text = redact_secret_values(redact_secrets(str(violation)))
-                print(f"[verify-pr] guard violation: {text[:500]}", file=sys.stderr)
+                text = redact_text(violation)
+                print(f"[verify-pr] guard violation: {truncate(text, 500)}", file=sys.stderr)
         else:
             print("[verify-pr] guard failed: no violations reported", file=sys.stderr)
         return False
     except Exception as exc:  # noqa: BLE001 — guard сбой = guard_pass false (fail-closed)
-        print(f"[verify-pr] guard failed: {redact_secrets(str(exc))[:500]}", file=sys.stderr)
+        _print_stderr("[verify-pr] guard failed: ", exc)
         return False
     finally:
         if tmp is not None:
@@ -856,7 +867,7 @@ def _clean_text(text: Any) -> str:
     """Redaction + нормализация управляющих символов; только str."""
     if not isinstance(text, str) or not text:
         return ""
-    clean = redact_secret_values(redact_secrets(text))
+    clean = redact_text(text)
     clean = _mask_key_values(clean)
     clean = clean.replace("\r\n", "\n").replace("\r", "\n").replace("\0", "")
     return "".join(ch for ch in clean if ch == "\n" or ch.isprintable() or ch == "\t")
@@ -1016,7 +1027,7 @@ def check_phase(
         checks = _sanitize_checks(verify_report)
         return _result(clean, checks)
     except Exception as exc:  # noqa: BLE001 — фаза обязана вернуть fail-closed result
-        print(f"[verify-pr] check failed: {redact_secrets(str(exc))[:500]}", file=sys.stderr)
+        _print_stderr("[verify-pr] check failed: ", exc)
         return _result(clean, checks)
     finally:
         if tmp is not None:
@@ -1445,7 +1456,7 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
         write_json(args.plan, record["plan"])
         _write_step_outputs(record)
     except (HarnessError, OSError, ValueError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        _print_stderr("error: ", exc)
         return 1
     print(json.dumps(record, indent=2, ensure_ascii=False))
     return 0
@@ -1455,7 +1466,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
     try:
         plan = read_json(args.plan)
     except (OSError, ValueError) as exc:
-        print(f"error: cannot read plan: {exc}", file=sys.stderr)
+        _print_stderr("error: cannot read plan: ", exc)
         return 1
     # Только GH_TOKEN: fallback на GITHUB_TOKEN запрещён — в check job
     # write-токенов нет, а подмешанный GITHUB_TOKEN не должен молча
@@ -1464,7 +1475,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
     try:
         result = check_phase(plan, token=token)
     except Exception as exc:  # noqa: BLE001 — result-файл нужен в любом случае
-        print(f"error: {exc}", file=sys.stderr)
+        _print_stderr("error: ", exc)
         try:
             clean = _validate_plan(plan)
         except HarnessError:
@@ -1473,7 +1484,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
     try:
         write_json(args.result, result)
     except OSError as exc:
-        print(f"error: cannot write result: {exc}", file=sys.stderr)
+        _print_stderr("error: cannot write result: ", exc)
         return 1
     print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0 if result.get("ok") else 1
@@ -1545,12 +1556,12 @@ def _cmd_report(args: argparse.Namespace) -> int:
     try:
         plan = read_json(args.plan)
     except (OSError, ValueError) as exc:
-        print(
-            f"error: cannot read plan {args.plan}: {exc}; prepare did not "
+        _print_stderr(
+            f"error: cannot read plan {redact_text(args.plan)}: ",
+            f"{exc}; prepare did not "
             "produce a plan (its job failed before writing outputs), so the "
             "advisory result artifact 'verify-pr-result' cannot be validated "
             "either",
-            file=sys.stderr,
         )
         _generic_failure_post(api)
         return 1
@@ -1570,7 +1581,7 @@ def _cmd_report(args: argparse.Namespace) -> int:
             run_url=env("VERIFY_PR_RUN_URL"),
         )
     except HarnessError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        _print_stderr("error: ", exc)
         if not getattr(exc, "failure_posted", False):
             # report_phase не смогла определить repo/pin из plan —
             # generic failure по inputs+manifest (best-effort).

@@ -1591,6 +1591,181 @@ class VerifyPrV3Test(unittest.TestCase):
         self.assertFalse((ROOT / "publish" / "verify_pr.py").exists())
 
 
+    # ---------------------------------------------------------- redaction stderr
+    def test_run_guard_error_stderr_redacts_pattern_and_env_secrets(self) -> None:
+        pattern_secret = "ghp_" + "Q" * 30
+        env_secret = "env-secret-value-0123456789"
+
+        def boom():
+            raise HarnessError(f"clone failed {pattern_secret} MY_TOKEN={env_secret}")
+
+        self.on_guard = boom
+        stderr = io.StringIO()
+        with mock.patch.dict(os.environ, {"MY_TOKEN": env_secret}), \
+                contextlib.redirect_stderr(stderr):
+            record = self._prepare_record()
+        self.assertFalse(record["guard_pass"])
+        output = stderr.getvalue()
+        self.assertIn("guard failed: clone failed", output)
+        self.assertIn("***", output)
+        self.assertNotIn(pattern_secret, output)
+        self.assertNotIn("ghp_", output)
+        self.assertNotIn(env_secret, output)
+
+    def test_check_phase_error_stderr_redacts_pattern_and_env_secrets(self) -> None:
+        pattern_secret = "ghp_" + "R" * 30
+        env_secret = "env-secret-value-0123456789"
+
+        def boom():
+            raise HarnessError(f"verify failed {pattern_secret} MY_TOKEN={env_secret}")
+
+        self.on_verify = boom
+        plan = self._prepare()
+        stderr = io.StringIO()
+        with mock.patch.dict(os.environ, {"MY_TOKEN": env_secret}), \
+                contextlib.redirect_stderr(stderr):
+            result = self._check(plan)
+        self.assertFalse(result["ok"])
+        output = stderr.getvalue()
+        self.assertIn("check failed: verify failed", output)
+        self.assertIn("***", output)
+        self.assertNotIn(pattern_secret, output)
+        self.assertNotIn("ghp_", output)
+        self.assertNotIn(env_secret, output)
+
+    def test_redaction_happens_before_truncation_boundary(self) -> None:
+        pattern_secret = "ghp_" + "S" * 30
+        # Секрет пересекает границу 500: truncate ДО redact оставил бы
+        # недобитый "ghp_..." в выводе.
+        message = "x" * 480 + " " + pattern_secret + " " + "y" * 600
+        stderr = io.StringIO()
+        with mock.patch.object(vp, "clone_target", side_effect=HarnessError(message)), \
+                contextlib.redirect_stderr(stderr):
+            self._prepare_record()
+        output = stderr.getvalue()
+        self.assertIn("***", output)
+        self.assertNotIn("ghp_", output)
+        self.assertIn("truncated", output)
+        _ = stderr
+        stderr = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"TARGET_TOKEN": "fake-target-token"}
+        ), mock.patch.object(
+            vp, "prepare_phase", side_effect=HarnessError(message)
+        ), contextlib.redirect_stderr(stderr):
+            rc = vp._cmd_prepare(SimpleNamespace(
+                pr=123, head_sha=HEAD, plan=str(Path(tmp) / "plan.json"),
+            ))
+        self.assertEqual(rc, 1)
+        output = stderr.getvalue()
+        self.assertIn("error: xxx", output)
+        self.assertIn("***", output)
+        self.assertNotIn("ghp_", output)
+        self.assertIn("truncated", output)
+        # Лимит 500 применяется ПОСЛЕ redaction: до "truncated" <= 500+prefix.
+        body = output.split("\n... truncated", 1)[0]
+        self.assertLessEqual(len(body), 520)
+
+    def test_cli_prepare_check_report_error_stderr_redacts_secrets(self) -> None:
+        pattern_secret = "ghp_" + "T" * 30
+        env_secret = "env-secret-value-0123456789"
+        with mock.patch.dict(os.environ, {"MY_TOKEN": env_secret}):
+            # _cmd_prepare
+            stderr = io.StringIO()
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+                os.environ, {"TARGET_TOKEN": "fake-target-token"}
+            ), mock.patch.object(
+                vp, "prepare_phase",
+                side_effect=HarnessError(f"prepare boom {pattern_secret} {env_secret}"),
+            ), contextlib.redirect_stderr(stderr):
+                rc = vp._cmd_prepare(SimpleNamespace(
+                    pr=123, head_sha=HEAD, plan=str(Path(tmp) / "plan.json"),
+                ))
+            self.assertEqual(rc, 1)
+            output = stderr.getvalue()
+            self.assertIn("error: prepare boom", output)
+            self.assertIn("***", output)
+            self.assertNotIn("ghp_", output)
+            self.assertNotIn(env_secret, output)
+
+            # _cmd_check
+            plan = self._prepare()
+            stderr = io.StringIO()
+            with tempfile.TemporaryDirectory() as tmp:
+                plan_path = Path(tmp) / "plan.json"
+                result_path = Path(tmp) / "result.json"
+                plan_path.write_text(json.dumps(plan), encoding="utf-8")
+                with mock.patch.object(
+                    vp, "check_phase",
+                    side_effect=HarnessError(f"check boom {pattern_secret} {env_secret}"),
+                ), mock.patch.object(vp, "_manifest_for", return_value=dict(MANIFEST)), \
+                        contextlib.redirect_stderr(stderr):
+                    rc = vp._cmd_check(SimpleNamespace(
+                        plan=str(plan_path), result=str(result_path),
+                    ))
+            self.assertEqual(rc, 1)
+            output = stderr.getvalue()
+            self.assertIn("error: check boom", output)
+            self.assertIn("***", output)
+            self.assertNotIn("ghp_", output)
+            self.assertNotIn(env_secret, output)
+
+            # _cmd_report
+            stderr = io.StringIO()
+            with tempfile.TemporaryDirectory() as tmp:
+                plan_path = Path(tmp) / "plan.json"
+                result_path = Path(tmp) / "result.json"
+                plan_path.write_text(json.dumps(plan), encoding="utf-8")
+                result_path.write_text(json.dumps({
+                    "schema": vp.RESULT_SCHEMA, "repo": REPO, "pr": 123,
+                    "head_sha": HEAD, "base_sha": BASE_SHA, "checks": [], "ok": False,
+                }), encoding="utf-8")
+                with mock.patch.object(vp, "GitHub", return_value=self.api), \
+                        mock.patch.dict(os.environ, {"TARGET_TOKEN": "fake-target-token"}), \
+                        mock.patch.object(
+                            vp, "report_phase",
+                            side_effect=HarnessError(
+                                f"report boom {pattern_secret} {env_secret}"
+                            ),
+                        ), contextlib.redirect_stderr(stderr):
+                    rc = vp._cmd_report(SimpleNamespace(
+                        plan=str(plan_path), result=str(result_path),
+                    ))
+            self.assertEqual(rc, 1)
+            output = stderr.getvalue()
+            self.assertIn("error: report boom", output)
+            self.assertIn("***", output)
+            self.assertNotIn("ghp_", output)
+            self.assertNotIn(env_secret, output)
+
+    def test_plain_error_messages_are_byte_identical(self) -> None:
+        stderr = io.StringIO()
+        with mock.patch.object(vp, "clone_target", side_effect=HarnessError("plain boom")), \
+                contextlib.redirect_stderr(stderr):
+            record = self._prepare_record()
+        self.assertFalse(record["guard_pass"])
+        self.assertEqual(stderr.getvalue(), "[verify-pr] guard failed: plain boom\n")
+
+        stderr = io.StringIO()
+        plan = self._prepare()
+        with mock.patch.object(vp, "clone_target", side_effect=HarnessError("plain boom")), \
+                contextlib.redirect_stderr(stderr):
+            result = self._check(plan)
+        self.assertFalse(result["ok"])
+        self.assertEqual(stderr.getvalue(), "[verify-pr] check failed: plain boom\n")
+
+        stderr = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"TARGET_TOKEN": "fake-target-token"}
+        ), mock.patch.object(
+            vp, "prepare_phase", side_effect=HarnessError("plain boom")
+        ), contextlib.redirect_stderr(stderr):
+            rc = vp._cmd_prepare(SimpleNamespace(
+                pr=123, head_sha=HEAD, plan=str(Path(tmp) / "plan.json"),
+            ))
+        self.assertEqual(rc, 1)
+        self.assertEqual(stderr.getvalue(), "error: plain boom\n")
+
 class StagePrDiffIntegrationTest(unittest.TestCase):
     """stage_pr_diff на настоящем git: staged diff = main...head для guard."""
 
