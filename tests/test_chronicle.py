@@ -2069,5 +2069,69 @@ class SiteAuditOnceTest(unittest.TestCase):
         self.assertEqual(text.count("аудит:"), 1)
 
 
+class SymlinkSafetyTest(unittest.TestCase):
+    """P2 №13: collect_tree_files/collect_days не читают symlink'и вне дерева."""
+
+    def _secret(self, tmp: Path) -> Path:
+        secret = tmp / "secret.txt"
+        secret.write_text("OUTSIDE-CONTENT", encoding="utf-8")
+        return secret
+
+    def _tree(self, tmp: Path) -> Path:
+        root = tmp / "tree"
+        (root / "2026-12").mkdir(parents=True)
+        return root
+
+    def test_collect_tree_files_skips_symlinked_file(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            root = self._tree(tmp)
+            secret = self._secret(tmp)
+            (root / "2026-12" / "2026-12-27.md").symlink_to(secret)
+            files = chronicle.collect_tree_files(root, redact=False)
+            self.assertNotIn("2026-12/2026-12-27.md", files)
+            self.assertNotIn("OUTSIDE-CONTENT", json.dumps(files))
+            self.assertEqual(files, {})
+
+    def test_collect_tree_files_skips_symlinked_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            root = self._tree(tmp)
+            outside = tmp / "outside"
+            outside.mkdir()
+            (outside / "2026-12-27.md").write_text("OUTSIDE-CONTENT", encoding="utf-8")
+            (root / "2026-12").rmdir()
+            (root / "2026-12").symlink_to(outside, target_is_directory=True)
+            files = chronicle.collect_tree_files(root, redact=False)
+            self.assertEqual(files, {})
+            self.assertEqual(chronicle.collect_days(root), [])
+
+    def test_collect_days_skips_symlinked_day_file(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            root = self._tree(tmp)
+            secret = self._secret(tmp)
+            (root / "2026-12" / "2026-12-27.md").symlink_to(secret)
+            self.assertEqual(chronicle.collect_days(root), [])
+
+    def test_collect_reads_normal_files(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            root = self._tree(tmp)
+            (root / "2026-12" / "2026-12-27.md").write_text(
+                "<!-- chronicle:v2 -->\n\n```json\n"
+                '{"version": 2, "date": "2026-12-27", "repos": []}\n'
+                "```\n",
+                encoding="utf-8",
+            )
+            files = chronicle.collect_tree_files(root, redact=False)
+            self.assertIn("2026-12/2026-12-27.md", files)
+            self.assertIn("2026-12-27", files["2026-12/2026-12-27.md"])
+            days = chronicle.collect_days(root)
+            self.assertEqual(len(days), 1)
+            self.assertEqual(days[0]["date"], "2026-12-27")
+            self.assertEqual(days[0]["path"], "2026-12/2026-12-27.md")
+
+
 if __name__ == "__main__":
     unittest.main()
