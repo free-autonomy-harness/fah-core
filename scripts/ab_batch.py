@@ -90,6 +90,7 @@ from scripts.common import (  # noqa: E402
     canonical_repo,
     issue_labels,
     load_target,
+    redact_obj,
     redact_secret_values,
     redact_secrets,
 )
@@ -560,7 +561,7 @@ class AppTokenSource:
             if proc.returncode != 0 or not sig_path.exists():
                 raise HarnessError(
                     "AppTokenSource: openssl не смог подписать JWT (нужен openssl в PATH): "
-                    + (proc.stderr or "").strip()[:300]
+                    + _redact_err((proc.stderr or "").strip())[:300]
                 )
             return sig_path.read_bytes()
 
@@ -972,6 +973,13 @@ def safe_text(value: object, limit: int = REPORT_TEXT_MAX) -> str:
     return _redact_err(text)[:limit]
 
 
+def _redact_file_list(files: list[str] | None) -> list[str] | None:
+    """Список путей из внешнего meta.json — без секретов, порядок/None как есть."""
+    if files is None:
+        return None
+    return [_redact_err(path) for path in files]
+
+
 def _empty_report(warning: str | None = None) -> dict[str, Any]:
     """Пустой отчёт; warning сохранится при следующем write_report."""
     report: dict[str, Any] = {"version": 1, "pairs": []}
@@ -1004,7 +1012,12 @@ def load_report(path: Path) -> dict[str, Any]:
 def write_report(path: Path, report: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    # Отчёт уезжает в артефакт и step summary (всё публично): последний
+    # барьер перед записью — рекурсивная редакция всех строк.
+    tmp.write_text(
+        json.dumps(redact_obj(report), ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
     tmp.replace(path)
 
 
@@ -1363,25 +1376,30 @@ class Batch:
             if patch_files is None:
                 patch_files = file_list_or_none(meta.get("files"))
         metrics["patch_size"] = patch_size
-        metrics["patch_files"] = patch_files
+        metrics["patch_files"] = _redact_file_list(patch_files)
         if meta:
             metrics["verify_passed"] = verify_passed_from_sources([meta])
             metrics["review_passed"] = review_passed_from_sources([meta])
-            metrics["merge_sha"] = (
+            merge_sha = (
                 str_or_none(meta.get("merge_sha"))
                 or str_or_none(meta.get("merge_commit_sha"))
             )
+            metrics["merge_sha"] = None if merge_sha is None else _redact_err(merge_sha)
             retries = int_or_none(meta.get("retries"))
             if retries is None:
                 retries = int_or_none(meta.get("retry_count"))
             metrics["retries"] = retries
+            retry_reason = None if retries == 0 else str_or_none(meta.get("retry_reason"))
             metrics["retry_reason"] = (
-                None if retries == 0 else str_or_none(meta.get("retry_reason"))
+                None if retry_reason is None else _redact_err(retry_reason)
             )
             scope_files = file_list_or_none(meta.get("scope_files"))
             if scope_files is None:
                 scope_files = file_list_or_none(meta.get("allowed_files"))
-            metrics["regression_files"] = regression_from(patch_files, scope_files)
+            # regression считается по сырым путям, наружу — уже отредактированные.
+            metrics["regression_files"] = _redact_file_list(
+                regression_from(patch_files, scope_files)
+            )
             metrics["seed"] = seed_or_none(meta.get("seed"))
         return metrics
 
