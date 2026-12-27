@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import io
+import os
 import unittest
 from unittest import mock
 
 from scripts import premerge_gate as premerge_gate_module
+from scripts.common import HarnessError
 from scripts.premerge_gate import (
     ReviewerUnavailableError,
     check_run_source_repo,
     dispatch_and_wait_meta_review,
+    fetch_pull_changed_files,
     gate_block_error,
     gate_verdict,
     premerge_gate,
@@ -478,6 +481,178 @@ class DispatchStreamSelectionTest(unittest.TestCase):
         payload = verify.payloads[0]["client_payload"]
         for field in ("stream", "fallback_streams", "assumed_busy"):
             self.assertNotIn(field, payload)
+
+
+class PremergeRedactTest(unittest.TestCase):
+    """P2 #9: gate и reviewer-вывод не утекают секретами в ошибки/stderr."""
+
+    PAT = "ghp_" + "Y" * 24
+    ENV_SECRET = "env-secret-value-abcdef"
+    HEAD = "d" * 40
+    VERIFY_REPO = "o/fah-verify"
+
+    def test_gate_block_error_redacts_reasons_in_message_and_stderr(self) -> None:
+        inputs = valid_inputs()
+        inputs["checks"] = [
+            {"name": f"check-{self.PAT}", "ok": False},
+            {"name": f"token-{self.ENV_SECRET}", "ok": False},
+        ]
+        with mock.patch.dict(os.environ, {"DEMO_API_KEY": self.ENV_SECRET}), mock.patch(
+            "sys.stderr", new_callable=io.StringIO
+        ) as err:
+            error = gate_block_error("merge", inputs)
+        message = str(error)
+        stderr = err.getvalue()
+        self.assertIn("premerge gate blocked merge", message)
+        self.assertIn("premerge_gate=", message)
+        self.assertIn("***", message)
+        self.assertNotIn(self.PAT, message)
+        self.assertNotIn(self.ENV_SECRET, message)
+        self.assertIn("***", stderr)
+        self.assertNotIn(self.PAT, stderr)
+        self.assertNotIn(self.ENV_SECRET, stderr)
+
+    def test_gate_block_error_normal_reasons_unchanged(self) -> None:
+        inputs = valid_inputs()
+        inputs["finished"] = False
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            error = gate_block_error("merge", inputs)
+        self.assertIn("finished is not true", str(error))
+        self.assertIn("finished is not true", err.getvalue())
+        self.assertNotIn("***", str(error))
+
+    def _run_with_output(self, output: dict, description: str = "") -> Exception:
+        head_sha = self.HEAD
+
+        class Target:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def check_runs(self, repo: str, sha: str) -> list[dict]:
+                self.calls += 1
+                if self.calls == 1:
+                    return []
+                return [
+                    {
+                        "id": 777,
+                        "name": "meta-review",
+                        "head_sha": head_sha,
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "details_url": (
+                            "https://github.com/o/fah-verify/actions/runs/1/job/2"
+                        ),
+                        "app": {"id": 4242},
+                        "output": output,
+                        "description": description,
+                    }
+                ]
+
+        class Verify:
+            def post(self, path: str, data: dict) -> None:
+                return None
+
+        with mock.patch.object(
+            premerge_gate_module, "GitHub", return_value=Verify()
+        ):
+            with self.assertRaises(HarnessError) as raised:
+                dispatch_and_wait_meta_review(
+                    Target(),
+                    self.VERIFY_REPO,
+                    "verify-token",
+                    "o/fah-core",
+                    309,
+                    head_sha,
+                    timeout=2,
+                    poll=0,
+                    reviewer_app_id=4242,
+                    issue_repo="o/fah-core",
+                    issue_number=309,
+                    head_ref="harness/issue-309",
+                )
+        return raised.exception
+
+    def test_reviewer_output_secret_redacted_before_800_cut(self) -> None:
+        prefix = "Verdict: `unavailable`\n"
+        # Заголовок "reviewer\n" (9) + prefix + x-паддинг = 770 символов до
+        # секрета: без redact ДО обрезки в [:800] попал бы "ghp_YYY...".
+        pad = 770 - 9 - len(prefix)
+        text = prefix + "x" * pad + self.PAT
+        with mock.patch.dict(os.environ, {"DEMO_API_KEY": self.ENV_SECRET}):
+            error = self._run_with_output(
+                {"title": "reviewer", "summary": text},
+                description=f"leak {self.ENV_SECRET}",
+            )
+        message = str(error)
+        self.assertIn("meta-review unavailable", message)
+        self.assertIn("***", message)
+        self.assertNotIn("ghp_", message)
+        self.assertNotIn(self.PAT, message)
+        self.assertNotIn(self.ENV_SECRET, message)
+        self.assertNotIn(self.ENV_SECRET[:8], message)
+
+    def test_reviewer_output_normal_content_not_distorted(self) -> None:
+        text = "Verdict: `unavailable`\nreviewer said: clean diff, no findings"
+        error = self._run_with_output({"title": "meta-review", "summary": text})
+        message = str(error)
+        self.assertIn("meta-review unavailable", message)
+        self.assertIn("clean diff, no findings", message)
+        self.assertNotIn("***", message)
+
+    def test_api_error_in_dispatch_is_redacted(self) -> None:
+        pat = self.PAT
+        env_secret = self.ENV_SECRET
+        head_sha = self.HEAD
+
+        class Target:
+            def check_runs(self, repo: str, sha: str) -> list[dict]:
+                raise RuntimeError(
+                    f"api failed {pat} token={env_secret}"
+                )
+
+        class Verify:
+            def post(self, path: str, data: dict) -> None:
+                return None
+
+        with mock.patch.dict(os.environ, {"DEMO_API_KEY": self.ENV_SECRET}), \
+                mock.patch.object(premerge_gate_module, "GitHub", return_value=Verify()):
+            with self.assertRaises(ReviewerUnavailableError) as raised:
+                dispatch_and_wait_meta_review(
+                    Target(),
+                    self.VERIFY_REPO,
+                    "verify-token",
+                    "o/fah-core",
+                    309,
+                    head_sha,
+                    timeout=1,
+                    poll=0,
+                    reviewer_app_id=4242,
+                    issue_repo="o/fah-core",
+                    issue_number=309,
+                    head_ref="harness/issue-309",
+                )
+        message = str(raised.exception)
+        self.assertIn("cannot inspect existing meta-review runs", message)
+        self.assertIn("***", message)
+        self.assertNotIn(self.PAT, message)
+        self.assertNotIn(self.ENV_SECRET, message)
+
+    def test_changed_files_api_error_is_redacted(self) -> None:
+        pat = self.PAT
+        env_secret = self.ENV_SECRET
+
+        class Api:
+            def pull_files(self, repo: str, pr: int, max_pages: int = 100) -> list:
+                raise RuntimeError(f"boom {pat} token={env_secret}")
+
+        with mock.patch.dict(os.environ, {"DEMO_API_KEY": self.ENV_SECRET}):
+            with self.assertRaises(HarnessError) as raised:
+                fetch_pull_changed_files(Api(), "o/fah-core", 1)
+        message = str(raised.exception)
+        self.assertIn("cannot enumerate changed files", message)
+        self.assertIn("***", message)
+        self.assertNotIn(self.PAT, message)
+        self.assertNotIn(self.ENV_SECRET, message)
 
 
 if __name__ == "__main__":

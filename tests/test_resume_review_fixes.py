@@ -1,10 +1,11 @@
 """Ревью-фиксы resume.py: лимит итераций, concurrency, сброс этапов."""
 from __future__ import annotations
 
+import contextlib
 import io
 import os
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -134,6 +135,95 @@ class ResumeReviewFixesTest(unittest.TestCase):
         )
         self.assertEqual(doc["concurrency"]["group"], "core-resume")
         self.assertFalse(doc["concurrency"]["cancel-in-progress"])
+
+
+class ResumeStderrRedactTest(unittest.TestCase):
+    """P2 #8: три stderr-пути resume не печатают сырые секреты из {exc}."""
+
+    PAT = "ghp_" + "Z" * 24
+    ENV_SECRET = "env-secret-value-123456"
+
+    def run_resume(self, api: mock.Mock, **patches):
+        err = io.StringIO()
+        env = {"GITHUB_REPOSITORY": "o/r", "DEMO_API_KEY": self.ENV_SECRET}
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(os.environ, env, clear=True))
+            stack.enter_context(mock.patch.object(resume, "GitHub", return_value=api))
+            stack.enter_context(mock.patch.object(resume, "upsert_progress"))
+            for name, value in patches.items():
+                stack.enter_context(mock.patch.object(resume, name, **value))
+            stack.enter_context(redirect_stdout(io.StringIO()))
+            stack.enter_context(redirect_stderr(err))
+            code = resume.main()
+        return code, err.getvalue()
+
+    def issue(self, labels: list[str]) -> dict:
+        return {"number": 51, "labels": [{"name": name} for name in labels]}
+
+    def test_live_read_error_is_redacted(self) -> None:
+        api = mock.Mock()
+        api.default_branch.return_value = "main"
+        issue = self.issue(["harness:failed"])
+        api.list_issues.side_effect = lambda repo, labels, **kw: (
+            [issue] if labels == "harness:failed" else []
+        )
+        api.get_issue.side_effect = RuntimeError(
+            f"boom {self.PAT} token={self.ENV_SECRET}"
+        )
+
+        code, stderr = self.run_resume(api)
+
+        self.assertEqual(code, 0)
+        self.assertIn("cannot verify give-up state", stderr)
+        self.assertIn("***", stderr)
+        self.assertNotIn(self.PAT, stderr)
+        self.assertNotIn(self.ENV_SECRET, stderr)
+
+    def test_reset_failures_error_is_redacted(self) -> None:
+        api = mock.Mock()
+        api.default_branch.return_value = "main"
+        issue = self.issue(["harness:failed"])
+        api.list_issues.side_effect = lambda repo, labels, **kw: (
+            [issue] if labels == "harness:failed" else []
+        )
+        api.get_issue.return_value = {"number": 51, "labels": []}
+        api.issue_comments.return_value = []
+
+        code, stderr = self.run_resume(
+            api,
+            reset_failures={
+                "side_effect": resume.HarnessError(
+                    f"reset failed {self.PAT} key={self.ENV_SECRET}"
+                )
+            },
+        )
+
+        self.assertEqual(code, 0)
+        self.assertIn("cannot reset failures of #51", stderr)
+        self.assertIn("***", stderr)
+        self.assertNotIn(self.PAT, stderr)
+        self.assertNotIn(self.ENV_SECRET, stderr)
+
+    def test_dispatch_error_is_redacted(self) -> None:
+        api = mock.Mock()
+        api.default_branch.return_value = "main"
+        issue = self.issue(["harness:failed"])
+        api.list_issues.side_effect = lambda repo, labels, **kw: (
+            [issue] if labels == "harness:failed" else []
+        )
+        api.get_issue.return_value = {"number": 51, "labels": []}
+        api.issue_comments.return_value = []
+        api.dispatch_workflow.side_effect = resume.HarnessError(
+            f"dispatch rejected {self.PAT} token={self.ENV_SECRET}"
+        )
+
+        code, stderr = self.run_resume(api)
+
+        self.assertEqual(code, 0)
+        self.assertIn("cannot request dispatch", stderr)
+        self.assertIn("***", stderr)
+        self.assertNotIn(self.PAT, stderr)
+        self.assertNotIn(self.ENV_SECRET, stderr)
 
 
 if __name__ == "__main__":

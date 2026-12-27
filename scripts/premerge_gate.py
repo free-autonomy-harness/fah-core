@@ -52,11 +52,23 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import urlsplit
 
-from scripts.common import GitHub, HarnessError, env, matches_any
+from scripts.common import (
+    GitHub,
+    HarnessError,
+    env,
+    matches_any,
+    redact_secret_values,
+    redact_secrets,
+)
 from scripts.review_stream_dispatch import (
     select_review_stream,
     stream_payload_fields,
 )
+
+
+def _redact_text(text: Any) -> str:
+    """P2 #9: динамические части ошибок/ревью не должны нести сырые секреты."""
+    return redact_secret_values(redact_secrets(str(text)))
 
 _TRUE_VALUES = {"1", "true", "yes", "on", "success", "passed", "ok"}
 _TEST_NAME_RE = re.compile(
@@ -127,7 +139,9 @@ def _review_output_text(run: Mapping[str, Any]) -> str:
     if isinstance(output, Mapping):
         fields.extend(str(output.get(key) or "") for key in ("title", "summary", "text"))
     fields.extend(str(run.get(key) or "") for key in ("conclusion", "description"))
-    return "\n".join(fields).strip()
+    # Недоверенный вывод ревьюера: редактим ДО обрезки [:800] и до вставки в
+    # HarnessError/ReviewerUnavailableError, чтобы секрет не утёк в сообщении.
+    return _redact_text("\n".join(fields).strip())
 
 
 def _review_unavailable_text(text: str) -> bool:
@@ -638,7 +652,9 @@ def gate_block_error(
     verdict = gate_verdict(gate_inputs, result)
     payload = json.dumps(verdict, ensure_ascii=False)
     detail = "; ".join(verdict["reasons"]) or "unknown reason"
-    message = f"premerge gate blocked {where}: {detail} | premerge_gate={payload}"
+    message = _redact_text(
+        f"premerge gate blocked {where}: {detail} | premerge_gate={payload}"
+    )
     print(message, file=sys.stderr)
     return HarnessError(message)
 
@@ -835,7 +851,9 @@ def dispatch_and_wait_meta_review(
             fresh_pr = get_pull(repo, int(pr_number))
         except Exception as exc:  # noqa: BLE001 — no fresh PR proof, no dispatch
             raise _head_sync_error(
-                f"cannot re-read PR {repo}#{pr_number} before meta-review: {exc}",
+                _redact_text(
+                    f"cannot re-read PR {repo}#{pr_number} before meta-review: {exc}"
+                ),
                 classification="api_error",
                 head=head_sha,
             ) from exc
@@ -872,7 +890,9 @@ def dispatch_and_wait_meta_review(
         before = target_api.check_runs(repo, head_sha) or []
     except Exception as exc:  # noqa: BLE001 — inability to prove freshness is transient
         raise ReviewerUnavailableError(
-            f"cannot inspect existing meta-review runs before dispatch: {exc}"
+            _redact_text(
+                f"cannot inspect existing meta-review runs before dispatch: {exc}"
+            )
         ) from exc
 
     previous_ids: set[str] = set()
@@ -919,8 +939,10 @@ def dispatch_and_wait_meta_review(
         selection = select_review_stream(verify_api, verify_repo)
     except Exception as exc:  # noqa: BLE001 — unavailable reviewer is not a task reject
         raise ReviewerUnavailableError(
-            f"cannot select meta-review stream for {repo}#{pr_number} @ "
-            f"{head_sha[:12]}: {exc}"
+            _redact_text(
+                f"cannot select meta-review stream for {repo}#{pr_number} @ "
+                f"{head_sha[:12]}: {exc}"
+            )
         ) from exc
     try:
         stream, assumed_active, fallback_streams = _validated_stream_selection(
@@ -928,8 +950,10 @@ def dispatch_and_wait_meta_review(
         )
     except ValueError as exc:
         raise ReviewerUnavailableError(
-            f"meta-review stream selection returned malformed data for "
-            f"{repo}#{pr_number} @ {head_sha[:12]}: {exc}"
+            _redact_text(
+                f"meta-review stream selection returned malformed data for "
+                f"{repo}#{pr_number} @ {head_sha[:12]}: {exc}"
+            )
         ) from exc
     client_payload.update(
         stream_payload_fields(stream, assumed_active, fallback_streams)
@@ -957,7 +981,10 @@ def dispatch_and_wait_meta_review(
         )
     except Exception as exc:  # noqa: BLE001 — unavailable reviewer is not a task reject
         raise ReviewerUnavailableError(
-            f"cannot dispatch meta-review for {repo}#{pr_number} @ {head_sha[:12]}: {exc}"
+            _redact_text(
+                f"cannot dispatch meta-review for {repo}#{pr_number} @ "
+                f"{head_sha[:12]}: {exc}"
+            )
         ) from exc
 
     deadline = time.monotonic() + max(0, int(timeout))
@@ -966,7 +993,7 @@ def dispatch_and_wait_meta_review(
         try:
             runs = target_api.check_runs(repo, head_sha) or []
         except Exception as exc:  # noqa: BLE001 — transient read failures fail closed
-            last_reason = f"cannot read meta-review runs: {exc}"
+            last_reason = _redact_text(f"cannot read meta-review runs: {exc}")
             runs = []
 
         fresh: list[Mapping[str, Any]] = []
@@ -1333,7 +1360,9 @@ def fetch_pull_changed_files(
         raise
     except Exception as exc:  # noqa: BLE001 — API failure must not become []
         raise HarnessError(
-            f"cannot enumerate changed files for {repo}#{pr_number}: {exc}"
+            _redact_text(
+                f"cannot enumerate changed files for {repo}#{pr_number}: {exc}"
+            )
         ) from exc
     if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
         raise HarnessError(
