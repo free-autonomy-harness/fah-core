@@ -187,6 +187,133 @@ class MetricsErrorRedactTest(unittest.TestCase):
             self.assertNotIn(raw, error)
 
 
+class OpensslStderrRedactTest(unittest.TestCase):
+    """P3-15/16: stderr openssl → HarnessError без секрета (redact ДО [:300])."""
+
+    def _run_with_openssl_stderr(self, stderr_text: str):
+        class FailingProc:
+            returncode = 1
+            stderr = stderr_text
+
+        with mock.patch.object(
+            ab_batch.subprocess, "run", return_value=FailingProc()
+        ):
+            source = ab_batch.AppTokenSource(
+                "1", "not a pem key", [CORE], signer=None
+            )
+            with self.assertRaises(HarnessError) as ctx:
+                source._sign_rs256(b"data")
+        return str(ctx.exception)
+
+    def test_openssl_stderr_with_secret_is_redacted(self):
+        secrets = runtime_secrets()
+        # Секрет стоит после 300-го символа и пересекает границу усечения:
+        # редакция обязана идти ДО [:300], иначе хвост секрета утечёт.
+        prefix = "openssl: " + ("x" * 286)
+        stderr_text = (
+            prefix + f" {secrets['PAT']} {secrets['ENV_TOKEN']} {secrets['SK']}"
+        )
+        with mock.patch.dict(os.environ, {"FAKE_BATCH_TOKEN": secrets["ENV_TOKEN"]}):
+            message = self._run_with_openssl_stderr(stderr_text)
+        self.assertIn("openssl", message)
+        self.assertIn("***", message)
+        self.assertLessEqual(len(message), 300 + 90)
+        for raw in secrets.values():
+            self.assertNotIn(raw, message)
+        # Частичный секрет на границе усечения тоже не должен остаться.
+        self.assertNotIn(secrets["PAT"][:20], message)
+
+    def test_openssl_stderr_normal_text_kept(self):
+        message = self._run_with_openssl_stderr("could not load private key")
+        self.assertIn("could not load private key", message)
+        self.assertNotIn("***", message)
+
+
+class MetaFieldsRedactTest(unittest.TestCase):
+    """P3-15/16: поля внешнего meta.json в отчёте без секретов."""
+
+    class Downloading:
+        def __init__(self, files):
+            self.files = files
+
+        def get_variable(self, repo, name):
+            return None
+
+        def list_issues(self, repo, **kwargs):
+            return []
+
+        def download_artifact_named(self, repo, run_id, name, dest):
+            dest = Path(dest)
+            dest.mkdir(parents=True, exist_ok=True)
+            for filename, content in self.files.items():
+                (dest / filename).write_text(content, encoding="utf-8")
+            return dest
+
+        def get(self, path, **kwargs):
+            return {"workflow_runs": []}
+
+        def dispatch_workflow(self, repo, workflow, ref, inputs):
+            raise AssertionError("не должно диспатчиться")
+
+    def _report_with_meta(self, meta: dict, tmp: str, secrets):
+        files = {"meta.json": json.dumps(meta)}
+        report_path = Path(tmp) / "ab_batch_report.json"
+        with mock.patch.dict(os.environ, {"FAKE_BATCH_TOKEN": secrets["ENV_TOKEN"]}):
+            batch = ab_batch.Batch(self.Downloading(files), make_config(tmp, pairs=[]))
+            metrics = batch.collect_metrics(123)
+            batch.report["probe_metrics"] = metrics
+            batch._flush()
+        return metrics, report_path.read_text(encoding="utf-8")
+
+    def test_meta_fields_with_secret_masked_in_report_file(self):
+        secrets = runtime_secrets()
+        meta = {
+            "status": "success",
+            "attempts": [{"kind": "route", "duration_s": 1.0}],
+            "merge_sha": f"deadbeef {secrets['PAT']}",
+            "retries": 1,
+            "retry_reason": f"verify failed: {secrets['SK']}",
+            "patch_files": [f"src/{secrets['ENV_TOKEN']}.py", "src/ok.py"],
+            "scope_files": ["src/ok.py"],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            metrics, on_disk = self._report_with_meta(meta, tmp, secrets)
+        on_disk_json = json.loads(on_disk)
+        stored = on_disk_json["probe_metrics"]
+        for raw in secrets.values():
+            self.assertNotIn(raw, on_disk)
+            self.assertNotIn(raw, json.dumps(metrics, ensure_ascii=False))
+            self.assertNotIn(raw, json.dumps(stored, ensure_ascii=False))
+        self.assertIn("***", metrics["merge_sha"])
+        self.assertIn("***", metrics["retry_reason"])
+        self.assertIn("***", metrics["patch_files"][0])
+        self.assertEqual(len(metrics["regression_files"]), 1)
+        self.assertIn("***", metrics["regression_files"][0])
+        # Факт/структура не потеряны.
+        self.assertIn("deadbeef", metrics["merge_sha"])
+        self.assertIn("verify failed", metrics["retry_reason"])
+        self.assertEqual(metrics["patch_files"][1], "src/ok.py")
+
+    def test_meta_fields_normal_values_unchanged(self):
+        secrets = runtime_secrets()
+        meta = {
+            "status": "success",
+            "attempts": [{"kind": "route", "duration_s": 1.0}],
+            "merge_sha": "a" * 40,
+            "retries": 2,
+            "retry_reason": "429 rate limit",
+            "patch_files": ["src/a.py", "tests/test_a.py"],
+            "scope_files": ["src/", "tests/"],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            metrics, on_disk = self._report_with_meta(meta, tmp, secrets)
+        self.assertEqual(metrics["merge_sha"], "a" * 40)
+        self.assertEqual(metrics["retry_reason"], "429 rate limit")
+        self.assertEqual(metrics["patch_files"], ["src/a.py", "tests/test_a.py"])
+        self.assertEqual(metrics["regression_files"], [])
+        self.assertNotIn("***", on_disk)
+
+
 class StderrRedactTest(unittest.TestCase):
     """F2: wait_only печатает в stderr ошибку GitHub без секрета."""
 
