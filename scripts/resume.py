@@ -29,10 +29,17 @@ from scripts.common import (  # noqa: E402
     live_issue_labels,
     parse_state_comment,
     pending_stage_updates,
+    redact_secret_values,
+    redact_secrets,
     truthy,
     upsert_progress,
 )
 from scripts.failures import reset_failures  # noqa: E402
+
+
+def _redact_text(text: object) -> str:
+    """P2 #8: сообщения об ошибках в stderr не должны нести сырые секреты."""
+    return redact_secret_values(redact_secrets(str(text)))
 
 # Маркер комментария о лимите итераций: resume не должен писать его повторно.
 LIMIT_MARKER = "`core / resume`: лимит итераций"
@@ -108,7 +115,8 @@ def _resume_blocked_by_give_up(
         live = live_issue_labels(api, repo, number)
     except Exception as exc:  # noqa: BLE001 — stale snapshot не разрешает requeue
         print(
-            f"[resume] #{number}: cannot verify give-up state ({context}): {exc}; skip",
+            f"[resume] #{number}: cannot verify give-up state ({context}): "
+            f"{_redact_text(exc)}; skip",
             file=sys.stderr,
         )
         return True
@@ -203,7 +211,10 @@ def main() -> int:
         try:
             reset_failures(api, repo, number)
         except HarnessError as exc:
-            print(f"[resume] cannot reset failures of #{number}: {exc}", file=sys.stderr)
+            print(
+                f"[resume] cannot reset failures of #{number}: {_redact_text(exc)}",
+                file=sys.stderr,
+            )
         # Этапы прошлого прогона сбрасываются общим helper'ом: иначе agent
         # running / verify failed из старой попытки читались как состояние
         # нового прогона.
@@ -223,7 +234,10 @@ def main() -> int:
             # label мог уже быть на issue и не дать нового события labeled.
             api.dispatch_workflow(repo, "dispatch.yml", api.default_branch(repo), {})
         except HarnessError as exc:
-            print(f"[resume] cannot request dispatch: {exc}", file=sys.stderr)
+            print(
+                f"[resume] cannot request dispatch: {_redact_text(exc)}",
+                file=sys.stderr,
+            )
     return 0
 
 
