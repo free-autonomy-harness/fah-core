@@ -4138,7 +4138,19 @@ def publish(args: argparse.Namespace) -> int:
         )
         return 0
     except Exception as exc:  # noqa: BLE001
-        traceback.print_exc()
+        # F4 P4 (аудит 2026-12-26): сырой traceback необработанного исключения
+        # печатает в лог URL/пути/фрагменты внешних данных и секреты мимо
+        # redact_secrets (ветки ниже идут через запись с редактированием).
+        # Печатаем только тип + отредактированный и усечённый текст; полный
+        # traceback — лишь под явным отладочным флагом FAH_DEBUG_TRACEBACK=1.
+        if truthy(env("FAH_DEBUG_TRACEBACK")):
+            traceback.print_exc()
+        else:
+            log(
+                "unhandled exception: "
+                f"{type(exc).__name__}: "
+                f"{truncate(redact_secrets(str(exc)), 2000)}"
+            )
         if isinstance(exc, (HeadSyncError, ReviewerUnavailableError)):
             if getattr(exc, "head", ""):
                 head = exc.head
