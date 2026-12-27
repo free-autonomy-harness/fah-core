@@ -819,6 +819,31 @@ class ReadJsonCapTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             read_json(path, max_bytes=-1)
 
+    def test_race_growth_after_stat_rejected(self) -> None:
+        # stat видит маленький файл, а фактическое содержимое больше cap:
+        # отсекает только повторная проверка len(raw) > max_bytes.
+        raw = b'{"x":"' + b"a" * 100 + b'"}'
+        path = self.tmp / "race.json"
+        path.write_bytes(raw)
+        cap = len(raw) - 1
+        real_stat = Path.stat
+
+        def fake_stat(self_path, *args, **kwargs):
+            if self_path == path:
+                return os.stat_result((0o100644, 1, 0, 0, 0, 0, 5, 0, 0, 0))
+            return real_stat(self_path, *args, **kwargs)
+
+        with mock.patch.object(Path, "stat", fake_stat):
+            with self.assertRaises(ValueError):
+                read_json(path, max_bytes=cap)
+
+    def test_max_bytes_none_disables_cap(self) -> None:
+        path = self.tmp / "any-size.json"
+        data = {"payload": "a" * 200}
+        write_json(path, data)
+        with mock.patch.object(Path, "stat", side_effect=AssertionError("must not stat")):
+            self.assertEqual(read_json(path, max_bytes=None), data)
+
     def test_take_state_oversized_is_harness_error(self) -> None:
         from publish.apply import take_state
 

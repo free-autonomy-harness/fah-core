@@ -2182,7 +2182,7 @@ def write_json(path: str | Path, data: Any) -> None:
 MAX_JSON_BYTES = 4 * 1024 * 1024
 
 
-def read_json(path: str | Path, *, max_bytes: int = MAX_JSON_BYTES) -> Any:
+def read_json(path: str | Path, *, max_bytes: int | None = MAX_JSON_BYTES) -> Any:
     p = Path(path)
     if max_bytes is not None:
         if max_bytes < 0:
