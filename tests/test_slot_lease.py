@@ -223,6 +223,60 @@ class SlotLeaseTest(unittest.TestCase):
 
         api.delete_variable.assert_not_called()
 
+    def test_huge_active_idle_minutes_caps_ttl_without_overflow(self) -> None:
+        for raw in ("1e308", "1e30", str(slot_lease.MAX_LEASE_TTL_SECONDS // 60 + 1)):
+            with self.subTest(raw=raw):
+                api = FakeApi()
+                api.variables[(REPO, slot_lease.ACTIVE_IDLE_MINUTES_VAR)] = raw
+                self.assertEqual(
+                    slot_lease.lease_ttl_seconds(api, REPO),
+                    slot_lease.MAX_LEASE_TTL_SECONDS,
+                )
+                lease = slot_lease.acquire_slot_lease(
+                    api, REPO, 91, "owner", settle_seconds=0
+                )
+                self.assertEqual(lease.ttl_seconds, slot_lease.MAX_LEASE_TTL_SECONDS)
+
+        env_api = FakeApi()
+        with mock.patch.dict(
+            os.environ, {slot_lease.ACTIVE_IDLE_MINUTES_VAR: "1e308"}, clear=False
+        ):
+            self.assertEqual(
+                slot_lease.lease_ttl_seconds(env_api, REPO),
+                slot_lease.MAX_LEASE_TTL_SECONDS,
+            )
+
+    def test_normal_active_idle_minutes_not_capped(self) -> None:
+        api = FakeApi()
+        api.variables[(REPO, slot_lease.ACTIVE_IDLE_MINUTES_VAR)] = "2"
+        self.assertEqual(slot_lease.lease_ttl_seconds(api, REPO), 120)
+
+    def test_parse_rejects_absurd_ttl_seconds(self) -> None:
+        raw = lease_json("forged", 70, ttl=10**12)
+        self.assertIsNone(slot_lease.parse_slot_lease(raw))
+        data = json.loads(raw)
+        data["ttl_seconds"] = float("inf")
+        self.assertIsNone(slot_lease.parse_slot_lease(json.dumps(data)))
+
+    def test_lease_is_live_huge_ttl_fails_closed_without_overflow(self) -> None:
+        now = datetime.now(timezone.utc)
+        for ttl in (10**12, 10**30, 10**100):
+            with self.subTest(ttl=ttl):
+                lease = slot_lease.SlotLease(
+                    "forged", 70, now.isoformat(timespec="seconds"), ttl
+                )
+                self.assertFalse(slot_lease.lease_is_live(lease, now=now))
+                self.assertFalse(
+                    slot_lease.lease_is_live(lease, max_ttl_seconds=ttl, now=now)
+                )
+        # Even a huge cap cannot resurrect an absurd record.
+        lease = slot_lease.SlotLease(
+            "forged", 70, now.isoformat(timespec="seconds"), 10**12
+        )
+        self.assertFalse(
+            slot_lease.lease_is_live(lease, max_ttl_seconds=10**12, now=now)
+        )
+
     def test_non_finite_active_idle_minutes_falls_back_to_default(self) -> None:
         for raw in ("inf", "-inf", "nan", "Infinity", "NaN"):
             with self.subTest(raw=raw):

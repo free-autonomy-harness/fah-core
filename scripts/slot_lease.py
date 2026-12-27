@@ -35,6 +35,11 @@ DEFAULT_ACTIVE_IDLE_MINUTES = 90.0
 # Two contenders that both read an empty variable need time to publish their
 # writes before the read-back.  Short enough not to delay dispatch noticeably.
 DEFAULT_SETTLE_SECONDS = 0.25
+# Hard ceiling for a lease TTL: a finite but absurd HARNESS_ACTIVE_IDLE_MINUTES
+# (e.g. 1e308) or a forged record must never overflow datetime arithmetic or
+# block the slot indefinitely.  Anything longer is capped (own write) or
+# treated as not live / malformed (foreign record).
+MAX_LEASE_TTL_SECONDS = 7 * 24 * 60 * 60
 
 
 class SlotBusyError(RuntimeError):
@@ -98,9 +103,15 @@ def parse_slot_lease(raw: str | None) -> SlotLease | None:
         issue = int(data.get("issue"))
         at = str(data.get("at") or "").strip()
         ttl_seconds = int(data.get("ttl_seconds"))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    if not holder or issue <= 0 or not at or ttl_seconds <= 0:
+    if (
+        not holder
+        or issue <= 0
+        or not at
+        or ttl_seconds <= 0
+        or ttl_seconds > MAX_LEASE_TTL_SECONDS
+    ):
         return None
     if _parse_timestamp(at) is None:
         return None
@@ -129,8 +140,13 @@ def active_idle_limit_minutes(api: Any, repo: str) -> float:
 
 
 def lease_ttl_seconds(api: Any, repo: str) -> int:
-    """Lease TTL in seconds, capped by ``HARNESS_ACTIVE_IDLE_MINUTES``."""
-    return max(1, int(active_idle_limit_minutes(api, repo) * 60))
+    """Lease TTL in seconds, capped by ``HARNESS_ACTIVE_IDLE_MINUTES`` and a week."""
+    minutes = active_idle_limit_minutes(api, repo)
+    if not math.isfinite(minutes) or minutes <= 0:
+        minutes = DEFAULT_ACTIVE_IDLE_MINUTES
+    if minutes >= MAX_LEASE_TTL_SECONDS / 60:
+        return MAX_LEASE_TTL_SECONDS
+    return max(1, int(minutes * 60))
 
 
 def lease_is_live(
@@ -151,18 +167,23 @@ def lease_is_live(
     ttl = lease.ttl_seconds
     if max_ttl_seconds is not None:
         ttl = min(ttl, max_ttl_seconds)
-    if ttl <= 0:
+    if ttl <= 0 or ttl > MAX_LEASE_TTL_SECONDS:
+        # Absurd/forged TTL: fail closed instead of overflowing timedelta.
         return False
-    # A timestamp from the future must not extend the lease beyond ``ttl``
-    # measured from the current check; a timestamp more than one full TTL ahead
-    # is malformed (guards against clock skew/manual edits).
-    if started > current:
-        if started - current > timedelta(seconds=ttl):
-            return False
-        expires_at = current + timedelta(seconds=ttl)
-    else:
-        expires_at = started + timedelta(seconds=ttl)
-    return current < expires_at
+    try:
+        delta = timedelta(seconds=ttl)
+        # A timestamp from the future must not extend the lease beyond ``ttl``
+        # measured from the current check; a timestamp more than one full TTL
+        # ahead is malformed (guards against clock skew/manual edits).
+        if started > current:
+            if started - current > delta:
+                return False
+            expires_at = current + delta
+        else:
+            expires_at = started + delta
+        return current < expires_at
+    except (OverflowError, ValueError):
+        return False
 
 
 def acquire_slot_lease(
