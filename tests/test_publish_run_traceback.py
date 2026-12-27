@@ -126,5 +126,69 @@ class UnhandledTracebackRedactTest(unittest.TestCase):
         self.assertNotIn("Traceback (most recent call last)", err)
 
 
+class MainFatalRedactTest(unittest.TestCase):
+    """Аудит fah-core P1 #1: внешний except в main() не редактирует вывод.
+
+    ``main()`` печатает ``fatal: {type}: {exc}`` в stderr; исключение,
+    вылетевшее из ``publish()``, могло содержать env-секрет или токен по
+    паттерну (ghp_...). Формат: одна строка ``fatal: <type>: <redacted>``
+    без полного traceback.
+    """
+
+    def _run_main_raising(self, exc: BaseException, *, env: dict[str, str]):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(publish_run, "publish", side_effect=exc),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            rc = publish_run.main(
+                ["--target", "sandbox", "--issue", "9", "--run-id", "123"]
+            )
+        return rc, stdout.getvalue(), stderr.getvalue()
+
+    def test_fatal_redacts_env_secret_and_pattern(self) -> None:
+        env_secret = "env-secret-value-123456"
+        pattern_secret = "ghp_" + "a" * 36
+        exc = RuntimeError(f"boom token {pattern_secret} env {env_secret}")
+        rc, out, err = self._run_main_raising(
+            exc, env=_env(CORE_TOKEN=env_secret, TARGET_TOKEN="target-token")
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, "")
+        self.assertIn("fatal: RuntimeError:", err)
+        self.assertIn("***", err)
+        self.assertNotIn(pattern_secret, err)
+        self.assertNotIn("ghp_", err)
+        self.assertNotIn(env_secret, err)
+        self.assertNotIn("Traceback (most recent call last)", err)
+        self.assertEqual(err.count("\n"), 1)
+
+    def test_fatal_truncates_long_message_without_traceback(self) -> None:
+        exc = RuntimeError("x" * 5000)
+        rc, out, err = self._run_main_raising(exc, env=_env())
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, "")
+        self.assertIn("fatal: RuntimeError:", err)
+        self.assertIn("truncated", err)
+        self.assertLess(len(err), 3000)
+        self.assertNotIn("Traceback (most recent call last)", err)
+
+    def test_fatal_redacts_secret_on_truncation_boundary(self) -> None:
+        # redact до truncate: секрет на границе 2000 не оставляет сырой префикс.
+        secret = "ghp_" + "q" * 36
+        exc = RuntimeError("x" * 1990 + secret)
+        rc, out, err = self._run_main_raising(exc, env=_env())
+        self.assertEqual(rc, 1)
+        self.assertIn("***", err)
+        self.assertNotIn(secret, err)
+        self.assertNotIn("ghp_", err)
+        self.assertNotIn("qqqqqq", err)
+        self.assertLess(len(err), 3000)
+        self.assertNotIn("Traceback (most recent call last)", err)
+
+
 if __name__ == "__main__":
     unittest.main()
