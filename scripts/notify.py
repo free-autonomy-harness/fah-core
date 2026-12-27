@@ -19,8 +19,15 @@ from scripts.common import (  # noqa: E402
     HarnessError,
     env,
     live_issue_labels,
+    redact_secret_values,
+    redact_secrets,
     upsert_progress,
 )
+
+
+def redact_text(text: object) -> str:
+    """Замаскировать env-секреты и токен-паттерны (ghp_…) в тексте."""
+    return redact_secret_values(redact_secrets(str(text)))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -40,7 +47,7 @@ def main(argv: list[str] | None = None) -> int:
         live = live_issue_labels(api, args.repo, args.issue)
     except Exception as exc:  # noqa: BLE001 — без live-state publish не запускаем
         print(
-            f"cannot verify give-up state for #{args.issue}: {exc}; "
+            f"cannot verify give-up state for #{args.issue}: {redact_text(exc)}; "
             "publish dispatch skipped",
             file=sys.stderr,
         )
@@ -55,7 +62,7 @@ def main(argv: list[str] | None = None) -> int:
         live = live_issue_labels(api, args.repo, args.issue)
     except Exception as exc:  # noqa: BLE001 — fail-closed, без progress-mutation
         print(
-            f"cannot recheck give-up state for #{args.issue}: {exc}; "
+            f"cannot recheck give-up state for #{args.issue}: {redact_text(exc)}; "
             "publish dispatch skipped",
             file=sys.stderr,
         )
@@ -78,7 +85,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         ref = api.default_branch(args.repo)
     except HarnessError as exc:
-        print(f"cannot resolve default branch for publish: {exc}", file=sys.stderr)
+        print(f"cannot resolve default branch for publish: {redact_text(exc)}", file=sys.stderr)
         return 1
 
     # Финальный live-guard стоит непосредственно перед dispatch_workflow.
@@ -88,7 +95,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001 — fail-closed, без dispatch
         print(
             f"cannot verify give-up state before publish dispatch for "
-            f"#{args.issue}: {exc}; publish dispatch skipped",
+            f"#{args.issue}: {redact_text(exc)}; publish dispatch skipped",
             file=sys.stderr,
         )
         return 1
@@ -116,7 +123,7 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as live_exc:  # noqa: BLE001 — fail-closed, без failed-mutation
             print(
                 f"cannot verify give-up state after publish dispatch error for "
-                f"#{args.issue}: {live_exc}",
+                f"#{args.issue}: {redact_text(live_exc)}",
                 file=sys.stderr,
             )
             return 1
@@ -128,16 +135,16 @@ def main(argv: list[str] | None = None) -> int:
                 api.remove_label(args.repo, args.issue, label)
             api.add_labels(args.repo, args.issue, ["harness:failed"])
         except HarnessError as label_exc:
-            print(f"cannot update issue labels: {label_exc}", file=sys.stderr)
+            print(f"cannot update issue labels: {redact_text(label_exc)}", file=sys.stderr)
         upsert_progress(
             api,
             args.repo,
             args.issue,
             preserve_terminal=True,
-            verify={"state": "failed", "detail": str(exc)[:160]},
+            verify={"state": "failed", "detail": redact_text(exc)[:160]},
             done={"state": "failed", "detail": "publish не удалось dispatch'ировать"},
         )
-        print(f"cannot dispatch publish: {exc}", file=sys.stderr)
+        print(f"cannot dispatch publish: {redact_text(exc)}", file=sys.stderr)
         return 1
     # Publish dispatch уже отправлен (publish-side сам остановится на
     # give-up), но финальный progress поверх terminal не записываем.
@@ -145,7 +152,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         live = live_issue_labels(api, args.repo, args.issue)
     except Exception as exc:  # noqa: BLE001 — dispatch состоялся, progress косметичен
-        print(f"cannot recheck give-up state after publish dispatch for #{args.issue}: {exc}")
+        print(f"cannot recheck give-up state after publish dispatch for #{args.issue}: {redact_text(exc)}")
         print(f"dispatched publish for {args.target} #{args.issue} run {args.run_id}")
         return 0
     if GIVE_UP_LABEL in live:
