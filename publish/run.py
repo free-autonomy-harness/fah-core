@@ -4209,7 +4209,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return publish(args)
     except Exception as exc:  # noqa: BLE001
-        print(f"fatal: {type(exc).__name__}: {exc}", file=sys.stderr)
+        # Аудит fah-core P1 #1 (2026-12-27): fatal-строка печатается в stderr
+        # мимо redaction (внешний except, отдельно от внутреннего в publish).
+        # Сначала единый redact-text (env-значения + паттерны), потом усечение.
+        message = truncate(
+            redact_secret_values(redact_secrets(str(exc))), 2000
+        )
+        print(f"fatal: {type(exc).__name__}: {message}", file=sys.stderr)
         return 1
 
 
