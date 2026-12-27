@@ -1435,13 +1435,39 @@ def _render_day_card(
     return parts
 
 
+def _is_safe_tree_path(path: Path, root: Path, root_resolved: Path) -> bool:
+    """Файл дерева без symlink'ов в пути и с целью внутри ``root``.
+
+    ``rglob``/``is_file``/``read_text`` следуют symlink'у: подсунутый в дерево
+    ``2026-12/2026-12-27.md -> secret.txt`` читал бы внешний файл, а sync
+    отправил бы его в публичный репозиторий хроники. Пропускаем любой путь,
+    где хотя бы один компонент (сам файл или каталог) — symlink, и любую
+    цель, которая после ``resolve()`` выходит за пределы корня дерева.
+    """
+    candidate = path
+    while True:
+        if candidate.is_symlink():
+            return False
+        if candidate == root or candidate.parent == candidate:
+            break
+        candidate = candidate.parent
+    try:
+        path.resolve().relative_to(root_resolved)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def collect_days(root: Path) -> list[dict[str, Any]]:
     """Прочитать дерево месячных md: список дней (по убыванию даты)."""
     days: list[dict[str, Any]] = []
     root = Path(root)
     if not root.is_dir():
         return days
+    root_resolved = root.resolve()
     for path in sorted(root.rglob("*.md")):
+        if not _is_safe_tree_path(path, root, root_resolved):
+            continue
         rel = path.relative_to(root).as_posix()
         if not DAY_FILE_RE.match(rel):
             continue
@@ -1492,7 +1518,10 @@ def collect_tree_files(root: Path, *, redact: bool = True) -> dict[str, str]:
     root = Path(root)
     if not root.is_dir():
         return files
+    root_resolved = root.resolve()
     for path in sorted(root.rglob("*")):
+        if not _is_safe_tree_path(path, root, root_resolved):
+            continue
         if not path.is_file():
             continue
         rel = path.relative_to(root).as_posix()
