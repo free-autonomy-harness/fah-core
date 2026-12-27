@@ -10,12 +10,36 @@ from pathlib import Path
 from typing import Any
 
 
+# Предел размера одного usage-файла: реальные артефакты — единицы КБ, 4 МиБ
+# с большим запасом. Файл больше лимита не читается целиком и пропускается
+# (как битый JSON): вклад такого файла unknown, а не ложный ноль, и огромный
+# usage*.json не съедает память.
+MAX_USAGE_FILE_BYTES = 4 * 1024 * 1024
+
+
+def _read_capped(path: Path, max_bytes: int) -> bytes:
+    """Прочитать файл не больше max_bytes байт (stat + чтение max_bytes+1).
+
+    stat отсекает гигантский файл до open/read; повторная проверка длины
+    ловит гонку роста файла после stat. Превышение — ValueError.
+    """
+    if path.stat().st_size > max_bytes:
+        raise ValueError(f"{path}: file too large (max {max_bytes} bytes)")
+    with path.open("rb") as fh:
+        raw = fh.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"{path}: file too large (max {max_bytes} bytes)")
+    return raw
+
+
 def load_usage(path: Path) -> dict[str, Any]:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        raw = _read_capped(path, MAX_USAGE_FILE_BYTES)
+        data = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError, RecursionError):
-        # ValueError покрывает JSONDecodeError/UnicodeDecodeError и лимит
-        # 4300 цифр у int; RecursionError — глубокая вложенность.
+        # ValueError покрывает JSONDecodeError/UnicodeDecodeError, лимит
+        # 4300 цифр у int и превышение MAX_USAGE_FILE_BYTES; RecursionError —
+        # глубокая вложенность.
         return {}
     return data if isinstance(data, dict) else {}
 

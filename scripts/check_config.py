@@ -67,6 +67,26 @@ def check_workflow_yaml(text: str) -> None:
         raise HarnessError(f"invalid workflow YAML: {exc}") from exc
 
 
+# Предел размера одного workflow-файла: реальные workflows — десятки КБ,
+# 1 МиБ с запасом. Файл больше лимита не читается целиком: ошибка
+# fail-closed (как невалидный YAML), check_config возвращает rc=1.
+MAX_WORKFLOW_FILE_BYTES = 1024 * 1024
+
+
+def _read_capped(path: Path, max_bytes: int) -> str:
+    """Прочитать UTF-8 файл не больше max_bytes байт (stat + max_bytes+1)."""
+    size = path.stat().st_size
+    if size > max_bytes:
+        raise HarnessError(
+            f"file too large: {size} bytes > {max_bytes} (fail-closed)"
+        )
+    with path.open("rb") as fh:
+        raw = fh.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise HarnessError(f"file too large: > {max_bytes} bytes (fail-closed)")
+    return raw.decode("utf-8")
+
+
 def check_workflows_dir(directory: Path) -> list[str]:
     """Строгая проверка всех workflow-файлов каталога. Возвращает список ошибок.
 
@@ -82,8 +102,10 @@ def check_workflows_dir(directory: Path) -> list[str]:
         try:
             # Строгий проход первым: дубликаты ключей GitHub отвергает,
             # а PyYAML их молча схлопывает (см. check_workflow_yaml).
-            check_workflow_yaml(path.read_text(encoding="utf-8"))
-            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            # Читаем файл один раз и с капом размера (fail-closed).
+            text = _read_capped(path, MAX_WORKFLOW_FILE_BYTES)
+            check_workflow_yaml(text)
+            data = yaml.safe_load(text) or {}
             if not data.get("jobs"):
                 errors.append(f"{path.name}: no jobs")
             # PyYAML 1.1 parses the key `on` as boolean True.

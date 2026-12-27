@@ -2,6 +2,7 @@
 """publish/prepare: чтение и проверка meta.json от work/agent."""
 from __future__ import annotations
 
+import json
 import re
 import sys
 from collections.abc import Iterator
@@ -12,7 +13,36 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.common import HarnessError, read_json  # noqa: E402
+from scripts.common import HarnessError  # noqa: E402
+
+# meta.json пишет агент: внешний файл может быть любого размера, реальные
+# meta — единицы-десятки КБ. Файл больше 4 МиБ не читается целиком: ошибка
+# fail-closed HarnessError (publish переходит в failed, без трейсбека).
+MAX_META_BYTES = 4 * 1024 * 1024
+# patch.diff не читается в Python до apply, но guard/apply/verify дальше
+# читают его как файл: guard rule max_patch_bytes = 2 МиБ, 16 МиБ — запас
+# на патч до guard. Больше — fail-closed до git apply/чтения.
+MAX_PATCH_BYTES = 16 * 1024 * 1024
+
+
+class _FileTooLarge(ValueError):
+    """Файл артефакта больше допустимого лимита."""
+
+
+def _read_capped(path: Path, max_bytes: int) -> bytes:
+    """Прочитать файл не больше max_bytes байт (stat + чтение max_bytes+1).
+
+    stat отсекает гигантский файл до open/read; повторная проверка длины
+    ловит гонку роста файла после stat. Превышение — _FileTooLarge.
+    """
+    size = path.stat().st_size
+    if size > max_bytes:
+        raise _FileTooLarge(f"{size} bytes > {max_bytes} bytes")
+    with path.open("rb") as fh:
+        raw = fh.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise _FileTooLarge(f"> {max_bytes} bytes")
+    return raw
 
 
 def load_meta(artifact_dir: Path) -> dict[str, Any]:
@@ -20,8 +50,17 @@ def load_meta(artifact_dir: Path) -> dict[str, Any]:
     if not path.exists():
         raise HarnessError(f"artifact meta.json not found in {artifact_dir}")
     try:
-        data = read_json(path)
-    except (OSError, ValueError, RecursionError) as exc:
+        raw = _read_capped(path, MAX_META_BYTES)
+    except _FileTooLarge as exc:
+        raise HarnessError(
+            f"artifact meta.json too large in {artifact_dir} "
+            f"(max {MAX_META_BYTES} bytes): {exc}"
+        ) from exc
+    except OSError as exc:
+        raise HarnessError(f"invalid artifact meta.json in {artifact_dir}: {exc}") from exc
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
         # ValueError покрывает и JSONDecodeError, и лимит 4300 цифр у int;
         # RecursionError — глубокая вложенность. Это битый внешний файл.
         raise HarnessError(f"invalid artifact meta.json in {artifact_dir}: {exc}") from exc
@@ -195,6 +234,14 @@ def validate_meta(meta: dict[str, Any], *, target: str, issue: int) -> None:
 def load_patch(artifact_dir: Path) -> Path:
     for name in ("patch.diff", "patch"):
         path = artifact_dir / name
-        if path.exists() and path.stat().st_size > 0:
+        if not path.exists():
+            continue
+        size = path.stat().st_size
+        if size > MAX_PATCH_BYTES:
+            raise HarnessError(
+                f"patch too large in {artifact_dir}: {name} is {size} bytes "
+                f"(max {MAX_PATCH_BYTES} bytes)"
+            )
+        if size > 0:
             return path
     raise HarnessError(f"patch not found in {artifact_dir}")
