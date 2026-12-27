@@ -776,7 +776,8 @@ def rebase_pr_branch(
     )
     if fetch.returncode != 0:
         # stderr git'а может содержать пути/хосты, а при утечке env — и
-        # секреты: печатаем через redact, как остальные ветки ошибок.
+        # секреты: печатаем через redact_secret_values (паттерны), чтобы
+        # токен не попал в лог/артефакт (F5 P4).
         print(f"[merge] cannot fetch {base}/{branch} for rebase: "
               f"{redact_secret_values(fetch.stderr[-600:])}",
               file=sys.stderr)
