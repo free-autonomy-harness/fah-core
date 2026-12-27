@@ -717,7 +717,7 @@ def upsert_progress(
             api.comment(repo, issue, body)
         return True
     except HarnessError as exc:
-        print(f"[progress] cannot update issue: {exc}", file=sys.stderr)
+        print(f"[progress] cannot update issue: {redact_text(exc)}", file=sys.stderr)
         return False
 
 
@@ -768,7 +768,7 @@ def upsert_issue_summary(api: "GitHub", repo: str, issue: int, state: dict[str, 
             body = current.rstrip() + "\n\n" + block + "\n"
         api.update_issue(repo, issue, body=body)
     except HarnessError as exc:
-        print(f"[summary] cannot update issue body: {exc}", file=sys.stderr)
+        print(f"[summary] cannot update issue body: {redact_text(exc)}", file=sys.stderr)
 
 
 def _comment_id(value: Any) -> int | None:
@@ -848,9 +848,12 @@ class HarnessError(RuntimeError):
 class GitHubError(HarnessError):
     def __init__(self, status: int, body: str, url: str = "") -> None:
         self.status = status
-        self.body = body
+        # Тело ответа API может эхом вернуть токен из запроса/лог; любой
+        # print(exc) и чтение exc.body не должны утекать секретом (P2 #7).
+        clean = redact_text(body)
+        self.body = clean
         self.url = url
-        super().__init__(f"GitHub API {status} for {url}: {body[:800]}")
+        super().__init__(f"GitHub API {status} for {url}: {clean[:800]}")
 
 
 class CrossHostRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -1366,7 +1369,7 @@ class GitHub:
                 release_slot_lease(self, repo, number)
             except Exception as exc:  # noqa: BLE001 — TTL освободит lease позже
                 print(
-                    f"warning: cannot release slot lease for {repo}#{number}: {exc}",
+                    f"warning: cannot release slot lease for {repo}#{number}: {redact_text(exc)}",
                     file=sys.stderr,
                 )
 
@@ -1770,10 +1773,15 @@ def redact_secret_values(text: str) -> str:
     return out
 
 
+def redact_text(text: Any) -> str:
+    """Единый redaction-пайплайн для текста ошибок/логов: env + паттерны."""
+    return redact_secret_values(redact_secrets(str(text)))
+
+
 def redact_obj(obj: Any) -> Any:
     """Рекурсивно отредатить все строки в произвольной структуре."""
     if isinstance(obj, str):
-        return redact_secret_values(redact_secrets(obj))
+        return redact_text(obj)
     if isinstance(obj, list):
         return [redact_obj(item) for item in obj]
     if isinstance(obj, dict):

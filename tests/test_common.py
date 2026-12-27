@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
+import sys
 import unittest
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -25,6 +28,7 @@ from scripts.common import (
     state_comment,
     state_extra,
     target_alias,
+    upsert_issue_summary,
     upsert_progress,
     upsert_state,
 )
@@ -695,6 +699,77 @@ class RedactSecretsTest(unittest.TestCase):
                 "nested": ["pat=***", {"num": 42, "flag": True, "none": None}],
             },
         )
+
+
+class CommonErrorRedactTest(unittest.TestCase):
+    """P2 #7: GitHubError и stderr-print'ы common не утекают секретами тела."""
+
+    def test_github_error_str_masks_env_secret_and_pattern(self) -> None:
+        secret = "ghp_" + "Q" * 24
+        env_secret = "env-secret-value-123456"
+        with mock.patch.dict(os.environ, {"DEMO_API_KEY": env_secret}, clear=False):
+            exc = GitHubError(
+                500,
+                f'{{"message":"bad token {secret} and {env_secret}"}}',
+                "https://api.github.com/x",
+            )
+            text = str(exc)
+        self.assertIn("GitHub API 500", text)
+        self.assertIn("***", text)
+        self.assertNotIn(secret, text)
+        self.assertNotIn(env_secret, text)
+        self.assertNotIn(secret, exc.body)
+        self.assertNotIn(env_secret, exc.body)
+
+    def test_github_error_normal_body_unchanged(self) -> None:
+        exc = GitHubError(404, '{"message":"Not Found"}', "https://api.github.com/x")
+        self.assertEqual(
+            str(exc),
+            'GitHub API 404 for https://api.github.com/x: {"message":"Not Found"}',
+        )
+        self.assertEqual(exc.body, '{"message":"Not Found"}')
+        self.assertEqual(exc.status, 404)
+
+    def test_upsert_progress_stderr_masks_secret(self) -> None:
+        secret = "ghp_" + "R" * 24
+        api = mock.Mock()
+        api.issue_comments.side_effect = HarnessError(f"boom {secret}")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            persisted = upsert_progress(api, "o/r", 10, agent={"state": "done"})
+        self.assertFalse(persisted)
+        out = stderr.getvalue()
+        self.assertIn("[progress] cannot update issue:", out)
+        self.assertIn("***", out)
+        self.assertNotIn(secret, out)
+
+    def test_upsert_issue_summary_stderr_masks_secret(self) -> None:
+        secret = "ghp_" + "S" * 24
+        api = mock.Mock()
+        api.get_issue.side_effect = HarnessError(f"boom {secret}")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            upsert_issue_summary(api, "o/r", 10, {"iteration": 1})
+        out = stderr.getvalue()
+        self.assertIn("[summary] cannot update issue body:", out)
+        self.assertIn("***", out)
+        self.assertNotIn(secret, out)
+
+    def test_remove_label_lease_failure_stderr_masks_secret(self) -> None:
+        secret = "ghp_" + "T" * 24
+        gh = GitHub(token="")
+        gh.delete = mock.Mock(return_value=None)
+        with mock.patch(
+            "scripts.slot_lease.release_slot_lease",
+            side_effect=RuntimeError(f"lease failed {secret}"),
+        ):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                gh.remove_label("o/r", 10, "harness:active")
+        out = stderr.getvalue()
+        self.assertIn("warning: cannot release slot lease", out)
+        self.assertIn("***", out)
+        self.assertNotIn(secret, out)
 
 
 if __name__ == "__main__":
