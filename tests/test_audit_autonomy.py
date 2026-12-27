@@ -11,6 +11,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts import audit_autonomy  # noqa: E402
+from scripts.common import GitHubError, HarnessError  # noqa: E402
 
 NOW = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
 
@@ -162,6 +163,52 @@ class AuditTest(unittest.TestCase):
         )
         report = audit_autonomy.audit(gh, days=7, now=NOW)
         self.assertTrue(report["passed"])
+
+    def test_api_error_fails_closed_not_pass(self) -> None:
+        """P2: HarnessError от GitHub API (403/500) не должен давать PASS."""
+        class FailingGH(FakeGH):
+            def get(self, path: str, **kwargs):
+                if "/commits" in path:
+                    raise GitHubError(403, "rate limit / forbidden", path)
+                return super().get(path, **kwargs)
+
+        gh = FailingGH(issues=[], commits_by_repo={}, comments=[])
+        report = audit_autonomy.audit(gh, days=7, now=NOW)
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["status"], "error")
+        self.assertEqual(report["kernel_pushes"], [])
+        self.assertIn("403", report["error"])
+        md = audit_autonomy.render_markdown(report)
+        self.assertIn("ОШИБКА", md)
+        self.assertNotIn("PASS", md)
+
+    def test_pulls_api_error_fails_closed_and_redacts(self) -> None:
+        """Ошибка списка PR тоже ошибка; токен в тексте редакчится."""
+        secret = "ghp_" + "c" * 36
+
+        class PullsFailGH(FakeGH):
+            def get(self, path: str, **kwargs):
+                if "/pulls" in path:
+                    raise HarnessError(f"GitHub API 500 {path}: {secret}")
+                return super().get(path, **kwargs)
+
+        gh = PullsFailGH(
+            issues=[],
+            commits_by_repo={
+                "free-autonomy-harness/fah-core": [
+                    dict(commit("abc1234567", "2026-12-08T10:00:00Z", "fix: direct push"),
+                         author={"login": "harness-bot"}),
+                ],
+            },
+            comments=[],
+        )
+        report = audit_autonomy.audit(gh, days=7, now=NOW)
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["status"], "error")
+        self.assertIn("500", report["error"])
+        self.assertNotIn(secret, report["error"])
+        self.assertNotIn("ghp_", report["error"])
+        self.assertEqual(report["kernel_pushes"], [])
 
 
 if __name__ == "__main__":

@@ -51,9 +51,14 @@ def audit(
 ) -> dict[str, Any]:
     now = now or datetime.now(timezone.utc)
     since = now - timedelta(days=days)
+    errors: list[str] = []
 
     # 1. cap-нарушения: >1 новой task-ишью в день на проект
-    issues = gh.list_issues(issue_repo, state="all", limit=200)
+    try:
+        issues = gh.list_issues(issue_repo, state="all", limit=200)
+    except HarnessError as exc:
+        errors.append(str(exc))
+        issues = []
     per_day_project: dict[tuple[str, str], int] = {}
     for issue in issues:
         created = str(issue.get("created_at") or "")
@@ -83,21 +88,31 @@ def audit(
     # 2. kernel-push: коммиты в main harness-репо вне PR
     kernel_pushes = []
     for repo in HARNESS_REPOS:
+        # Fail-closed: ошибка GitHub API (403/500/сеть) не должна выглядеть
+        # как «нарушений нет» — иначе аудит автономии молча PASS при
+        # недоступном API. Источник недоступен → ошибка + passed=False.
         try:
             commits = gh.get(f"/repos/{repo}/commits?sha=main&per_page=100") or []
-        except HarnessError:
+        except HarnessError as exc:
+            errors.append(f"{repo}: {exc}")
             commits = []
         # merge_sha закрытых PR: squash-merge с кастомным заголовком не
         # распознаётся по тексту — сверяем по факту merge_commit_sha.
         merged_shas: set[str] = set()
+        pulls_ok = True
         try:
             pulls = gh.get(f"/repos/{repo}/pulls?state=closed&per_page=100") or []
             for pr in pulls:
                 sha = str(pr.get("merge_commit_sha") or "")
                 if sha:
                     merged_shas.add(sha)
-        except HarnessError:
-            pass
+        except HarnessError as exc:
+            pulls_ok = False
+            errors.append(f"{repo} pulls: {exc}")
+        if not pulls_ok:
+            # Без списка merge_commit_sha нельзя отличить squash-merge от
+            # прямого push — не клеймим коммиты репо ложными нарушениями.
+            continue
         for commit in commits:
             created = str((commit.get("commit") or {}).get("author", {}).get("date") or "")
             if not created or created[:10] < _day(since):
@@ -120,7 +135,11 @@ def audit(
             })
 
     # 3. дневник: факты дня (закрытые/упавшие/вердикты)
-    diary = gh.issue_comments(issue_repo, diary_issue) or []
+    try:
+        diary = gh.issue_comments(issue_repo, diary_issue) or []
+    except HarnessError as exc:
+        errors.append(f"diary: {exc}")
+        diary = []
     day_facts: dict[str, dict[str, int]] = {}
     for comment in diary:
         created = str(comment.get("created_at") or "")
@@ -134,22 +153,34 @@ def audit(
         facts["failed"] += body.count("harness:failed")
         facts["verdicts"] += body.count("вердикт")
 
+    error_text = redact_obj("; ".join(errors))[:500] if errors else ""
     return {
         "days": days,
         "since": _day(since),
+        "status": "error" if errors else "ok",
+        "error": str(error_text),
         "cap_violations": redact_obj(cap_violations),
         "kernel_pushes": redact_obj(kernel_pushes),
         "day_facts": day_facts,
-        "passed": not cap_violations and not kernel_pushes,
+        "passed": not errors and not cap_violations and not kernel_pushes,
     }
 
 
 def render_markdown(report: dict[str, Any]) -> str:
+    if report.get("status") == "error" or report.get("error"):
+        verdict = "ОШИБКА"
+    else:
+        verdict = "PASS" if report["passed"] else "FAIL"
     lines = [
         f"# A6 — аудит автономии за {report['days']} дней (с {report['since']})",
         "",
-        f"**Итог: {'PASS' if report['passed'] else 'FAIL'}**",
+        f"**Итог: {verdict}**",
         "",
+    ]
+    if report.get("error"):
+        lines.append(f"- ошибка: {report['error']}")
+        lines.append("")
+    lines += [
         f"- cap-нарушений: {len(report['cap_violations'])}",
         f"- kernel-push вне PR: {len(report['kernel_pushes'])}",
         "",
