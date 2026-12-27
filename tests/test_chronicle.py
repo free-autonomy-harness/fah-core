@@ -1607,8 +1607,64 @@ class SyncTest(unittest.TestCase):
             chronicle.resolve_repo("other/fah-chronicle", default_owner="org"),
             "other/fah-chronicle",
         )
+        # нормальный owner/name и alias с default_owner — байт-в-байт
+        self.assertEqual(
+            chronicle.resolve_repo("Owner/My.Repo-1", default_owner="org"),
+            "Owner/My.Repo-1",
+        )
+        self.assertEqual(
+            chronicle.resolve_repo("  other/fah-chronicle  ", default_owner="org"),
+            "other/fah-chronicle",
+        )
         with self.assertRaises(HarnessError):
             chronicle.resolve_repo("")
+        with self.assertRaises(HarnessError):
+            chronicle.resolve_repo("", default_owner="org")
+        with self.assertRaises(HarnessError):
+            chronicle.resolve_repo("..")
+
+    def test_resolve_repo_rejects_traversal_and_injection(self) -> None:
+        bad_specs = [
+            "../..",
+            "..",
+            "owner/..",
+            "owner/.",
+            "./owner",
+            "a/b?x=1",
+            "a/b#frag",
+            "a/b/c",
+            "a/b/",
+            "/a/b",
+            "a//b",
+            "owner/name with space",
+            "owner /name",
+            "owner/ name",
+            "own er/name",
+            "owner%2fname",
+            "owner/name%2fextra",
+            "owner%2fname/extra",
+            "owner/na..me",
+            "owner/name\nnext",
+            "https://evil.test/a/b",
+        ]
+        for bad in bad_specs:
+            for default_owner in ("", "org"):
+                with self.subTest(bad=bad, default_owner=default_owner):
+                    with self.assertRaisesRegex(HarnessError, "invalid repository"):
+                        chronicle.resolve_repo(bad, default_owner=default_owner)
+        # alias с default_owner тоже валидируется: traversal в имени отклонён
+        for bad_alias in ("..", ".", "../x", "a b", "a?x=1", "a#frag", "%2e%2e"):
+            with self.subTest(bad_alias=bad_alias):
+                with self.assertRaisesRegex(HarnessError, "invalid repository"):
+                    chronicle.resolve_repo(bad_alias, default_owner="org")
+        # сырой spec не утекает в API: sync_tree падает до первого запроса
+        gh = FakeGitHub()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._tree(root)
+            with self.assertRaises(HarnessError):
+                chronicle.sync_tree(gh, repo="../..", root=root)
+        self.assertEqual(gh.posts, [])
 
 
 class CliTest(unittest.TestCase):
