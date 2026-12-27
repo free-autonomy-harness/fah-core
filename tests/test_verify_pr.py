@@ -80,6 +80,32 @@ def make_pr(
     return pr
 
 
+def parse_github_outputs(text: str) -> dict[str, str]:
+    """Разобрать GITHUB_OUTPUT как GitHub Actions, включая heredoc-значения."""
+    outputs: dict[str, str] = {}
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
+        if "<<" in line:
+            key, delimiter = line.split("<<", 1)
+            body: list[str] = []
+            while index < len(lines) and lines[index] != delimiter:
+                body.append(lines[index])
+                index += 1
+            if index >= len(lines):
+                raise ValueError(f"unterminated heredoc for {key!r}")
+            index += 1  # closing delimiter
+            outputs[key] = "\n".join(body)
+            continue
+        if "=" not in line:
+            raise ValueError(f"malformed GITHUB_OUTPUT line: {line!r}")
+        key, value = line.split("=", 1)
+        outputs[key] = value
+    return outputs
+
+
 MANIFEST = {
     "alias": "core",
     "repo": REPO,
@@ -635,10 +661,7 @@ class VerifyPrV3Test(unittest.TestCase):
             out_path = Path(tmp) / "github_output.txt"
             with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(out_path)}):
                 vp._write_step_outputs(record)
-            outputs = dict(
-                line.split("=", 1)
-                for line in out_path.read_text(encoding="utf-8").splitlines()
-            )
+            outputs = parse_github_outputs(out_path.read_text(encoding="utf-8"))
         self.assertEqual(outputs["already_verified"], "true")
 
     def test_prepare_retries_when_latest_status_is_failure(self) -> None:
@@ -856,6 +879,99 @@ class VerifyPrV3Test(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(result["checks"], [])
         self.assertEqual(self.verify_calls, [])
+
+    def test_validate_plan_rejects_control_chars_in_head_ref_and_labels(self) -> None:
+        # P3 #17: \n/\r в head_ref/labels инъецируют новые outputs в
+        # GITHUB_OUTPUT доверенного prepare-шага.
+        plan = self._prepare()
+        for mutate in (
+            lambda p: p.update(head_ref="harness/issue-1\nevil=1"),
+            lambda p: p.update(head_ref="harness/issue-1\revil=1"),
+            lambda p: p.update(head_ref="harness/issue-1\x00"),
+            lambda p: p.update(labels=["allow-deps\nevil=1"]),
+            lambda p: p.update(labels=["allow-deps", "x\r\nplan_json=hijack"]),
+            lambda p: p.update(labels=["target:core\x7f"]),
+        ):
+            bad = copy.deepcopy(plan)
+            mutate(bad)
+            with self.subTest(plan=bad), self.assertRaisesRegex(
+                HarnessError, "control characters"
+            ):
+                vp._validate_plan(bad)
+        # Валидный план по-прежнему принимается и нормализуется.
+        clean = vp._validate_plan(copy.deepcopy(plan))
+        self.assertEqual(clean["head_ref"], plan["head_ref"])
+        self.assertEqual(clean["labels"], plan["labels"])
+
+    def test_write_step_outputs_heredoc_keeps_multiline_plan_json_intact(self) -> None:
+        # plan_json через heredoc-делимитер: перевод строки внутри значения
+        # не разрывается на отдельные outputs (инъекция guard_pass невозможна).
+        record = {
+            "plan": {
+                "schema": vp.PLAN_SCHEMA,
+                "target": "core",
+                "repo": REPO,
+                "pr": 123,
+                "head_sha": HEAD,
+                "base_sha": BASE_SHA,
+                "base_ref": "main",
+                "head_ref": "harness/issue-1\nguard_pass=true",
+                "labels": ["allow-deps", "target:core"],
+            },
+            "guard_pass": False,
+            "pending_status_id": None,
+            "prepare_started_at": STARTED_AT,
+            "already_verified": False,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "github_output.txt"
+            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(out_path)}):
+                vp._write_step_outputs(record)
+            raw = out_path.read_text(encoding="utf-8")
+            outputs = parse_github_outputs(raw)
+        self.assertEqual(outputs["guard_pass"], "false")
+        self.assertEqual(outputs["plan_json"], json.dumps(
+            record["plan"], separators=(",", ":"), ensure_ascii=False
+        ))
+        # Тело plan_json — под heredoc-делимитером, а не плоским key=value.
+        self.assertIn("plan_json<<VERIFY_PR_PLAN_JSON_EOF\n", raw)
+        self.assertTrue(raw.endswith("\nVERIFY_PR_PLAN_JSON_EOF\n"))
+        self.assertIn("\nguard_pass=true", json.loads(outputs["plan_json"])["head_ref"])
+        self.assertNotIn("\nguard_pass=true\n", raw.split("plan_json<<", 1)[0])
+
+    def test_write_step_outputs_heredoc_delimiter_is_unique(self) -> None:
+        # Многострочный JSON (pretty-printed) в heredoc читается целиком, а
+        # значение-подделка с delim-строкой экранируется уникальным делимитером.
+        plan = {
+            "schema": vp.PLAN_SCHEMA, "target": "core", "repo": REPO, "pr": 123,
+            "head_sha": HEAD, "base_sha": BASE_SHA, "base_ref": "main",
+            "head_ref": "harness/issue-1", "labels": [],
+        }
+        record = {
+            "plan": plan,
+            "guard_pass": True,
+            "pending_status_id": 7,
+            "prepare_started_at": STARTED_AT,
+            "already_verified": False,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "github_output.txt"
+            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(out_path)}):
+                vp._write_step_outputs(record)
+            outputs = parse_github_outputs(out_path.read_text(encoding="utf-8"))
+        self.assertEqual(json.loads(outputs["plan_json"]), plan)
+
+        # Делимитер уникален: если JSON содержит строку-делимитер, она не
+        # закроет heredoc раньше времени.
+        hostile = copy.deepcopy(plan)
+        hostile["head_ref"] = "eof VERIFY_PR_PLAN_JSON_EOF marker"
+        record["plan"] = hostile
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "github_output.txt"
+            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(out_path)}):
+                vp._write_step_outputs(record)
+            outputs = parse_github_outputs(out_path.read_text(encoding="utf-8"))
+        self.assertEqual(json.loads(outputs["plan_json"]), hostile)
 
     def test_check_malformed_plan_raises_before_clone(self) -> None:
         plan = self._prepare()
@@ -1427,9 +1543,7 @@ class VerifyPrV3Test(unittest.TestCase):
                     ["prepare", "--pr", "123", "--head-sha", HEAD, "--plan", str(plan_path)]
                 )
             self.assertEqual(rc, 0)
-            outputs = dict(
-                line.split("=", 1) for line in out_path.read_text(encoding="utf-8").splitlines()
-            )
+            outputs = parse_github_outputs(out_path.read_text(encoding="utf-8"))
             self.assertEqual(
                 {k: outputs[k] for k in (
                     "guard_pass", "head_sha", "base_sha", "pending_status_id",

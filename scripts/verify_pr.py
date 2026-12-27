@@ -90,6 +90,9 @@ BASE_REF = "main"
 # а отказываем fail-closed, чтобы pin из inputs был однозначен.
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+# Control characters (включая \n/\r) запрещены в полях плана, попадающих
+# в GITHUB_OUTPUT: иначе \n инъецирует новые outputs в доверенный prepare-шаг.
+CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 PLAN_SCHEMA = "core.verify-pr.plan/v2"
 RESULT_SCHEMA = "core.verify-pr.result/v3"
 # Свежий external/verify=success обязан быть от нашего бота; GitHub
@@ -417,9 +420,18 @@ def _validate_plan(plan: Any) -> dict[str, Any]:
         raise HarnessError(f"verify-pr plan base_ref is malformed: {plan.get('base_ref')!r}")
     if not isinstance(plan.get("head_ref"), str):
         raise HarnessError("verify-pr plan head_ref must be a string")
+    if CONTROL_RE.search(plan["head_ref"]):
+        raise HarnessError(
+            f"verify-pr plan head_ref contains control characters: {plan['head_ref']!r}"
+        )
     raw_labels = plan.get("labels")
     if not isinstance(raw_labels, list) or any(not isinstance(x, str) for x in raw_labels):
         raise HarnessError("verify-pr plan labels must be a list of strings")
+    for label in raw_labels:
+        if CONTROL_RE.search(label):
+            raise HarnessError(
+                f"verify-pr plan label contains control characters: {label!r}"
+            )
     return {
         "schema": PLAN_SCHEMA,
         "target": target,
@@ -1405,6 +1417,12 @@ def _write_step_outputs(record: dict[str, Any]) -> None:
         return
     plan = record["plan"]
     pending = record.get("pending_status_id")
+    # plan_json пишется через heredoc-делимитер: даже если в значении
+    # окажется перевод строки, GitHub не разберёт его как новые outputs.
+    plan_json = json.dumps(plan, separators=(",", ":"), ensure_ascii=False)
+    delimiter = "VERIFY_PR_PLAN_JSON_EOF"
+    while delimiter in plan_json:
+        delimiter += "_"
     lines = [
         f"guard_pass={'true' if record.get('guard_pass') is True else 'false'}",
         f"head_sha={plan['head_sha']}",
@@ -1412,7 +1430,9 @@ def _write_step_outputs(record: dict[str, Any]) -> None:
         f"pending_status_id={pending if pending is not None else ''}",
         f"prepare_started_at={record['prepare_started_at']}",
         f"already_verified={'true' if record.get('already_verified') is True else 'false'}",
-        "plan_json=" + json.dumps(plan, separators=(",", ":"), ensure_ascii=False),
+        f"plan_json<<{delimiter}",
+        plan_json,
+        delimiter,
     ]
     with Path(path).open("a", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
