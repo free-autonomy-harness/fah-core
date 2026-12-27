@@ -961,17 +961,28 @@ class VerifyPrV3Test(unittest.TestCase):
             outputs = parse_github_outputs(out_path.read_text(encoding="utf-8"))
         self.assertEqual(json.loads(outputs["plan_json"]), plan)
 
-        # Делимитер уникален: если JSON содержит строку-делимитер, она не
-        # закроет heredoc раньше времени.
+        # Делимитер уникален: если JSON содержит полную строку-делимитер,
+        # она не должна совпасть ни с открывающим, ни с закрывающим маркером.
         hostile = copy.deepcopy(plan)
-        hostile["head_ref"] = "eof VERIFY_PR_PLAN_JSON_EOF marker"
+        hostile["head_ref"] = "VERIFY_PR_PLAN_JSON_EOF"
+        hostile["labels"] = ["VERIFY_PR_PLAN_JSON_EOF"]
+        vp._validate_plan(hostile)  # валидный план: печатные символы допустимы
         record["plan"] = hostile
         with tempfile.TemporaryDirectory() as tmp:
             out_path = Path(tmp) / "github_output.txt"
             with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(out_path)}):
                 vp._write_step_outputs(record)
-            outputs = parse_github_outputs(out_path.read_text(encoding="utf-8"))
+            raw = out_path.read_text(encoding="utf-8")
+            outputs = parse_github_outputs(raw)
+        self.assertEqual(outputs["plan_json"], json.dumps(
+            hostile, separators=(",", ":"), ensure_ascii=False
+        ))
         self.assertEqual(json.loads(outputs["plan_json"]), hostile)
+        self.assertIn("plan_json<<VERIFY_PR_PLAN_JSON_EOF_\n", raw)
+        self.assertTrue(raw.endswith("\nVERIFY_PR_PLAN_JSON_EOF_\n"))
+        self.assertNotIn("\nVERIFY_PR_PLAN_JSON_EOF\n", raw)
+        emitted_delimiter = raw.split("plan_json<<", 1)[1].splitlines()[0]
+        self.assertNotIn(emitted_delimiter, outputs["plan_json"])
 
     def test_check_malformed_plan_raises_before_clone(self) -> None:
         plan = self._prepare()
