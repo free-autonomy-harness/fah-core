@@ -30,6 +30,11 @@ on:
         required: false
         type: boolean
         default: true
+      test_user_browser_steps:
+        description: "Передавать browser_steps=true в test-user (браузерный зонд; схема A/B/C — по конфигу fah-work)"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -324,14 +329,21 @@ jobs:
           WORK_REPO: ${{ steps.work.outputs.repo }}
           ISSUE_REPO: ${{ github.repository }}
           DIARY_ISSUE: ${{ github.event.inputs.diary_issue || '15' }}
+          # browser_steps для test-user.yml: opt-out инпутом (schedule/пусто →
+          # 'true'); сам зонд браузера, а схема A/B/C включается конфигом
+          # work-репо (test_user.harness2 / vars.TEST_USER_SCHEME).
+          TEST_USER_BROWSER_STEPS: ${{ github.event.inputs.test_user_browser_steps || 'true' }}
         run: |
           python - <<'PY'
           import os, sys
           sys.path.insert(0, ".")
           from scripts.daily import enumerate_projects
-          from scripts.common import GitHub
+          from scripts.common import GitHub, truthy
 
           gh = GitHub(os.environ["GH_TOKEN"])
+          browser_steps = (
+              "true" if truthy(os.environ.get("TEST_USER_BROWSER_STEPS", "true")) else "false"
+          )
           projects = enumerate_projects("targets")
           print(f"live projects: {len(projects)}")
           for project in projects:
@@ -362,6 +374,9 @@ jobs:
                       # в diary): дневной дайджест собирает её по маркеру
                       "diary_issue": os.environ["DIARY_ISSUE"],
                       "dry_run": "false",
+                      # браузерный зонд test-user (Harness2 A/B/C — по
+                      # конфигу work-репо, не хардкодим здесь)
+                      "browser_steps": browser_steps,
                   },
               )
               print(f"dispatched test-user: {project['alias']} (issue #{issue})")
