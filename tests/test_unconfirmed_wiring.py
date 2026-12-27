@@ -1,0 +1,872 @@
+"""Тесты U6: wiring самопроверки и переходов unconfirmed-issue.
+
+Покрывают:
+  * разбор маркера (валидный/мусор/несколько/чужие классы);
+  * самопроверку: здоровый PR на exact head -> reproduced=False (drop),
+    закрытый/сдвинутый head/unmergeable/падающий статус/meta-review reject ->
+    reproduced=True (confirm), неизвестный mergeable/отсутствует статус/
+    pending -> reproduced=None (keep), ошибка API -> keep без мутаций;
+  * owner -> escalate (PR не читается), has_merge_access=False (дефолт) ->
+    escalate без мутаций;
+  * применение TransitionPlan: drop -> redispatch producer-complete в
+    fah-manage-settings + лейблы + комментарий + closed not_planned;
+    confirm -> лейблы confirmed/harness:task + комментарий, open, без
+    redispatch; повторный прогон -> noop;
+  * отсутствие секретов в evidence/комментариях;
+  * конфиг из fah.config.yml + env-оверрайды, без литералов;
+  * проводку workflow (cron, минимальные права, guard).
+"""
+from __future__ import annotations
+
+import io
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+import sys
+
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts import unconfirmed_wiring as uw  # noqa: E402
+from scripts.common import GitHubError, HarnessError, load_fah_config  # noqa: E402
+from scripts.unconfirmed_issue import build_marker  # noqa: E402
+
+CORE = "free-autonomy-harness/fah-core"
+PR_REPO = "free-autonomy-harness/fah-core"
+MANAGE = "free-autonomy-harness/fah-manage-settings"
+HEAD = "a" * 40
+OTHER_HEAD = "b" * 40
+TOKEN_PATTERN = "ghp_" + "A" * 30
+ENV_SECRET_NAME = "FAH_TEST_U6_TOKEN"
+ENV_SECRET_VALUE = "supersecretvalue-u6-token"
+
+
+class FakeAPI:
+    """Фейковый GitHub-клиент для U6: записывает все чтения и мутации."""
+
+    def __init__(
+        self,
+        issues: list[dict] | None = None,
+        *,
+        list_error: Exception | None = None,
+        pulls: dict[str, dict | Exception] | None = None,
+        statuses: dict[str, list | Exception] | None = None,
+        check_runs: dict[str, list | Exception] | None = None,
+        post_error: Exception | None = None,
+        comment_error: Exception | None = None,
+        update_error: Exception | None = None,
+        comments: dict[int, list[dict]] | None = None,
+    ) -> None:
+        self.issues = list(issues or [])
+        self.list_error = list_error
+        self.pulls = pulls or {}
+        self.statuses = statuses or {}
+        self.check_runs = check_runs or {}
+        self.post_error = post_error
+        self.comment_error = comment_error
+        self.update_error = update_error
+        self.comments: dict[int, list[dict]] = comments or {}
+        self.get_paths: list[str] = []
+        self.posts: list[tuple[str, dict]] = []
+        self.updates: list[tuple[str, int, dict]] = []
+        self.comments_added: list[tuple[str, int, str]] = []
+        self.ensure_labels: list[tuple[str, str]] = []
+        self.token = "fake-token-value-123"
+
+    # --- чтение ---------------------------------------------------------
+    def list_issues(self, repo: str, **kwargs):
+        if self.list_error is not None:
+            raise self.list_error
+        return list(self.issues)
+
+    def get(self, path: str, **kwargs):
+        self.get_paths.append(path)
+        if path.startswith("/repos/") and "/pulls/" in path:
+            key = path.split("/pulls/", 1)[1]
+            value = self.pulls.get(key)
+            if isinstance(value, Exception):
+                raise value
+            if value is None:
+                raise GitHubError(404, "Not Found", path)
+            return value
+        if "/statuses" in path:
+            sha = path.split("/commits/", 1)[1].split("/statuses", 1)[0]
+            value = self.statuses.get(sha, [])
+            if isinstance(value, Exception):
+                raise value
+            return value
+        if "/check-runs" in path:
+            sha = path.split("/commits/", 1)[1].split("/check-runs", 1)[0]
+            value = self.check_runs.get(sha, [])
+            if isinstance(value, Exception):
+                raise value
+            if isinstance(value, dict):
+                return value
+            return {"total_count": len(value), "check_runs": list(value)}
+        raise AssertionError(f"unexpected GET {path}")
+
+    def issue_comments(self, repo: str, number: int):
+        return list(self.comments.get(number, []))
+
+    # --- мутации --------------------------------------------------------
+    def ensure_label(self, repo: str, name: str, *args, **kwargs) -> None:
+        self.ensure_labels.append((repo, name))
+
+    def post(self, path: str, data=None, **kwargs):
+        if self.post_error is not None:
+            raise self.post_error
+        self.posts.append((path, data))
+        if "/dispatches" in path:
+            return {}
+        if path.endswith("/comments"):
+            return {"id": len(self.comments_added) + 1}
+        return {}
+
+    def update_issue(self, repo: str, number: int, **fields):
+        if self.update_error is not None:
+            raise self.update_error
+        self.updates.append((repo, number, dict(fields)))
+        for issue in self.issues:
+            if issue.get("number") == number:
+                if "labels" in fields:
+                    issue["labels"] = [{"name": name} for name in fields["labels"]]
+                if "state" in fields:
+                    issue["state"] = fields["state"]
+                    issue["state_reason"] = fields.get("state_reason")
+        return {}
+
+    def comment(self, repo: str, number: int, body: str):
+        if self.comment_error is not None:
+            raise self.comment_error
+        self.comments_added.append((repo, number, body))
+        self.comments.setdefault(number, []).append({"body": body})
+        return {"id": len(self.comments_added)}
+
+    # --- помощники тестов ----------------------------------------------
+    def dispatch_posts(self) -> list[tuple[str, dict]]:
+        return [(path, data) for path, data in self.posts if path.endswith("/dispatches")]
+
+    def issue_comments_posts(self) -> list[tuple[str, int, str]]:
+        return list(self.comments_added)
+
+
+def make_issue(
+    number: int = 10,
+    *,
+    marker: str | None = None,
+    repo: str = PR_REPO,
+    pr: int = 42,
+    head: str = HEAD,
+    error_class: str = "infra",
+    labels: tuple[str, ...] = ("unconfirmed",),
+    state: str = "open",
+    body_extra: str = "",
+) -> dict:
+    if marker is None:
+        marker = build_marker(f"{repo}#{pr}", head, error_class)
+    return {
+        "number": number,
+        "title": f"Unconfirmed merge failure: {repo}#{pr}",
+        "body": f"{marker}\n\n## Unconfirmed merge failure\n{body_extra}",
+        "labels": [{"name": name} for name in labels],
+        "state": state,
+    }
+
+
+def healthy_pull(number: int = 42, sha: str = HEAD) -> dict:
+    return {
+        "number": number,
+        "state": "open",
+        "merged": False,
+        "mergeable": True,
+        "mergeable_state": "clean",
+        "head": {"sha": sha, "ref": "feat/x"},
+    }
+
+
+def ok_statuses(sha: str = HEAD) -> list[dict]:
+    return [
+        {"id": 2, "context": "external/verify", "state": "success", "creator": {"login": "bot"}},
+        {"id": 1, "context": "harness/verify", "state": "success", "creator": {"login": "bot"}},
+    ]
+
+
+def ok_review(sha: str = HEAD, **extra) -> list[dict]:
+    run = {
+        "id": 100,
+        "name": "meta-review",
+        "head_sha": sha,
+        "status": "completed",
+        "conclusion": "success",
+        "output": {"title": "meta-review: approve", "summary": "Verdict: approve"},
+    }
+    run.update(extra)
+    return [run]
+
+
+def config(**overrides) -> uw.UnconfirmedConfig:
+    base = {
+        "has_merge_access": True,
+        "redispatch_target": MANAGE,
+        "redispatch_event": "producer-complete",
+        "max_issues": 20,
+        "evidence_limit": 500,
+    }
+    base.update(overrides)
+    return uw.UnconfirmedConfig(**base)
+
+
+def run_wiring(api: FakeAPI, cfg: uw.UnconfirmedConfig | None = None):
+    out = io.StringIO()
+    with redirect_stdout(out):
+        report = uw.run_cycle(api, CORE, cfg or config())
+    return report, out.getvalue()
+
+
+class ParseMarkerTest(unittest.TestCase):
+    def test_valid_marker_parsed(self) -> None:
+        body = make_issue()["body"]
+        marker = uw.parse_marker(body)
+        self.assertIsNotNone(marker)
+        assert marker is not None
+        self.assertEqual(marker.repo, PR_REPO)
+        self.assertEqual(marker.pr, 42)
+        self.assertEqual(marker.head_sha, HEAD)
+        self.assertEqual(marker.error_class, "infra")
+
+    def test_garbage_or_missing_marker_is_none(self) -> None:
+        samples = (
+            "",
+            None,
+            123,
+            "no marker here",
+            "<!-- unconfirmed:bad -->",
+            "<!-- unconfirmed:#7:abc:infra -->",
+            f"<!-- unconfirmed:{PR_REPO}#0:{HEAD}:infra -->",
+            f"<!-- unconfirmed:{PR_REPO}#7:{'A' * 40}:infra -->",
+            f"<!-- unconfirmed:{PR_REPO}#7:{HEAD}:bogus -->",
+            f"<!-- unconfirmed:only-bare#7:{HEAD}:infra -->",
+        )
+        for body in samples:
+            with self.subTest(body=body):
+                self.assertIsNone(uw.parse_marker(body))
+
+    def test_conflicting_markers_are_rejected(self) -> None:
+        first = build_marker(f"{PR_REPO}#1", HEAD, "infra")
+        second = build_marker(f"{PR_REPO}#2", HEAD, "infra")
+        self.assertIsNone(uw.parse_marker(f"{first}\n{second}"))
+
+    def test_duplicate_identical_marker_is_ok(self) -> None:
+        m = build_marker(f"{PR_REPO}#7", HEAD, "infra")
+        self.assertIsNotNone(uw.parse_marker(f"{m}\n{m}"))
+
+
+class SelfCheckTest(unittest.TestCase):
+    def marker(self, error_class: str = "infra"):
+        return uw.parse_marker(build_marker(f"{PR_REPO}#42", HEAD, error_class))
+
+    def check(self, api: FakeAPI, cfg: uw.UnconfirmedConfig | None = None):
+        return uw.self_check(api, cfg or config(), self.marker())
+
+    def test_healthy_pr_is_not_reproduced(self) -> None:
+        api = FakeAPI(
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: ok_statuses()},
+            check_runs={HEAD: ok_review()},
+        )
+        verify = self.check(api)
+        self.assertIs(verify["reproduced"], False)
+        self.assertIs(verify["has_merge_access"], True)
+        self.assertIn("healthy", verify["evidence"])
+        self.assertIn("harness/verify", verify["evidence"])
+
+    def test_closed_pr_is_reproduced(self) -> None:
+        pr = healthy_pull()
+        pr["state"] = "closed"
+        api = FakeAPI(pulls={"42": pr})
+        verify = self.check(api)
+        self.assertIs(verify["reproduced"], True)
+        self.assertIn("not open", verify["evidence"])
+
+    def test_moved_head_is_reproduced(self) -> None:
+        api = FakeAPI(pulls={"42": healthy_pull(sha=OTHER_HEAD)})
+        verify = self.check(api)
+        self.assertIs(verify["reproduced"], True)
+        self.assertIn("head moved", verify["evidence"])
+
+    def test_unmergeable_is_reproduced(self) -> None:
+        pr = healthy_pull()
+        pr["mergeable"] = False
+        pr["mergeable_state"] = "dirty"
+        api = FakeAPI(pulls={"42": pr})
+        verify = self.check(api)
+        self.assertIs(verify["reproduced"], True)
+        self.assertIn("unmergeable", verify["evidence"])
+
+    def test_failing_status_is_reproduced(self) -> None:
+        statuses = ok_statuses()
+        statuses[0] = {"id": 3, "context": "external/verify", "state": "failure"}
+        api = FakeAPI(
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: statuses},
+            check_runs={HEAD: ok_review()},
+        )
+        verify = self.check(api)
+        self.assertIs(verify["reproduced"], True)
+        self.assertIn("external/verify=failure", verify["evidence"])
+
+    def test_meta_review_reject_is_reproduced(self) -> None:
+        review = ok_review(conclusion="failure", output={"title": "meta-review: reject", "summary": "Verdict: reject"})
+        api = FakeAPI(
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: ok_statuses()},
+            check_runs={HEAD: review},
+        )
+        verify = self.check(api)
+        self.assertIs(verify["reproduced"], True)
+        self.assertIn("meta-review conclusion=failure", verify["evidence"])
+
+    def test_unknown_mergeable_is_keep(self) -> None:
+        pr = healthy_pull()
+        pr["mergeable"] = None
+        pr["mergeable_state"] = "unknown"
+        api = FakeAPI(pulls={"42": pr})
+        verify = self.check(api)
+        self.assertIsNone(verify["reproduced"])
+
+    def test_missing_required_status_is_keep(self) -> None:
+        api = FakeAPI(
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: [{"id": 1, "context": "harness/verify", "state": "success"}]},
+            check_runs={HEAD: ok_review()},
+        )
+        verify = self.check(api)
+        self.assertIsNone(verify["reproduced"])
+        self.assertIn("missing", verify["evidence"])
+
+    def test_pending_status_is_keep(self) -> None:
+        statuses = ok_statuses()
+        statuses[0] = {"id": 4, "context": "external/verify", "state": "pending"}
+        api = FakeAPI(
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: statuses},
+            check_runs={HEAD: ok_review()},
+        )
+        verify = self.check(api)
+        self.assertIsNone(verify["reproduced"])
+
+    def test_missing_meta_review_is_keep(self) -> None:
+        api = FakeAPI(
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: ok_statuses()},
+            check_runs={HEAD: []},
+        )
+        verify = self.check(api)
+        self.assertIsNone(verify["reproduced"])
+        self.assertIn("meta-review", verify["evidence"])
+
+    def test_pending_meta_review_is_keep(self) -> None:
+        review = ok_review(status="in_progress", conclusion=None)
+        api = FakeAPI(
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: ok_statuses()},
+            check_runs={HEAD: review},
+        )
+        verify = self.check(api)
+        self.assertIsNone(verify["reproduced"])
+
+    def test_pr_read_error_is_keep_with_error(self) -> None:
+        api = FakeAPI(pulls={"42": GitHubError(503, "Service Unavailable", "url")})
+        verify = self.check(api)
+        self.assertIsNone(verify["reproduced"])
+        self.assertTrue(str(verify.get("error") or "").startswith("GitHub API 503"))
+
+    def test_statuses_read_error_is_keep(self) -> None:
+        api = FakeAPI(
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: GitHubError(500, "boom", "url")},
+        )
+        verify = self.check(api)
+        self.assertIsNone(verify["reproduced"])
+        self.assertTrue(verify.get("error"))
+
+    def test_owner_and_content_skip_pr_reads(self) -> None:
+        for error_class in ("owner", "content"):
+            with self.subTest(error_class=error_class):
+                api = FakeAPI()
+                verify = uw.self_check(api, config(), self.marker(error_class))
+                self.assertEqual(api.get_paths, [])
+                self.assertIsNone(verify["reproduced"])
+
+    def test_no_merge_access_skips_pr_reads(self) -> None:
+        api = FakeAPI()
+        verify = uw.self_check(api, config(has_merge_access=False), self.marker())
+        self.assertEqual(api.get_paths, [])
+        self.assertIs(verify["has_merge_access"], False)
+
+    def test_evidence_masks_secrets(self) -> None:
+        review = ok_review(
+            conclusion="failure",
+            output={
+                "title": f"meta-review: reject {TOKEN_PATTERN}",
+                "summary": f"Verdict: reject, leaked {ENV_SECRET_VALUE}",
+            },
+        )
+        api = FakeAPI(
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: ok_statuses()},
+            check_runs={HEAD: review},
+        )
+        with mock.patch.dict(os.environ, {ENV_SECRET_NAME: ENV_SECRET_VALUE}, clear=False):
+            verify = self.check(api)
+        self.assertIs(verify["reproduced"], True)
+        self.assertNotIn(TOKEN_PATTERN, verify["evidence"])
+        self.assertNotIn(ENV_SECRET_VALUE, verify["evidence"])
+        self.assertNotIn(api.token, verify["evidence"])
+
+
+class WiringTransitionTest(unittest.TestCase):
+    def test_healthy_pr_drops_redispatches_labels_and_closes(self) -> None:
+        issue = make_issue()
+        api = FakeAPI(
+            issues=[issue],
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: ok_statuses()},
+            check_runs={HEAD: ok_review()},
+        )
+        report, _log = run_wiring(api)
+        self.assertEqual(report.exit_code, 0)
+        self.assertEqual([o.action for o in report.outcomes], ["drop"])
+        outcome = report.outcomes[0]
+        self.assertTrue(outcome.mutated)
+        self.assertTrue(outcome.commented)
+        self.assertTrue(outcome.redispatched)
+
+        dispatches = api.dispatch_posts()
+        self.assertEqual(len(dispatches), 1)
+        path, payload = dispatches[0]
+        self.assertEqual(path, f"/repos/{MANAGE}/dispatches")
+        self.assertEqual(payload["event_type"], "producer-complete")
+        client = payload["client_payload"]
+        self.assertEqual(client["pr"], 42)
+        self.assertEqual(client["head_sha"], HEAD)
+        self.assertEqual(client["repo"], PR_REPO)
+        self.assertEqual(client["repository"], PR_REPO)
+
+        final_labels = {item["name"] for item in issue["labels"]}
+        self.assertNotIn("unconfirmed", final_labels)
+        self.assertIn("harness:unconfirmed-dropped", final_labels)
+        self.assertEqual(issue["state"], "closed")
+        self.assertEqual(issue.get("state_reason"), "not_planned")
+        self.assertEqual(len(api.comments_added), 1)
+        self.assertIn("not planned", api.comments_added[0][2].lower().replace("`", ""))
+
+    def test_still_failing_pr_confirms_without_redispatch(self) -> None:
+        issue = make_issue()
+        statuses = ok_statuses()
+        statuses[0] = {"id": 5, "context": "external/verify", "state": "failure"}
+        api = FakeAPI(
+            issues=[issue],
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: statuses},
+            check_runs={HEAD: ok_review()},
+        )
+        report, _log = run_wiring(api)
+        self.assertEqual(report.exit_code, 0)
+        outcome = report.outcomes[0]
+        self.assertEqual(outcome.action, "confirm")
+        self.assertFalse(outcome.redispatched)
+        self.assertEqual(api.dispatch_posts(), [])
+        labels = {item["name"] for item in issue["labels"]}
+        self.assertNotIn("unconfirmed", labels)
+        self.assertIn("confirmed", labels)
+        self.assertIn("harness:task", labels)
+        self.assertEqual(issue["state"], "open")
+        self.assertEqual(len(api.comments_added), 1)
+
+    def test_owner_class_escalates_without_label_mutations_or_pr_read(self) -> None:
+        issue = make_issue(error_class="owner")
+        api = FakeAPI(issues=[issue])
+        report, _log = run_wiring(api)
+        self.assertEqual(report.exit_code, 0)
+        outcome = report.outcomes[0]
+        self.assertEqual(outcome.action, "escalate")
+        self.assertFalse(outcome.mutated)
+        self.assertTrue(outcome.commented)
+        self.assertTrue(api.dispatch_posts() == [])
+        self.assertEqual(api.get_paths, [], "owner не должен читать PR")
+        self.assertEqual(api.updates, [])
+        labels = {item["name"] for item in issue["labels"]}
+        self.assertIn("unconfirmed", labels)
+        self.assertEqual(len(api.comments_added), 1)
+
+    def test_owner_escalate_comment_is_deduplicated(self) -> None:
+        issue = make_issue(error_class="owner")
+        api = FakeAPI(issues=[issue])
+        with redirect_stdout(io.StringIO()):
+            first = uw.run_cycle(api, CORE, config())
+            second = uw.run_cycle(api, CORE, config())
+        self.assertEqual(first.outcomes[0].action, "escalate")
+        self.assertTrue(first.outcomes[0].commented)
+        self.assertFalse(second.outcomes[0].commented)
+        self.assertEqual(len(api.comments_added), 1)
+
+    def test_no_merge_access_escalates_without_mutations(self) -> None:
+        issue = make_issue()
+        api = FakeAPI(issues=[issue], pulls={"42": healthy_pull()})
+        report, _log = run_wiring(api, config(has_merge_access=False))
+        self.assertEqual(report.exit_code, 0)
+        outcome = report.outcomes[0]
+        self.assertEqual(outcome.action, "escalate")
+        self.assertFalse(outcome.mutated)
+        self.assertFalse(outcome.redispatched)
+        self.assertEqual(api.updates, [])
+        self.assertEqual(api.dispatch_posts(), [])
+        self.assertEqual(api.get_paths, [])
+        labels = {item["name"] for item in issue["labels"]}
+        self.assertEqual(labels, {"unconfirmed"})
+
+    def test_default_config_has_no_merge_access(self) -> None:
+        cfg = uw.load_config(config=dict(load_fah_config(), unconfirmed={
+            "redispatch": {"target": MANAGE},
+        }), environ={})
+        self.assertIs(cfg.has_merge_access, False)
+
+    def test_api_error_on_pr_read_keeps_without_mutations(self) -> None:
+        issue = make_issue()
+        api = FakeAPI(issues=[issue], pulls={"42": GitHubError(502, "bad gateway", "url")})
+        report, _log = run_wiring(api)
+        self.assertEqual(report.exit_code, 1)
+        outcome = report.outcomes[0]
+        self.assertEqual(outcome.action, "keep")
+        self.assertFalse(outcome.mutated)
+        self.assertTrue(outcome.error)
+        self.assertEqual(api.updates, [])
+        self.assertEqual(api.comments_added, [])
+        self.assertEqual(api.dispatch_posts(), [])
+        labels = {item["name"] for item in issue["labels"]}
+        self.assertEqual(labels, {"unconfirmed"})
+
+    def test_list_issues_error_is_fail_closed(self) -> None:
+        api = FakeAPI(list_error=GitHubError(500, "boom", "url"))
+        report, _log = run_wiring(api)
+        self.assertEqual(report.exit_code, 1)
+        self.assertTrue(report.fatal_error)
+        self.assertEqual(report.outcomes, [])
+        self.assertEqual(api.posts, [])
+        self.assertEqual(api.updates, [])
+
+    def test_redispatch_error_leaves_issue_untouched(self) -> None:
+        issue = make_issue()
+        api = FakeAPI(
+            issues=[issue],
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: ok_statuses()},
+            check_runs={HEAD: ok_review()},
+            post_error=GitHubError(403, "forbidden", "url"),
+        )
+        report, _log = run_wiring(api)
+        self.assertEqual(report.exit_code, 1)
+        outcome = report.outcomes[0]
+        self.assertEqual(outcome.action, "drop")
+        self.assertTrue(outcome.error)
+        self.assertFalse(outcome.mutated)
+        self.assertFalse(outcome.redispatched)
+        self.assertEqual(api.updates, [])
+        self.assertEqual(api.comments_added, [])
+        labels = {item["name"] for item in issue["labels"]}
+        self.assertEqual(labels, {"unconfirmed"})
+        self.assertEqual(issue["state"], "open")
+
+    def test_redispatch_disabled_drops_without_signal(self) -> None:
+        issue = make_issue()
+        api = FakeAPI(
+            issues=[issue],
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: ok_statuses()},
+            check_runs={HEAD: ok_review()},
+        )
+        report, _log = run_wiring(api, config(redispatch_enabled=False))
+        self.assertEqual(report.exit_code, 0)
+        self.assertEqual(report.outcomes[0].action, "drop")
+        self.assertFalse(report.outcomes[0].redispatched)
+        self.assertEqual(api.dispatch_posts(), [])
+        self.assertEqual(issue["state"], "closed")
+
+    def test_idempotent_second_run_is_noop(self) -> None:
+        issue = make_issue()
+        api = FakeAPI(
+            issues=[issue],
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: ok_statuses()},
+            check_runs={HEAD: ok_review()},
+        )
+        first, _ = run_wiring(api)
+        self.assertEqual(first.outcomes[0].action, "drop")
+        gets_after_first = len(api.get_paths)
+        posts_after_first = len(api.posts)
+        updates_after_first = len(api.updates)
+        comments_after_first = len(api.comments_added)
+        # Повторный проход по тому же (уже закрытому/помеченному) issue.
+        second, _ = run_wiring(api)
+        self.assertEqual(second.exit_code, 0)
+        self.assertEqual(second.outcomes[0].action, "noop")
+        self.assertEqual(len(api.get_paths), gets_after_first)
+        self.assertEqual(len(api.posts), posts_after_first)
+        self.assertEqual(len(api.updates), updates_after_first)
+        self.assertEqual(len(api.comments_added), comments_after_first)
+
+    def test_confirm_idempotent_repeat_is_noop(self) -> None:
+        issue = make_issue()
+        statuses = ok_statuses()
+        statuses[0] = {"id": 5, "context": "external/verify", "state": "failure"}
+        api = FakeAPI(
+            issues=[issue],
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: statuses},
+            check_runs={HEAD: ok_review()},
+        )
+        first, _ = run_wiring(api)
+        self.assertEqual(first.outcomes[0].action, "confirm")
+        second, _ = run_wiring(api)
+        self.assertEqual(second.outcomes[0].action, "noop")
+        self.assertEqual(len(api.dispatch_posts()), 0)
+        self.assertEqual(len(api.updates), 1)
+        self.assertEqual(len(api.comments_added), 1)
+
+    def test_plan_guard_noop_before_self_check_does_not_read_pr(self) -> None:
+        cases = (
+            make_issue(labels=("unconfirmed", "confirmed")),
+            make_issue(labels=("unconfirmed", "harness:unconfirmed-dropped")),
+            make_issue(error_class="content"),
+            make_issue(labels=("unconfirmed",), state="closed"),
+            make_issue(labels=("harness:task",)),
+        )
+        for issue in cases:
+            with self.subTest(labels=issue["labels"], state=issue["state"]):
+                api = FakeAPI(issues=[issue], pulls={"42": healthy_pull()})
+                report, _log = run_wiring(api)
+                self.assertEqual(report.exit_code, 0)
+                self.assertEqual(report.outcomes[0].action, "noop")
+                self.assertEqual(api.get_paths, [])
+                self.assertEqual(api.updates, [])
+                self.assertEqual(api.posts, [])
+
+    def test_garbage_marker_is_noop_without_mutations(self) -> None:
+        issue = make_issue()
+        issue["body"] = "<!-- unconfirmed:broken -->"
+        api = FakeAPI(issues=[issue], pulls={"42": healthy_pull()})
+        report, _log = run_wiring(api)
+        self.assertEqual(report.exit_code, 0)
+        self.assertEqual(report.outcomes[0].action, "noop")
+        self.assertEqual(api.get_paths, [])
+        self.assertEqual(api.updates, [])
+        self.assertEqual(api.posts, [])
+        self.assertEqual(api.comments_added, [])
+
+    def test_keep_for_incomplete_verification_makes_no_mutations(self) -> None:
+        issue = make_issue()
+        pr = healthy_pull()
+        pr["mergeable"] = None
+        pr["mergeable_state"] = "unknown"
+        api = FakeAPI(issues=[issue], pulls={"42": pr})
+        report, _log = run_wiring(api)
+        self.assertEqual(report.exit_code, 0)
+        self.assertEqual(report.outcomes[0].action, "keep")
+        self.assertEqual(api.updates, [])
+        self.assertEqual(api.posts, [])
+        self.assertEqual(api.comments_added, [])
+
+    def test_no_secrets_in_comments_or_logs(self) -> None:
+        review = ok_review(
+            conclusion="failure",
+            output={
+                "title": f"meta-review: reject {TOKEN_PATTERN}",
+                "summary": f"Verdict: reject, leaked {ENV_SECRET_VALUE}",
+            },
+        )
+        issue = make_issue(body_extra=f"log {TOKEN_PATTERN}")
+        api = FakeAPI(
+            issues=[issue],
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: ok_statuses()},
+            check_runs={HEAD: review},
+        )
+        with mock.patch.dict(os.environ, {ENV_SECRET_NAME: ENV_SECRET_VALUE}, clear=False):
+            report, log_text = run_wiring(api)
+        self.assertEqual(report.outcomes[0].action, "confirm")
+        self.assertEqual(len(api.comments_added), 1)
+        comment = api.comments_added[0][2]
+        for text in (comment, log_text, report.outcomes[0].reason):
+            self.assertNotIn(TOKEN_PATTERN, text)
+            self.assertNotIn(ENV_SECRET_VALUE, text)
+            self.assertNotIn(api.token, text)
+
+    def test_comment_failure_is_reported_not_fatal_for_other_issues(self) -> None:
+        # Ошибка комментария на drop -> outcome.error, но цикл продолжает.
+        first_issue = make_issue(number=10)
+        api = FakeAPI(
+            issues=[first_issue],
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: ok_statuses()},
+            check_runs={HEAD: ok_review()},
+            comment_error=GitHubError(500, "boom", "url"),
+        )
+        report, _log = run_wiring(api)
+        self.assertEqual(report.exit_code, 1)
+        self.assertTrue(report.outcomes[0].error)
+
+
+class ConfigTest(unittest.TestCase):
+    def test_real_config_section_loads(self) -> None:
+        raw = load_fah_config()
+        self.assertIn("unconfirmed", raw)
+        cfg = uw.load_config(raw, environ={})
+        self.assertEqual(cfg.unconfirmed_label, "unconfirmed")
+        self.assertEqual(cfg.confirmed_label, "confirmed")
+        self.assertEqual(cfg.dropped_label, "harness:unconfirmed-dropped")
+        self.assertEqual(cfg.normal_labels, ("harness:task",))
+        self.assertIs(cfg.has_merge_access, False)
+        self.assertEqual(cfg.redispatch_target, MANAGE)
+        self.assertEqual(cfg.redispatch_event, "producer-complete")
+        self.assertEqual(cfg.required_statuses, ("harness/verify", "external/verify"))
+        self.assertGreater(cfg.max_issues, 0)
+        self.assertGreater(cfg.request_timeout, 0)
+        self.assertGreater(cfg.max_pages, 0)
+        self.assertGreater(cfg.evidence_limit, 0)
+
+    def test_env_overrides(self) -> None:
+        env = {
+            "HARNESS_UNCONFIRMED_HAS_MERGE_ACCESS": "true",
+            "HARNESS_UNCONFIRMED_MAX_ISSUES": "3",
+            "HARNESS_UNCONFIRMED_REQUEST_TIMEOUT": "7",
+            "HARNESS_UNCONFIRMED_EVIDENCE_LIMIT": "128",
+            "HARNESS_UNCONFIRMED_REQUIRED_STATUSES": "harness/verify",
+            "HARNESS_UNCONFIRMED_META_REVIEW_CHECK": "review-x",
+            "HARNESS_UNCONFIRMED_REDISPATCH_EVENT": "custom-event",
+            "HARNESS_UNCONFIRMED_REDISPATCH_ENABLED": "false",
+            "HARNESS_UNCONFIRMED_LABEL": "wait",
+            "HARNESS_UNCONFIRMED_CONFIRMED_LABEL": "ok",
+            "HARNESS_UNCONFIRMED_DROPPED_LABEL": "gone",
+            "HARNESS_UNCONFIRMED_NORMAL_LABELS": "a,b",
+            "HARNESS_UNCONFIRMED_REDISPATCH_TARGET": "o/custom-manage",
+        }
+        cfg = uw.load_config(load_fah_config(), environ=env)
+        self.assertIs(cfg.has_merge_access, True)
+        self.assertEqual(cfg.max_issues, 3)
+        self.assertEqual(cfg.request_timeout, 7)
+        self.assertEqual(cfg.evidence_limit, 128)
+        self.assertEqual(cfg.required_statuses, ("harness/verify",))
+        self.assertEqual(cfg.meta_review_check, "review-x")
+        self.assertEqual(cfg.redispatch_event, "custom-event")
+        self.assertIs(cfg.redispatch_enabled, False)
+        self.assertEqual(cfg.unconfirmed_label, "wait")
+        self.assertEqual(cfg.confirmed_label, "ok")
+        self.assertEqual(cfg.dropped_label, "gone")
+        self.assertEqual(cfg.normal_labels, ("a", "b"))
+        self.assertEqual(cfg.redispatch_target, "o/custom-manage")
+
+    def test_garbage_env_falls_back_to_config(self) -> None:
+        env = {
+            "HARNESS_UNCONFIRMED_HAS_MERGE_ACCESS": "maybe",
+            "HARNESS_UNCONFIRMED_MAX_ISSUES": "-5",
+            "HARNESS_UNCONFIRMED_REQUEST_TIMEOUT": "abc",
+            "HARNESS_UNCONFIRMED_EVIDENCE_LIMIT": "5",
+        }
+        cfg = uw.load_config(load_fah_config(), environ=env)
+        self.assertIs(cfg.has_merge_access, False)
+        self.assertEqual(cfg.max_issues, uw.DEFAULT_MAX_ISSUES)
+        self.assertEqual(cfg.request_timeout, uw.DEFAULT_REQUEST_TIMEOUT)
+        self.assertEqual(cfg.evidence_limit, uw.DEFAULT_EVIDENCE_LIMIT)
+
+    def test_invalid_redispatch_target_raises(self) -> None:
+        with self.assertRaises(HarnessError):
+            uw.load_config(
+                {"owner": "o", "repos": {"manage": "m"}},
+                environ={"HARNESS_UNCONFIRMED_REDISPATCH_TARGET": "../evil"},
+            )
+
+    def test_no_hardcoded_repo_literals_in_module(self) -> None:
+        text = (ROOT / "scripts" / "unconfirmed_wiring.py").read_text(encoding="utf-8")
+        self.assertNotIn("free-autonomy-harness/", text)
+        self.assertNotIn("fah-manage-settings", text)
+
+
+class MainTest(unittest.TestCase):
+    def test_main_runs_cycle_with_env_repo(self) -> None:
+        api = FakeAPI(
+            issues=[make_issue()],
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: ok_statuses()},
+            check_runs={HEAD: ok_review()},
+        )
+        env = {
+            "GITHUB_REPOSITORY": CORE,
+            "HARNESS_UNCONFIRMED_HAS_MERGE_ACCESS": "true",
+            "HARNESS_UNCONFIRMED_REDISPATCH_TARGET": MANAGE,
+        }
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            uw, "GitHub", return_value=api
+        ), redirect_stdout(out):
+            code = uw.main()
+        self.assertEqual(code, 0)
+        self.assertEqual(len(api.dispatch_posts()), 1)
+        self.assertIn("scanned=1", out.getvalue())
+
+    def test_main_fails_closed_without_repo(self) -> None:
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), redirect_stdout(io.StringIO()):
+            from contextlib import redirect_stderr
+
+            with redirect_stderr(err):
+                code = uw.main()
+        self.assertEqual(code, 1)
+
+
+class WorkflowTest(unittest.TestCase):
+    WF = ROOT / ".github" / "workflows" / "unconfirmed.yml"
+
+    def setUp(self) -> None:
+        self.doc = yaml.safe_load(self.WF.read_text(encoding="utf-8"))
+        self.on = self.doc.get("on", self.doc.get(True, {}))
+        self.job = self.doc["jobs"]["unconfirmed"]
+
+    def test_triggers_include_cron_and_manual(self) -> None:
+        self.assertTrue(self.on.get("schedule"))
+        self.assertIn("workflow_dispatch", self.on)
+
+    def test_job_guarded_on_main_for_dispatch(self) -> None:
+        condition = str(self.job.get("if") or "")
+        self.assertIn("github.ref == 'refs/heads/main'", condition)
+        self.assertIn("github.event_name != 'workflow_dispatch'", condition)
+
+    def test_permissions_minimal_and_scoped_to_job(self) -> None:
+        self.assertEqual(self.doc["permissions"], {"contents": "read"})
+        self.assertEqual(
+            self.job["permissions"], {"contents": "read", "issues": "write"}
+        )
+
+    def test_step_runs_wiring_script_with_token_and_env(self) -> None:
+        steps = self.job["steps"]
+        runs = [s for s in steps if "scripts/unconfirmed_wiring.py" in (s.get("run") or "")]
+        self.assertEqual(len(runs), 1)
+        env = runs[0]["env"]
+        self.assertEqual(env["GH_TOKEN"], "${{ steps.app.outputs.token }}")
+        self.assertEqual(env["GITHUB_REPOSITORY"], "${{ github.repository }}")
+        # Никаких секретов провайдеров/LLM в этом workflow.
+        text = self.WF.read_text(encoding="utf-8")
+        self.assertNotIn("NVIDIA_API_KEY", text)
+        self.assertNotIn("SUBQ_API_KEY", text)
+        self.assertNotIn("toJSON(secrets)", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
