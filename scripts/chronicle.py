@@ -357,7 +357,8 @@ def list_issues_by_label(
             # Молчаливый break прятал сбой API: хроника выглядела пустой,
             # а причина не видна ни владельцу, ни в логах прогона.
             print(
-                f"chronicle: issues by label {label!r} in {repo} not read: {exc}",
+                "chronicle: issues by label "
+                f"{label!r} in {repo} not read: {redact_text(str(exc))}",
                 file=sys.stderr,
             )
             break
@@ -1907,7 +1908,12 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             # stdout прогона, а HarnessError может нести тело GitHub API —
             # редактим секреты, как весь остальной вывод модуля (redact_text).
             result["merge_blocked"] = redact_text(str(exc))
-            print(f"chronicle merge PR #{pr_number} не выполнен: {exc}", file=sys.stderr)
+            # F3 P3 (2026-12-27): тот же секрет не должен течь и в stderr.
+            print(
+                f"chronicle merge PR #{pr_number} не выполнен: "
+                f"{redact_text(str(exc))}",
+                file=sys.stderr,
+            )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
@@ -1967,7 +1973,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return int(args.func(args))
     except HarnessError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {redact_text(str(exc))}", file=sys.stderr)
         return 1
 
 
