@@ -214,6 +214,35 @@ class KeyCapacityUnitTest(unittest.TestCase):
         self.assertEqual(dispatch.nvidia_key_names(env, bad_cfg), [])
         self.assertEqual(dispatch.dispatch_slot_capacity(env=env, config=bad_cfg), 1)
 
+    def test_empty_and_null_queue_semantics(self) -> None:
+        # Gate-ревью #436 N4/ниты: None (отсутствует/null) → прежний Q1;
+        # явно пустая строка "" — fail-closed None (не угадываем «не задан»).
+        env = {
+            "NVIDIA_API_KEY": "base",
+            "NVIDIA_API_KEY_1": "k1",
+            "NVIDIA_API_KEY_2": "k2",
+        }
+        no_queue = {"providers": {"nvidia": {"limit": 5}}}
+        null_queue = {"providers": {"nvidia": {"limit": 5, "queue": None}}}
+        empty_queue = {"providers": {"nvidia": {"limit": 5, "queue": ""}}}
+        self.assertEqual(dispatch.nvidia_key_queue(no_queue), "issue")
+        self.assertEqual(dispatch.nvidia_key_queue(null_queue), "issue")
+        self.assertEqual(dispatch.nvidia_key_queue(empty_queue), None)
+        self.assertEqual(
+            dispatch.nvidia_key_names(env, no_queue),
+            ["NVIDIA_API_KEY", "NVIDIA_API_KEY_1"],
+        )
+        self.assertEqual(
+            dispatch.nvidia_key_names(env, null_queue),
+            ["NVIDIA_API_KEY", "NVIDIA_API_KEY_1"],
+        )
+        self.assertEqual(dispatch.nvidia_key_names(env, empty_queue), [])
+        # Явно пустая очередь — fail-closed: ключи не считаются слотами
+        # (ёмкость откатывается на коридор HARNESS_KEY_SLOTS).
+        self.assertEqual(
+            dispatch.dispatch_slot_capacity(env=env, config=empty_queue), 1
+        )
+
     def test_service_queue_logs_q1_keys_excluded_from_q2_capacity(self) -> None:
         # Gate-ревью #436 N1: зеркальный лог — при queue=service base и
         # нечётные Q1-ключи не входят в Q2-ёмкость; логируются только имена.

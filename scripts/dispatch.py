@@ -423,16 +423,19 @@ def _live_numbered_key_names(
 def nvidia_key_queue(config: Mapping[str, Any] | None = None) -> str | None:
     """Очередь из ``providers.nvidia.queue``; None при невалидном значении.
 
-    Без блока queue сохраняется прежний контракт Q1 (issue). Невалидная
-    очередь — fail-closed: ни один ключ не считается слотом Q1.
+    ``queue`` отсутствует или ``null`` — сохраняется прежний контракт Q1
+    (issue). ``queue: "issue"``/``"service"`` — соответствующая очередь.
+    Любое иное значение (включая явно пустую строку ``""``) — fail-closed:
+    возвращается ``None`` («не задан» не угадывается), ни один ключ не
+    считается слотом Q1.
     """
     cfg = _load_fah_config() if config is None else config
     providers = cfg.get("providers") if isinstance(cfg, Mapping) else None
     nvidia = providers.get("nvidia") if isinstance(providers, Mapping) else None
     queue = nvidia.get("queue") if isinstance(nvidia, Mapping) else None
-    # Явно пустой queue: (→ None) трактуется как «не задан» → прежний
-    # контракт Q1 (issue), а не fail-closed: безопасная интерпретация
-    # (gate-ревью #436 N4), сохраняющая Q1-ёмкость у существующих конфигов.
+    # Отсутствующий/null queue — прежний контракт Q1 (issue); пустая строка
+    # "" — явное невалидное значение → fail-closed None (как в PR body и
+    # контракте nvidia_key.py), без угадывания «не задан».
     if queue is None:
         return "issue"
     if isinstance(queue, str) and queue.strip() in NVIDIA_QUEUES:
