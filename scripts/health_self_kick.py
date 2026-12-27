@@ -28,6 +28,7 @@ kick не отправляется (иначе следующий же прог�
 """
 from __future__ import annotations
 
+import math
 import os
 import sys
 from datetime import datetime, timezone
@@ -53,6 +54,16 @@ WATERMARK_VAR = "last_health_run_id"
 STALE_REASON = "stale-watchdog"
 HEALTH_WORKFLOW = "health.yml"
 DEFAULT_KICK_MINUTES = 30.0
+# Верхняя граница интервала: self-kick — предохранитель против cron-starvation.
+# Абсурдно большой интервал (как и inf) отключает kick навсегда, поэтому
+# ограничиваем сутками (как и нечисловое значение — fail-safe, не fail-open).
+MAX_KICK_MINUTES = 24.0 * 60.0
+
+
+def _sanitize_interval_minutes(value: float) -> float:
+    if not math.isfinite(value) or value <= 0:
+        return DEFAULT_KICK_MINUTES
+    return min(value, MAX_KICK_MINUTES)
 
 
 def kick_interval_minutes() -> float:
@@ -63,7 +74,7 @@ def kick_interval_minutes() -> float:
         value = float(raw)
     except ValueError:
         return DEFAULT_KICK_MINUTES
-    return value if value > 0 else DEFAULT_KICK_MINUTES
+    return _sanitize_interval_minutes(value)
 
 
 def parse_created_at(raw: object) -> datetime | None:
@@ -87,6 +98,7 @@ def should_kick(
     interval_minutes: float,
 ) -> tuple[bool, str]:
     """Чистое решение о kick. Возвращает (kick?, человекочитаемое пояснение)."""
+    interval_minutes = _sanitize_interval_minutes(interval_minutes)
     if str(reason or "").strip() == STALE_REASON:
         return (
             False,

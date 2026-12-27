@@ -122,7 +122,13 @@ class FakeGitHub:
         self.variables_set.append((name, value))
 
 
-def run_kick(fake: FakeGitHub, *, reason: str = "", run_id: str = "1001") -> int:
+def run_kick(
+    fake: FakeGitHub,
+    *,
+    reason: str = "",
+    run_id: str = "1001",
+    extra_env: dict | None = None,
+) -> int:
     env = {
         "HEALTH_REASON": reason,
         "GITHUB_REPOSITORY": "o/core",
@@ -130,8 +136,10 @@ def run_kick(fake: FakeGitHub, *, reason: str = "", run_id: str = "1001") -> int
         "GITHUB_REF_NAME": "main",
         "HEALTH_KICK_MINUTES": "30",
     }
+    if extra_env:
+        env.update(extra_env)
     with mock.patch.object(health_self_kick, "GitHub", lambda: fake):
-        with mock.patch.dict(os.environ, env, clear=False):
+        with mock.patch.dict(os.environ, env):
             return health_self_kick.main()
 
 
@@ -279,6 +287,114 @@ class SelfKickLogicTest(unittest.TestCase):
                 self.assertNotIn(env_secret, combined)
                 self.assertNotIn(pattern_secret, combined)
                 self.assertIn("***", combined)
+
+
+class KickIntervalSanitizeTest(unittest.TestCase):
+    """Нечисловой/бесконечный HEALTH_KICK_MINUTES — fail-safe, не fail-open.
+
+    inf проходил `value > 0`, затем `age_min < inf` всегда True — kick не
+    уходил никогда (watchdog залипал в fail-open). Теперь inf/nan/<=0 →
+    DEFAULT_KICK_MINUTES, а чрезмерно большой интервал ограничен сверху.
+    """
+
+    def _interval(self, raw: str | None) -> float:
+        env = {} if raw is None else {"HEALTH_KICK_MINUTES": raw}
+        with mock.patch.dict(os.environ, env, clear=True):
+            return health_self_kick.kick_interval_minutes()
+
+    def test_inf_returns_default_not_inf(self) -> None:
+        for raw in ("inf", "+inf", "Infinity", "infinity"):
+            with self.subTest(raw=raw):
+                self.assertEqual(
+                    self._interval(raw), health_self_kick.DEFAULT_KICK_MINUTES
+                )
+
+    def test_negative_inf_returns_default(self) -> None:
+        self.assertEqual(
+            self._interval("-inf"), health_self_kick.DEFAULT_KICK_MINUTES
+        )
+
+    def test_nan_returns_default(self) -> None:
+        for raw in ("nan", "NaN", "-nan"):
+            with self.subTest(raw=raw):
+                self.assertEqual(
+                    self._interval(raw), health_self_kick.DEFAULT_KICK_MINUTES
+                )
+
+    def test_huge_value_is_capped(self) -> None:
+        self.assertEqual(self._interval("1e308"), health_self_kick.MAX_KICK_MINUTES)
+        self.assertEqual(
+            self._interval("999999"), health_self_kick.MAX_KICK_MINUTES
+        )
+
+    def test_normal_value_kept(self) -> None:
+        self.assertEqual(self._interval("45"), 45.0)
+        self.assertEqual(self._interval("30"), 30.0)
+
+    def test_zero_negative_garbage_default(self) -> None:
+        for raw in ("0", "-5", "abc", "", "  "):
+            with self.subTest(raw=raw):
+                self.assertEqual(
+                    self._interval(raw), health_self_kick.DEFAULT_KICK_MINUTES
+                )
+
+    def test_default_when_unset(self) -> None:
+        self.assertEqual(
+            self._interval(None), health_self_kick.DEFAULT_KICK_MINUTES
+        )
+
+    def test_should_kick_inf_interval_allows_stale_kick(self) -> None:
+        ok, why = health_self_kick.should_kick(
+            reason="",
+            last_kick_created_at=NOW - timedelta(minutes=45),
+            now=NOW,
+            interval_minutes=float("inf"),
+        )
+        self.assertTrue(ok, why)
+
+    def test_should_kick_inf_interval_blocks_fresh_kick(self) -> None:
+        ok, why = health_self_kick.should_kick(
+            reason="",
+            last_kick_created_at=NOW - timedelta(minutes=10),
+            now=NOW,
+            interval_minutes=float("inf"),
+        )
+        self.assertFalse(ok, why)
+        self.assertIn("интервал", why)
+
+    def test_should_kick_nan_interval_behaves_like_default(self) -> None:
+        ok, why = health_self_kick.should_kick(
+            reason="",
+            last_kick_created_at=NOW - timedelta(minutes=10),
+            now=NOW,
+            interval_minutes=float("nan"),
+        )
+        self.assertFalse(ok, why)
+
+    def test_main_with_inf_env_still_kicks_when_watermark_stale(self) -> None:
+        created = (datetime.now(timezone.utc) - timedelta(minutes=45)).isoformat()
+        fake = FakeGitHub(variable="555", run={"created_at": created})
+        self.assertEqual(
+            run_kick(fake, extra_env={"HEALTH_KICK_MINUTES": "inf"}), 0
+        )
+        self.assertEqual(len(fake.dispatched), 1)
+        self.assertEqual(fake.variables_set, [("last_health_run_id", "1001")])
+
+    def test_main_with_nan_env_still_kicks_when_watermark_stale(self) -> None:
+        created = (datetime.now(timezone.utc) - timedelta(minutes=45)).isoformat()
+        fake = FakeGitHub(variable="555", run={"created_at": created})
+        self.assertEqual(
+            run_kick(fake, extra_env={"HEALTH_KICK_MINUTES": "nan"}), 0
+        )
+        self.assertEqual(len(fake.dispatched), 1)
+
+    def test_main_with_inf_env_blocks_fresh_watermark(self) -> None:
+        created = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+        fake = FakeGitHub(variable="555", run={"created_at": created})
+        self.assertEqual(
+            run_kick(fake, extra_env={"HEALTH_KICK_MINUTES": "inf"}), 0
+        )
+        self.assertEqual(fake.dispatched, [])
 
 
 if __name__ == "__main__":
