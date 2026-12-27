@@ -115,10 +115,13 @@ PR и выкатывает изменения на сайт. Руками зап
   `NVIDIA_API_KEY_1..16`; ключ выбирает селектор `scripts/key_slots.py
   select-queue --queue <issue|service>` в `fah-work` и `scripts/nvidia_key.py`
   в `fah-core`; отсутствующий ключ — fail-closed. Ёмкость параллельных слотов
-  = сумма `providers.<name>.limit` из `fah.config.yml` (`limit: 5` на живой
-  ключ; override
-  `HARNESS_KEY_LIMIT_<PROVIDER>`); variable `HARNESS_KEY_SLOTS` — только
-  fallback-коридор, когда живых ключей нет. Провайдер `subq` (Q4–Q6:
+  = Σ лимитов живых ключей: `providers.<name>.limit` из `fah.config.yml` ×
+  число живых ключей (`limit: 5` на живой ключ у SubQ; override
+  `HARNESS_KEY_LIMIT_<PROVIDER>`); у NVIDIA `limit > 1` параллельных слотов
+  не даёт — ёмкость равна числу живых ключей (1 слот на ключ). Variable
+  `HARNESS_KEY_SLOTS` — fallback-коридор, когда живых ключей нет либо жив
+  только базовый `NVIDIA_API_KEY` без нумерованных `NVIDIA_API_KEY_<N>`
+  (`nvidia_key_indices`). Провайдер `subq` (Q4–Q6:
   `SUBQ_API_KEY`, `SUBQ_API_KEY_2..16`) объявлен в `fah.config.yml` и
   allowlist `fah-work`, но в dispatch ключи SubQ не передаются (спящий).
 - **Опционально по проектам:** `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID`,
@@ -161,7 +164,7 @@ PR и выкатывает изменения на сайт. Руками зап
 `scripts/` — dispatch/daily/publish-скрипты и утилиты; `guard/` — проверка
 патча до PR; `verify/` — проверки target'ов и профили `static-site`/`node-app`;
 `publish/` — clone/apply/guard/verify/PR/merge/post-deploy/revert; `deploy/` —
-dostavка Pages workflow в target; `targets/` — манифесты target-репозиториев;
+доставка Pages workflow в target; `targets/` — манифесты target-репозиториев;
 `tests/`, `.github/workflows/`. Подробная карта — в
 [guides/agent-guide-core.md](https://github.com/free-autonomy-harness/fah-docs/blob/main/guides/agent-guide-core.md).
 
