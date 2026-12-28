@@ -21,10 +21,21 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.common import canonical_repo  # noqa: E402
+from scripts.common import (  # noqa: E402
+    CrossHostRedirectHandler,
+    canonical_repo,
+    redact_text,
+)
 
 DEFAULT_REPO = canonical_repo("core")
+API_BASE = "https://api.github.com"
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+# Тот же opener, что у общего клиента: 302 на чужой хост не уносит Bearer.
+_HTTP_OPENER = urllib.request.build_opener(CrossHostRedirectHandler())
+
+
+class CheckAppError(RuntimeError):
+    """Сетевая ошибка диагностики, которую можно показать без traceback."""
 
 
 def log(message: str) -> None:
@@ -60,8 +71,9 @@ def _parse_json_body(raw: bytes) -> dict:
 
 
 def api_get(path: str, token: str) -> tuple[int, dict]:
+    url = API_BASE + path
     req = urllib.request.Request(
-        "https://api.github.com" + path,
+        url,
         headers={
             "Accept": "application/vnd.github+json",
             "Authorization": f"Bearer {token}",
@@ -70,10 +82,13 @@ def api_get(path: str, token: str) -> tuple[int, dict]:
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with _HTTP_OPENER.open(req, timeout=30) as resp:
             return resp.status, _parse_json_body(resp.read())
     except urllib.error.HTTPError as exc:
         return exc.code, _parse_json_body(exc.read())
+    except urllib.error.URLError as exc:
+        reason = redact_text(str(exc.reason))
+        raise CheckAppError(f"GitHub API network error for {url}: {reason}") from exc
 
 
 def main() -> int:
@@ -113,11 +128,19 @@ def main() -> int:
         fingerprint = base64.b64encode(hashlib.sha256(pub.stdout).digest()).decode("ascii")
         log(f"key fingerprint (sha256 of public key): {fingerprint}")
 
-    status, data = api_get("/installation/repositories?per_page=100", token)
+    try:
+        status, data = api_get("/installation/repositories?per_page=100", token)
+    except CheckAppError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     repos = [r.get("full_name") for r in (data.get("repositories") or [])]
     log(f"GET /installation/repositories -> {status}: {repos}")
 
-    status, data = api_get(f"/repos/{repo}/actions/variables/HARNESS_PAUSED", token)
+    try:
+        status, data = api_get(f"/repos/{repo}/actions/variables/HARNESS_PAUSED", token)
+    except CheckAppError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     if status == 403:
         log("GET variable HARNESS_PAUSED -> 403: у App нет права Variables, либо не подтверждена установка")
     elif status == 404:
