@@ -426,13 +426,14 @@ def _snap_triage_harness2(
     и вернул None.
     """
     raw_answers = _candidate_answers(decide_fn, state, questions, timeout, count)
-    candidate_decisions = [
-        decision
-        for decision in (
-            _decision_from_answers(item, criteria) for item in raw_answers
-        )
-        if decision is not None
-    ]
+    candidate_decisions: list[dict[str, Any]] = []
+    for item in raw_answers:
+        try:
+            candidate_decision = _decision_from_answers(item, criteria)
+        except Exception:  # noqa: BLE001 - ошибка разбора кандидата → drop
+            candidate_decision = None
+        if candidate_decision is not None:
+            candidate_decisions.append(candidate_decision)
     assembler_decision: dict[str, Any] | None = None
     try:
         assembler_answers = _call_decide(
@@ -444,7 +445,10 @@ def _snap_triage_harness2(
     except Exception:  # noqa: BLE001 - сбой ассемблера → fallback кандидатов
         assembler_answers = None
     else:
-        assembler_decision = _decision_from_answers(assembler_answers, criteria)
+        try:
+            assembler_decision = _decision_from_answers(assembler_answers, criteria)
+        except Exception:  # noqa: BLE001 - ошибка разбора → fallback кандидатов
+            assembler_decision = None
     if assembler_decision is not None:
         return assembler_decision
     if candidate_decisions:
@@ -482,7 +486,8 @@ def snap_triage(
     ``{"action": "create_repo"}`` или ``{"action": "clarify"}``.
     ``None`` означает «Snap не дал решения»: выключен kill-switch'ем,
     открыт circuit breaker, Snap недоступен/упал, redaction недоступна или
-    ответ неуверенный.
+    ответ неуверенный. При включённом Harness2 (env-gate) тот же контракт
+    действует для связки «N кандидатов + ассемблер».
     """
     if _snap_disabled() or _circuit_open:
         return None

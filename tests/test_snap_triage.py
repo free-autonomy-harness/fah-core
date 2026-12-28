@@ -761,6 +761,44 @@ class SnapTriageTest(unittest.TestCase):
         self.assertEqual(decision, {"action": "clarify"})
         self.assertEqual(len(fake.calls), 6)
 
+    def test_harness2_success_resets_failure_streak_once(self) -> None:
+        self.enable_harness2(candidates=2)
+        failing = self.decide_fn(RuntimeError("down"))
+        for _ in range(2):
+            self.assertIsNone(
+                snap_triage.snap_triage("Задача", ["core"], decide_fn=failing)
+            )
+        self.assertEqual(snap_triage._consecutive_failures, 2)
+        fake = self.harness2_fn(
+            [answer(full("target:core")), answer(full("action:clarify"))],
+            RuntimeError("assembler down"),
+        )
+        with mock.patch.object(
+            snap_triage, "_record_success", wraps=snap_triage._record_success
+        ) as record_success:
+            decision = snap_triage.snap_triage(
+                "Задача", ["core"], decide_fn=fake
+            )
+        self.assertEqual(decision, {"action": "label", "target": "core"})
+        self.assertEqual(record_success.call_count, 1)
+        self.assertEqual(snap_triage._consecutive_failures, 0)
+        self.assertFalse(snap_triage._circuit_open)
+
+    def test_harness2_single_failure_records_exactly_once(self) -> None:
+        self.enable_harness2(candidates=2)
+        fake = self.harness2_fn(
+            [RuntimeError("down"), RuntimeError("down")],
+            RuntimeError("down"),
+        )
+        with mock.patch.object(
+            snap_triage, "_record_failure", side_effect=snap_triage._record_failure
+        ) as record_failure:
+            self.assertIsNone(
+                snap_triage.snap_triage("Задача", ["core"], decide_fn=fake)
+            )
+        self.assertEqual(record_failure.call_count, 1)
+        self.assertEqual(snap_triage._consecutive_failures, 1)
+
     def test_harness2_kill_switch_short_circuits_before_any_call(self) -> None:
         self.enable_harness2(candidates=2)
         os.environ["HARNESS_SNAP_DECISIONS"] = "0"
