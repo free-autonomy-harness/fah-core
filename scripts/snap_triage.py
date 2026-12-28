@@ -67,8 +67,6 @@ SNAP_ALIAS = "snap"
 SNAP_HARNESS2_ENABLED_ENV = "HARNESS_SNAP_HARNESS2_ENABLED"
 SNAP_HARNESS2_CANDIDATES_ENV = "HARNESS_SNAP_HARNESS2_CANDIDATES"
 SNAP_HARNESS2_DEFAULT_CANDIDATES = 2
-# Защитный потолок от мусорного огромного env: больше 16 кандидатов не нужно.
-SNAP_HARNESS2_MAX_CANDIDATES = 16
 _HARNESS2_ON = frozenset({"1", "true", "yes", "on"})
 
 # Сколько подряд исключений открывают circuit breaker.
@@ -141,11 +139,7 @@ def _harness2_enabled() -> bool:
 
 
 def _harness2_candidates() -> int:
-    """Число кандидатов из env: не задано → 2, мусор или < 2 → 0 (off).
-
-    Слишком большое значение ограничивается :data:`SNAP_HARNESS2_MAX_CANDIDATES`,
-    чтобы один env не мог породить неограниченный пул потоков.
-    """
+    """Число кандидатов из env: не задано → 2, мусор или < 2 → 0 (off)."""
     raw = os.environ.get(SNAP_HARNESS2_CANDIDATES_ENV)
     if raw is None or not str(raw).strip():
         return SNAP_HARNESS2_DEFAULT_CANDIDATES
@@ -153,9 +147,7 @@ def _harness2_candidates() -> int:
         value = int(str(raw).strip())
     except ValueError:
         return 0
-    if value < 2:
-        return 0
-    return min(value, SNAP_HARNESS2_MAX_CANDIDATES)
+    return value if value >= 2 else 0
 
 
 def _targets(values: Iterable[str] | None) -> list[str]:

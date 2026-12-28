@@ -749,6 +749,18 @@ class SnapTriageTest(unittest.TestCase):
                 self.assertEqual(len(fake.calls), 1)
                 self.assertNotIn("harness2_candidates", fake.calls[0]["state"])
 
+    def test_harness2_candidates_value_from_env_is_exact(self) -> None:
+        self.enable_harness2(candidates=5)
+        fake = self.harness2_fn(
+            [answer(full("target:core"))],
+            answer(full("action:clarify")),
+        )
+        decision = snap_triage.snap_triage(
+            "Задача", ["core"], decide_fn=fake
+        )
+        self.assertEqual(decision, {"action": "clarify"})
+        self.assertEqual(len(fake.calls), 6)
+
     def test_harness2_kill_switch_short_circuits_before_any_call(self) -> None:
         self.enable_harness2(candidates=2)
         os.environ["HARNESS_SNAP_DECISIONS"] = "0"
