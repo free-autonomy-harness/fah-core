@@ -327,11 +327,14 @@ class DependencyChecker:
     ) -> DepStatus:
         """Проверить зависимости issue ``repo#number`` с телом ``body``.
 
-        ``tolerate_cross_repo_errors`` (publish-путь): ошибка API по
+        ``tolerate_cross_repo_errors`` (publish-путь): только 404 по
         зависимости из ДРУГОГО репозитория не блокирует (токен publish
-        может не иметь доступа к чужому репо; dispatch такую зависимость
-        уже отсеял своим fail-closed). Pending кросс-репо зависимости
-        при этом блокируют как обычно, ошибки same-repo — тоже.
+        может не иметь доступа к чужому репо и GitHub маскирует это под
+        404; dispatch такую зависимость уже отсеял своим fail-closed).
+        Любая другая ошибка кросс-репо (5xx, 403, сеть, неожиданное
+        исключение) — fail-closed ``error``: состояние зависимости не
+        доказано, merge при недоказанной зависимости запрещён. Pending
+        кросс-репо зависимости и ошибки same-repo блокируют как обычно.
         """
         root_repo = _normalize_repo(repo)
         root = DepRef(repo=root_repo, number=int(number))
@@ -385,7 +388,12 @@ class DependencyChecker:
                     text = f"{ref}: {exc}"
                 else:
                     text = f"{ref}: {type(exc).__name__}: {exc}"
-                if tolerate_cross_repo_errors and ref.repo != root_repo:
+                if (
+                    tolerate_cross_repo_errors
+                    and ref.repo != root_repo
+                    and isinstance(exc, GitHubError)
+                    and getattr(exc, "status", None) == 404
+                ):
                     if text not in status.warnings:
                         status.warnings.append(text)
                 elif text not in status.errors:
