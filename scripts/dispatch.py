@@ -29,6 +29,7 @@ if str(ROOT) not in sys.path:
 
 from scripts.common import (  # noqa: E402
     AB_PAIR_MARK,
+    CrossHostRedirectHandler,
     DEFAULT_BOT_LOGIN,
     GIVE_UP_DETAIL,
     GIVE_UP_LABEL,
@@ -2614,6 +2615,12 @@ def build_triage_prompt(text: str) -> str:
     )
 
 
+# Тот же opener, что у scripts.common.GitHub: 302 на чужой хост (например,
+# подменённый NVIDIA_API_BASE/URL) не уносит Authorization: Bearer <ключ>;
+# same-host редирект ключ сохраняет (core-audit6, нит 5).
+_HTTP_OPENER = urllib.request.build_opener(CrossHostRedirectHandler())
+
+
 def _nim_post(
     url: str, payload: dict[str, Any], headers: dict[str, str], timeout: int
 ) -> dict[str, Any]:
@@ -2628,7 +2635,7 @@ def _nim_post(
         headers=headers,
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _HTTP_OPENER.open(req, timeout=timeout) as resp:
             data = json.loads(resp.read(1_000_000))
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")[:200]
