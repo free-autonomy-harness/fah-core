@@ -26,12 +26,32 @@ REQUEST_TIMEOUT = 30
 PRIORITY_DEFAULT = "normal"
 
 
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _origin(url: str) -> tuple[str, str, int | None]:
+    """(scheme, host, port) с нормализованными регистром и портом по умолчанию."""
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    if port is None:
+        port = _DEFAULT_PORTS.get(scheme)
+    return scheme, host, port
+
+
 class CrossHostRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Редирект на другой хост — без заголовка Authorization.
+    """Редирект на другой origin (scheme+host+port) — без заголовка Authorization.
 
     Контракт тот же, что у scripts.common.CrossHostRedirectHandler: токен
     остаётся только при редиректе внутри того же хоста (например,
     переименование репозитория), а уход на чужой хост Bearer-токен снимает.
+    Сравнивается весь origin, а не только netloc: даунгрейд
+    https://api.github.com -> http://api.github.com (тот же хост, но plain
+    HTTP) тоже снимает Authorization, чтобы токен не ушёл открытым текстом.
     Модуль держим самодостаточным, поэтому handler локальный.
     """
 
@@ -39,9 +59,9 @@ class CrossHostRedirectHandler(urllib.request.HTTPRedirectHandler):
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new is None:
             return None
-        old_host = urllib.parse.urlsplit(req.full_url).netloc
-        new_host = urllib.parse.urlsplit(newurl).netloc
-        if new_host != old_host:
+        # Токен уходит только при точном совпадении scheme+host+port; любой
+        # downgrade https->http или смена хоста/порта снимает его.
+        if _origin(newurl) != _origin(req.full_url):
             new.headers.pop("Authorization", None)
             new.headers.pop("authorization", None)
         return new
