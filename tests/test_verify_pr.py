@@ -641,6 +641,43 @@ class VerifyPrV3Test(unittest.TestCase):
             })
         self.api.list_statuses_result = items
 
+    def _seed_timed_history(
+        self,
+        entries: list[tuple[str, str, float]],
+        *,
+        now: float,
+        with_timestamps: bool = True,
+    ) -> None:
+        """История harness/verify с явным возрастом попыток (минуты от now).
+
+        now передаётся в prepare_phase(now=...) -- окно cooldown'а
+        проверяется детерминированно, без зависимости от wall clock.
+        """
+        items = []
+        for index, (state, description, age_minutes) in enumerate(entries):
+            item = {
+                "id": 50 + index,
+                "context": "harness/verify",
+                "state": state,
+                "description": description,
+                "creator": {"login": BOT},
+            }
+            if with_timestamps:
+                stamp = datetime.fromtimestamp(
+                    now - age_minutes * 60.0, tz=timezone.utc
+                ).strftime("%Y-%m-%dT%H:%M:%SZ")
+                item["created_at"] = stamp
+                item["updated_at"] = stamp
+            items.append(item)
+        self.api.list_statuses_result = items
+
+    # Фиксированное «сейчас» для cap-тестов: seeded _seed_history статусы
+    # идут с 2026-01-01T00:00:00Z.. и попадают в 60-минутное окно.
+    CAP_NOW = datetime(2026, 1, 1, 0, 10, 0, tzinfo=timezone.utc).timestamp()
+    # Целая секунда epoch для детерминированных окно-тестов (strftime не
+    # теряет доли секунды на границе окна).
+    FIXED_NOW = 1_800_000_000.0
+
     def test_prepare_noop_when_success_already_on_exact_sha(self) -> None:
         # Идемпотентность: success на exact SHA не перезаписывается pending'ом
         # и не диспатчит external заново.
@@ -675,37 +712,233 @@ class VerifyPrV3Test(unittest.TestCase):
         self.assertFalse(record["already_verified"])
         self.assertTrue(record["external_dispatched"])
 
-    def test_prepare_attempt_cap_exceeded_fails_closed_with_class(self) -> None:
+    def test_prepare_attempt_cap_exceeded_defers_without_content_failure(self) -> None:
+        # Кап исчерпан в окне cooldown'а: non-terminal deferred skip -- НЕ
+        # постим [content] failure (это хоронит задачу в manage), статусов
+        # нет вообще, pending/dispatch/guard не запускаются, но ошибка есть
+        # (CLI -> exit 1, job падает видимо).
         self._seed_history(
             *([("pending", "verify-pr pending"), ("failure", "verify-pr failed [infra]")] * 3)
         )
-        with self.assertRaisesRegex(HarnessError, r"attempt cap reached.*\[content\]"):
-            self._prepare_record(max_attempts=3)
+        with self.assertRaises(vp._ProducerDeferred) as caught:
+            self._prepare_record(max_attempts=3, now=self.CAP_NOW)
 
-        self.assertEqual(
-            self.api.statuses[-1],
-            (HEAD, "harness/verify", "failure", "verify-pr failed [content]", RUN_URL),
-        )
+        message = str(caught.exception)
+        self.assertIsInstance(caught.exception, HarnessError)
+        self.assertRegex(message, r"attempt cap reached")
+        self.assertIn("3 attempts", message)
+        self.assertIn("HARNESS_MAX_PRODUCER_ATTEMPTS=3", message)
+        self.assertIn("60 min cooldown", message)
+        self.assertIn("deferred (non-terminal)", message)
+        self.assertNotIn("[content]", message)
+        self.assertNotIn("[infra]", message)
+        self.assertEqual(self.api.statuses, [])
+        self.assertEqual(self._harness_statuses(), [])
         self.assertEqual(self.verify_api.posts, [])
         self.assertEqual(self.clone_calls, [])
         self.assertEqual(self.guard_calls, [])
 
-    def test_prepare_attempt_below_cap_proceeds(self) -> None:
-        self._seed_history(
-            ("pending", "verify-pr pending"),
-            ("failure", "verify-pr failed [infra]"),
+    def test_prepare_attempt_cap_same_head_inside_window_still_capped(self) -> None:
+        # Анти-loop: свежие попытки на том же head внутри окна cooldown'а
+        # по-прежнему блокируют повтор (deferred, без нового статуса).
+        now = self.FIXED_NOW
+        self._seed_timed_history(
+            [
+                ("pending", "verify-pr pending", 20.0),
+                ("failure", "verify-pr failed [infra]", 15.0),
+                ("pending", "verify-pr pending", 10.0),
+                ("failure", "verify-pr failed [infra]", 5.0),
+                ("failure", "verify-pr failed [infra]", 1.0),
+            ],
+            now=now,
         )
-        record = self._prepare_record(max_attempts=3)
+        with self.assertRaisesRegex(
+            vp._ProducerDeferred,
+            r"3 attempts >= HARNESS_MAX_PRODUCER_ATTEMPTS=2 within 60 min cooldown",
+        ):
+            self._prepare_record(max_attempts=2, now=now)
+        self.assertEqual(self.api.statuses, [])
+        self.assertEqual(self.verify_api.posts, [])
+
+    def test_prepare_attempt_cap_after_window_proceeds(self) -> None:
+        # Попытки старше окна cooldown'а не считаются: тот же head после
+        # cooldown'а снова проходит prepare (pending + external dispatch).
+        now = self.FIXED_NOW
+        self._seed_timed_history(
+            [
+                ("pending", "verify-pr pending", 180.0),
+                ("failure", "verify-pr failed [infra]", 180.0),
+                ("pending", "verify-pr pending", 120.0),
+                ("failure", "verify-pr failed [infra]", 120.0),
+            ],
+            now=now,
+        )
+        record = self._prepare_record(max_attempts=2, now=now)
         self.assertFalse(record["already_verified"])
         self.assertTrue(record["external_dispatched"])
+        self.assertEqual(
+            self.api.statuses[0],
+            (HEAD, "harness/verify", "pending", "verify-pr pending", RUN_URL),
+        )
+        self.assertEqual(len(self.verify_api.posts), 1)
+
+    def test_prepare_attempt_window_boundary_is_exclusive(self) -> None:
+        # Ровно на границе окна (age == window) попытка уже не считается;
+        # чуть моложе -- считается (age < window), симметрично manage.
+        now = self.FIXED_NOW
+        # Одна попытка ровно на границе 60 мин + одна свежая 59 мин: в окне
+        # только одна -> 1 < 2 -> proceeds.
+        self._seed_timed_history(
+            [
+                ("failure", "verify-pr failed [infra]", 60.0),
+                ("failure", "verify-pr failed [infra]", 59.0),
+            ],
+            now=now,
+        )
+        record = self._prepare_record(max_attempts=2, now=now)
+        self.assertTrue(record["external_dispatched"])
+
+        # Две попытки строго моложе границы (59 мин) -> в окне уже две ->
+        # cap исчерпан -> deferred.
+        self.api.statuses.clear()
+        self.verify_api.posts.clear()
+        self._seed_timed_history(
+            [
+                ("failure", "verify-pr failed [infra]", 60.0),
+                ("failure", "verify-pr failed [infra]", 59.0),
+                ("failure", "verify-pr failed [infra]", 59.0),
+            ],
+            now=now,
+        )
+        with self.assertRaises(vp._ProducerDeferred):
+            self._prepare_record(max_attempts=2, now=now)
+        self.assertEqual(self.api.statuses, [])
+
+    def test_prepare_attempt_cap_window_env_defaults_and_clamp(self) -> None:
+        # HARNESS_PRODUCER_ATTEMPTS_COOLDOWN_MINUTES: мусор/пусто/0/
+        # отрицательное/NaN/inf/ниже минимума -> default 60; валидное
+        # значение используется; минимум 1.0.
+        for raw in ("", "garbage", "0", "-5", "nan", "NaN", "inf", "-inf", "0.5", "0.999", None):
+            with self.subTest(raw=raw):
+                self.assertEqual(
+                    vp._parse_producer_cooldown_minutes(raw),
+                    vp.DEFAULT_PRODUCER_ATTEMPTS_COOLDOWN_MINUTES,
+                )
+        self.assertEqual(vp.DEFAULT_PRODUCER_ATTEMPTS_COOLDOWN_MINUTES, 60.0)
+        self.assertEqual(vp._parse_producer_cooldown_minutes("1"), 1.0)
+        self.assertEqual(vp._parse_producer_cooldown_minutes("45"), 45.0)
+        self.assertEqual(vp._parse_producer_cooldown_minutes(" 15.5 "), 15.5)
+
+    def test_prepare_attempt_window_uses_cooldown_env(self) -> None:
+        # Окно из env: 5 минут. Две попытки 10-минутной давности вне окна ->
+        # proceeds; тот же вход с мусорным env (default 60) -> deferred.
+        now = self.FIXED_NOW
+        entries = [
+            ("pending", "verify-pr pending", 12.0),
+            ("failure", "verify-pr failed [infra]", 10.0),
+            ("pending", "verify-pr pending", 12.0),
+            ("failure", "verify-pr failed [infra]", 10.0),
+        ]
+        with mock.patch.dict(
+            os.environ, {vp.PRODUCER_ATTEMPTS_COOLDOWN_ENV: "5"}
+        ):
+            self._seed_timed_history(entries, now=now)
+            record = self._prepare_record(max_attempts=2, now=now)
+        self.assertTrue(record["external_dispatched"])
+        self.assertEqual(len(self.verify_api.posts), 1)
+
+        self.api.statuses.clear()
+        self.verify_api.posts.clear()
+        with mock.patch.dict(
+            os.environ, {vp.PRODUCER_ATTEMPTS_COOLDOWN_ENV: "garbage"}
+        ):
+            self._seed_timed_history(entries, now=now)
+            with self.assertRaises(vp._ProducerDeferred):
+                self._prepare_record(max_attempts=2, now=now)
+        self.assertEqual(self.api.statuses, [])
+
+    def test_prepare_attempt_timestampless_statuses_count_conservatively(self) -> None:
+        # Без timestamp попытка консервативно считается в окне (не открывает
+        # tight-loop); битый timestamp -- тоже.
+        now = self.FIXED_NOW
+        self._seed_timed_history(
+            [
+                ("failure", "verify-pr failed [infra]", 0.0),
+                ("failure", "verify-pr failed [infra]", 0.0),
+            ],
+            now=now,
+            with_timestamps=False,
+        )
+        with self.assertRaises(vp._ProducerDeferred):
+            self._prepare_record(max_attempts=2, now=now)
+        self.assertEqual(self.api.statuses, [])
+
+        for item in self.api.list_statuses_result:
+            item["created_at"] = "not-a-date"
+            item["updated_at"] = ""
+        with self.assertRaises(vp._ProducerDeferred):
+            self._prepare_record(max_attempts=2, now=now)
+        self.assertEqual(self.api.statuses, [])
+
+    def test_prepare_attempt_cap_new_head_sha_gets_fresh_budget(self) -> None:
+        # Бюджет -- per exact head SHA: исчерпанный на старом head кап не
+        # блокирует новый head (история запрашивается по pin).
+        self._seed_history(
+            *([("pending", "verify-pr pending"), ("failure", "verify-pr failed [infra]")] * 3)
+        )
+        with self.assertRaises(vp._ProducerDeferred):
+            self._prepare_record(max_attempts=2, now=self.CAP_NOW)
+
+        # Новый head SHA: история HEAD не должна переноситься на него.
+        self.api.list_statuses_result = None
+        self.api.pr = make_pr(head_sha=OTHER_SHA)
+        self.cloned_head = OTHER_SHA
+        record = self._prepare_record(
+            head_sha=OTHER_SHA, max_attempts=2, now=self.CAP_NOW
+        )
+        self.assertFalse(record["already_verified"])
+        self.assertTrue(record["external_dispatched"])
+        self.assertEqual(record["plan"]["head_sha"], OTHER_SHA)
+        self.assertEqual(
+            self.api.statuses[0],
+            (OTHER_SHA, "harness/verify", "pending", "verify-pr pending", RUN_URL),
+        )
+        self.assertEqual(len(self.verify_api.posts), 1)
+
+    def test_prepare_attempt_below_cap_proceeds(self) -> None:
+        # Ниже капа в окне: попытка считается (1 < 3), поведение прежнее --
+        # pending, guard, external pending, dispatch.
+        now = self.FIXED_NOW
+        self._seed_timed_history(
+            [
+                ("pending", "verify-pr pending", 10.0),
+                ("failure", "verify-pr failed [infra]", 10.0),
+            ],
+            now=now,
+        )
+        record = self._prepare_record(max_attempts=3, now=now)
+        self.assertFalse(record["already_verified"])
+        self.assertTrue(record["external_dispatched"])
+        self.assertEqual(
+            self.api.statuses,
+            [
+                (HEAD, "harness/verify", "pending", "verify-pr pending", RUN_URL),
+                (HEAD, "external/verify", "pending", "external verify dispatched", RUN_URL),
+            ],
+        )
+        self.assertEqual(len(self.verify_api.posts), 1)
 
     def test_prepare_attempt_count_does_not_double_count_one_run(self) -> None:
         # Одна попытка = pending + failure: это 1, а не 2.
-        self._seed_history(
-            ("pending", "verify-pr pending"),
-            ("failure", "verify-pr failed [infra]"),
+        now = self.FIXED_NOW
+        self._seed_timed_history(
+            [
+                ("pending", "verify-pr pending", 10.0),
+                ("failure", "verify-pr failed [infra]", 10.0),
+            ],
+            now=now,
         )
-        record = self._prepare_record(max_attempts=2)
+        record = self._prepare_record(max_attempts=2, now=now)
         self.assertTrue(record["external_dispatched"])
 
     def test_prepare_garbage_or_nonpositive_cap_keeps_previous_behavior(self) -> None:
@@ -720,20 +953,26 @@ class VerifyPrV3Test(unittest.TestCase):
         self.assertIsNone(vp._parse_int_env(""))
         self.assertEqual(vp._parse_int_env(" 3 "), 3)
 
-    def test_cap_failure_class_survives_generic_report_post(self) -> None:
-        # prepare ставит [content], report при недоступном plan постит generic
-        # failure поверх — он обязан сохранить класс, а не соврать про infra.
+    def test_cap_deferred_posts_nothing_and_passes_message_without_class(self) -> None:
+        # Явно: при исчерпанном капе НИ ОДИН статус не публикуется (latest
+        # остаётся прежним), и сообщение не классифицируется [content].
         self._seed_history(
             ("failure", "verify-pr failed [infra] 0"),
             ("failure", "verify-pr failed [infra] 1"),
         )
-        with self.assertRaises(HarnessError):
-            self._prepare_record(max_attempts=2)
-        self.assertEqual(self._harness_statuses()[-1][3], "verify-pr failed [content]")
+        with self.assertRaises(vp._ProducerDeferred) as caught:
+            self._prepare_record(max_attempts=2, now=self.CAP_NOW)
+        self.assertNotIn("[content]", str(caught.exception))
+        self.assertNotIn("[infra]", str(caught.exception))
+        self.assertEqual(self.api.statuses, [])
+        self.assertEqual(vp._failure_class(str(caught.exception)), "")
+        self.assertEqual(self.verify_api.posts, [])
 
-        # Report читает реальный latest, чтобы увидеть только что
-        # поставленный prepare failure, а не seeded override истории.
-        self.api.list_statuses_result = None
+    def test_generic_report_failure_preserves_latest_failure_class(self) -> None:
+        # Latest failure с классом [content] (например, от guard fail) и
+        # недоступный plan: generic failure report'а обязан сохранить класс,
+        # а не соврать про infra.
+        self._seed_status("failure", "guard failed [content]")
         with tempfile.TemporaryDirectory() as tmp:
             plan_path = Path(tmp) / "plan.json"
             plan_path.write_text("not json", encoding="utf-8")
@@ -751,7 +990,7 @@ class VerifyPrV3Test(unittest.TestCase):
                     ["report", "--plan", str(plan_path), "--result", str(Path(tmp) / "r.json")]
                 )
         self.assertEqual(rc, 1)
-        self.assertEqual(self._harness_statuses()[-1][3], "verify-pr failed [content]")
+        self.assertEqual(self.api.statuses[-1][3], "verify-pr failed [content]")
 
     # ------------------------------------------------------------------ check
     def test_check_success_strict_schema_sanitized_advisory_only(self) -> None:
@@ -1611,6 +1850,143 @@ class VerifyPrV3Test(unittest.TestCase):
                     ))
                 self.assertEqual(rc, 0)
                 self.assertEqual(seen["max_attempts"], expected)
+                self.assertEqual(
+                    seen["cooldown_minutes"],
+                    vp.DEFAULT_PRODUCER_ATTEMPTS_COOLDOWN_MINUTES,
+                )
+
+    def test_cli_prepare_reads_producer_cooldown_env(self) -> None:
+        # Wiring HARNESS_PRODUCER_ATTEMPTS_COOLDOWN_MINUTES -> cooldown_minutes
+        # в _cmd_prepare; мусор/0/отрицательное/NaN -> default 60.
+        seen: dict = {}
+        plan = {
+            "schema": vp.PLAN_SCHEMA, "target": "core", "repo": REPO, "pr": 123,
+            "head_sha": HEAD, "base_sha": BASE_SHA, "base_ref": "main",
+            "head_ref": "harness/issue-1", "labels": [],
+        }
+
+        def fake_prepare(api, verify_api, **kwargs):
+            seen.update(kwargs)
+            return {
+                "plan": plan,
+                "guard_pass": True,
+                "pending_status_id": None,
+                "prepare_started_at": STARTED_AT,
+                "external_dispatched": False,
+                "verify_repo": VERIFY_REPO,
+                "already_verified": True,
+            }
+
+        cases = (
+            ("45", 45.0),
+            ("1", 1.0),
+            ("0", 60.0),
+            ("-5", 60.0),
+            ("nan", 60.0),
+            ("garbage", 60.0),
+            ("", 60.0),
+        )
+        for raw, expected in cases:
+            with self.subTest(raw=raw), tempfile.TemporaryDirectory() as tmp:
+                seen.clear()
+                env = {
+                    "TARGET_TOKEN": "fake-target-token",
+                    "HARNESS_PRODUCER_ATTEMPTS_COOLDOWN_MINUTES": raw,
+                }
+                with mock.patch.object(vp, "GitHub", return_value=self.api), \
+                        mock.patch.object(vp, "prepare_phase", side_effect=fake_prepare), \
+                        mock.patch.object(vp, "_write_step_outputs"), \
+                        mock.patch.dict(os.environ, env):
+                    rc = vp._cmd_prepare(SimpleNamespace(
+                        pr=123, head_sha=HEAD, plan=str(Path(tmp) / "plan.json"),
+                    ))
+                self.assertEqual(rc, 0)
+                self.assertEqual(seen["cooldown_minutes"], expected)
+
+    def test_cli_prepare_deferred_cap_exits_1_marks_output_posts_nothing(self) -> None:
+        # CLI prepare при исчерпанном капе: exit 1, БЕЗ failure-статуса,
+        # GITHUB_OUTPUT producer_deferred=true (report job пропускается),
+        # stderr называет attempts/cap/cooldown и не содержит [content].
+        now = datetime.now(timezone.utc).timestamp()
+        self._seed_timed_history(
+            [
+                ("pending", "verify-pr pending", 5.0),
+                ("failure", "verify-pr failed [infra]", 5.0),
+                ("pending", "verify-pr pending", 4.0),
+                ("failure", "verify-pr failed [infra]", 4.0),
+            ],
+            now=now,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "github_output.txt"
+            plan_path = Path(tmp) / "plan.json"
+            env = {
+                "TARGET_TOKEN": "fake-target-token",
+                "VERIFY_TOKEN": "fake-verify-token",
+                "VERIFY_REPO": VERIFY_REPO,
+                "GH_TOKEN": "gh-only-token",
+                "VERIFY_PR_RUN_URL": RUN_URL,
+                "GITHUB_OUTPUT": str(out_path),
+                "HARNESS_MAX_PRODUCER_ATTEMPTS": "2",
+                "HARNESS_PRODUCER_ATTEMPTS_COOLDOWN_MINUTES": "60",
+            }
+            stderr = io.StringIO()
+            with mock.patch.object(vp, "GitHub", return_value=self.api), \
+                    mock.patch.object(vp, "load_target", return_value=dict(MANIFEST)), \
+                    mock.patch.object(vp, "time") as fake_time, \
+                    mock.patch.dict(os.environ, env), \
+                    contextlib.redirect_stderr(stderr):
+                fake_time.time.return_value = now
+                rc = vp.main(
+                    ["prepare", "--pr", "123", "--head-sha", HEAD, "--plan", str(plan_path)]
+                )
+            outputs = parse_github_outputs(out_path.read_text(encoding="utf-8"))
+            plan_exists = plan_path.exists()
+
+        self.assertEqual(rc, 1)
+        self.assertEqual(outputs.get("producer_deferred"), "true")
+        self.assertFalse(plan_exists)
+        self.assertEqual(self.api.statuses, [])
+        self.assertEqual(self._harness_statuses(), [])
+        self.assertEqual(self.verify_api.posts, [])
+        self.assertEqual(self.clone_calls, [])
+        self.assertEqual(self.guard_calls, [])
+        err = stderr.getvalue()
+        self.assertIn("error: producer attempt cap reached", err)
+        self.assertIn("2 attempts", err)
+        self.assertIn("HARNESS_MAX_PRODUCER_ATTEMPTS=2", err)
+        self.assertIn("60 min cooldown", err)
+        self.assertIn("deferred (non-terminal)", err)
+        self.assertNotIn("[content]", err)
+
+    def test_cli_report_skips_status_when_prepare_deferred(self) -> None:
+        # Report при PRODUCER_DEFERRED=true не постит generic failure
+        # (иначе non-terminal skip превратился бы в новый failure-статус).
+        self._seed_status("failure", "verify-pr failed [infra]")
+        before = list(self.api.statuses)
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                "TARGET_TOKEN": "fake-target-token",
+                "PR_NUMBER": "123",
+                "HEAD_SHA_PIN": HEAD,
+                "VERIFY_PR_RUN_URL": RUN_URL,
+                "VERIFY_REPO": VERIFY_REPO,
+                "PRODUCER_DEFERRED": "true",
+            }
+            stderr = io.StringIO()
+            with mock.patch.object(vp, "GitHub", return_value=self.api), \
+                    mock.patch.object(vp, "load_target", return_value=dict(MANIFEST)), \
+                    mock.patch.dict(os.environ, env), \
+                    contextlib.redirect_stderr(stderr):
+                rc = vp.main([
+                    "report",
+                    "--plan", str(Path(tmp) / "missing-plan.json"),
+                    "--result", str(Path(tmp) / "missing-result.json"),
+                ])
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.api.statuses, before)
+        self.assertIn("deferred", stderr.getvalue())
+        self.assertNotIn("[content]", stderr.getvalue())
 
     def test_cli_report_generic_failure_when_plan_file_invalid(self) -> None:
         for plan_text in ("not json", "[]"):
@@ -1997,7 +2373,8 @@ class VerifyPrWorkflowTest(unittest.TestCase):
         self.assertEqual(
             set(prepare["outputs"]),
             {"guard_pass", "head_sha", "base_sha", "pending_status_id",
-             "prepare_started_at", "already_verified", "plan_json"},
+             "prepare_started_at", "already_verified", "producer_deferred",
+             "plan_json"},
         )
         for key in prepare["outputs"]:
             self.assertEqual(prepare["outputs"][key], f"${{{{ steps.prepare.outputs.{key} }}}}")
@@ -2015,6 +2392,9 @@ class VerifyPrWorkflowTest(unittest.TestCase):
         self.assertIn("github.ref == 'refs/heads/main'", report_if)
         # No-op prepare не перезаписывает уже стоящий success новым вердиктом.
         self.assertIn("needs.prepare.outputs.already_verified != 'true'", report_if)
+        # Non-terminal deferred prepare (кап попыток) не должен превращаться
+        # report'ом в новый failure-статус.
+        self.assertIn("needs.prepare.outputs.producer_deferred != 'true'", report_if)
         # Report не требует success prepare: упавший prepare тоже даёт
         # ему работу (generic failure), иначе fail-open.
         self.assertNotIn("needs.prepare.result == 'success'", report_if)
@@ -2065,11 +2445,21 @@ class VerifyPrWorkflowTest(unittest.TestCase):
 
     def test_prepare_attempt_cap_is_declarative_env(self) -> None:
         # Кап попыток приходит только из vars (значения в workflow нет);
-        # пусто/мусор = прежнее поведение без капа.
+        # пусто/мусор = прежнее поведение без капа. Окно cooldown'а -- тоже
+        # декларативно из vars, без значения в коде (симметрично manage).
         prepare = self._by_id("prepare")["prepare"]
         self.assertEqual(
             prepare["env"]["HARNESS_MAX_PRODUCER_ATTEMPTS"],
             "${{ vars.HARNESS_MAX_PRODUCER_ATTEMPTS }}",
+        )
+        self.assertEqual(
+            prepare["env"]["HARNESS_PRODUCER_ATTEMPTS_COOLDOWN_MINUTES"],
+            "${{ vars.HARNESS_PRODUCER_ATTEMPTS_COOLDOWN_MINUTES }}",
+        )
+        report = self._by_id("report")["report"]
+        self.assertEqual(
+            report["env"]["PRODUCER_DEFERRED"],
+            "${{ needs.prepare.outputs.producer_deferred }}",
         )
 
     def test_check_job_has_no_write_tokens_anywhere(self) -> None:

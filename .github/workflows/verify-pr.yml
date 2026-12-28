@@ -298,6 +298,7 @@ jobs:
           PREPARE_STARTED_AT: ${{ needs.prepare.outputs.prepare_started_at }}
           PR_NUMBER: ${{ inputs.pr }}
           HEAD_SHA_PIN: ${{ inputs.head_sha }}
+          PRODUCER_DEFERRED: ${{ needs.prepare.outputs.producer_deferred }}
           VERIFY_PR_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail

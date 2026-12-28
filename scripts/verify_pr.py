@@ -1684,6 +1684,15 @@ def _cmd_report(args: argparse.Namespace) -> int:
     if not target_token:
         print("error: TARGET_TOKEN is required", file=sys.stderr)
         return 1
+    if env("PRODUCER_DEFERRED") == "true":
+        # Prepare отложил прогон по капу попыток (non-terminal deferred):
+        # report не должен превращать пропуск в новый failure-статус.
+        print(
+            "[verify-pr] prepare deferred (producer attempt cap): "
+            "no failure status posted",
+            file=sys.stderr,
+        )
+        return 1
     api = GitHub(target_token)
     try:
         plan = read_json(args.plan)
