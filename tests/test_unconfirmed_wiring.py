@@ -62,6 +62,7 @@ class FakeAPI:
         post_error: Exception | None = None,
         comment_error: Exception | None = None,
         update_error: Exception | None = None,
+        remove_label_error: Exception | None = None,
         comments: dict[int, list[dict]] | None = None,
     ) -> None:
         self.issues = list(issues or [])
@@ -72,12 +73,15 @@ class FakeAPI:
         self.post_error = post_error
         self.comment_error = comment_error
         self.update_error = update_error
+        self.remove_label_error = remove_label_error
         self.comments: dict[int, list[dict]] = comments or {}
         self.get_paths: list[str] = []
         self.posts: list[tuple[str, dict]] = []
         self.updates: list[tuple[str, int, dict]] = []
         self.comments_added: list[tuple[str, int, str]] = []
         self.ensure_labels: list[tuple[str, str]] = []
+        self.removed_labels: list[tuple[str, int, str]] = []
+        self.added_labels: list[tuple[str, int, list[str]]] = []
         self.token = "fake-token-value-123"
 
     # --- чтение ---------------------------------------------------------
@@ -148,6 +152,17 @@ class FakeAPI:
         self.comments_added.append((repo, number, body))
         self.comments.setdefault(number, []).append({"body": body})
         return {"id": len(self.comments_added)}
+
+    def add_labels(self, repo: str, number: int, names):
+        names = list(names)
+        self.added_labels.append((repo, number, names))
+        return [{"name": name} for name in names]
+
+    def remove_label(self, repo: str, number: int, name: str):
+        if self.remove_label_error is not None:
+            raise self.remove_label_error
+        self.removed_labels.append((repo, number, name))
+        return {}
 
     # --- помощники тестов ----------------------------------------------
     def dispatch_posts(self) -> list[tuple[str, dict]]:
@@ -467,6 +482,71 @@ class WiringTransitionTest(unittest.TestCase):
         self.assertEqual(issue.get("state_reason"), "not_planned")
         self.assertEqual(len(api.comments_added), 1)
         self.assertIn("not planned", api.comments_added[0][2].lower().replace("`", ""))
+        # План 1.2: на drop ярлык PR снимается (PR вернулся в merge-гейт).
+        self.assertEqual(api.removed_labels, [(PR_REPO, 42, "harness:unconfirmed")])
+        self.assertTrue(outcome.pr_label_removed)
+        self.assertEqual(outcome.pr_label_warning, "")
+
+    def test_drop_pr_label_404_is_tolerated(self) -> None:
+        issue = make_issue()
+        api = FakeAPI(
+            issues=[issue],
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: ok_statuses()},
+            check_runs={HEAD: ok_review()},
+            remove_label_error=GitHubError(404, "Label does not exist"),
+        )
+        report, _log = run_wiring(api)
+        self.assertEqual(report.exit_code, 0)
+        outcome = report.outcomes[0]
+        self.assertEqual(outcome.action, "drop")
+        self.assertTrue(outcome.pr_label_removed)
+        self.assertEqual(outcome.pr_label_warning, "")
+        self.assertEqual(issue["state"], "closed")
+
+    def test_drop_pr_label_error_is_best_effort_warning(self) -> None:
+        issue = make_issue()
+        api = FakeAPI(
+            issues=[issue],
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: ok_statuses()},
+            check_runs={HEAD: ok_review()},
+            remove_label_error=GitHubError(
+                500, f"boom {TOKEN_PATTERN}"
+            ),
+        )
+        with mock.patch.dict(os.environ, {ENV_SECRET_NAME: ENV_SECRET_VALUE}, clear=False):
+            report, log_text = run_wiring(api)
+        self.assertEqual(report.exit_code, 0)
+        outcome = report.outcomes[0]
+        self.assertEqual(outcome.action, "drop")
+        self.assertTrue(outcome.mutated, "переход issue применён несмотря на ошибку ярлыка")
+        self.assertTrue(outcome.redispatched)
+        self.assertFalse(outcome.pr_label_removed)
+        self.assertTrue(outcome.pr_label_warning)
+        self.assertIn("500", outcome.pr_label_warning)
+        self.assertNotIn(TOKEN_PATTERN, outcome.pr_label_warning)
+        self.assertNotIn(TOKEN_PATTERN, log_text)
+        self.assertNotIn(api.token, log_text)
+        # Issue-мутации дошли до конца: закрыт, dropped-ярлык, комментарий.
+        labels = {item["name"] for item in issue["labels"]}
+        self.assertIn("harness:unconfirmed-dropped", labels)
+        self.assertNotIn("unconfirmed", labels)
+        self.assertEqual(issue["state"], "closed")
+        self.assertEqual(len(api.comments_added), 1)
+        self.assertEqual(len(api.dispatch_posts()), 1)
+
+    def test_drop_pr_label_custom_name_from_config(self) -> None:
+        issue = make_issue()
+        api = FakeAPI(
+            issues=[issue],
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: ok_statuses()},
+            check_runs={HEAD: ok_review()},
+        )
+        report, _log = run_wiring(api, config(pr_unconfirmed_label="custom:pr-wait"))
+        self.assertEqual(report.exit_code, 0)
+        self.assertEqual(api.removed_labels, [(PR_REPO, 42, "custom:pr-wait")])
 
     def test_still_failing_pr_confirms_without_redispatch(self) -> None:
         issue = make_issue()
@@ -490,6 +570,9 @@ class WiringTransitionTest(unittest.TestCase):
         self.assertIn("harness:task", labels)
         self.assertEqual(issue["state"], "open")
         self.assertEqual(len(api.comments_added), 1)
+        # Confirm ярлык PR не трогает: issue идёт штатным циклом, PR ждёт.
+        self.assertEqual(api.removed_labels, [])
+        self.assertEqual(api.added_labels, [])
 
     def test_owner_class_escalates_without_label_mutations_or_pr_read(self) -> None:
         issue = make_issue(error_class="owner")
@@ -733,6 +816,8 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(cfg.confirmed_label, "confirmed")
         self.assertEqual(cfg.dropped_label, "harness:unconfirmed-dropped")
         self.assertEqual(cfg.normal_labels, ("harness:task",))
+        self.assertEqual(cfg.pr_unconfirmed_label, "harness:unconfirmed")
+        self.assertEqual(uw.PR_UNCONFIRMED_LABEL, "harness:unconfirmed")
         self.assertIs(cfg.has_merge_access, False)
         self.assertEqual(cfg.redispatch_target, MANAGE)
         self.assertEqual(cfg.redispatch_event, "producer-complete")
@@ -756,6 +841,7 @@ class ConfigTest(unittest.TestCase):
             "HARNESS_UNCONFIRMED_CONFIRMED_LABEL": "ok",
             "HARNESS_UNCONFIRMED_DROPPED_LABEL": "gone",
             "HARNESS_UNCONFIRMED_NORMAL_LABELS": "a,b",
+            "HARNESS_UNCONFIRMED_PR_LABEL": "custom:pr-unconfirmed",
             "HARNESS_UNCONFIRMED_REDISPATCH_TARGET": "o/custom-manage",
         }
         cfg = uw.load_config(load_fah_config(), environ=env)
@@ -771,7 +857,36 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(cfg.confirmed_label, "ok")
         self.assertEqual(cfg.dropped_label, "gone")
         self.assertEqual(cfg.normal_labels, ("a", "b"))
+        self.assertEqual(cfg.pr_unconfirmed_label, "custom:pr-unconfirmed")
         self.assertEqual(cfg.redispatch_target, "o/custom-manage")
+
+    def test_pr_label_config_override_and_default(self) -> None:
+        raw = load_fah_config()
+        raw = dict(raw, unconfirmed=dict(raw["unconfirmed"], labels=dict(
+            raw["unconfirmed"]["labels"], pr_unconfirmed="cfg:pr-wait"
+        )))
+        cfg = uw.load_config(raw, environ={})
+        self.assertEqual(cfg.pr_unconfirmed_label, "cfg:pr-wait")
+        # Без ключа в конфиге и env -> константа PR_UNCONFIRMED_LABEL.
+        from scripts.unconfirmed_issue import (
+            PR_UNCONFIRMED_LABEL,
+            resolve_pr_unconfirmed_label,
+        )
+        self.assertEqual(PR_UNCONFIRMED_LABEL, "harness:unconfirmed")
+        self.assertEqual(resolve_pr_unconfirmed_label({}, {}), PR_UNCONFIRMED_LABEL)
+        self.assertEqual(
+            resolve_pr_unconfirmed_label(
+                {"unconfirmed": {"labels": {"pr_unconfirmed": "  "}}}, {}
+            ),
+            PR_UNCONFIRMED_LABEL,
+        )
+        self.assertEqual(
+            resolve_pr_unconfirmed_label(
+                {"unconfirmed": {"labels": {"pr_unconfirmed": "cfg:x"}}},
+                {"HARNESS_UNCONFIRMED_PR_LABEL": "env:y"},
+            ),
+            "env:y",
+        )
 
     def test_garbage_env_falls_back_to_config(self) -> None:
         env = {

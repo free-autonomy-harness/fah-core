@@ -61,8 +61,15 @@
        - ``drop``: СНАЧАЛА сигнал возврата PR в merge-гейт (см. ниже), затем
          лейблы (``harness:unconfirmed-dropped``, снять ``unconfirmed`` и
          ``confirmed``), аудит-комментарий и закрытие как ``not_planned``.
+         После мутаций issue best-effort снимается ярлык PR
+         (``unconfirmed.labels.pr_unconfirmed`` / ``HARNESS_UNCONFIRMED_PR_LABEL``):
+         404 = ярлыка уже нет (ok/noop), иная ошибка -> redacted warning, но
+         переход issue уже применён и цикл не прерывается.
          Если redispatch упал — issue не мутируется (fail-closed), следующий
          прогон повторит попытку.
+       - ``confirm``: ярлык PR НЕ трогается (``harness:unconfirmed`` остаётся
+         на PR, пока идёт штатный цикл issue: PR ждёт). Менять его на
+         ``confirmed``/снимать — не задача wiring'а; поведение явное.
        - ``escalate``: лейблы/закрытие/redispatch не трогаются; один
          дедуплицированный комментарий-пинг владельца/мерджера.
        - ``keep``: никаких мутаций и комментариев (проверка неполная).
@@ -119,7 +126,12 @@ from scripts.premerge_gate import (  # noqa: E402
     HARNESS_CONTEXT,
     META_REVIEW_CHECK_NAME,
 )
-from scripts.unconfirmed_issue import ERROR_CLASSES, MARKER_RE  # noqa: E402
+from scripts.unconfirmed_issue import (  # noqa: E402
+    ERROR_CLASSES,
+    MARKER_RE,
+    PR_UNCONFIRMED_LABEL,
+    resolve_pr_unconfirmed_label,
+)
 from scripts.unconfirmed_triage import (  # noqa: E402
     CONFIRMED_LABEL,
     DROP_CLOSE_REASON,
@@ -143,6 +155,7 @@ __all__ = [
     "process_issue",
     "process_open_issues",
     "redispatch_pr",
+    "remove_pr_unconfirmed_label",
     "run_cycle",
     "self_check",
 ]
@@ -166,6 +179,8 @@ ENV_UNCONFIRMED_LABEL = "HARNESS_UNCONFIRMED_LABEL"
 ENV_CONFIRMED_LABEL = "HARNESS_UNCONFIRMED_CONFIRMED_LABEL"
 ENV_DROPPED_LABEL = "HARNESS_UNCONFIRMED_DROPPED_LABEL"
 ENV_NORMAL_LABELS = "HARNESS_UNCONFIRMED_NORMAL_LABELS"
+# Алиас на каноническую константу из unconfirmed_issue (единый env-ключ).
+ENV_PR_UNCONFIRMED_LABEL = "HARNESS_UNCONFIRMED_PR_LABEL"
 
 DEFAULT_MAX_ISSUES = 20
 DEFAULT_REQUEST_TIMEOUT = 30
@@ -198,6 +213,7 @@ class UnconfirmedConfig:
     confirmed_label: str = CONFIRMED_LABEL
     dropped_label: str = DROPPED_LABEL
     normal_labels: tuple[str, ...] = tuple(NORMAL_LABELS)
+    pr_unconfirmed_label: str = PR_UNCONFIRMED_LABEL
     has_merge_access: bool = False
     max_issues: int = DEFAULT_MAX_ISSUES
     request_timeout: int = DEFAULT_REQUEST_TIMEOUT
@@ -330,6 +346,7 @@ def load_config(
         tuple(NORMAL_LABELS),
         allow_empty=True,
     )
+    pr_unconfirmed_label = resolve_pr_unconfirmed_label(cfg, env_map)
 
     env_access = _env_text(env_map, ENV_HAS_MERGE_ACCESS)
     has_merge_access = _parse_bool(
@@ -418,6 +435,7 @@ def load_config(
         confirmed_label=confirmed_label,
         dropped_label=dropped_label,
         normal_labels=normal_labels,
+        pr_unconfirmed_label=pr_unconfirmed_label,
         has_merge_access=has_merge_access,
         max_issues=max_issues,
         request_timeout=request_timeout,
@@ -879,6 +897,8 @@ class Outcome:
     mutated: bool = False
     commented: bool = False
     redispatched: bool = False
+    pr_label_removed: bool = False
+    pr_label_warning: str = ""
     error: str = ""
 
 
@@ -953,6 +973,46 @@ def _comment_once(api: Any, core_repo: str, number: int, body: str) -> bool:
                 return False
     api.comment(core_repo, number, body)
     return True
+
+
+def remove_pr_unconfirmed_label(
+    api: Any, cfg: UnconfirmedConfig, marker: Marker
+) -> tuple[bool, str]:
+    """Best-effort снять ярлык PR ``pr_unconfirmed`` (drop).
+
+    Возвращает ``(removed, warning)``. 404 (ярлыка уже нет) -- штатный noop
+    (``GitHub.remove_label`` сам глотает 404; фейки могут бросить
+    ``GitHubError(404)`` -- тоже ok). Любая другая ошибка НЕ прерывает
+    переход: issue-мутации уже выполнены, возвращается redacted warning.
+    """
+    label = str(cfg.pr_unconfirmed_label or "").strip()
+    if not label:
+        return False, ""
+    remover = getattr(api, "remove_label", None)
+    if not callable(remover):
+        return False, ""
+    try:
+        remover(marker.repo, marker.pr, label)
+    except HarnessError as exc:
+        status = getattr(exc, "status", None)
+        if status == 404:
+            return True, ""
+        safe = _mask_text(
+            f"PR label {label!r} не снят с {marker.repo}#{marker.pr} "
+            f"(HTTP {status or 'error'}): {str(exc) or type(exc).__name__}",
+            min(cfg.evidence_limit, 240),
+            api=api,
+        )
+        return False, safe
+    except Exception as exc:  # noqa: BLE001 — best-effort: issue-переход важнее
+        safe = _mask_text(
+            f"PR label {label!r} не снят с {marker.repo}#{marker.pr}: "
+            f"{type(exc).__name__}: {str(exc)}",
+            min(cfg.evidence_limit, 240),
+            api=api,
+        )
+        return False, safe
+    return True, ""
 
 
 def redispatch_pr(api: Any, cfg: UnconfirmedConfig, marker: Marker) -> dict[str, Any]:
@@ -1035,6 +1095,22 @@ def apply_transition(
                 {"state": "closed", "state_reason": close_reason},
             )
         mutated = True
+
+    # Ярлык PR (план 1.2): только drop снимает его (PR возвращается в
+    # merge-гейт). Confirm оставляет ярлык на PR: issue идёт штатным циклом,
+    # PR ждёт — это документированное поведение. Снятие best-effort: ошибка
+    # не откатывает уже применённый переход issue и не роняет цикл.
+    pr_label_removed = False
+    pr_label_warning = ""
+    if plan.action == "drop":
+        pr_label_removed, pr_label_warning = remove_pr_unconfirmed_label(
+            api, cfg, marker
+        )
+        if pr_label_warning:
+            _log(
+                f"unconfirmed-wiring: issue #{number} drop: PR-label warning: "
+                f"{pr_label_warning}"
+            )
     return Outcome(
         number,
         plan.action,
@@ -1042,6 +1118,8 @@ def apply_transition(
         mutated=mutated,
         commented=bool(plan.comment),
         redispatched=redispatched,
+        pr_label_removed=pr_label_removed,
+        pr_label_warning=pr_label_warning,
     )
 
 
@@ -1100,7 +1178,8 @@ def process_issue(
     _log(
         f"unconfirmed-wiring: issue #{number} action={outcome.action} "
         f"mutated={outcome.mutated} commented={outcome.commented} "
-        f"redispatched={outcome.redispatched}"
+        f"redispatched={outcome.redispatched} "
+        f"pr_label_removed={outcome.pr_label_removed}"
     )
     return outcome
 

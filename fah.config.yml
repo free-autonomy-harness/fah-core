@@ -55,6 +55,10 @@ unconfirmed:
     confirmed: confirmed
     dropped: harness:unconfirmed-dropped
     normal: [harness:task]
+    # Ярлык самого PR, пока unconfirmed issue не разобран (план 1.2):
+    # ставится при создании issue (dispatch merge-failure), снимается при
+    # drop (unconfirmed_wiring). Env-оверрайд: HARNESS_UNCONFIRMED_PR_LABEL.
+    pr_unconfirmed: harness:unconfirmed
   has_merge_access: false
   limits:
     # Сколько open unconfirmed issue разбирать за один прогон (старейшие).

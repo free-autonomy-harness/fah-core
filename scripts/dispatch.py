@@ -88,6 +88,7 @@ from scripts.unconfirmed_issue import (  # noqa: E402
     build_issue_body as build_unconfirmed_issue_body,
     build_issue_title as build_unconfirmed_issue_title,
     plan_unconfirmed_action,
+    resolve_pr_unconfirmed_label,
 )
 from scripts.unconfirmed_triage import (  # noqa: E402
     build_triage_comment as build_unconfirmed_triage_comment,
@@ -5184,10 +5185,80 @@ def _merge_failure_escalation_issue(
     return exact or same_pr
 
 
+def _merge_failure_pr_label() -> str:
+    """Имя ярлыка PR (план 1.2): env -> fah.config.yml -> константа.
+
+    Читается на каждом создании issue (не кешируется сверх общего кеша
+    конфига): env-оверрайд HARNESS_UNCONFIRMED_PR_LABEL действует и в тестах.
+    """
+    cfg = _load_fah_config()
+    return resolve_pr_unconfirmed_label(cfg if isinstance(cfg, dict) else {}, os.environ)
+
+
+def _merge_failure_label_pr(
+    api: GitHub, repo: str, pr: int, label: str
+) -> bool:
+    """Best-effort повесить ярлык на PR после создания unconfirmed issue.
+
+    GitHub-ярлыки PR = issue-ярлыки (POST /repos/{owner}/{repo}/issues/{pr}/labels),
+    поэтому хватает права issues:write, которое уже есть у job'а
+    merge-failure. Повторное добавление существующего ярлыка идемпотентно.
+    Ошибка (403/404/сеть) НЕ откатывает созданный issue и не меняет код
+    возврата: логируется redacted warning со статусом, issue остаётся.
+    """
+    if not label:
+        return False
+    if not repo or isinstance(pr, bool) or not isinstance(pr, int) or pr <= 0:
+        log("merge-failure: PR-ярлык не добавлен: нет координат PR в сигнале")
+        return False
+    adder = getattr(api, "add_labels", None)
+    if not callable(adder):
+        log(
+            f"merge-failure: PR {repo}#{pr} ярлык {label!r} не добавлен: "
+            "у клиента нет add_labels (issue создан)"
+        )
+        return False
+    try:
+        adder(repo, pr, [label])
+    except HarnessError as exc:
+        status = getattr(exc, "status", None)
+        reason = redact_secrets(
+            redact_secret_values(str(exc) or type(exc).__name__)
+        )[:160]
+        log(
+            f"merge-failure: PR {repo}#{pr} ярлык {label!r} не добавлен "
+            f"(HTTP {status or 'error'}, issue создан): {reason}"
+        )
+        return False
+    except Exception as exc:  # noqa: BLE001 — ярлык PR best-effort, issue важнее
+        reason = redact_secrets(
+            redact_secret_values(str(exc) or type(exc).__name__)
+        )[:160]
+        log(
+            f"merge-failure: PR {repo}#{pr} ярлык {label!r} не добавлен "
+            f"({type(exc).__name__}, issue создан): {reason}"
+        )
+        return False
+    log(f"merge-failure: PR {repo}#{pr} помечен ярлыком {label!r}")
+    return True
+
+
 def _merge_failure_create_issue(
-    api: GitHub, core_repo: str, plan_signal: Mapping[str, Any], action: Any
+    api: GitHub,
+    core_repo: str,
+    plan_signal: Mapping[str, Any],
+    action: Any,
+    *,
+    repo: str = "",
+    pr: int = 0,
 ) -> int:
-    """Создать unconfirmed issue; успех подтверждается только ответом API."""
+    """Создать unconfirmed issue; успех подтверждается только ответом API.
+
+    После успешного создания issue на PR вешается ярлык
+    ``unconfirmed.labels.pr_unconfirmed`` (``harness:unconfirmed`` по
+    умолчанию, план 1.2) — best-effort: ошибка ярлыка логируется, но issue
+    уже создан и код возврата 0.
+    """
     title = build_unconfirmed_issue_title(plan_signal)
     body = build_unconfirmed_issue_body(plan_signal, action.marker)
     try:
@@ -5216,6 +5287,9 @@ def _merge_failure_create_issue(
         f"merge-failure: unconfirmed issue создан #{number} "
         f"class={action.error_class}"
     )
+    # Ярлык PR — только ПОСЛЕ успешного создания issue (план 1.2); ошибка
+    # ярлыка не откатывает issue и не меняет успешный код возврата.
+    _merge_failure_label_pr(api, repo, pr, _merge_failure_pr_label())
     return 0
 
 
@@ -5252,7 +5326,9 @@ def handle_merge_failure(api: GitHub, core_repo: str, payload: Any) -> int:
         log("merge-failure: планировщик не вернул решение -- issue не создаётся")
         return 1
     if action.action == "create":
-        return _merge_failure_create_issue(api, core_repo, plan_signal, action)
+        return _merge_failure_create_issue(
+            api, core_repo, plan_signal, action, repo=repo, pr=pr
+        )
     if action.action == "escalate":
         issue = _merge_failure_escalation_issue(existing, action.marker, repo, pr)
         if issue is None:
