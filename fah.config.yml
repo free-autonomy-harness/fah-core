@@ -42,3 +42,41 @@ providers:
     queue: issue
   subq:
     limit: 5
+
+# U6: wiring unconfirmed-issue (scripts/unconfirmed_wiring.py). Только имена
+# и лимиты, секретов нет. Env-оверрайды HARNESS_UNCONFIRMED_* имеют приоритет
+# (см. scripts/unconfirmed_wiring.py: ENV_*), мусорное значение игнорируется.
+# has_merge_access по умолчанию false (консервативно: без мутаций лейблов,
+# только escalate/keep); включается осознанно здесь или env
+# HARNESS_UNCONFIRMED_HAS_MERGE_ACCESS=true.
+unconfirmed:
+  labels:
+    unconfirmed: unconfirmed
+    confirmed: confirmed
+    dropped: harness:unconfirmed-dropped
+    normal: [harness:task]
+  has_merge_access: false
+  limits:
+    # Сколько open unconfirmed issue разбирать за один прогон (старейшие).
+    max_issues: 20
+    # Таймаут одного GitHub API запроса, сек.
+    request_timeout: 30
+    # Максимум страниц на списки статусов/check-runs.
+    max_pages: 5
+    # Бюджет evidence/комментария (символов).
+    evidence_limit: 500
+  verification:
+    # Обязательные commit-status контексты на exact head маркера.
+    required_statuses: [harness/verify, external/verify]
+    meta_review_check: meta-review
+    # mergeable_state, при которых PR считается здоровым (reproduced=false).
+    healthy_mergeable_states: [clean, has_hooks]
+    # mergeable_state, означающие «ещё не готов» (reproduced=true).
+    failure_mergeable_states: [dirty, blocked, behind, draft, unstable]
+  redispatch:
+    # Возврат PR в merge-гейт при drop: repository_dispatch, НЕ merge.
+    # event_type producer-complete слушает manage / merge-train; target —
+    # роль из карты repos выше или полное owner/name.
+    enabled: true
+    target: manage
+    event_type: producer-complete

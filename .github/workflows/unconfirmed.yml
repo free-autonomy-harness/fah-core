@@ -1,0 +1,58 @@
+name: core / unconfirmed
+# U6: периодическая самопроверка open issue с лейблом `unconfirmed` и
+# применение перехода (confirm/drop/escalate) через scripts/unconfirmed_wiring.py.
+# Отдельный workflow, а не job в dispatch.yml: issues: write нужен только
+# этому контуру, права остальных workflow не расширяются. Лейблы, лимиты,
+# проверки и событие/цель redispatch — в fah.config.yml (секция unconfirmed),
+# env-оверрайды HARNESS_UNCONFIRMED_*. При drop PR возвращается в merge-гейт
+# сигналом repository_dispatch (не merge) в fah-manage-settings.
+on:
+  schedule:
+    # Реже основного dispatch (*/15): окно самопроверки; cron — страховка,
+    # запуск идемпотентен (повторный проход по обработанным — noop).
+    - cron: "41 */2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: core-unconfirmed
+  cancel-in-progress: false
+
+jobs:
+  unconfirmed:
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: GitHub App token
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Unconfirmed self-check and transitions
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          # Флаг merge-доступа: пусто -> значение из fah.config.yml (false:
+          # консервативно, только escalate/keep без мутаций лейблов).
+          HARNESS_UNCONFIRMED_HAS_MERGE_ACCESS: ${{ vars.HARNESS_UNCONFIRMED_HAS_MERGE_ACCESS || '' }}
+        run: python scripts/unconfirmed_wiring.py
