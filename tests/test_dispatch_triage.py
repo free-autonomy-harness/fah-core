@@ -1954,7 +1954,7 @@ class Harness2TriageTest(unittest.TestCase):
             calls.append({"model": model, "api_key": api_key})
             return '{"action": "label", "target": "fain", "repo_name": "", "labels": []}'
 
-        env = self._env({"NVIDIA_API_KEY": "vk-h2-disabled-secret"})
+        env = self._env({"NVIDIA_API_KEY": "k-h2-dis"})
         with mock.patch.dict(os.environ, env, clear=True), \
              mock.patch.object(
                  dispatch, "_load_fah_config",
@@ -1972,7 +1972,7 @@ class Harness2TriageTest(unittest.TestCase):
             calls.append(model)
             return '{"action": "clarify"}'
 
-        env = self._env({"NVIDIA_API_KEY": "vk-h2-absent-secret"})
+        env = self._env({"NVIDIA_API_KEY": "k-h2-absent"})
         with mock.patch.dict(os.environ, env, clear=True), \
              mock.patch.object(dispatch, "_load_fah_config", return_value={}), \
              mock.patch.object(dispatch, "call_triage_model", side_effect=fake_call):
@@ -2005,8 +2005,8 @@ class Harness2TriageTest(unittest.TestCase):
             )
 
         env = self._env({
-            "NVIDIA_API_KEY_1": "vk-h2-cand-one-secret",
-            "NVIDIA_API_KEY_3": "vk-h2-cand-two-secret",
+            "NVIDIA_API_KEY_1": "k-h2-c1",
+            "NVIDIA_API_KEY_3": "k-h2-c2",
             "HARNESS_TRIAGE_MODEL": "route/env-override",
         })
         with mock.patch.dict(os.environ, env, clear=True), \
@@ -2019,7 +2019,7 @@ class Harness2TriageTest(unittest.TestCase):
         self.assertEqual(len(assembler_calls), 1)
         self.assertEqual(
             sorted(key for _, key in candidate_calls),
-            ["vk-h2-cand-one-secret", "vk-h2-cand-two-secret"],
+            ["k-h2-c1", "k-h2-c2"],
         )
         # HARNESS_TRIAGE_MODEL применяется ко всем вызовам без изменения семантики.
         self.assertEqual({model for model, _ in candidate_calls}, {"route/env-override"})
@@ -2041,7 +2041,7 @@ class Harness2TriageTest(unittest.TestCase):
             seen.append(("cand", model))
             return '{"action": "clarify"}'
 
-        env = self._env({"NVIDIA_API_KEY": "vk-h2-alias-secret"})
+        env = self._env({"NVIDIA_API_KEY": "k-h2-alias"})
         cfg = self._config(
             candidate_models=["cand_a", "cand_b"],
             assembler_model="asm",
@@ -2069,7 +2069,7 @@ class Harness2TriageTest(unittest.TestCase):
             calls.append("asm" if system_prompt and "ассемблер" in system_prompt else "cand")
             return next(answers)
 
-        env = self._env({"NVIDIA_API_KEY": "vk-h2-plurality-secret"})
+        env = self._env({"NVIDIA_API_KEY": "k-h2-pl"})
         with mock.patch.dict(os.environ, env, clear=True), \
              mock.patch.object(
                  dispatch, "_load_fah_config",
@@ -2092,7 +2092,7 @@ class Harness2TriageTest(unittest.TestCase):
         def fake_call(text, *, model, api_key, system_prompt=None, **kwargs):
             return next(answers)
 
-        env = self._env({"NVIDIA_API_KEY": "vk-h2-tie-secret"})
+        env = self._env({"NVIDIA_API_KEY": "k-h2-tie"})
         with mock.patch.dict(os.environ, env, clear=True), \
              mock.patch.object(dispatch, "_load_fah_config", return_value=self._config()), \
              mock.patch.object(dispatch, "call_triage_model", side_effect=fake_call):
@@ -2112,7 +2112,7 @@ class Harness2TriageTest(unittest.TestCase):
                 raise HarnessError("assembler down")
             return next(answers)
 
-        env = self._env({"NVIDIA_API_KEY": "vk-h2-asm-error-secret"})
+        env = self._env({"NVIDIA_API_KEY": "k-h2-asm"})
         with mock.patch.dict(os.environ, env, clear=True), \
              mock.patch.object(dispatch, "_load_fah_config", return_value=self._config()), \
              mock.patch.object(dispatch, "call_triage_model", side_effect=fake_call):
@@ -2127,13 +2127,13 @@ class Harness2TriageTest(unittest.TestCase):
             if system_prompt and "ассемблер" in system_prompt:
                 seen_asm.append(1)
                 return '{"action": "clarify"}'
-            if api_key == "vk-h2-down-secret":
+            if api_key == "k-h2-down":
                 raise HarnessError("network down")
             return "garbage"
 
         env = self._env({
-            "NVIDIA_API_KEY_1": "vk-h2-down-secret",
-            "NVIDIA_API_KEY_3": "vk-h2-garbage-secret",
+            "NVIDIA_API_KEY_1": "k-h2-down",
+            "NVIDIA_API_KEY_3": "k-h2-garb",
         })
         with mock.patch.dict(os.environ, env, clear=True), \
              mock.patch.object(dispatch, "_load_fah_config", return_value=self._config()), \
@@ -2149,7 +2149,7 @@ class Harness2TriageTest(unittest.TestCase):
             calls.append(model)
             return '{"action": "clarify"}'
 
-        env = self._env({"NVIDIA_API_KEY": "vk-h2-garbage-config-secret"})
+        env = self._env({"NVIDIA_API_KEY": "k-h2-gcfg"})
         buf = io.StringIO()
         for garbage in (
             "not-a-mapping",
@@ -2172,7 +2172,7 @@ class Harness2TriageTest(unittest.TestCase):
             self.assertEqual(decision["action"], "clarify")
             self.assertEqual(len(calls), 1)
         self.assertIn("triage harness2:", buf.getvalue())
-        self.assertNotIn("vk-h2-garbage-config-secret", buf.getvalue())
+        self.assertNotIn("k-h2-gcfg", buf.getvalue())
 
     def test_garbage_env_overrides_fail_soft_to_single_call(self) -> None:
         calls: list[str] = []
@@ -2181,7 +2181,7 @@ class Harness2TriageTest(unittest.TestCase):
             calls.append(model)
             return '{"action": "clarify"}'
 
-        env_base = {"NVIDIA_API_KEY": "vk-h2-env-junk-secret"}
+        env_base = {"NVIDIA_API_KEY": "k-h2-ejunk"}
         cases = [
             ("HARNESS_TRIAGE_HARNESS2_ENABLED", "junk"),
             ("HARNESS_TRIAGE_HARNESS2_ENABLED", "2"),
@@ -2200,7 +2200,7 @@ class Harness2TriageTest(unittest.TestCase):
                 decision = dispatch._llm_triage("Задача")
             self.assertEqual(decision["action"], "clarify")
             self.assertEqual(len(calls), 1)
-        self.assertNotIn("vk-h2-env-junk-secret", buf.getvalue())
+        self.assertNotIn("k-h2-ejunk", buf.getvalue())
 
     def test_env_override_enables_harness2(self) -> None:
         calls: list[str] = []
@@ -2213,7 +2213,7 @@ class Harness2TriageTest(unittest.TestCase):
             return '{"action": "clarify"}'
 
         env = self._env({
-            "NVIDIA_API_KEY": "vk-h2-env-enable-secret",
+            "NVIDIA_API_KEY": "k-h2-een",
             "HARNESS_TRIAGE_HARNESS2_ENABLED": "1",
             "HARNESS_TRIAGE_CANDIDATES": "2",
         })
@@ -2228,8 +2228,8 @@ class Harness2TriageTest(unittest.TestCase):
         self.assertEqual(calls, ["cand", "cand", "asm"])
 
     def test_secrets_never_leak_in_logs_or_assembler_prompt(self) -> None:
-        q1 = "vk-h2-secret-one-do-not-leak"
-        q3 = "vk-h2-secret-two-do-not-leak"
+        q1 = "k-h2-one"
+        q3 = "k-h2-two"
         prompts: list[str] = []
 
         def fake_call(text, *, model, api_key, system_prompt=None, user_prompt=None, **kwargs):
@@ -2271,7 +2271,7 @@ class Harness2TriageTest(unittest.TestCase):
 
         # Конфиг сломан для select_secret_name (queue=service), но это не
         # должно ронять dispatch: кандидаты недоступны → None (fail-soft).
-        env = self._env({"NVIDIA_API_KEY_1": "vk-h2-bad-config-secret"})
+        env = self._env({"NVIDIA_API_KEY_1": "k-h2-bad"})
         with mock.patch.dict(os.environ, env, clear=True), \
              mock.patch.object(dispatch, "_load_fah_config", return_value={
                  "providers": {"nvidia": {"queue": "service"}},
