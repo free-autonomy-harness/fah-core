@@ -84,15 +84,31 @@ class FakeAPI:
         list_error: Exception | None = None,
         create_error: Exception | None = None,
         comment_error: Exception | None = None,
+        add_labels_error: Exception | None = None,
+        has_add_labels: bool = True,
     ) -> None:
         self.existing = list(existing or [])
         self.list_error = list_error
         self.create_error = create_error
         self.comment_error = comment_error
+        self.add_labels_error = add_labels_error
+        self.has_add_labels = has_add_labels
         self.list_calls: list[tuple[str, dict]] = []
         self.created: list[dict] = []
         self.comments: list[dict] = []
         self.labels: list[tuple[str, str]] = []
+        self.added_labels: list[tuple[str, int, list[str]]] = []
+        if not has_add_labels:
+            # Минимальный клиент без add_labels: dispatch обязан деградировать
+            # в warning и всё равно вернуть успех создания issue.
+            self.add_labels = None  # type: ignore[assignment]
+
+    def add_labels(self, repo: str, number: int, names):
+        if self.add_labels_error is not None:
+            raise self.add_labels_error
+        names = list(names)
+        self.added_labels.append((repo, number, names))
+        return [{"name": name} for name in names]
 
     def list_issues(self, repo: str, **kwargs):
         self.list_calls.append((repo, kwargs))
@@ -273,6 +289,95 @@ class MergeFailureHandlerTest(unittest.TestCase):
             api.list_calls,
             [(CORE, {"labels": "unconfirmed", "state": "open", "limit": "all"})],
         )
+        # План 1.2: после создания issue на PR (repo/pr из сигнала) повешен
+        # ярлык harness:unconfirmed (дефолт константы/конфига).
+        self.assertEqual(api.added_labels, [(PR_REPO, 7, ["harness:unconfirmed"])])
+        self.assertIn("harness:unconfirmed", output)
+        self.assertIn(f"{PR_REPO}#7", output)
+
+    def test_pr_label_from_env_override(self) -> None:
+        api = FakeAPI()
+        env = {"HARNESS_UNCONFIRMED_PR_LABEL": "custom:waiting"}
+        with mock.patch.dict(os.environ, env, clear=False):
+            code, output = self.run_handler(valid_signal(), api)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(api.created), 1)
+        self.assertEqual(api.added_labels, [(PR_REPO, 7, ["custom:waiting"])])
+        self.assertIn("custom:waiting", output)
+
+    def test_pr_label_from_config_override(self) -> None:
+        api = FakeAPI()
+        cfg = {
+            "owner": "free-autonomy-harness",
+            "repos": {"manage": "fah-manage-settings"},
+            "unconfirmed": {"labels": {"pr_unconfirmed": "cfg:waiting"}},
+        }
+        with mock.patch.object(
+            dispatch, "_load_fah_config", return_value=cfg
+        ), mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HARNESS_UNCONFIRMED_PR_LABEL", None)
+            code, output = self.run_handler(valid_signal(), api)
+        self.assertEqual(code, 0)
+        self.assertEqual(api.added_labels, [(PR_REPO, 7, ["cfg:waiting"])])
+        self.assertIn("cfg:waiting", output)
+
+    def test_pr_label_failure_is_fail_soft_issue_still_created(self) -> None:
+        api = FakeAPI(
+            add_labels_error=GitHubError(
+                403, "Resource not accessible by integration"
+            )
+        )
+        code, output = self.run_handler(valid_signal(), api)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(api.created), 1, "issue уже создан — не откатывается")
+        self.assertEqual(api.added_labels, [])
+        self.assertIn("403", output)
+        self.assertIn("issue создан", output)
+        self.assertIn("harness:unconfirmed", output)
+
+    def test_pr_label_failure_masks_secret_in_warning(self) -> None:
+        secret = "ghp_" + "a1b2c3d4e5" * 3
+        api = FakeAPI(add_labels_error=RuntimeError(f"boom token={secret}"))
+        code, output = self.run_handler(valid_signal(), api)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(api.created), 1)
+        self.assertNotIn(secret, output)
+        self.assertIn("issue создан", output)
+
+    def test_pr_label_404_is_fail_soft(self) -> None:
+        api = FakeAPI(add_labels_error=GitHubError(404, "Not Found"))
+        code, output = self.run_handler(valid_signal(), api)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(api.created), 1)
+        self.assertIn("404", output)
+        self.assertIn("issue создан", output)
+
+    def test_no_pr_label_when_issue_not_created(self) -> None:
+        # content/duplicate/403 на create -> ярлык на PR не вешается.
+        api = FakeAPI()
+        code, _ = self.run_handler(valid_signal(error_class="content"), api)
+        self.assertEqual(code, 0)
+        self.assertEqual(api.added_labels, [])
+        api_dup = FakeAPI(
+            [existing_issue(marker=build_marker(f"{PR_REPO}#7", HEAD, "infra"))]
+        )
+        code, _ = self.run_handler(valid_signal(), api_dup)
+        self.assertEqual(code, 0)
+        self.assertEqual(api_dup.added_labels, [])
+        api_forbidden = FakeAPI(
+            create_error=GitHubError(403, "Resource not accessible by integration")
+        )
+        code, _ = self.run_handler(valid_signal(), api_forbidden)
+        self.assertEqual(code, 1)
+        self.assertEqual(api_forbidden.added_labels, [])
+
+    def test_pr_label_not_added_when_client_lacks_add_labels(self) -> None:
+        api = FakeAPI(has_add_labels=False)
+        code, output = self.run_handler(valid_signal(), api)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(api.created), 1)
+        self.assertIn("add_labels", output)
+        self.assertIn("issue создан", output)
 
     def test_duplicate_marker_is_noop(self) -> None:
         marker = build_marker(f"{PR_REPO}#7", HEAD, "infra")

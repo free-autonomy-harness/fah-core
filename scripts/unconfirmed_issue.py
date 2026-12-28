@@ -35,6 +35,7 @@ triage-переходы ``confirmed``/``dropped`` — это wiring срезов
 """
 from __future__ import annotations
 
+import os
 import re
 import sys
 from dataclasses import dataclass
@@ -60,6 +61,36 @@ DEFAULT_CAP = 3
 UNCONFIRMED_LABEL = "unconfirmed"
 CONFIRMED_LABEL = "confirmed"
 DROPPED_LABEL = "harness:unconfirmed-dropped"
+# Ярлык самого PR, пока unconfirmed issue не разобран (план 1.2): ставится
+# при создании issue, снимается при drop. Имя переопределяется конфигом
+# (fah.config.yml: unconfirmed.labels.pr_unconfirmed) и env.
+PR_UNCONFIRMED_LABEL = "harness:unconfirmed"
+ENV_PR_UNCONFIRMED_LABEL = "HARNESS_UNCONFIRMED_PR_LABEL"
+
+def resolve_pr_unconfirmed_label(
+    config: Mapping[str, Any] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """Имя ярлыка PR для unconfirmed-issue: env -> конфиг -> константа.
+
+    Приоритет: непустой env ``HARNESS_UNCONFIRMED_PR_LABEL`` -> секция
+    ``unconfirmed.labels.pr_unconfirmed`` из fah.config.yml -> дефолт
+    :data:`PR_UNCONFIRMED_LABEL`. Чистая функция без сети; мусорные значения
+    (не строки/пустые) игнорируются и дают следующий уровень.
+    """
+    env_map = os.environ if environ is None else environ
+    env_value = str(env_map.get(ENV_PR_UNCONFIRMED_LABEL) or "").strip()
+    if env_value:
+        return env_value
+    cfg = config if isinstance(config, Mapping) else {}
+    section = cfg.get("unconfirmed")
+    labels = section.get("labels") if isinstance(section, Mapping) else None
+    if isinstance(labels, Mapping):
+        configured = labels.get("pr_unconfirmed")
+        if isinstance(configured, str) and configured.strip():
+            return configured.strip()
+    return PR_UNCONFIRMED_LABEL
+
 
 MARKER_OPEN = "<!-- unconfirmed:"
 MARKER_CLOSE = " -->"
