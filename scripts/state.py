@@ -45,7 +45,12 @@ def load_state(raw: str) -> dict[str, Any]:
             raise HarnessError(f"cannot read state file {path}: {exc}") from exc
     else:
         text = raw
-    data = json.loads(text)
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError) as exc:
+        # ValueError: JSONDecodeError и лимит 4300 цифр у int; RecursionError:
+        # глубокая вложенность. Внешний --state: доменная ошибка, не трейсбек.
+        raise HarnessError(f"state is not valid JSON: {exc}") from exc
     if not isinstance(data, dict):
         raise HarnessError("state must be a JSON object")
     plan = data.get("plan")
@@ -57,7 +62,8 @@ def load_state(raw: str) -> dict[str, Any]:
         try:
             # Та же терпимость, что у normalize_state: "2.0" из модели — это 2.
             data["iteration"] = int(float(data["iteration"]))
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
+            # OverflowError — 1e999 из json.loads парсится в inf.
             raise HarnessError("state.iteration must be an integer") from exc
     return data
 

@@ -886,8 +886,11 @@ def _merged_pull(api: GitHub, repo: str, number: int) -> dict[str, Any] | None:
         print(f"[merge] cannot re-read PR #{number}: {exc}", file=sys.stderr)
         return None
     merge_sha = str(current.get("merge_commit_sha") or "")
-    state = str(current.get("state") or "").lower()
-    if merge_sha and (current.get("merged") or state == "closed"):
+    # GitHub отдаёт непустой merge_commit_sha и у ЗАКРЫТОГО БЕЗ MERGE PR
+    # (sha тестового merge-коммита, например cli/cli#15474: closed,
+    # merged=false, merge_commit_sha заполнен). state == "closed" сам по себе
+    # не доказывает merge: успех — только при явном merged is True.
+    if merge_sha and current.get("merged") is True:
         return {
             "merged": True,
             "sha": merge_sha,
