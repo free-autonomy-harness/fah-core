@@ -26,7 +26,7 @@ import sys
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -165,12 +165,31 @@ def validate_patch_text(patch: str, component: str) -> str:
     return new_path
 
 
+def _redaction_values(redact: str | Iterable[str] | None) -> list[str]:
+    """Секреты для вычищения из stderr: строки/итерируемое, длинные первыми.
+
+    Длинные значения первыми: полный URL с токеном заменяется целиком, а не
+    оставляет ``https://x-access-token:***@github.com/...``.
+    """
+    if redact is None:
+        return []
+    if isinstance(redact, str):
+        raw_values = [redact]
+    else:
+        raw_values = [str(item) for item in redact if item]
+    values = [value for value in raw_values if value]
+    # Дедупликация с сохранением порядка; длинное значение — раньше короткого.
+    unique = list(dict.fromkeys(values))
+    unique.sort(key=len, reverse=True)
+    return unique
+
+
 def _run_git(
     args: list[str],
     *,
     cwd: Path,
     input_text: str | None = None,
-    redact: str | None = None,
+    redact: str | Iterable[str] | None = None,
 ) -> str:
     try:
         result = subprocess.run(
@@ -185,8 +204,8 @@ def _run_git(
         raise HarnessError("git executable is required") from exc
     if result.returncode != 0:
         message = (result.stderr or result.stdout or "unknown git error").strip()
-        if redact:
-            message = message.replace(redact, "***")
+        for secret in _redaction_values(redact):
+            message = message.replace(secret, "***")
         raise HarnessError(f"git {args[0]} failed: {message}")
     return result.stdout
 
@@ -479,10 +498,13 @@ def run_edit(
             + quote(token, safe="")
             + f"@github.com/{work_repo}.git"
         )
+    # Git может показать URL пуша в stderr как есть, а может — с
+    # percent-encoded токеном (quote(token, safe="")), поэтому вычищаем оба
+    # варианта и полный URL с токеном, а не только raw token.
     _run_git(
         ["push", push_url, f"HEAD:refs/heads/{branch}"],
         cwd=work_checkout,
-        redact=token,
+        redact=(token, quote(token, safe=""), push_url),
     )
 
     payload = build_pr_payload(

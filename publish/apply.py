@@ -52,8 +52,17 @@ def has_staged_changes(repo_dir: Path) -> bool:
 
 
 def take_state(repo_dir: Path) -> dict[str, Any] | None:
-    """Взять harness-state.json из патча и убрать его из коммита/target."""
+    """Взять harness-state.json из патча и убрать его из коммита/target.
+
+    Симлинк отвергается fail-closed до чтения: патч агента мог подменить
+    harness-state.json симлинком на файл вне target (например, секрет на
+    раннере), и read_json прочитал бы его содержимое.
+    """
     path = repo_dir / "harness-state.json"
+    if path.is_symlink():
+        raise HarnessError(
+            "harness-state.json is a symlink; refusing to follow it"
+        )
     if not path.exists():
         return None
     try:

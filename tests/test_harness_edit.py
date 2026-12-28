@@ -13,10 +13,13 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from urllib.parse import quote  # noqa: E402
+
 from scripts.common import HarnessError  # noqa: E402
 from scripts.harness_edit import (  # noqa: E402
     COMPONENT_FILES,
     PR_LABEL,
+    _run_git,
     build_pr_payload,
     run_edit,
     validate_patch_text,
@@ -271,6 +274,84 @@ class HarnessEditTest(unittest.TestCase):
         self.assertIn("run-123", payload["body"])
         self.assertEqual(payload["labels"], [PR_LABEL])
         self.assertFalse(payload["merge"])
+
+    def test_run_git_redacts_percent_encoded_token_in_push_stderr(self) -> None:
+        """Push URL содержит quote(token, safe=""): он тоже не должен утечь."""
+        token = "ghs_secret/token+with=special"
+        encoded = quote(token, safe="")
+        self.assertNotEqual(token, encoded)
+        url = f"https://x-access-token:{encoded}@github.com/owner/fah-work.git"
+        failed = subprocess.CompletedProcess(
+            ["git", "push"],
+            1,
+            stdout="",
+            stderr=(
+                f"remote: error: authentication failed for {url}\n"
+                f"fatal: unable to access 'https://x-access-token:{token}@github.com/owner/fah-work.git/': 403\n"
+            ),
+        )
+        with mock.patch("scripts.harness_edit.subprocess.run", return_value=failed):
+            with self.assertRaises(HarnessError) as caught:
+                _run_git(
+                    ["push", url, "HEAD:refs/heads/x"],
+                    cwd=self.work,
+                    redact=(token, encoded, url),
+                )
+        message = str(caught.exception)
+        self.assertNotIn(token, message)
+        self.assertNotIn(encoded, message)
+        self.assertIn("***", message)
+
+    def test_run_edit_push_redaction_includes_encoded_token_and_url(self) -> None:
+        """run_edit обязан передать в redact encoded token и полный URL пуша."""
+        token = "ghs_secret/token+with=special"
+        encoded = quote(token, safe="")
+        self._change("scripts/prompt.md", "# Prompt\n\nPush redaction.\n")
+        patch = self._patch("scripts/prompt.md")
+        self._reset()
+
+        seen: dict[str, Any] = {}
+        real_run_git = __import__(
+            "scripts.harness_edit", fromlist=["_run_git"]
+        )._run_git
+
+        def spy(args, **kwargs):
+            if args and args[0] == "push":
+                seen["args"] = list(args)
+                seen["redact"] = kwargs.get("redact")
+                raise HarnessError("git push failed: simulated")
+            return real_run_git(args, **kwargs)
+
+        with mock.patch("scripts.harness_edit._run_git", side_effect=spy):
+            with self.assertRaises(HarnessError):
+                self._run(patch, token=token, remote_url=None)
+        redact = seen.get("redact")
+        self.assertIsNotNone(redact)
+        redacted = list(redact) if isinstance(redact, (list, tuple, set)) else [redact]
+        self.assertIn(token, redacted)
+        self.assertIn(encoded, redacted)
+        self.assertTrue(
+            any(
+                isinstance(item, str)
+                and item.startswith("https://x-access-token:")
+                and encoded in item
+                for item in redacted
+            ),
+            redacted,
+        )
+        # После сбоя push ветка не остаётся закоммиченной в рабочем дереве PR.
+        self.assertEqual(self.gh.created, [])
+
+    def test_run_git_success_output_is_byte_for_byte(self) -> None:
+        output = "abc\n" * 10
+        ok = subprocess.CompletedProcess(
+            ["git", "status"], 0, stdout=output, stderr=""
+        )
+        with mock.patch("scripts.harness_edit.subprocess.run", return_value=ok):
+            result = _run_git(
+                ["status"], cwd=self.work, redact=("tok", "tok")
+            )
+        self.assertEqual(result, output)
 
     def test_patch_applies_cleanly(self) -> None:
         self._change("scripts/prompt.md", "# Prompt\n\nApplies cleanly.\n")

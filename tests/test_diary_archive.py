@@ -7,10 +7,13 @@ state/progress-комментарии не трогаются никогда; о
 """
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -249,6 +252,111 @@ class MarkersMatchSourcesTest(unittest.TestCase):
         )
         self.assertEqual(diary_archive.STATE_MARKER, STATE_MARKER)
         self.assertEqual(diary_archive.PROGRESS_MARKER, PROGRESS_MARKER)
+
+
+class HttpSafetyTest(unittest.TestCase):
+    def test_cross_host_redirect_drops_authorization(self) -> None:
+        seen: list[tuple[str, str | None]] = []
+
+        class Second(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                seen.append(("second", self.headers.get("Authorization")))
+                body = json.dumps([{"node_id": "n1", "body": "x"}]).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):  # noqa: D401
+                return
+
+        second = ThreadingHTTPServer(("127.0.0.1", 0), Second)
+
+        class First(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                seen.append(("first", self.headers.get("Authorization")))
+                self.send_response(302)
+                self.send_header(
+                    "Location",
+                    f"http://127.0.0.1:{second.server_address[1]}/comments",
+                )
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):  # noqa: D401
+                return
+
+        first = ThreadingHTTPServer(("127.0.0.1", 0), First)
+        for srv in (first, second):
+            threading.Thread(
+                target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+            ).start()
+        self.addCleanup(first.server_close)
+        self.addCleanup(second.server_close)
+        self.addCleanup(first.shutdown)
+        self.addCleanup(second.shutdown)
+
+        gh = diary_archive.GitHub(
+            token="tok-secret", api=f"http://127.0.0.1:{first.server_address[1]}"
+        )
+        payload = gh._request("GET", "/comments")
+        self.assertEqual(payload, [{"node_id": "n1", "body": "x"}])
+        self.assertEqual(
+            seen,
+            [("first", "Bearer tok-secret"), ("second", None)],
+        )
+
+    def test_oversized_response_is_rejected(self) -> None:
+        class FakeResponse:
+            def __init__(self, raw: bytes) -> None:
+                self.raw = raw
+                self.requested: list[int] = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, amount: int = -1) -> bytes:
+                self.requested.append(amount)
+                return self.raw[:amount]
+
+        raw = b'{"x": "' + b"a" * (diary_archive.MAX_RESPONSE_BYTES + 1) + b'"}'
+        response = FakeResponse(raw)
+        with mock.patch.object(
+            diary_archive._HTTP_OPENER, "open", return_value=response
+        ):
+            with self.assertRaises(diary_archive.GitHubError) as caught:
+                diary_archive.GitHub(token="tok")._request("GET", "/comments")
+        self.assertIn("exceeds", str(caught.exception))
+        self.assertEqual(response.requested, [diary_archive.MAX_RESPONSE_BYTES + 1])
+
+    def test_response_at_limit_is_accepted(self) -> None:
+        class FakeResponse:
+            def __init__(self, raw: bytes) -> None:
+                self.raw = raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, amount: int = -1) -> bytes:
+                return self.raw[:amount]
+
+        prefix = b'{"x": "'
+        suffix = b'"}'
+        fill = b"a" * (diary_archive.MAX_RESPONSE_BYTES - len(prefix) - len(suffix))
+        raw = prefix + fill + suffix
+        self.assertEqual(len(raw), diary_archive.MAX_RESPONSE_BYTES)
+        with mock.patch.object(
+            diary_archive._HTTP_OPENER, "open", return_value=FakeResponse(raw)
+        ):
+            payload = diary_archive.GitHub(token="tok")._request("GET", "/comments")
+        self.assertEqual(payload["x"], fill.decode("ascii"))
 
 
 class CliTest(unittest.TestCase):
