@@ -435,6 +435,21 @@ def _is_fresh(created_at: str, since: str) -> bool:
     return created >= floor
 
 
+def _trusted_live_url(status_url: str, expected_prefix: str) -> bool:
+    """target_url статуса live-проверки привязан к trusted verify-репо?
+
+    Пустой/чужой URL не принимается (fail closed): иначе кто угодно с правом
+    писать commit status на merge SHA мог бы выдать success без live-прогона.
+    Допускается точное совпадение с префиксом или вложенный путь под ним
+    (``.../actions/runs/<id>``), но не ``.../actions-evil``.
+    """
+    status_url = str(status_url or "").strip()
+    expected = str(expected_prefix or "").strip().rstrip("/")
+    if not status_url or not expected:
+        return False
+    return status_url == expected or status_url.startswith(expected + "/")
+
+
 def wait_live_status(
     api: GitHub,
     repo: str,
@@ -450,8 +465,17 @@ def wait_live_status(
     ``combined_status`` отдаёт и старые статусы того же SHA (retry publish):
     success прошлого прогона принимался мгновенно, хотя live-проверка ещё не
     отработала. Фильтруем по ``created_at >= since`` (момент dispatch),
-    сверяем sha combined-ответа и ``target_url`` статуса.
+    сверяем sha combined-ответа и ``target_url`` статуса. ``target_url``
+    обязателен и должен лежать под trusted-префиксом verify-репо
+    (``https://github.com/<verify_repo>/actions``): пустой/чужой URL —
+    fail closed, статус игнорируется (ни success, ни failure от него не
+    принимаются).
     """
+    if not str(target_url or "").strip():
+        raise DeploymentTimeout(
+            "live verify target_url is not configured; refusing untrusted "
+            "external/verify statuses (merge НЕ откатывается)"
+        )
     deadline = time.monotonic() + max(0, int(timeout))
     while time.monotonic() < deadline:
         # SHA-bound list source (main #266): combined_status остаётся только
@@ -471,7 +495,7 @@ def wait_live_status(
             if not _is_fresh(str(item.get("created_at") or ""), since):
                 continue
             status_url = str(item.get("target_url") or "")
-            if target_url and status_url and not status_url.startswith(target_url):
+            if not _trusted_live_url(status_url, target_url):
                 continue
             state = str(item.get("state") or "")
             if state == "success":

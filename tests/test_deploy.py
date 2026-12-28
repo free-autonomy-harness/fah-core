@@ -81,6 +81,7 @@ class FakeTarget:
             "context": "external/verify",
             "state": "pending",
             "created_at": "2026-12-14T12:00:00Z",
+            "target_url": "https://github.com/o/fah-verify/actions/runs/1",
         }
         self.paths: list[str] = []
         self.status_calls: list[tuple] = []
@@ -243,33 +244,39 @@ class WaitForDeploymentTest(unittest.TestCase):
         )
 
 
+TRUSTED_LIVE_URL = "https://github.com/o/fah-verify/actions"
+TRUSTED_STATUS_URL = TRUSTED_LIVE_URL + "/runs/5"
+
+
 class LiveStatusTest(unittest.TestCase):
+    def wait(self, api, **kwargs):
+        """Один poll с управляемым временем (timeout=0 вообще не входит в цикл)."""
+        kwargs.setdefault("target_url", TRUSTED_LIVE_URL)
+        with mock.patch(
+            "publish.deploy.time.monotonic", side_effect=[0, 0, 10_000]
+        ):
+            return wait_live_status(api, "o/r", "new", timeout=5, poll=0, **kwargs)
+
     def test_live_ignores_stale_success(self) -> None:
         """Success прошлого прогона того же SHA не должен приниматься мгновенно."""
         stale = {
             "context": "external/verify",
             "state": "success",
             "created_at": "2026-12-14T11:00:00Z",
+            "target_url": TRUSTED_STATUS_URL,
         }
         api = FakeTarget(statuses=[stale])
         with self.assertRaises(DeploymentTimeout):
-            wait_live_status(
-                api,
-                "o/r",
-                "new",
-                since="2026-12-14T12:00:00Z",
-                timeout=0,
-            )
+            self.wait(api, since="2026-12-14T12:00:00Z")
         fresh = {
             "context": "external/verify",
             "state": "success",
             "created_at": "2026-12-14T12:00:05Z",
+            "target_url": TRUSTED_STATUS_URL,
         }
         api = FakeTarget(statuses=[stale, fresh])
         self.assertEqual(
-            wait_live_status(
-                api, "o/r", "new", since="2026-12-14T12:00:00Z", poll=0
-            )["created_at"],
+            self.wait(api, since="2026-12-14T12:00:00Z")["created_at"],
             fresh["created_at"],
         )
 
@@ -280,12 +287,13 @@ class LiveStatusTest(unittest.TestCase):
                     "context": "external/verify",
                     "state": "success",
                     "created_at": "2026-12-14T12:00:05Z",
+                    "target_url": TRUSTED_STATUS_URL,
                 }
             ],
             combined_sha="other-head",
         )
         with self.assertRaises(DeploymentTimeout):
-            wait_live_status(api, "o/r", "new", timeout=0)
+            self.wait(api)
 
     def test_live_rejects_foreign_target_url(self) -> None:
         status = {
@@ -296,24 +304,68 @@ class LiveStatusTest(unittest.TestCase):
         }
         api = FakeTarget(statuses=[status])
         with self.assertRaises(DeploymentTimeout):
-            wait_live_status(
-                api,
-                "o/r",
-                "new",
-                target_url="https://github.com/o/fah-verify/actions",
-                timeout=0,
-            )
-        status["target_url"] = "https://github.com/o/fah-verify/actions/runs/5"
+            self.wait(api)
+        status["target_url"] = TRUSTED_STATUS_URL
         api = FakeTarget(statuses=[status])
-        self.assertTrue(
-            wait_live_status(
-                api,
-                "o/r",
-                "new",
-                target_url="https://github.com/o/fah-verify/actions",
-                poll=0,
+        self.assertTrue(self.wait(api))
+
+    def test_live_rejects_empty_target_url(self) -> None:
+        """P1: пустой target_url больше не принимается (fail closed)."""
+        status = {
+            "context": "external/verify",
+            "state": "success",
+            "created_at": "2026-12-14T12:00:05Z",
+            "target_url": "",
+        }
+        api = FakeTarget(statuses=[status])
+        with self.assertRaises(DeploymentTimeout):
+            self.wait(api)
+        # Отсутствие ключа target_url — тот же fail closed.
+        status.pop("target_url")
+        api = FakeTarget(statuses=[status])
+        with self.assertRaises(DeploymentTimeout):
+            self.wait(api)
+        # Пустой failure-статус без trusted URL тоже игнорируется, а не роняет gate.
+        status["state"] = "failure"
+        status["description"] = "spoofed"
+        api = FakeTarget(statuses=[status])
+        with self.assertRaises(DeploymentTimeout):
+            self.wait(api)
+
+    def test_live_rejects_foreign_host(self) -> None:
+        """Чужой host/похожий префикс: только точный trusted prefix + путь."""
+        for url in (
+            "https://evil.example/o/fah-verify/actions/runs/5",
+            "https://github.com/o/fah-verify/actions-evil/runs/5",
+            "https://github.com/o/fah-verify/actions?x=1",
+        ):
+            api = FakeTarget(
+                statuses=[
+                    {
+                        "context": "external/verify",
+                        "state": "success",
+                        "created_at": "2026-12-14T12:00:05Z",
+                        "target_url": url,
+                    }
+                ]
             )
+            with self.assertRaises(DeploymentTimeout, msg=url):
+                self.wait(api)
+
+    def test_live_requires_configured_target_url(self) -> None:
+        """Без trusted-префикса не принимается даже trusted-looking статус."""
+        api = FakeTarget(
+            statuses=[
+                {
+                    "context": "external/verify",
+                    "state": "success",
+                    "created_at": "2026-12-14T12:00:05Z",
+                    "target_url": TRUSTED_STATUS_URL,
+                }
+            ]
         )
+        with self.assertRaises(DeploymentTimeout):
+            self.wait(api, target_url="")
 
     def test_live_failure_raises_deploy_error(self) -> None:
         api = FakeTarget(
@@ -323,11 +375,12 @@ class LiveStatusTest(unittest.TestCase):
                     "state": "failure",
                     "description": "Loading remains",
                     "created_at": "2026-12-14T12:00:05Z",
+                    "target_url": TRUSTED_STATUS_URL,
                 }
             ]
         )
         with self.assertRaisesRegex(DeploymentError, "Loading remains"):
-            wait_live_status(api, "o/r", "new", poll=0)
+            self.wait(api)
 
 
 class DeploymentWorkflowPresentTest(unittest.TestCase):
@@ -411,6 +464,7 @@ class DeploymentGateTest(unittest.TestCase):
                     "context": "external/verify",
                     "state": "success",
                     "created_at": "2026-12-14T12:00:05Z",
+                    "target_url": TRUSTED_LIVE_URL + "/runs/2",
                 }
             ],
             contents={
@@ -467,6 +521,7 @@ class DeploymentGateTest(unittest.TestCase):
                     "context": "external/verify",
                     "state": "success",
                     "created_at": "2026-12-14T12:00:05Z",
+                    "target_url": TRUSTED_LIVE_URL + "/runs/2",
                 }
             ],
             contents={".github/workflows/deploy.yml": contents_file("name: x\n")},
@@ -523,6 +578,7 @@ class DeploymentGateTest(unittest.TestCase):
                     "state": "failure",
                     "description": "Loading remains",
                     "created_at": "2026-12-14T12:00:05Z",
+                    "target_url": TRUSTED_LIVE_URL + "/runs/2",
                 }
             ],
             contents={".github/workflows/deploy.yml": contents_file("name: x\n")},
