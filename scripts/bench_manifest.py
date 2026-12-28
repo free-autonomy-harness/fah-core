@@ -302,18 +302,39 @@ def validate_bench_manifest(data: Any) -> dict[str, Any]:
     }
 
 
+MAX_BENCH_MANIFEST_BYTES = MAX_STRING_LENGTH * 64
+
+
+def _read_capped(path: Path, max_bytes: int) -> bytes:
+    """Прочитать файл не больше max_bytes байт (stat + чтение max_bytes+1).
+
+    stat отсекает гигантский файл до open/read; повторная проверка длины
+    ловит гонку роста файла после stat. Превышение — BenchManifestError.
+    """
+    size = path.stat().st_size
+    if size > max_bytes:
+        raise BenchManifestError(
+            f"{path}: файл слишком большой ({size} > {max_bytes} байт, fail-closed)"
+        )
+    with path.open("rb") as fh:
+        raw = fh.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise BenchManifestError(
+            f"{path}: файл слишком большой (> {max_bytes} байт, fail-closed)"
+        )
+    return raw
+
+
 def load_bench_manifest(path: str | Path) -> dict[str, Any]:
     """Прочитать ``bench.json`` из файла и провалидировать (fail-closed)."""
     path = Path(path)
     where = str(path)
     try:
-        raw = path.read_bytes()
+        raw = _read_capped(path, MAX_BENCH_MANIFEST_BYTES)
+    except BenchManifestError:
+        raise
     except OSError as exc:
         raise BenchManifestError(f"{where}: не читается: {exc}") from exc
-    if len(raw) > MAX_STRING_LENGTH * 64:
-        raise BenchManifestError(
-            f"{where}: файл слишком большой ({len(raw)} байт, fail-closed)"
-        )
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:

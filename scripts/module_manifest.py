@@ -215,13 +215,26 @@ def _load_yaml_strict(text: str) -> Any:
 
 
 def _read_text(path: Path, limit: int) -> str:
+    """Прочитать UTF-8 файл не больше limit байт (stat + чтение limit+1).
+
+    stat отсекает гигантский файл до open/read; повторная проверка длины
+    ловит гонку роста файла после stat. Превышение — ModuleManifestError.
+    """
     try:
-        raw = path.read_bytes()
+        size = path.stat().st_size
+        if size > limit:
+            raise ModuleManifestError(
+                f"{path}: файл слишком большой ({size} > {limit} байт, fail-closed)"
+            )
+        with path.open("rb") as fh:
+            raw = fh.read(limit + 1)
+    except ModuleManifestError:
+        raise
     except OSError as exc:
         raise ModuleManifestError(f"{path}: не читается: {exc}") from exc
     if len(raw) > limit:
         raise ModuleManifestError(
-            f"{path}: файл слишком большой ({len(raw)} > {limit} байт, fail-closed)"
+            f"{path}: файл слишком большой (> {limit} байт, fail-closed)"
         )
     try:
         return raw.decode("utf-8")
