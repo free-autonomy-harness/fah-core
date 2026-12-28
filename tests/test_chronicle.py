@@ -2265,6 +2265,49 @@ class MarkdownXssEscapeTest(unittest.TestCase):
             "https://example.test/a%29b%3Cc%3E",
         )
 
+    def test_cap_count_html_is_escaped_in_audit_section(self) -> None:
+        facts = facts_for_day(self._gh("Починить favicon"))
+        facts["audit"] = {
+            "status": "ok",
+            "passed": False,
+            "cap_violations": [{
+                "date": DAY,
+                "project": "sandbox",
+                "count": "<img src=x onerror=alert(1)>",
+            }],
+            "kernel_pushes": [],
+        }
+        prose = self._prose(chronicle.render_day_markdown(facts))
+        self.assertNotIn("<img", prose)
+        self.assertIn("&lt;img src=x onerror=alert(1)&gt;/день", prose)
+        # нормальный int count — байт-в-байт как раньше
+        facts["audit"]["cap_violations"][0]["count"] = 2
+        prose_ok = self._prose(chronicle.render_day_markdown(facts))
+        self.assertIn("sandbox: 2/день", prose_ok)
+        self.assertNotIn("&amp;", prose_ok)
+
+    def test_task_and_failure_number_html_is_escaped(self) -> None:
+        facts = facts_for_day(self._gh("Починить favicon"))
+        evil_task = "<img src=x onerror=alert(2)>"
+        evil_fail = "<img src=x onerror=alert(3)>"
+        facts["repos"][0]["tasks"][0]["number"] = evil_task
+        facts["repos"][0]["failures"].append({
+            "number": evil_fail,
+            "title": "Упавшая задача",
+            "url": "",
+            "error": "boom",
+        })
+        prose = self._prose(chronicle.render_day_markdown(facts))
+        self.assertNotIn("<img", prose)
+        self.assertIn("#### #&lt;img src=x onerror=alert(2)&gt; Починить favicon", prose)
+        self.assertIn("#### #&lt;img src=x onerror=alert(3)&gt; Упавшая задача", prose)
+        # нормальные int number — байт-в-байт (#### #24 ...)
+        facts["repos"][0]["tasks"][0]["number"] = 24
+        facts["repos"][0]["failures"][-1]["number"] = 26
+        prose_ok = self._prose(chronicle.render_day_markdown(facts))
+        self.assertIn("#### #24 Починить favicon", prose_ok)
+        self.assertIn("#### #26 Упавшая задача", prose_ok)
+
     def test_json_facts_block_is_unchanged_and_roundtrips(self) -> None:
         title = '<img src=x onerror=alert(1)>'
         facts = facts_for_day(self._gh(title))

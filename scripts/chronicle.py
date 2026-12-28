@@ -933,7 +933,7 @@ def render_repo_markdown(group: dict[str, Any], issue_repo: str = "") -> list[st
     lines.extend(["### Задачи", ""])
     if tasks:
         for task in tasks:
-            title = f"#{task.get('number')} {_md_esc(task.get('title') or '')}".rstrip()
+            title = f"#{_md_esc(task.get('number'))} {_md_esc(task.get('title') or '')}".rstrip()
             lines.append(f"#### {title}")
             lines.append("")
             lines.append(f"- Issue: {_md_url(task.get('url') or '') or '—'}")
@@ -971,7 +971,7 @@ def render_repo_markdown(group: dict[str, Any], issue_repo: str = "") -> list[st
     if failures:
         for failure in failures:
             lines.append(
-                f"#### #{failure['number']} {_md_esc(failure.get('title') or '')}".rstrip()
+                f"#### #{_md_esc(failure['number'])} {_md_esc(failure.get('title') or '')}".rstrip()
             )
             lines.append("")
             lines.append(f"- Issue: {_md_url(failure.get('url') or '') or '—'}")
@@ -1039,7 +1039,7 @@ def render_day_markdown(facts: dict[str, Any]) -> str:
         for item in caps:
             lines.append(
                 f"  - {_md_esc(item.get('date'))} {_md_esc(item.get('project'))}: "
-                f"{item.get('count')}/день"
+                f"{_md_esc(item.get('count'))}/день"
             )
         pushes = audit.get("kernel_pushes") or []
         lines.append(f"- kernel-push вне PR: {len(pushes)}")
