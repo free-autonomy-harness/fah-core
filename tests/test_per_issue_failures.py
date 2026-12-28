@@ -14,7 +14,13 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from scripts.common import STATE_MARKER, GitHub, state_comment  # noqa: E402
+from scripts.common import (  # noqa: E402
+    STATE_MARKER,
+    GitHub,
+    HarnessError,
+    parse_state_comment,
+    state_comment,
+)
 from scripts.failures import (  # noqa: E402
     BLOCK_AFTER,
     GLOBAL_PAUSE_AFTER,
@@ -155,6 +161,74 @@ class PerIssueFailuresTest(unittest.TestCase):
     def test_thresholds(self) -> None:
         self.assertEqual(BLOCK_AFTER, 2)
         self.assertGreater(GLOBAL_PAUSE_AFTER, BLOCK_AFTER)
+
+
+class FailureStateReadErrorTest(unittest.TestCase):
+    """Fail-open state wipe: transient ошибка чтения не должна терять state."""
+
+    STATE = {"iteration": 3, "plan": ["a"], "finished": True, "failures": 2}
+
+    def _seeded(self) -> tuple[FakeGitHub, int]:
+        gh = FakeGitHub()  # type: ignore[arg-type]
+        gh.comment("o/core", 14, state_comment(dict(self.STATE)))
+        comment_id = gh.comments[14][0]["id"]
+        return gh, comment_id
+
+    def _fail_once_then_return(self, gh: FakeGitHub) -> None:
+        original = gh.issue_comments
+        calls = {"n": 0}
+
+        def flaky(repo: str, issue: int) -> list[dict]:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise HarnessError("GitHub API 502: transient")
+            return original(repo, issue)
+
+        gh.issue_comments = flaky  # type: ignore[method-assign]
+
+    def test_increment_read_error_does_not_overwrite_state(self) -> None:
+        gh, comment_id = self._seeded()
+        self._fail_once_then_return(gh)
+        with self.assertRaises(HarnessError):
+            increment_failure(gh, "o/core", 14)
+        body = gh.comments[14][0]["body"]
+        self.assertEqual(gh.comments[14][0]["id"], comment_id)
+        self.assertEqual(len(gh.comments[14]), 1)
+        parsed = parse_state_comment(body)
+        self.assertEqual(parsed, self.STATE)
+        self.assertNotIn('"failures": 1', body)
+
+    def test_reset_read_error_does_not_overwrite_state(self) -> None:
+        gh, _ = self._seeded()
+        self._fail_once_then_return(gh)
+        self.assertEqual(reset_failures(gh, "o/core", 14), 0)
+        self.assertEqual(len(gh.comments[14]), 1)
+        self.assertEqual(parse_state_comment(gh.comments[14][0]["body"]), self.STATE)
+
+    def test_reset_read_error_skips_upsert(self) -> None:
+        import scripts.failures as failures_mod
+
+        gh, _ = self._seeded()
+        gh.issue_comments = mock.Mock(side_effect=HarnessError("GitHub API 502"))
+        with mock.patch.object(failures_mod, "upsert_state") as upsert:
+            self.assertEqual(reset_failures(gh, "o/core", 14), 0)
+        upsert.assert_not_called()
+
+    def test_increment_preserves_state_fields_normal_path(self) -> None:
+        gh, _ = self._seeded()
+        increment_failure(gh, "o/core", 14)
+        body = gh.comments[14][0]["body"]
+        parsed = parse_state_comment(body)
+        self.assertEqual(parsed.get("failures"), 3)
+        self.assertEqual(parsed.get("iteration"), 3)
+        self.assertEqual(parsed.get("plan"), ["a"])
+        self.assertTrue(parsed.get("finished"))
+
+    def test_increment_without_state_comment_creates_it(self) -> None:
+        gh = FakeGitHub()  # type: ignore[arg-type]
+        self.assertEqual(increment_failure(gh, "o/core", 14), 1)
+        self.assertEqual(len(gh.comments[14]), 1)
+        self.assertEqual(parse_state_comment(gh.comments[14][0]["body"]).get("failures"), 1)
 
 
 class PublishFailureSemanticsTest(unittest.TestCase):

@@ -29,8 +29,10 @@ if str(ROOT) not in sys.path:
 from scripts.common import (  # noqa: E402
     DEFAULT_BOT_LOGIN,
     GitHub,
+    HarnessError,
     env,
     parse_state_comment,
+    redact_text,
     upsert_state,
 )
 
@@ -51,13 +53,16 @@ def read_state(api: GitHub, repo: str, issue: int) -> dict[str, Any]:
 
     Только бот может писать состояние: issue публичные, комментарии людей
     не должны влиять на счётчик.
+
+    Ошибка чтения (transient API) — это НЕ «состояния нет»: fail-closed,
+    выбрасываем HarnessError, чтобы вызывающий не записал пустой state и не
+    затёр iteration/plan/finished.
     """
     bot = bot_login()
     try:
         comments = list(api.issue_comments(repo, issue))
-    except Exception as exc:  # noqa: BLE001 - счётчик не должен ломать пайплайн
-        print(f"[failures] cannot read state of #{issue}: {exc}", file=sys.stderr)
-        return {}
+    except Exception as exc:  # noqa: BLE001 - любую ошибку чтения считаем fail-closed
+        raise HarnessError(f"cannot read state of #{issue}: {exc}") from exc
     for comment in reversed(comments):
         author = str((comment.get("user") or {}).get("login") or "")
         if bot and author != bot:
@@ -88,17 +93,34 @@ def write_failures(api: GitHub, repo: str, issue: int, value: int) -> int:
     публикации не должен падать из-за счётчика (лейбл `harness:blocked`
     остаётся рабочим механизмом блокировки).
     """
-    state = read_state(api, repo, issue)
+    try:
+        state = read_state(api, repo, issue)
+    except HarnessError as exc:
+        # Fail-closed: state не прочитан -> не перезаписываем комментарий,
+        # иначе потеряем iteration/plan/finished (остаётся только failures).
+        print(
+            f"[failures] cannot read state of #{issue}, counter not written: "
+            f"{redact_text(exc)}",
+            file=sys.stderr,
+        )
+        return int(value)
     state[FAILURES_FIELD] = int(value)
     try:
         upsert_state(api, repo, issue, state)
     except Exception as exc:  # noqa: BLE001 - счётчик не должен ломать пайплайн
-        print(f"[failures] cannot persist counter of #{issue}: {exc}", file=sys.stderr)
+        print(
+            f"[failures] cannot persist counter of #{issue}: {redact_text(exc)}",
+            file=sys.stderr,
+        )
     return int(value)
 
 
 def increment_failure(api: GitHub, repo: str, issue: int) -> int:
-    """Ошибка в этой issue: счётчик +1, вернуть новое значение."""
+    """Ошибка в этой issue: счётчик +1, вернуть новое значение.
+
+    Ошибка чтения state пробрасывается как HarnessError (fail-closed):
+    считать от нуля и перезаписывать state при сбое API нельзя.
+    """
     return write_failures(api, repo, issue, read_failures(api, repo, issue) + 1)
 
 
