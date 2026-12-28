@@ -21,6 +21,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -2187,6 +2188,277 @@ class SymlinkSafetyTest(unittest.TestCase):
             self.assertEqual(len(days), 1)
             self.assertEqual(days[0]["date"], "2026-12-27")
             self.assertEqual(days[0]["path"], "2026-12/2026-12-27.md")
+
+
+class MarkdownXssEscapeTest(unittest.TestCase):
+    """P2: сырой HTML из GitHub-данных не попадает в markdown дня как HTML."""
+
+    def _gh(self, title: str) -> FakeGitHub:
+        return FakeGitHub(
+            issues=[make_issue(24, title, ["target:sandbox", "harness:done"],
+                               closed_at="2026-12-07T10:00:00Z", state="closed")],
+            comments={24: [{"body": MERGE_BODY, "created_at": "2026-12-07T10:01:00Z"}]},
+        )
+
+    @staticmethod
+    def _prose(md: str) -> str:
+        """Только markdown-часть дня, без машинного JSON-блока в конце."""
+        return md.split(chronicle.DAY_MARKER, 1)[0]
+
+    def test_task_title_html_is_escaped_in_day_markdown(self) -> None:
+        title = '<img src=x onerror=alert(1)> Починить favicon'
+        facts = facts_for_day(self._gh(title))
+        prose = self._prose(chronicle.render_day_markdown(facts))
+        self.assertNotIn("<img", prose)
+        self.assertNotIn("onerror=alert(1)>", prose)
+        self.assertIn("&lt;img src=x onerror=alert(1)&gt; Починить favicon", prose)
+
+    def test_normal_title_is_byte_identical_in_markdown(self) -> None:
+        facts = facts_for_day(self._gh("Починить favicon"))
+        prose = self._prose(chronicle.render_day_markdown(facts))
+        self.assertIn("#### #24 Починить favicon", prose)
+
+    def test_failure_error_html_is_escaped(self) -> None:
+        gh = FakeGitHub(
+            issues=[make_issue(26, "Упавшая задача", ["target:lab", "harness:failed"],
+                               closed_at="2026-12-07T11:00:00Z", state="closed")],
+            comments={26: [{
+                "body": "## Harness: ошибка\n\n```\n<script>alert(1)</script> & boom\n```\n",
+                "created_at": "2026-12-07T11:01:00Z",
+            }]},
+        )
+        facts = facts_for_day(gh)
+        prose = self._prose(chronicle.render_day_markdown(facts))
+        self.assertNotIn("<script>", prose)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt; &amp; boom", prose)
+
+    def test_verdict_pipe_and_html_do_not_break_table(self) -> None:
+        body = VERDICT_BODY.replace(
+            "- Вердикт: done ✅",
+            "- Вердикт: <b>done</b> | evil",
+        )
+        gh = FakeGitHub(comments={
+            15: [{"body": body, "created_at": "2026-12-07T09:00:00Z",
+                  "html_url": "https://github.com/o/core/issues/15#c1"}],
+        })
+        facts = facts_for_day(gh)
+        prose = self._prose(chronicle.render_day_markdown(facts))
+        self.assertNotIn("<b>done</b>", prose)
+        self.assertIn("&lt;b&gt;done&lt;/b&gt; &#124; evil", prose)
+        row = [line for line in prose.splitlines() if "&lt;b&gt;done" in line][0]
+        # 4 колонки таблицы: 5 разделителей '|' (включая крайние)
+        self.assertEqual(row.count("|"), 5)
+
+    def test_markdown_link_url_is_sanitized(self) -> None:
+        url = "https://github.com/o/core/issues/13"
+        gh = FakeGitHub(comments={
+            15: [{"body": VERDICT_BODY, "created_at": "2026-12-07T09:00:00Z",
+                  "html_url": "https://github.com/o/core/issues/15#c1"}],
+        })
+        facts = facts_for_day(gh)
+        prose = self._prose(chronicle.render_day_markdown(facts))
+        self.assertIn(f"[#13]({url})", prose)
+        self.assertEqual(chronicle._md_url(url), url)
+        evil = "https://example.test/a)b<c>"
+        self.assertEqual(
+            chronicle._md_url(evil),
+            "https://example.test/a%29b%3Cc%3E",
+        )
+
+    def test_cap_count_html_is_escaped_in_audit_section(self) -> None:
+        facts = facts_for_day(self._gh("Починить favicon"))
+        facts["audit"] = {
+            "status": "ok",
+            "passed": False,
+            "cap_violations": [{
+                "date": DAY,
+                "project": "sandbox",
+                "count": "<img src=x onerror=alert(1)>",
+            }],
+            "kernel_pushes": [],
+        }
+        prose = self._prose(chronicle.render_day_markdown(facts))
+        self.assertNotIn("<img", prose)
+        self.assertIn("&lt;img src=x onerror=alert(1)&gt;/день", prose)
+        # нормальный int count — байт-в-байт как раньше
+        facts["audit"]["cap_violations"][0]["count"] = 2
+        prose_ok = self._prose(chronicle.render_day_markdown(facts))
+        self.assertIn("sandbox: 2/день", prose_ok)
+        self.assertNotIn("&amp;", prose_ok)
+
+    def test_task_and_failure_number_html_is_escaped(self) -> None:
+        facts = facts_for_day(self._gh("Починить favicon"))
+        evil_task = "<img src=x onerror=alert(2)>"
+        evil_fail = "<img src=x onerror=alert(3)>"
+        facts["repos"][0]["tasks"][0]["number"] = evil_task
+        facts["repos"][0]["failures"].append({
+            "number": evil_fail,
+            "title": "Упавшая задача",
+            "url": "",
+            "error": "boom",
+        })
+        prose = self._prose(chronicle.render_day_markdown(facts))
+        self.assertNotIn("<img", prose)
+        self.assertIn("#### #&lt;img src=x onerror=alert(2)&gt; Починить favicon", prose)
+        self.assertIn("#### #&lt;img src=x onerror=alert(3)&gt; Упавшая задача", prose)
+        # нормальные int number — байт-в-байт (#### #24 ...)
+        facts["repos"][0]["tasks"][0]["number"] = 24
+        facts["repos"][0]["failures"][-1]["number"] = 26
+        prose_ok = self._prose(chronicle.render_day_markdown(facts))
+        self.assertIn("#### #24 Починить favicon", prose_ok)
+        self.assertIn("#### #26 Упавшая задача", prose_ok)
+
+    def test_json_facts_block_is_unchanged_and_roundtrips(self) -> None:
+        title = '<img src=x onerror=alert(1)>'
+        facts = facts_for_day(self._gh(title))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = chronicle.write_day(root, facts)
+            day, parsed, raw = chronicle.parse_day_file(path)
+        self.assertEqual(day, DAY)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["repos"][0]["tasks"][0]["title"], title)
+        # markdown-часть экранирована, машинный JSON — нет
+        self.assertEqual(raw.count(title), 1)
+        # Закрывающий fence — длиннее любого backtick-run внутри payload:
+        # хвост JSON не может «вытечь» в markdown/HTML страницы дня.
+        self.assertEqual(len(re.findall(r"^`{3,}json$", raw, re.M)), 1)
+
+
+class AuditFactsFailClosedTest(unittest.TestCase):
+    """P2: ошибка аудита не маскируется под PASS ни в md, ни на сайте."""
+
+    def _facts(self, audit: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "version": 2,
+            "date": DAY,
+            "issue_repo": "o/core",
+            "diary_issue": 15,
+            "repos": [{
+                "alias": "sandbox",
+                "repo": "o/sandbox",
+                "live_url": "",
+                "founding_issue": 13,
+                "tasks": [],
+                "failures": [],
+                "verdicts": [],
+            }],
+            "audit": audit,
+        }
+
+    def test_legacy_error_facts_with_passed_true_render_error_badge(self) -> None:
+        facts = self._facts({
+            "status": "error",
+            "error": "boom <tag>",
+            "passed": True,
+            "cap_violations": [],
+            "kernel_pushes": [],
+        })
+        md = chronicle.render_day_markdown(facts)
+        self.assertIn("Итог за 7 дней: **ОШИБКА**", md)
+        self.assertNotIn("**PASS**", md)
+        self.assertIn("ошибка аудита: boom &lt;tag&gt;", md)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chronicle.write_day(root, facts)
+            site = chronicle.build_site(root).read_text(encoding="utf-8")
+        self.assertIn("аудит: ОШИБКА", site)
+
+    def test_error_field_without_status_is_error(self) -> None:
+        facts = self._facts({"error": "boom", "passed": True})
+        md = chronicle.render_day_markdown(facts)
+        self.assertIn("Итог за 7 дней: **ОШИБКА**", md)
+        self.assertNotIn("**PASS**", md)
+
+    def test_error_field_with_status_ok_without_flag_still_error(self) -> None:
+        facts = self._facts({"status": "ok", "error": "partial", "passed": True})
+        self.assertIn("ОШИБКА", chronicle._audit_badge(facts["audit"]))
+
+    def test_normal_passed_audit_renders_pass(self) -> None:
+        facts = self._facts({"status": "ok", "passed": True,
+                             "cap_violations": [], "kernel_pushes": []})
+        md = chronicle.render_day_markdown(facts)
+        self.assertIn("Итог за 7 дней: **PASS**", md)
+
+    def test_normal_failed_audit_renders_fail(self) -> None:
+        facts = self._facts({"status": "ok", "passed": False,
+                             "cap_violations": [], "kernel_pushes": []})
+        md = chronicle.render_day_markdown(facts)
+        self.assertIn("Итог за 7 дней: **FAIL**", md)
+
+    def test_audit_facts_propagates_report_error_fail_closed(self) -> None:
+        gh = FakeGitHub(issues=[])
+        report = {
+            "status": "error",
+            "error": "boom ghp_" + "a" * 30,
+            "passed": True,
+            "cap_violations": [],
+            "kernel_pushes": [],
+        }
+        with mock.patch("scripts.audit_autonomy.audit", return_value=report):
+            facts = chronicle.audit_facts(
+                gh, day=DAY, issue_repo="o/core", diary_issue=15
+            )
+        self.assertEqual(facts["status"], "error")
+        self.assertFalse(facts["passed"])
+        self.assertIn("boom", facts["error"])
+        self.assertNotIn("ghp_", facts["error"])
+        self.assertLessEqual(len(facts["error"]), 200)
+        self.assertIn("ОШИБКА", chronicle._audit_badge(facts))
+
+    def test_audit_facts_normal_report_unchanged(self) -> None:
+        gh = FakeGitHub(issues=[])
+        report = {
+            "status": "ok",
+            "error": "",
+            "passed": True,
+            "cap_violations": [],
+            "kernel_pushes": [],
+        }
+        with mock.patch("scripts.audit_autonomy.audit", return_value=report):
+            facts = chronicle.audit_facts(
+                gh, day=DAY, issue_repo="o/core", diary_issue=15
+            )
+        self.assertEqual(facts, {
+            "status": "ok",
+            "cap_violations": [],
+            "kernel_pushes": [],
+            "passed": True,
+        })
+
+
+class ParseFenceLengthTest(unittest.TestCase):
+    """Вывод дня с ``` в payload парсится: fence длиннее любого backtick-run."""
+
+    def test_backtick_payload_roundtrips(self) -> None:
+        facts = {
+            "version": 2,
+            "date": DAY,
+            "issue_repo": "o/core",
+            "diary_issue": 15,
+            "repos": [{
+                "alias": "sandbox",
+                "repo": "o/sandbox",
+                "live_url": "",
+                "founding_issue": 0,
+                "tasks": [{"number": 1, "title": "Задача", "url": "u",
+                           "status": "закрыта", "summary": "PR",
+                           "done": ["a ``` b", "```json"]}],
+                "failures": [],
+                "verdicts": [],
+            }],
+        }
+        md = chronicle.render_day_markdown(facts)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / f"{DAY}.md"
+            path.write_text(md, encoding="utf-8")
+            day, parsed, raw = chronicle.parse_day_file(path)
+        self.assertEqual(day, DAY)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["repos"][0]["tasks"][0]["done"],
+                         ["a ``` b", "```json"])
+        self.assertIn("````json", raw)
+        self.assertIn("````\n", raw)
 
 
 if __name__ == "__main__":
