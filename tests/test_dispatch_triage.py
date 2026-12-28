@@ -1904,6 +1904,385 @@ class IssueTargetFromBodyTest(unittest.TestCase):
         self.assertIsNone(dispatch.issue_target_from_body({}))
 
 
+class Harness2TriageTest(unittest.TestCase):
+    """Harness2 auto-triage (план владельца 1.1): N кандидатов + ассемблер."""
+
+    @staticmethod
+    def _env(extra: dict[str, str] | None = None) -> dict[str, str]:
+        blocked = {
+            "NVIDIA_API_KEY",
+            "CORE_NVIDIA_API_KEY",
+            *(f"NVIDIA_API_KEY_{i}" for i in range(1, 17)),
+            "HARNESS_TRIAGE_HARNESS2_ENABLED",
+            "HARNESS_TRIAGE_CANDIDATES",
+            "HARNESS_TRIAGE_MODEL",
+        }
+        env = {k: v for k, v in os.environ.items() if k not in blocked}
+        if extra:
+            env.update(extra)
+        return env
+
+    @staticmethod
+    def _config(
+        *,
+        enabled: bool = True,
+        candidates: object = 2,
+        candidate_models: object = None,
+        assembler_model: object = "",
+        timeout: object = 30,
+    ) -> dict:
+        section: dict = {"enabled": enabled, "candidates": candidates}
+        if candidate_models is not None:
+            section["candidate_models"] = candidate_models
+        if assembler_model != "":
+            section["assembler_model"] = assembler_model
+        section["candidate_timeout_seconds"] = timeout
+        return {
+            "models": {
+                "snap": {"model": "route/snap-model"},
+                "cand_a": {"model": "route/cand-a"},
+                "cand_b": {"model": "route/cand-b"},
+                "asm": {"model": "route/assembler"},
+            },
+            "triage": {"harness2": section},
+        }
+
+    def test_disabled_single_call_same_result(self) -> None:
+        calls: list[dict] = []
+
+        def fake_call(text, *, model, api_key, **kwargs):
+            calls.append({"model": model, "api_key": api_key})
+            return '{"action": "label", "target": "fain", "repo_name": "", "labels": []}'
+
+        env = self._env({"NVIDIA_API_KEY": "k-h2-dis"})
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(
+                 dispatch, "_load_fah_config",
+                 return_value=self._config(enabled=False),
+             ), \
+             mock.patch.object(dispatch, "call_triage_model", side_effect=fake_call):
+            decision = dispatch._llm_triage("обновить ленту")
+        self.assertEqual(decision["target"], "fain")
+        self.assertEqual(len(calls), 1)
+
+    def test_section_absent_uses_single_call(self) -> None:
+        calls: list[str] = []
+
+        def fake_call(text, *, model, api_key, **kwargs):
+            calls.append(model)
+            return '{"action": "clarify"}'
+
+        env = self._env({"NVIDIA_API_KEY": "k-h2-absent"})
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(dispatch, "_load_fah_config", return_value={}), \
+             mock.patch.object(dispatch, "call_triage_model", side_effect=fake_call):
+            decision = dispatch._llm_triage("Задача")
+        self.assertEqual(decision["action"], "clarify")
+        self.assertEqual(calls, [dispatch.DEFAULT_TRIAGE_MODEL])
+
+    def test_enabled_candidates_parallel_and_assembler_wins(self) -> None:
+        import threading
+
+        barrier = threading.Barrier(2, timeout=5)
+        candidate_calls: list[tuple[str, str]] = []
+        assembler_calls: list[tuple[str, str, str, str]] = []
+        lock = threading.Lock()
+
+        def fake_call(text, *, model, api_key, system_prompt=None, user_prompt=None, **kwargs):
+            if system_prompt and "ассемблер" in system_prompt:
+                with lock:
+                    assembler_calls.append((model, api_key, system_prompt, user_prompt))
+                return (
+                    '{"action": "label", "target": "console", "repo_name": "", '
+                    '"labels": []}'
+                )
+            barrier.wait()
+            with lock:
+                candidate_calls.append((model, api_key))
+            return (
+                '{"action": "label", "target": "fain", "repo_name": "", '
+                '"labels": []}'
+            )
+
+        env = self._env({
+            "NVIDIA_API_KEY_1": "k-h2-c1",
+            "NVIDIA_API_KEY_3": "k-h2-c2",
+            "HARNESS_TRIAGE_MODEL": "route/env-override",
+        })
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(dispatch, "_load_fah_config", return_value=self._config()), \
+             mock.patch.object(dispatch, "call_triage_model", side_effect=fake_call):
+            decision = dispatch._llm_triage("Задача")
+        self.assertEqual(decision["action"], "label")
+        self.assertEqual(decision["target"], "console")
+        self.assertEqual(len(candidate_calls), 2)
+        self.assertEqual(len(assembler_calls), 1)
+        self.assertEqual(
+            sorted(key for _, key in candidate_calls),
+            ["k-h2-c1", "k-h2-c2"],
+        )
+        # HARNESS_TRIAGE_MODEL применяется ко всем вызовам без изменения семантики.
+        self.assertEqual({model for model, _ in candidate_calls}, {"route/env-override"})
+        self.assertEqual(assembler_calls[0][0], "route/env-override")
+        self.assertNotIn("ассемблер", dispatch.TRIAGE_SYSTEM_PROMPT)
+        self.assertIn(
+            '"target": "fain"',
+            assembler_calls[0][3],
+            "решения кандидатов передаются ассемблеру как данные",
+        )
+
+    def test_candidate_models_and_assembler_from_aliases(self) -> None:
+        seen: list[tuple[str, str]] = []
+
+        def fake_call(text, *, model, api_key, system_prompt=None, **kwargs):
+            if system_prompt and "ассемблер" in system_prompt:
+                seen.append(("asm", model))
+                return '{"action": "clarify"}'
+            seen.append(("cand", model))
+            return '{"action": "clarify"}'
+
+        env = self._env({"NVIDIA_API_KEY": "k-h2-alias"})
+        cfg = self._config(
+            candidate_models=["cand_a", "cand_b"],
+            assembler_model="asm",
+        )
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(dispatch, "_load_fah_config", return_value=cfg), \
+             mock.patch.object(dispatch, "call_triage_model", side_effect=fake_call):
+            decision = dispatch._llm_triage("Задача")
+        self.assertEqual(decision["action"], "clarify")
+        cand_models = sorted(model for role, model in seen if role == "cand")
+        asm_models = [model for role, model in seen if role == "asm"]
+        self.assertEqual(cand_models, ["route/cand-a", "route/cand-b"])
+        self.assertEqual(asm_models, ["route/assembler"])
+
+    def test_assembler_garbage_plurality(self) -> None:
+        answers = iter([
+            '{"action": "label", "target": "fain", "repo_name": "", "labels": []}',
+            '{"action": "clarify", "target": "", "repo_name": "", "labels": []}',
+            '{"action": "label", "target": "fain", "repo_name": "", "labels": ["allow-deps"]}',
+            "not json at all",
+        ])
+        calls: list[str] = []
+
+        def fake_call(text, *, model, api_key, system_prompt=None, **kwargs):
+            calls.append("asm" if system_prompt and "ассемблер" in system_prompt else "cand")
+            return next(answers)
+
+        env = self._env({"NVIDIA_API_KEY": "k-h2-pl"})
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(
+                 dispatch, "_load_fah_config",
+                 return_value=self._config(candidates=3),
+             ), \
+             mock.patch.object(dispatch, "call_triage_model", side_effect=fake_call):
+            decision = dispatch._llm_triage("Задача")
+        self.assertEqual(calls.count("cand"), 3)
+        self.assertEqual(calls.count("asm"), 1)
+        self.assertEqual(decision["action"], "label")
+        self.assertEqual(decision["target"], "fain")
+
+    def test_assembler_garbage_tie_first_candidate(self) -> None:
+        answers = iter([
+            '{"action": "label", "target": "fain", "repo_name": "", "labels": []}',
+            '{"action": "clarify", "target": "", "repo_name": "", "labels": []}',
+            "garbage",
+        ])
+
+        def fake_call(text, *, model, api_key, system_prompt=None, **kwargs):
+            return next(answers)
+
+        env = self._env({"NVIDIA_API_KEY": "k-h2-tie"})
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(dispatch, "_load_fah_config", return_value=self._config()), \
+             mock.patch.object(dispatch, "call_triage_model", side_effect=fake_call):
+            decision = dispatch._llm_triage("Задача")
+        self.assertEqual(decision["target"], "fain")
+
+    def test_assembler_error_falls_back_to_plurality(self) -> None:
+        answers = iter([
+            '{"action": "label", "target": "fain", "repo_name": "", "labels": []}',
+            '{"action": "label", "target": "fain", "repo_name": "", "labels": []}',
+        ])
+        asm_calls: list[int] = []
+
+        def fake_call(text, *, model, api_key, system_prompt=None, **kwargs):
+            if system_prompt and "ассемблер" in system_prompt:
+                asm_calls.append(1)
+                raise HarnessError("assembler down")
+            return next(answers)
+
+        env = self._env({"NVIDIA_API_KEY": "k-h2-asm"})
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(dispatch, "_load_fah_config", return_value=self._config()), \
+             mock.patch.object(dispatch, "call_triage_model", side_effect=fake_call):
+            decision = dispatch._llm_triage("Задача")
+        self.assertEqual(len(asm_calls), 1)
+        self.assertEqual(decision["target"], "fain")
+
+    def test_all_candidates_garbage_or_down_returns_none(self) -> None:
+        seen_asm: list[int] = []
+
+        def fake_call(text, *, model, api_key, system_prompt=None, **kwargs):
+            if system_prompt and "ассемблер" in system_prompt:
+                seen_asm.append(1)
+                return '{"action": "clarify"}'
+            if api_key == "k-h2-down":
+                raise HarnessError("network down")
+            return "garbage"
+
+        env = self._env({
+            "NVIDIA_API_KEY_1": "k-h2-down",
+            "NVIDIA_API_KEY_3": "k-h2-garb",
+        })
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(dispatch, "_load_fah_config", return_value=self._config()), \
+             mock.patch.object(dispatch, "call_triage_model", side_effect=fake_call):
+            decision = dispatch._llm_triage("Задача")
+        self.assertIsNone(decision)
+        self.assertEqual(seen_asm, [])
+
+    def test_garbage_config_section_fails_soft_to_single_call(self) -> None:
+        calls: list[str] = []
+
+        def fake_call(text, *, model, api_key, **kwargs):
+            calls.append(model)
+            return '{"action": "clarify"}'
+
+        env = self._env({"NVIDIA_API_KEY": "k-h2-gcfg"})
+        buf = io.StringIO()
+        for garbage in (
+            "not-a-mapping",
+            {"harness2": "nope"},
+            {"harness2": {"enabled": "maybe"}},
+            {"harness2": {"enabled": True, "candidates": "abc"}},
+            {"harness2": {"enabled": True, "candidates": 2, "candidate_models": "snap"}},
+            {"harness2": {"enabled": True, "candidates": 2, "candidate_models": ["missing"]}},
+            {"harness2": {"enabled": True, "candidates": 2, "assembler_model": "missing"}},
+            {"harness2": {"enabled": True, "candidates": 2, "candidate_timeout_seconds": 0}},
+        ):
+            cfg = {"providers": {"nvidia": {"queue": "issue"}}, "triage": garbage}
+            calls.clear()
+            with self.subTest(garbage=garbage), \
+                 mock.patch.dict(os.environ, env, clear=True), \
+                 mock.patch.object(dispatch, "_load_fah_config", return_value=cfg), \
+                 mock.patch.object(dispatch, "call_triage_model", side_effect=fake_call), \
+                 contextlib.redirect_stdout(buf):
+                decision = dispatch._llm_triage("Задача")
+            self.assertEqual(decision["action"], "clarify")
+            self.assertEqual(len(calls), 1)
+        self.assertIn("triage harness2:", buf.getvalue())
+        self.assertNotIn("k-h2-gcfg", buf.getvalue())
+
+    def test_garbage_env_overrides_fail_soft_to_single_call(self) -> None:
+        calls: list[str] = []
+
+        def fake_call(text, *, model, api_key, **kwargs):
+            calls.append(model)
+            return '{"action": "clarify"}'
+
+        env_base = {"NVIDIA_API_KEY": "k-h2-ejunk"}
+        cases = [
+            ("HARNESS_TRIAGE_HARNESS2_ENABLED", "junk"),
+            ("HARNESS_TRIAGE_HARNESS2_ENABLED", "2"),
+            ("HARNESS_TRIAGE_CANDIDATES", "many"),
+            ("HARNESS_TRIAGE_CANDIDATES", "0"),
+        ]
+        buf = io.StringIO()
+        for name, value in cases:
+            calls.clear()
+            env = self._env({**env_base, name: value})
+            with self.subTest(name=name, value=value), \
+                 mock.patch.dict(os.environ, env, clear=True), \
+                 mock.patch.object(dispatch, "_load_fah_config", return_value=self._config()), \
+                 mock.patch.object(dispatch, "call_triage_model", side_effect=fake_call), \
+                 contextlib.redirect_stdout(buf):
+                decision = dispatch._llm_triage("Задача")
+            self.assertEqual(decision["action"], "clarify")
+            self.assertEqual(len(calls), 1)
+        self.assertNotIn("k-h2-ejunk", buf.getvalue())
+
+    def test_env_override_enables_harness2(self) -> None:
+        calls: list[str] = []
+
+        def fake_call(text, *, model, api_key, system_prompt=None, **kwargs):
+            role = "asm" if system_prompt and "ассемблер" in system_prompt else "cand"
+            calls.append(role)
+            if role == "asm":
+                return '{"action": "label", "target": "core", "repo_name": "", "labels": []}'
+            return '{"action": "clarify"}'
+
+        env = self._env({
+            "NVIDIA_API_KEY": "k-h2-een",
+            "HARNESS_TRIAGE_HARNESS2_ENABLED": "1",
+            "HARNESS_TRIAGE_CANDIDATES": "2",
+        })
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(
+                 dispatch, "_load_fah_config",
+                 return_value=self._config(enabled=False, candidates=2),
+             ), \
+             mock.patch.object(dispatch, "call_triage_model", side_effect=fake_call):
+            decision = dispatch._llm_triage("Задача")
+        self.assertEqual(decision["target"], "core")
+        self.assertEqual(calls, ["cand", "cand", "asm"])
+
+    def test_secrets_never_leak_in_logs_or_assembler_prompt(self) -> None:
+        q1 = "k-h2-one"
+        q3 = "k-h2-two"
+        prompts: list[str] = []
+
+        def fake_call(text, *, model, api_key, system_prompt=None, user_prompt=None, **kwargs):
+            if system_prompt and "ассемблер" in system_prompt:
+                prompts.append(str(user_prompt))
+                return '{"action": "clarify"}'
+            if api_key == q3:
+                raise HarnessError(f"boom {q3}")
+            return '{"action": "clarify", "target": "", "repo_name": "", "labels": []}'
+
+        env = self._env({
+            "NVIDIA_API_KEY_1": q1,
+            "NVIDIA_API_KEY_3": q3,
+        })
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(dispatch, "_load_fah_config", return_value=self._config()), \
+             mock.patch.object(dispatch, "call_triage_model", side_effect=fake_call), \
+             contextlib.redirect_stdout(buf):
+            decision = dispatch._llm_triage("Задача")
+        self.assertEqual(decision["action"], "clarify")
+        output = buf.getvalue()
+        self.assertNotIn(q1, output)
+        self.assertNotIn(q3, output)
+        self.assertTrue(prompts)
+        self.assertNotIn(q1, prompts[0])
+        self.assertNotIn(q3, prompts[0])
+        self.assertNotIn(q1, json.dumps(decision))
+        self.assertNotIn(q3, json.dumps(decision))
+
+    def test_candidate_key_selection_error_not_fatal(self) -> None:
+        seen_keys: list[str] = []
+
+        def fake_call(text, *, model, api_key, system_prompt=None, **kwargs):
+            if system_prompt and "ассемблер" in system_prompt:
+                return '{"action": "label", "target": "fain", "repo_name": "", "labels": []}'
+            seen_keys.append(api_key)
+            return '{"action": "clarify"}'
+
+        # Конфиг сломан для select_secret_name (queue=service), но это не
+        # должно ронять dispatch: кандидаты недоступны → None (fail-soft).
+        env = self._env({"NVIDIA_API_KEY_1": "k-h2-bad"})
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(dispatch, "_load_fah_config", return_value={
+                 "providers": {"nvidia": {"queue": "service"}},
+                 "triage": {"harness2": {"enabled": True, "candidates": 2}},
+             }), \
+             mock.patch.object(dispatch, "call_triage_model", side_effect=fake_call):
+            decision = dispatch._llm_triage("Задача")
+        self.assertIsNone(decision)
+        self.assertEqual(seen_keys, [])
+
+
 class TriageModelTest(unittest.TestCase):
     def test_default_is_lightweight_nemotron(self) -> None:
         # Самодетект target/лейблов — дешёвый вызов лёгкой модели, не agent chain.
