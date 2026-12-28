@@ -456,6 +456,46 @@ class NonFiniteUsageTest(unittest.TestCase):
         self.assertIsNotNone(aggregated)
         self.assertEqual(aggregated["verdict"], "tie")
 
+    def test_mixed_huge_int_and_float_usage_returns_none(self) -> None:
+        from scripts.quality_judge import _response_usage
+
+        text = judge_json(verdict="tie")
+        raw = {"text": text, "usage": {"prompt_tokens": 10**400, "completion_tokens": 1.0}}
+        self.assertIsNone(_response_usage(raw, "prompt", "text"))
+        self.assertIsNone(judge_pair("issue", "alpha", "beta", llm=lambda _: raw))
+
+    def test_huge_int_tokens_returns_none(self) -> None:
+        raw = {"text": judge_json(verdict="tie"), "tokens": 10**400}
+        self.assertIsNone(judge_pair("issue", "alpha", "beta", llm=lambda _: raw))
+
+    def test_normal_prompt_plus_completion_usage_unchanged(self) -> None:
+        from scripts.quality_judge import _response_usage
+
+        self.assertEqual(
+            _response_usage(
+                {"usage": {"prompt_tokens": 100, "completion_tokens": 50}}, "p", "t"
+            ),
+            (150, 0.0),
+        )
+        self.assertEqual(
+            _response_usage(
+                {
+                    "usage": {
+                        "prompt_tokens": 100,
+                        "completion_tokens": 50.0,
+                        "cost_usd": 0.25,
+                    }
+                },
+                "p",
+                "t",
+            ),
+            (150, 0.25),
+        )
+        self.assertEqual(
+            _response_usage({"usage": {"total_tokens": 100, "cost_usd": 0.01}}, "p", "t"),
+            (100, 0.01),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
