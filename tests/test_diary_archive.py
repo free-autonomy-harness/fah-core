@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -332,6 +333,28 @@ class HttpSafetyTest(unittest.TestCase):
                 diary_archive.GitHub(token="tok")._request("GET", "/comments")
         self.assertIn("exceeds", str(caught.exception))
         self.assertEqual(response.requested, [diary_archive.MAX_RESPONSE_BYTES + 1])
+
+    def test_http_error_body_is_read_with_cap(self) -> None:
+        class FakeHTTPError(urllib.error.HTTPError):
+            def __init__(self, code: int, body: bytes) -> None:
+                super().__init__("https://api.github.com/x", code, "err", {}, None)
+                self._body = body
+                self.requested: list[int] = []
+
+            def read(self, amount: int = -1) -> bytes:
+                self.requested.append(amount)
+                return self._body[:amount]
+
+        huge = b"e" * (diary_archive.MAX_RESPONSE_BYTES + 100)
+        exc = FakeHTTPError(500, huge)
+        with mock.patch.object(
+            diary_archive._HTTP_OPENER, "open", side_effect=exc
+        ):
+            with self.assertRaises(diary_archive.GitHubError) as caught:
+                diary_archive.GitHub(token="tok")._request("GET", "/comments")
+        self.assertEqual(exc.requested, [diary_archive.MAX_RESPONSE_BYTES + 1])
+        self.assertIn("GitHub API 500", str(caught.exception))
+        self.assertLess(len(str(caught.exception)), 1000)
 
     def test_response_at_limit_is_accepted(self) -> None:
         class FakeResponse:

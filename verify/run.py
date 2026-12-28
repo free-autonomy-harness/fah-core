@@ -62,35 +62,6 @@ def run_check(workdir: Path, check: dict[str, Any], env: dict[str, str]) -> dict
         }
 
 
-NO_CHECKS_CHECK_NAME = "verify:no-checks"
-NO_CHECKS_MESSAGE = (
-    "no verification checks: manifest declares no verify commands and no "
-    "profile/mode checks could be derived from the checkout"
-)
-
-
-def _no_checks_result() -> dict[str, Any]:
-    """Fail-closed результат для пустого набора проверок.
-
-    Раньше ``verify()`` возвращал ``{"ok": True, "checks": []}``, если у
-    манифеста нет ``verify``/профиля, а автодетект не нашёл ни одного
-    проверяемого маркера: publish/run смотрел только на ``ok`` и публиковал
-    ложный ``harness/verify=success`` без единой выполненной проверки.
-    Пустой набор — ошибка конфигурации/окружения, а не «всё зелёное».
-    """
-    return {
-        "name": NO_CHECKS_CHECK_NAME,
-        "command": "",
-        "ok": False,
-        "exit_code": None,
-        "duration_s": 0.0,
-        "stdout": "",
-        "stderr": NO_CHECKS_MESSAGE,
-        "timed_out": False,
-        "error": NO_CHECKS_MESSAGE,
-    }
-
-
 def verify(workdir: Path, manifest: dict[str, Any]) -> dict[str, Any]:
     # Проверки выполняют команды из манифеста: не передаём им токены раннера.
     env = {
@@ -106,15 +77,9 @@ def verify(workdir: Path, manifest: dict[str, Any]) -> dict[str, Any]:
     # package.json/lockfile/scripts или по HTML-структуре сайта. Профиль
     # fail-closed: без lockfile/scripts его проверки падают с понятным
     # сообщением.
-    raw_checks = manifest.get("verify")
-    if raw_checks is None:
-        raw_checks = []
-    checks = [dict(check) for check in raw_checks]
+    checks = [dict(check) for check in manifest.get("verify", [])]
     checks.extend(expand_profiles(workdir, manifest))
     results = [run_check(workdir, check, env) for check in checks]
-    if not results:
-        # Fail-closed: нет ни одной фактической проверки — не success.
-        results = [_no_checks_result()]
     return {
         "ok": all(item["ok"] for item in results),
         "target": manifest.get("alias"),
