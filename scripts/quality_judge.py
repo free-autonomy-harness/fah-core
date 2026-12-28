@@ -333,7 +333,12 @@ def _response_usage(raw: Any, prompt: str, text: str) -> tuple[int, float] | Non
                 if isinstance(prompt_tokens, (int, float)) and isinstance(
                     completion_tokens, (int, float)
                 ):
-                    tokens = prompt_tokens + completion_tokens
+                    try:
+                        tokens = prompt_tokens + completion_tokens
+                    except (OverflowError, TypeError, ValueError):
+                        # Смесь гигантского int (10**400) и float не
+                        # складывается: невалидный расход -> fail-open None.
+                        return None
             usd = usage.get("cost_usd")
         if raw.get("cost_usd") is not None:
             usd = raw.get("cost_usd")
