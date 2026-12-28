@@ -18,8 +18,12 @@
    него повлиять не может). Идемпотентен: если на exact SHA последний
    harness/verify уже success, фаза ничего не делает
    (already_verified=true, без pending и dispatch). Кап попыток
-   (HARNESS_MAX_PRODUCER_ATTEMPTS; пусто/мусор = без капа) превышен по
-   истории статусов — fail-closed failure-статусом с классом.
+   (HARNESS_MAX_PRODUCER_ATTEMPTS; пусто/мусор = без капа) считается по
+   истории статусов exact SHA в скользящем окне
+   HARNESS_PRODUCER_ATTEMPTS_COOLDOWN_MINUTES (default 60, min 1.0).
+   Исчерпание капа — non-terminal deferred skip: статус НЕ пишется
+   (fail-closed, exit 1, producer_deferred=true), новый head SHA получает
+   свежий бюджет, тот же head пересматривается после cooldown.
 2. check (без write-токенов вообще; только read-only GH_TOKEN
    окружения workflow): clone exact head, `verify_in_copy` на нём —
    недоверенный код PR исполняется только здесь и только как advisory
@@ -51,10 +55,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
 import tempfile
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -144,6 +150,12 @@ _FAILURE_CLASS_RE = re.compile(r"\[(infra|content)\]\s*$")
 # common.GitHub.create_status режет description[:140]; класс должен
 # пережить эту обрезку, поэтому длину держим сами.
 MAX_STATUS_DESCRIPTION = 140
+# Бюджет producer-попыток на exact head SHA -- скользящее окно cooldown'а
+# (симметрично fah-manage merge.retry). Пусто/мусор/0/отрицательное/NaN/меньше
+# минимума -> default 60 минут; минимум 1.0 защищает от tight-loop.
+PRODUCER_ATTEMPTS_COOLDOWN_ENV = "HARNESS_PRODUCER_ATTEMPTS_COOLDOWN_MINUTES"
+DEFAULT_PRODUCER_ATTEMPTS_COOLDOWN_MINUTES = 60.0
+MIN_PRODUCER_ATTEMPTS_COOLDOWN_MINUTES = 1.0
 
 
 def redact_text(value: Any) -> str:
@@ -162,6 +174,19 @@ class _FailurePosted(HarnessError):
     def __init__(self, message: str) -> None:
         super().__init__(message)
         self.failure_posted = True
+
+
+class _ProducerDeferred(HarnessError):
+    """Non-terminal deferred skip: кап попыток исчерпан, статус НЕ пишется.
+
+    Latest harness/verify на exact SHA остаётся прежним; manage видит
+    retryable/исчерпанный бюджет и откладывает повтор до cooldown'а или
+    нового head SHA, а не хоронит задачу [content]-классом.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.producer_deferred = True
 
 
 @contextmanager
@@ -545,18 +570,70 @@ def _latest_status(api: Any, repo: str, sha: str, context: str) -> dict[str, Any
     return history[0] if history else None
 
 
-def _producer_attempts(history: list[dict[str, Any]]) -> int:
-    """Сколько попыток producer'а уже было на SHA по истории статусов.
+def _status_timestamp(item: dict[str, Any]) -> float | None:
+    """Unix-время commit status'а (updated_at/created_at); None -- даты нет."""
+    parsed = _parse_ts(item.get("updated_at") or item.get("created_at"))
+    return parsed.timestamp() if parsed is not None else None
+
+
+def _parse_producer_cooldown_minutes(value: Any) -> float:
+    """Cooldown-окно бюджета попыток, минуты (default 60, минимум 1.0).
+
+    Мусор/пусто/0/отрицательное/NaN/inf/меньше минимума -> default:
+    fail-safe от tight-loop, симметрично manage RetryPolicy.
+    """
+    text = str(value if value is not None else "").strip()
+    if not text:
+        return DEFAULT_PRODUCER_ATTEMPTS_COOLDOWN_MINUTES
+    try:
+        minutes = float(text)
+    except ValueError:
+        return DEFAULT_PRODUCER_ATTEMPTS_COOLDOWN_MINUTES
+    if (
+        not math.isfinite(minutes)
+        or minutes < MIN_PRODUCER_ATTEMPTS_COOLDOWN_MINUTES
+    ):
+        return DEFAULT_PRODUCER_ATTEMPTS_COOLDOWN_MINUTES
+    return minutes
+
+
+def _producer_attempts(
+    history: list[dict[str, Any]],
+    *,
+    cooldown_minutes: float = DEFAULT_PRODUCER_ATTEMPTS_COOLDOWN_MINUTES,
+    now: float | None = None,
+) -> int:
+    """Сколько попыток producer'а уже было на SHA в окне cooldown'а.
 
     Каждая попытка ставит pending (prepare), а завершившаяся неудачей --
     ещё и failure (report). Берём max(), а не сумму: pending+failure одной
     попытки не должны считаться двумя; незавершённая попытка видна только
     по pending, а failure без pending (prepare упал до поста) -- тоже
-    попытка.
+    попытка. History -- статусы exact SHA, поэтому новый head SHA начинает
+    бюджет заново. В окно входят только попытки не старше
+    ``cooldown_minutes``; статусы без timestamp считаются консервативно
+    (в окне), чтобы отсутствие даты не открывало tight-loop.
     """
-    pending = sum(1 for item in history if str(item.get("state") or "") == "pending")
+    current = time.time() if now is None else now
+    window_seconds = max(
+        0.0, float(cooldown_minutes)
+    ) * 60.0
+    in_window: list[dict[str, Any]] = []
+    for item in history:
+        stamp = _status_timestamp(item)
+        if stamp is None:
+            in_window.append(item)
+            continue
+        age = max(0.0, current - stamp)
+        if window_seconds <= 0 or age < window_seconds:
+            in_window.append(item)
+    pending = sum(
+        1 for item in in_window if str(item.get("state") or "") == "pending"
+    )
     failed = sum(
-        1 for item in history if str(item.get("state") or "") in ("failure", "error")
+        1
+        for item in in_window
+        if str(item.get("state") or "") in ("failure", "error")
     )
     return max(pending, failed)
 
@@ -717,6 +794,8 @@ def prepare_phase(
     rules: dict[str, Any] | None = None,
     started_at: str = "",
     max_attempts: int | None = None,
+    cooldown_minutes: float | None = None,
+    now: float | None = None,
 ) -> dict[str, Any]:
     """Фаза prepare (trusted): валидация + guard + external pending/dispatch.
 
@@ -728,9 +807,16 @@ def prepare_phase(
     record всё равно возвращается — report увидит guard_pass=false.
     Идемпотентность: последний harness/verify на exact SHA уже success —
     фаза ничего не делает (already_verified=True, без pending и dispatch).
-    max_attempts (None/<=0 — без капа) превышен по истории статусов —
-    fail-closed failure-статусом с классом.
+    max_attempts (None/<=0 — без капа) превышен по истории статусов exact SHA
+    в окне cooldown_minutes — non-terminal deferred skip: статус не пишется,
+    _ProducerDeferred (exit 1); below cap поведение прежнее.
     """
+    if cooldown_minutes is None:
+        cooldown_minutes = _parse_producer_cooldown_minutes(
+            env(PRODUCER_ATTEMPTS_COOLDOWN_ENV)
+        )
+    else:
+        cooldown_minutes = _parse_producer_cooldown_minutes(cooldown_minutes)
     started = started_at or utcnow()
     if _parse_ts(started) is None:
         raise HarnessError(f"prepare_started_at is malformed: {started!r}")
@@ -795,14 +881,21 @@ def prepare_phase(
             "already_verified": True,
         }
     if max_attempts is not None and max_attempts > 0:
-        attempts = _producer_attempts(history)
+        attempts = _producer_attempts(
+            history, cooldown_minutes=cooldown_minutes, now=now
+        )
         if attempts >= max_attempts:
-            description = _failure_description("verify-pr failed", ERROR_CLASS_CONTENT)
-            _post_failure_best_effort(api, repo, pin, description, run_url)
-            raise _FailurePosted(
+            # Кап исчерпан в окне cooldown'а на этом exact SHA: НЕ пишем
+            # терминальный [content] failure (он хоронит задачу в manage).
+            # Non-terminal deferred skip: latest-статус остаётся прежним,
+            # новый head SHA получает свежий бюджет, тот же head -- повтор
+            # после cooldown'а. Workflow job всё равно падает (exit 1).
+            raise _ProducerDeferred(
                 f"producer attempt cap reached for PR #{pr_number} @ {pin[:12]}: "
                 f"{attempts} attempts >= HARNESS_MAX_PRODUCER_ATTEMPTS="
-                f"{max_attempts} [{ERROR_CLASS_CONTENT}]"
+                f"{max_attempts} within {cooldown_minutes:g} min cooldown "
+                "window; deferred (non-terminal): no status posted, retry "
+                "after cooldown or on a new head SHA"
             )
 
     set_status(
@@ -1456,6 +1549,15 @@ def _parse_int_env(value: str) -> int | None:
         return None
 
 
+def _write_producer_deferred_output() -> None:
+    """Отметить prepare-output producer_deferred=true (report job пропускается)."""
+    path = env("GITHUB_OUTPUT")
+    if not path:
+        return
+    with Path(path).open("a", encoding="utf-8") as fh:
+        fh.write("producer_deferred=true\n")
+
+
 def _cmd_prepare(args: argparse.Namespace) -> int:
     target_token = env("TARGET_TOKEN")
     if not target_token:
@@ -1472,9 +1574,19 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
             run_url=env("VERIFY_PR_RUN_URL"),
             clone_token=env("GH_TOKEN"),
             max_attempts=_parse_int_env(env("HARNESS_MAX_PRODUCER_ATTEMPTS")),
+            cooldown_minutes=_parse_producer_cooldown_minutes(
+                env(PRODUCER_ATTEMPTS_COOLDOWN_ENV)
+            ),
         )
         write_json(args.plan, record["plan"])
         _write_step_outputs(record)
+    except _ProducerDeferred as exc:
+        # Non-terminal deferred skip: НЕ постим failure-статус и помечаем
+        # output, чтобы report job не превратил пропуск в generic [content]
+        # failure; шаг всё равно падает (exit 1) и виден в CI.
+        _write_producer_deferred_output()
+        _print_stderr("error: ", exc)
+        return 1
     except (HarnessError, OSError, ValueError) as exc:
         _print_stderr("error: ", exc)
         return 1
@@ -1554,9 +1666,9 @@ def _generic_failure_post(api: Any) -> None:
 def _latest_failure_class(api: Any, repo: str, pin: str) -> str:
     """Класс последнего failure-статуса harness/verify ("" если его нет).
 
-    Prepare мог уже поставить failure с классом (например, исчерпан кап
-    попыток), а report при недоступном plan постит generic failure поверх:
-    без переноса класса финальный статус врал бы про infra.
+    Если report при недоступном plan постит generic failure поверх
+    классифицированного failure'а, без переноса класса финальный статус
+    врал бы про infra.
     """
     try:
         latest = _latest_status(api, repo, pin, CONTEXT)
