@@ -20,12 +20,14 @@
 """
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import json
 import math
 import os
 import re
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -197,18 +199,84 @@ def _store_path(value: str | Path) -> Path:
     return target
 
 
-def _open_store(target: Path, mode: str):
-    """Открыть event-store или поднять доменную ошибку вместо OSError."""
-    if target.is_symlink() and not target.exists():
-        # O_CREAT у open() пошёл бы по симлинку и создал цель: read_events
-        # на такой путь уже отдаёт EventError, append должен вести себя так же.
-        raise EventError(f"event store path is a broken symlink: {target}")
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def _symlink_error(target: Path) -> EventError:
+    return EventError(f"event store path is a symlink: {target}")
+
+
+def _wrap_fd(fd: int, target: Path, mode: str, action: str):
+    """Обернуть fd в файл; не-regular файл (симлинк уже отсечён) — ошибка."""
     try:
-        return target.open(mode)
+        st = os.fstat(fd)
     except OSError as exc:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise EventError(
+            f"{action} event store {target}: {exc.strerror or exc}"
+        ) from exc
+    if not stat.S_ISREG(st.st_mode):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise EventError(
+            f"{action} event store {target}: not a regular file"
+        )
+    try:
+        return os.fdopen(fd, mode)
+    except OSError as exc:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise EventError(
+            f"{action} event store {target}: {exc.strerror or exc}"
+        ) from exc
+
+
+def _open_store(target: Path, mode: str):
+    """Открыть event-store или поднять доменную ошибку вместо OSError.
+
+    Симлинк (валидный или битый) отвергается до открытия: open() пошёл бы по
+    нему и append дописал бы JSON в цель вне store. O_NOFOLLOW закрывает гонку
+    подмены на симлинк после проверки, S_ISREG — каталог/FIFO/устройство.
+    """
+    if target.is_symlink():
+        raise _symlink_error(target)
+    try:
+        fd = os.open(
+            target,
+            os.O_RDWR | os.O_CREAT | os.O_APPEND | _NOFOLLOW,
+            0o666,
+        )
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise _symlink_error(target) from exc
         raise EventError(
             f"cannot open event store {target}: {exc.strerror or exc}"
         ) from exc
+    return _wrap_fd(fd, target, mode, "cannot open")
+
+
+def _open_store_read(target: Path):
+    """Открыть event-store на чтение; ``None`` для отсутствующего файла."""
+    if target.is_symlink():
+        raise _symlink_error(target)
+    try:
+        fd = os.open(target, os.O_RDONLY | _NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise _symlink_error(target) from exc
+        raise EventError(
+            f"cannot read event store {target}: {exc.strerror or exc}"
+        ) from exc
+    return _wrap_fd(fd, target, "rb", "cannot read")
 
 
 def _is_finite_json(value: Any) -> bool:
@@ -445,18 +513,9 @@ def read_events(
             f"after_id must be a string, got {type(after_id).__name__}"
         )
     target = _store_path(path)
-    try:
-        handle = target.open("rb")
-    except FileNotFoundError as exc:
-        if target.is_symlink():
-            raise EventError(
-                f"event store path is a broken symlink: {target}"
-            ) from exc
+    handle = _open_store_read(target)
+    if handle is None:
         return []
-    except OSError as exc:
-        raise EventError(
-            f"cannot read event store {target}: {exc.strerror or exc}"
-        ) from exc
     events: list[dict[str, Any]] = []
     found_after = not after_id
     with handle:

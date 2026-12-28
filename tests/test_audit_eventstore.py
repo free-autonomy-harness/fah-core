@@ -305,6 +305,43 @@ class EventStoreCorruptBytesTest(unittest.TestCase):
             append_event(self.path, {"type": "daily_digest", "title": "Daily"})
         self.assertFalse(target.exists())
 
+    def test_append_valid_symlink_is_domain_error_and_victim_untouched(self) -> None:
+        # P2 core-audit4: валидный симлинк store.jsonl -> victim.txt раньше
+        # открывался, и append_event дописывал JSON в victim (write outside).
+        # Любой симлинк — fail-closed EventError.
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        victim = self.path.parent / "victim.txt"
+        victim.write_bytes(b"ORIGINAL\n")
+        os.symlink(victim, self.path)
+        with self.assertRaises(EventError) as raised:
+            append_event(self.path, {"type": "daily_digest", "title": "Daily"})
+        message = str(raised.exception)
+        self.assertIn(str(self.path), message)
+        self.assertIn("symlink", message)
+        self.assertEqual(victim.read_bytes(), b"ORIGINAL\n")
+        self.assertTrue(self.path.is_symlink())
+
+    def test_read_valid_symlink_is_domain_error(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        victim = self.path.parent / "victim.txt"
+        victim.write_bytes(_line("existing"))
+        os.symlink(victim, self.path)
+        with self.assertRaises(EventError) as raised:
+            read_events(self.path)
+        self.assertIn("symlink", str(raised.exception))
+
+    def test_append_still_writes_regular_store_byte_for_byte(self) -> None:
+        record, created = append_event(
+            self.path, {"type": "daily_digest", "title": "Daily"}
+        )
+        self.assertTrue(created)
+        expected = (
+            json.dumps(record, ensure_ascii=False, sort_keys=True, allow_nan=False)
+            + "\n"
+        ).encode("utf-8")
+        self.assertEqual(self.path.read_bytes(), expected)
+        self.assertFalse(self.path.is_symlink())
+
 
 class EventStoreInvalidUtf8InStringTest(unittest.TestCase):
     """Битый UTF-8 внутри JSON-строки: строка пропускается, не искажается в U+FFFD.

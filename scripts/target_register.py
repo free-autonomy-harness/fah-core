@@ -56,9 +56,12 @@ CLI::
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import math
+import os
 import re
+import stat
 import sys
 import urllib.parse
 from dataclasses import dataclass, field
@@ -602,7 +605,9 @@ def reconcile_renames(
         return report
     for plan in plans:
         if not dry_run:
-            plan["path_ref"].write_text(plan["text"], encoding="utf-8")
+            _write_manifest_text(
+                plan["path_ref"], plan["text"], plan["alias"]
+            )
         report.renamed.append(
             {
                 "alias": plan["alias"],
@@ -947,14 +952,95 @@ def _repo_has_ci(gh: Any, repo: str, entries: Iterable[str]) -> bool:
     return bool(payload)
 
 
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def _reject_symlink(path: Path, alias: str) -> None:
+    """Fail-closed: манифест-симлинк не читаем и не переписываем через него."""
+    if path.is_symlink():
+        raise HarnessError(
+            f"target {alias}: {path} — симлинк; манифест не читается и не "
+            "пишется через его цель"
+        )
+
+
+def _read_manifest_bytes(path: Path, alias: str) -> bytes:
+    """Прочитать файл манифеста без следования симлинку (O_NOFOLLOW)."""
+    _reject_symlink(path, alias)
+    try:
+        fd = os.open(path, os.O_RDONLY | _NOFOLLOW)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            _reject_symlink(path, alias)
+        raise HarnessError(
+            f"target {alias}: не удалось прочитать {path}: {exc}"
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise HarnessError(
+                f"target {alias}: {path} — не обычный файл; манифест не читается"
+            )
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            return handle.read()
+    except OSError as exc:
+        raise HarnessError(
+            f"target {alias}: не удалось прочитать {path}: {exc}"
+        ) from exc
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _write_manifest_text(path: Path, text_value: str, alias: str) -> None:
+    """Записать манифест без следования симлинку (O_NOFOLLOW) и без гонки."""
+    _reject_symlink(path, alias)
+    try:
+        fd = os.open(
+            path,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _NOFOLLOW,
+            0o666,
+        )
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            _reject_symlink(path, alias)
+        raise HarnessError(
+            f"target {alias}: не удалось записать {path}: {exc}"
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise HarnessError(
+                f"target {alias}: {path} — не обычный файл; манифест не пишется"
+            )
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(text_value.encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
+    except OSError as exc:
+        raise HarnessError(
+            f"target {alias}: не удалось записать {path}: {exc}"
+        ) from exc
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def _read_manifest(path: Path, alias: str) -> dict[str, Any]:
     """Прочитать уже сохранённый манифест (YAML) без подмены дефолтами."""
     import yaml  # лениво: не всем потребителям target_register нужен YAML
 
+    raw = _read_manifest_bytes(path, alias)
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    except OSError as exc:
-        raise HarnessError(f"target {alias}: не удалось прочитать {path}: {exc}") from exc
+        data = yaml.safe_load(raw.decode("utf-8")) or {}
     except yaml.YAMLError as exc:
         raise HarnessError(f"target {alias}: invalid YAML in {path}: {exc}") from exc
     except (ValueError, RecursionError) as exc:
@@ -1013,13 +1099,10 @@ def ensure_target(
     _validate(alias, repo)
     directory = Path(targets_dir) if targets_dir is not None else TARGETS_DIR
     path = directory / f"{alias}.yml"
-    if path.is_symlink() and not path.exists():
-        # exists() идёт по симлинку: у битого он False, и write_text ниже
-        # создал бы файл в цели симлинка (вне targets/) как «created».
-        # Fail-closed: битый манифест-симлинк не чиним молча.
-        raise HarnessError(
-            f"target {alias}: {path} — битый симлинк; манифест не пишется в его цель"
-        )
+    # Любой симлинк (битый или живой) — fail-closed: exists()/read_text/
+    # write_text пошли бы по нему в цель вне targets/, а update переписал бы
+    # чужой файл через path.write_text.
+    _reject_symlink(path, alias)
     if path.exists():
         manifest = _read_manifest(path, alias)
         # YAML `.nan`/`.inf` в уже существующем манифесте: status exists
@@ -1033,7 +1116,9 @@ def ensure_target(
         if gh is not None and not bool(manifest.get("require_native_ci")):
             if _repo_has_ci(gh, repo, repo_contents(gh, repo)):
                 manifest["require_native_ci"] = True
-                path.write_text(render_target_manifest(manifest), encoding="utf-8")
+                _write_manifest_text(
+                    path, render_target_manifest(manifest), alias
+                )
                 log(f"target {alias}: CI появился — require_native_ci -> true")
                 return "updated", manifest
         return "exists", manifest
@@ -1067,7 +1152,7 @@ def ensure_target(
         require_native_ci=has_ci,
     )
     directory.mkdir(parents=True, exist_ok=True)
-    path.write_text(render_target_manifest(manifest), encoding="utf-8")
+    _write_manifest_text(path, render_target_manifest(manifest), alias)
     log(f"target {alias}: created {path} (mode {mode or 'app'}, profile {profile or '-'})")
     return "created", manifest
 
