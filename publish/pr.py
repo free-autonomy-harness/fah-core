@@ -2,6 +2,7 @@
 """publish/pr: PR, commit status harness/verify, ожидание CI."""
 from __future__ import annotations
 
+import base64
 import re
 import sys
 import time
@@ -20,6 +21,9 @@ from scripts.common import (  # noqa: E402
     HarnessError,
     env,
     git_env,
+    redact,
+    redact_secret_values,
+    redact_secrets,
     run,
 )
 from scripts.premerge_gate import (  # noqa: E402
@@ -293,6 +297,31 @@ def classify_head(
     }.get(str(relation or "").strip().lower(), "diverged")
 
 
+def _redact_git_output(text: Any, token: str = "") -> str:
+    """Redact secrets before git stderr/exception text reaches HeadSyncError.
+
+    Git may echo the remote URL, headers or environment.  Redact explicit
+    credentials (token and its `x-access-token` basic-encoding fed by
+    ``git_env``), secret-shaped env values and known token patterns *before*
+    any slicing so a token on a slice boundary cannot leak a raw prefix.
+    """
+    out = str(text or "")
+    secrets: list[str] = []
+    if token:
+        secrets.append(token)
+        try:
+            encoded = base64.b64encode(
+                f"x-access-token:{token}".encode()
+            ).decode()
+        except Exception:  # noqa: BLE001 — redaction best-effort, patterns remain
+            encoded = ""
+        if encoded:
+            secrets.append(encoded)
+    if secrets:
+        out = redact(out, secrets)
+    return redact_secret_values(redact_secrets(out))
+
+
 def git_ls_remote(api: GitHub, repo: str, branch: str) -> str:
     """Read a branch tip directly from remote git, bypassing the PR cache."""
     token = getattr(api, "token", "")
@@ -309,12 +338,14 @@ def git_ls_remote(api: GitHub, repo: str, branch: str) -> str:
         )
     except Exception as exc:  # noqa: BLE001 — no remote proof means fail closed
         raise HeadSyncError(
-            f"cannot ls-remote {repo} {ref}: {exc}",
+            f"cannot ls-remote {repo} {ref}: "
+            f"{_redact_git_output(str(exc), token)}",
             classification="remote_error",
         ) from exc
     if proc.returncode != 0:
         raise HeadSyncError(
-            f"cannot ls-remote {repo} {ref}: {proc.stderr[-1000:]}",
+            f"cannot ls-remote {repo} {ref}: "
+            f"{_redact_git_output(proc.stderr, token)[-1000:]}",
             classification="remote_error",
         )
     rows = [line.split() for line in proc.stdout.splitlines() if line.strip()]

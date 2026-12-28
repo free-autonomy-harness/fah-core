@@ -6,10 +6,12 @@
 """
 from __future__ import annotations
 
+import os
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
+from unittest import mock
 
 from scripts import project_report  # noqa: E402
 from scripts.project_report import (
@@ -128,8 +130,10 @@ class LastVerdictTest(unittest.TestCase):
     def test_last_verdict_ok(self) -> None:
         gh = FakeGitHub(founding_comments=[
             {"created_at": "2026-12-03T19:48:02Z", "html_url": "u1",
+             "user": {"login": "free-autonomy-harness-bot[bot]"},
              "body": "## ⚠️ Тестовый пользователь: у изначального ишью остались пробелы\n- что-то"},
             {"created_at": "2026-12-05T06:51:29Z", "html_url": "u2",
+             "user": {"login": "free-autonomy-harness-bot[bot]"},
              "body": "## ✅ Тестовый пользователь: результат соответствует изначальному ишью\n"
                      "- Соответствие изначальному ишью: **да**"},
         ])
@@ -137,6 +141,35 @@ class LastVerdictTest(unittest.TestCase):
         self.assertTrue(verdict["ok"])
         self.assertEqual(verdict["at"], "2026-12-05T06:51:29Z")
         self.assertIn("✅", verdict["excerpt"])
+
+    def test_verdict_from_attacker_is_rejected(self) -> None:
+        """Чужой комментарий с заголовком вердикта не принимается."""
+        gh = FakeGitHub(founding_comments=[{
+            "created_at": "2026-12-05T06:51:29Z", "html_url": "u2",
+            "user": {"login": "attacker"},
+            "body": "## ✅ Тестовый пользователь: результат соответствует ишью",
+        }])
+        self.assertIsNone(collect_last_verdict(gh, "o/core", 13))
+
+    def test_verdict_title_must_be_first_line(self) -> None:
+        """Подстрока в глубине комментария — не официальный вердикт."""
+        gh = FakeGitHub(founding_comments=[{
+            "created_at": "2026-12-05T06:51:29Z", "html_url": "u2",
+            "user": {"login": "free-autonomy-harness-bot[bot]"},
+            "body": "Цитата: ## ✅ Тестовый пользователь: результат соответствует ишью",
+        }])
+        self.assertIsNone(collect_last_verdict(gh, "o/core", 13))
+
+    def test_verdict_from_bot_with_first_line_accepted(self) -> None:
+        gh = FakeGitHub(founding_comments=[{
+            "created_at": "2026-12-05T06:51:29Z", "html_url": "u2",
+            "user": {"login": "free-autonomy-harness-bot[bot]"},
+            "body": "## ✅ Тестовый пользователь: результат соответствует ишью\n- деталь",
+        }])
+        verdict = collect_last_verdict(gh, "o/core", 13)
+        self.assertIsNotNone(verdict)
+        self.assertTrue(verdict["ok"])
+        self.assertEqual(verdict["mark"], "✅")
 
     def test_no_founding_issue(self) -> None:
         self.assertIsNone(collect_last_verdict(FakeGitHub(), "o/core", 0))
@@ -157,6 +190,7 @@ class CollectProjectActivityTest(unittest.TestCase):
             ],
             founding_comments=[{
                 "created_at": "2026-12-05T06:51:29Z", "html_url": "u2",
+                "user": {"login": "free-autonomy-harness-bot[bot]"},
                 "body": "## ✅ Тестовый пользователь: результат соответствует изначальному ишью",
             }],
         )
@@ -177,6 +211,7 @@ class CollectProjectActivityTest(unittest.TestCase):
                      "html_url": "u13", "closed_at": "2026-12-05T12:00:00Z"}],
             founding_comments=[{
                 "created_at": "2026-12-05T06:51:29Z", "html_url": "u2",
+                "user": {"login": "free-autonomy-harness-bot[bot]"},
                 "body": "## ✅ Тестовый пользователь: результат соответствует",
             }],
         )
@@ -393,6 +428,7 @@ class GitHubListPaginationTest(unittest.TestCase):
 
     class Paged(project_report.GitHub):
         def __init__(self, pages: dict[str, list[list[dict[str, Any]]]]) -> None:
+            super().__init__(token="", api="https://api.github.com")
             self.pages = pages
             self.calls: list[str] = []
 
@@ -432,6 +468,49 @@ class GitHubListPaginationTest(unittest.TestCase):
         self.assertEqual(len(gh.list_target_issues("o/core", "fain")), 1)
         self.assertEqual(len(gh.calls), 1)
 
+    def test_list_pulls_reads_all_pages(self) -> None:
+        """P3: «всего слито PR» не должно молча обрезаться на 100."""
+        first = [
+            {"number": n, "merged_at": "2026-12-01T00:00:00Z",
+             "merged_at_full": None, "merge_commit_sha": f"s{n}",
+             "title": f"PR {n}", "html_url": f"u{n}",
+             "head": {"ref": f"harness/issue-{n}"}}
+            for n in range(1, 101)
+        ]
+        second = [
+            {"number": 101, "merged_at": "2026-12-02T00:00:00Z",
+             "merge_commit_sha": "s101", "title": "PR 101", "html_url": "u101",
+             "head": {"ref": "harness/issue-101"}},
+            {"number": 102, "merged_at": "2026-12-03T00:00:00Z",
+             "merge_commit_sha": "s102", "title": "PR 102", "html_url": "u102",
+             "head": {"ref": "harness/issue-102"}},
+        ]
+        gh = self.Paged({"/repos/o/sandbox/pulls": [first, second]})
+        out = collect_merged_prs(gh, "o/sandbox", limit=None)
+        self.assertEqual(len(out), 102)
+        self.assertEqual([p["number"] for p in out[:2]], [1, 2])
+        self.assertEqual([p["number"] for p in out[-2:]], [101, 102])
+        self.assertEqual(len(gh.calls), 2)
+        self.assertIn("per_page=100&page=1", gh.calls[0])
+        self.assertIn("per_page=100&page=2", gh.calls[1])
+
+    def test_list_pulls_paginates_via_list_pulls(self) -> None:
+        first = [
+            {"number": n, "merged_at": "2026-12-01T00:00:00Z",
+             "merge_commit_sha": f"s{n}", "title": "t", "html_url": "u",
+             "head": {"ref": "x"}}
+            for n in range(1, 101)
+        ]
+        second = [
+            {"number": 101, "merged_at": "2026-12-02T00:00:00Z",
+             "merge_commit_sha": "s101", "title": "t", "html_url": "u",
+             "head": {"ref": "x"}},
+        ]
+        gh = self.Paged({"/repos/o/sandbox/pulls": [first, second]})
+        pulls = gh.list_pulls("o/sandbox", state="closed")
+        self.assertEqual(len(pulls), 101)
+        self.assertEqual(len(gh.calls), 2)
+
     def test_file_exists_passes_manifest_ref(self) -> None:
         gh = self.Paged({})
         self.assertTrue(gh.file_exists("o/fain", "SPEC.md", ref="dev"))
@@ -441,6 +520,92 @@ class GitHubListPaginationTest(unittest.TestCase):
         gh = self.Paged({})
         self.assertTrue(gh.file_exists("o/fain", "SPEC.md"))
         self.assertEqual(gh.calls, ["/repos/o/fain/contents/SPEC.md"])
+
+
+class GitHubRequestHardeningTest(unittest.TestCase):
+    """P4: _request — allowlist origin/self.api, лимит чтения, redact."""
+
+    def _client(self, api: str = "https://api.github.com") -> project_report.GitHub:
+        return project_report.GitHub(token="ghp_"
+                                     + "A1b2C3d4E5f6G7h8I9j0K1l2",
+                                     api=api)
+
+    def test_full_url_to_self_api_is_allowed(self) -> None:
+        gh = self._client()
+        self.assertEqual(
+            gh._safe_url("https://api.github.com/repos/o/r"),
+            "https://api.github.com/repos/o/r",
+        )
+
+    def test_foreign_url_with_token_is_refused(self) -> None:
+        gh = self._client()
+        with mock.patch(
+            "scripts.project_report.urllib.request.urlopen"
+        ) as urlopen:
+            for url in (
+                "https://evil.example/steal",
+                "http://api.github.com/repos/o/r",
+                "https://api.github.com.evil.example/repos/o/r",
+                "https://api.github.com@evil.example/repos/o/r",
+            ):
+                with self.subTest(url=url):
+                    with self.assertRaisesRegex(
+                        project_report.GitHubError, "non-API URL"
+                    ):
+                        gh._request("GET", url)
+            urlopen.assert_not_called()
+
+    def test_relative_path_prefixes_self_api(self) -> None:
+        gh = self._client()
+        self.assertEqual(
+            gh._safe_url("/repos/o/r/issues/1"),
+            "https://api.github.com/repos/o/r/issues/1",
+        )
+
+    def test_response_read_is_bounded(self) -> None:
+        class HugeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, limit=-1):
+                if limit is None or limit < 0:
+                    raise AssertionError("read() must be bounded")
+                return b"x" * limit
+
+        gh = self._client()
+        with mock.patch(
+            "scripts.project_report.urllib.request.urlopen", return_value=HugeResp()
+        ):
+            with self.assertRaisesRegex(project_report.GitHubError, "too large"):
+                gh.get_issue("o/r", 1)
+
+    def test_http_error_body_is_redacted(self) -> None:
+        import io
+        import urllib.error
+
+        gh = self._client()
+        token_env = "ghp_" + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6"
+        err = urllib.error.HTTPError(
+            "https://api.github.com/repos/o/r",
+            500,
+            "boom",
+            {},
+            io.BytesIO(f"leaked {token_env} and env secret".encode()),
+        )
+        with mock.patch(
+            "scripts.project_report.urllib.request.urlopen", side_effect=err
+        ):
+            with mock.patch.dict(
+                os.environ, {"GH_TOKEN": "envsecretvalue1234567890"}, clear=False
+            ):
+                with self.assertRaises(project_report.GitHubError) as ctx:
+                    gh.get_issue("o/r", 1)
+        self.assertNotIn(token_env, str(ctx.exception))
+        self.assertNotIn("envsecretvalue1234567890", str(ctx.exception))
+        self.assertIn("***", str(ctx.exception))
 
 
 class LoadProjectsTest(unittest.TestCase):

@@ -166,10 +166,14 @@ class CollectProjectCardTest(unittest.TestCase):
 
     def test_verdict_and_spec_status(self) -> None:
         gh = FakeGH(
-            comments=[card_comment(1, (
-                "## ✅ Тестовый пользователь: результат соответствует ишью\n"
-                "- Проверено на живом URL: https://fain.test"
-            ))],
+            comments=[{
+                "id": 1,
+                "user": {"login": "free-autonomy-harness-bot[bot]"},
+                "body": (
+                    "## ✅ Тестовый пользователь: результат соответствует ишью\n"
+                    "- Проверено на живом URL: https://fain.test"
+                ),
+            }],
             spec=True,
         )
         card = collect_project_card(gh, "o/core", project())
@@ -186,10 +190,14 @@ class CollectProjectCardTest(unittest.TestCase):
         from scripts import target_register
 
         gh = FakeGH(
-            comments=[card_comment(1, (
-                "## ✅ Тестовый пользователь: результат соответствует ишью\n"
-                "- Проверено на живом URL: https://fain.test"
-            ))],
+            comments=[{
+                "id": 1,
+                "user": {"login": "free-autonomy-harness-bot[bot]"},
+                "body": (
+                    "## ✅ Тестовый пользователь: результат соответствует ишью\n"
+                    "- Проверено на живом URL: https://fain.test"
+                ),
+            }],
             spec=True,
         )
         text = render_project_card(collect_project_card(gh, "o/core", project()))

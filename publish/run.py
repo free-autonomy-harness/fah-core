@@ -2671,6 +2671,9 @@ def revert_after_merge_failure(
             manifest,
             reason,
             run_url,
+            core=core,
+            issue_repo=issue_repo,
+            issue_number=issue_number,
         )
         reason += "\nRevert PR создан и смержен."
     except HarnessError as revert_exc:
@@ -4058,6 +4061,7 @@ def publish(args: argparse.Namespace) -> int:
                     manifest,
                     revert_reason,
                     publish_url,
+                    core=core,
                     issue_repo=issue_repo,
                     issue_number=args.issue,
                 )
