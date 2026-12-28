@@ -2176,8 +2176,27 @@ def write_json(path: str | Path, data: Any) -> None:
     p.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
-def read_json(path: str | Path) -> Any:
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+# Дефолтный предел чтения JSON-файла: реальные plan/result/state/manifest —
+# единицы-десятки КБ, 4 МиБ с большим запасом. Файл больше лимита не
+# читается целиком: ValueError (fail-closed; вызывающие уже ловят ValueError).
+MAX_JSON_BYTES = 4 * 1024 * 1024
+
+
+def read_json(path: str | Path, *, max_bytes: int | None = MAX_JSON_BYTES) -> Any:
+    p = Path(path)
+    if max_bytes is not None:
+        if max_bytes < 0:
+            raise ValueError(f"max_bytes must be non-negative: {max_bytes}")
+        size = p.stat().st_size
+        if size > max_bytes:
+            raise ValueError(f"JSON file too large: {size} bytes > {max_bytes}")
+        with p.open("rb") as fh:
+            raw = fh.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise ValueError(f"JSON file too large: > {max_bytes} bytes")
+    else:
+        raw = p.read_bytes()
+    return json.loads(raw.decode("utf-8"))
 
 
 def utcnow() -> str:

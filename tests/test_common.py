@@ -5,9 +5,11 @@ import io
 import json
 import os
 import sys
+import tempfile
 import unittest
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest import mock
 
 from scripts.common import (
@@ -17,10 +19,12 @@ from scripts.common import (
     GitHub,
     GitHubError,
     HarnessError,
+    MAX_JSON_BYTES,
     canonical_target_alias,
     contains_secret_value,
     extract_marked_json,
     load_target,
+    read_json,
     redact_obj,
     redact_secret_values,
     redact_secrets,
@@ -31,6 +35,7 @@ from scripts.common import (
     upsert_issue_summary,
     upsert_progress,
     upsert_state,
+    write_json,
 )
 from scripts.dispatch import seed_state, watchdog
 from scripts.state import load_state
@@ -770,6 +775,84 @@ class CommonErrorRedactTest(unittest.TestCase):
         self.assertIn("warning: cannot release slot lease", out)
         self.assertIn("***", out)
         self.assertNotIn(secret, out)
+
+
+class ReadJsonCapTest(unittest.TestCase):
+    """read_json не читает файлы больше cap (P2/P3 unbounded чтения)."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+
+    def test_normal_file_roundtrip_byte_for_byte(self) -> None:
+        path = self.tmp / "normal.json"
+        data = {"b": [1, 2, {"c": "кириллица"}], "a": None, "n": 123}
+        write_json(path, data)
+        self.assertEqual(read_json(path), data)
+        self.assertEqual(json.dumps(read_json(path)), json.dumps(data))
+
+    def test_exactly_cap_passes(self) -> None:
+        raw = b'{"x":"' + b"a" * 100 + b'"}'
+        path = self.tmp / "exact.json"
+        path.write_bytes(raw)
+        self.assertEqual(read_json(path, max_bytes=len(raw)), {"x": "a" * 100})
+
+    def test_over_cap_raises_value_error(self) -> None:
+        raw = b'{"x":"' + b"a" * 100 + b'"}'
+        path = self.tmp / "big.json"
+        path.write_bytes(raw)
+        with self.assertRaises(ValueError):
+            read_json(path, max_bytes=len(raw) - 1)
+
+    def test_default_cap_rejects_oversized_without_reading(self) -> None:
+        path = self.tmp / "huge.json"
+        with path.open("wb") as fh:
+            fh.truncate(MAX_JSON_BYTES + 1)
+        with mock.patch.object(Path, "open", side_effect=AssertionError("must not open")):
+            with self.assertRaises(ValueError):
+                read_json(path)
+
+    def test_negative_cap_rejected(self) -> None:
+        path = self.tmp / "any.json"
+        path.write_text("{}", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            read_json(path, max_bytes=-1)
+
+    def test_race_growth_after_stat_rejected(self) -> None:
+        # stat видит маленький файл, а фактическое содержимое больше cap:
+        # отсекает только повторная проверка len(raw) > max_bytes.
+        raw = b'{"x":"' + b"a" * 100 + b'"}'
+        path = self.tmp / "race.json"
+        path.write_bytes(raw)
+        cap = len(raw) - 1
+        real_stat = Path.stat
+
+        def fake_stat(self_path, *args, **kwargs):
+            if self_path == path:
+                return os.stat_result((0o100644, 1, 0, 0, 0, 0, 5, 0, 0, 0))
+            return real_stat(self_path, *args, **kwargs)
+
+        with mock.patch.object(Path, "stat", fake_stat):
+            with self.assertRaises(ValueError):
+                read_json(path, max_bytes=cap)
+
+    def test_max_bytes_none_disables_cap(self) -> None:
+        path = self.tmp / "any-size.json"
+        data = {"payload": "a" * 200}
+        write_json(path, data)
+        with mock.patch.object(Path, "stat", side_effect=AssertionError("must not stat")):
+            self.assertEqual(read_json(path, max_bytes=None), data)
+
+    def test_take_state_oversized_is_harness_error(self) -> None:
+        from publish.apply import take_state
+
+        (self.tmp / "harness-state.json").write_bytes(
+            b"{}" + b" " * (MAX_JSON_BYTES + 1)
+        )
+        with self.assertRaises(HarnessError) as caught:
+            take_state(self.tmp)
+        self.assertIn("invalid harness-state.json", str(caught.exception))
 
 
 if __name__ == "__main__":
