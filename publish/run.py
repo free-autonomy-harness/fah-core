@@ -90,8 +90,7 @@ from scripts.common import (  # noqa: E402
     load_target,
     normalize_state,
     parse_state_comment,
-    redact_secret_values,
-    redact_secrets,
+    redact_text,
     upsert_progress,
     upsert_state,
     truncate,
@@ -104,7 +103,7 @@ from scripts.done_when_coverage import (  # noqa: E402
     parse_done_when,
     render_coverage,
 )
-from scripts.deps import DependencyChecker, DepStatus, dep_status_detail  # noqa: E402
+from scripts.deps import DependencyChecker, DepStatus  # noqa: E402
 from scripts.failures import (  # noqa: E402
     BLOCK_AFTER,
     GLOBAL_PAUSE_AFTER,
@@ -180,7 +179,7 @@ def forced_merge_evidence(
 
 
 def log(message: str) -> None:
-    print(f"[publish] {message}", flush=True)
+    print(f"[publish] {redact_text(message)}", flush=True)
 
 
 def _int_or(value: Any, default: int) -> int:
@@ -488,10 +487,10 @@ def record_failure(
             target_api.post(
                 f"/repos/{target_repo}/issues/{int(pr['number'])}/comments",
                 {
-                    "body": redact_secrets(
+                    "body": redact_text(
                         "## Harness: merge остановлен\n\n"
                         "PR не закрыт: publish не смог привести ветку к mergeable.\n\n"
-                        f"```\n{truncate(reason, 3000)}\n```"
+                        f"```\n{truncate(redact_text(reason), 3000)}\n```"
                     )
                 },
             )
@@ -529,12 +528,12 @@ def record_failure(
         core,
         issue_repo,
         issue_number,
-        **{failed_stage: {"state": "failed", "detail": truncate(stage_detail or reason, 180)}},
+        **{failed_stage: {"state": "failed", "detail": truncate(redact_text(stage_detail or reason), 180)}},
         done={"state": "failed", "detail": "pipeline остановлен; нужен разбор или manual retry"},
     )
 
     body = "## Harness: ошибка\n\n"
-    body += f"```\n{redact_secrets(truncate(reason, 6000))}\n```\n"
+    body += f"```\n{truncate(redact_text(reason), 6000)}\n```\n"
     if "requires label" in reason:
         body += (
             "\nGuard требует лейблы на issue: `allow-deps` для dependency-файлов "
@@ -551,7 +550,7 @@ def record_failure(
         core.add_labels(issue_repo, issue_number, ["harness:failed"])
         for label in ("harness:active", "harness:task", "harness:continue", "harness:dry-run", "harness:needs-labels"):
             core.remove_label(issue_repo, issue_number, label)
-        core.comment(issue_repo, issue_number, body)
+        core.comment(issue_repo, issue_number, redact_text(body))
     except HarnessError as exc:
         log(f"cannot update issue: {exc}")
 
@@ -617,7 +616,6 @@ def record_transient(
     Unlike ``record_failure`` this path performs no destructive cleanup, adds
     no ``harness:failed`` label and never touches either failure counter.
     """
-    detail = truncate(reason, 500)
     try:
         upsert_progress(
             core,
@@ -625,7 +623,7 @@ def record_transient(
             issue_number,
             merge={
                 "state": "running",
-                "detail": f"transient; повтор publish на exact head: {detail[:150]}",
+                "detail": f"transient; повтор publish на exact head: {truncate(redact_text(reason), 150)}",
             },
             done={
                 "state": "running",
@@ -640,7 +638,7 @@ def record_transient(
         "Точный head SHA не подтверждён или независимый reviewer временно "
         "недоступен. Это не reject задачи: PR и ветка оставлены открытыми, "
         "`harness:failed` и счётчик ошибок не изменяются.\n\n"
-        f"```\n{redact_secrets(truncate(reason, 4000))}\n```\n\n"
+        f"```\n{truncate(redact_text(reason), 4000)}\n```\n\n"
         "Что дальше: повторный publish заново сверит PR API с remote git и "
         "запустит checks/meta-review только на authoritative head."
     )
@@ -660,7 +658,7 @@ def record_transient(
             "harness:needs-labels",
         ):
             core.remove_label(issue_repo, issue_number, label)
-        core.comment(issue_repo, issue_number, body)
+        core.comment(issue_repo, issue_number, redact_text(body))
     except Exception as exc:  # noqa: BLE001
         log(f"cannot update issue after transient: {exc}")
 
@@ -669,12 +667,12 @@ def record_transient(
             target_api.post(
                 f"/repos/{target_repo}/issues/{int(pr['number'])}/comments",
                 {
-                    "body": redact_secrets(
+                    "body": redact_text(
                         "## Harness: transient exact-SHA/reviewer pause\n\n"
                         "PR остаётся открытым, ветка не удаляется. Force/rebase "
                         "по этой ошибке не выполняются. Следующий publish "
                         "повторит sync и review на authoritative head.\n\n"
-                        f"```\n{truncate(reason, 2500)}\n```"
+                        f"```\n{truncate(redact_text(reason), 2500)}\n```"
                     )
                 },
             )
@@ -754,7 +752,7 @@ def record_needs_labels(
         core,
         issue_repo,
         issue_number,
-        patch={"state": "failed", "detail": truncate(reason, 180)},
+        patch={"state": "failed", "detail": truncate(redact_text(reason), 180)},
         done={
             "state": "running",
             "detail": "ожидает allow-deps/allow-tests и повтор publish с тем же run_id",
@@ -765,7 +763,7 @@ def record_needs_labels(
         "## Harness: нужны лейблы\n\n"
         f"Guard отклонил патч только из-за отсутствующих лейблов: {labels}. "
         "Это настройка задачи, а не ошибка модели — счётчик ошибок не увеличен.\n\n"
-        f"```\n{redact_secrets(truncate(reason, 4000))}\n```\n\n"
+        f"```\n{truncate(redact_text(reason), 4000)}\n```\n\n"
         "Что сделать:\n"
         "1. Добавьте перечисленные лейблы в issue.\n"
         "2. Перезапустите `core / publish` с теми же `target`, `issue`, "
@@ -781,7 +779,7 @@ def record_needs_labels(
         core.add_labels(issue_repo, issue_number, ["harness:needs-labels"])
         for label in ("harness:active", "harness:task", "harness:continue"):
             core.remove_label(issue_repo, issue_number, label)
-        core.comment(issue_repo, issue_number, body)
+        core.comment(issue_repo, issue_number, redact_text(body))
     except HarnessError as exc:
         log(f"cannot update issue: {exc}")
     return 0
@@ -805,7 +803,8 @@ def park_for_dependencies(
     владелец 2026-12-20), чтобы issue ни на миг не осталась без
     queue-маркера.
     """
-    detail = dep_status_detail(status, limit=180)
+    # redact до усечения: токен на границе 180 не должен остаться сырым префиксом.
+    detail = truncate(redact_text(status.detail()), 180)
     # preserve_terminal: give-up мог появиться между live-проверкой
     # вызывающего и этой записью. Парковка не должна ни перезаписать
     # терминальный done=give-up, ни вернуть issue в очередь лейблом
@@ -817,7 +816,7 @@ def park_for_dependencies(
         preserve_terminal=True,
         merge={
             "state": "pending",
-            "detail": truncate(f"Depends-on не выполнены: {detail}", 180),
+            "detail": truncate(redact_text(f"Depends-on не выполнены: {detail}"), 180),
         },
         done={
             "state": "running",
@@ -832,7 +831,7 @@ def park_for_dependencies(
     body = (
         "## Harness: ожидание зависимостей Depends-on\n\n"
         "Publish не завершён: не выполнены зависимости из тела issue.\n\n"
-        f"```\n{redact_secrets(truncate(detail, 1000))}\n```\n\n"
+        f"```\n{truncate(redact_text(detail), 1000)}\n```\n\n"
         "PR не закрыт, ветка не удалена. Issue переведён в `harness:publish`: "
         "когда зависимости будут закрыты с лейблом `harness:done`, "
         "`core / dispatch` (resume publish) повторит publish для открытого PR.\n"
@@ -847,7 +846,7 @@ def park_for_dependencies(
         # resume_publish в scripts/dispatch.py).
         for label in ("harness:task", "harness:continue", "harness:active"):
             core.remove_label(issue_repo, issue_number, label)
-        core.comment(issue_repo, issue_number, body)
+        core.comment(issue_repo, issue_number, redact_text(body))
     except HarnessError as exc:
         log(f"cannot park issue for dependencies: {exc}")
     return 0
@@ -1193,7 +1192,7 @@ def record_success(
         ):
             core.remove_label(issue_repo, issue_number, label)
         core.comment(
-            issue_repo, issue_number, redact_secret_values(redact_secrets(body))
+            issue_repo, issue_number, redact_text(body)
         )
         core.close_issue(issue_repo, issue_number)
         sync_parent_after_close(core, issue_repo, issue_number)
@@ -1248,7 +1247,7 @@ def record_approval(
         core.add_labels(issue_repo, issue_number, ["harness:needs-approval"])
         for label in ("harness:active", "harness:task", "harness:continue", "harness:dry-run", "harness:needs-labels"):
             core.remove_label(issue_repo, issue_number, label)
-        core.comment(issue_repo, issue_number, body)
+        core.comment(issue_repo, issue_number, redact_text(body))
     except HarnessError as exc:
         log(f"cannot update approval issue: {exc}")
     # Approve — не успешное завершение задачи: счётчик ошибок не сбрасываем.
@@ -1418,7 +1417,7 @@ def dispatch_kernel_merge(
     if run_url:
         body += f"\n\nRun: {run_url}"
     try:
-        core.comment(issue_repo, issue_number, body)
+        core.comment(issue_repo, issue_number, redact_text(body))
         for label in ("harness:active", "harness:task", "harness:continue", "harness:dry-run", "harness:needs-labels"):
             core.remove_label(issue_repo, issue_number, label)
     except HarnessError as exc:
@@ -1682,7 +1681,7 @@ def record_iteration_limit(core: GitHub, repo: str, issue: int, iteration: int, 
         # Лимит итераций —terminal: continue снимаем, иначе resume зациклится.
         for label in ("harness:active", "harness:task", "harness:continue"):
             core.remove_label(repo, issue, label)
-        core.comment(repo, issue, body)
+        core.comment(repo, issue, redact_text(body))
     except HarnessError as exc:
         log(f"cannot update issue on iteration limit: {exc}")
     return 1
@@ -2134,7 +2133,7 @@ def _cancel_summary_detail(summary: dict[str, Any]) -> str:
         parts.append(f"завершённых runs пропущено: {len(skipped)}")
     errors = summary.get("errors") or []
     if errors:
-        rendered = redact_secrets("; ".join(str(e) for e in errors[:3]))
+        rendered = redact_text("; ".join(str(e) for e in errors[:3]))
         parts.append(f"ошибки отмены runs: {truncate(rendered, 200)}")
     return "; ".join(parts)
 
@@ -2167,7 +2166,7 @@ def give_up_issue(
     reason_text = str(reason or "").strip()
     if not reason_text:
         raise ValueError("give-up reason must not be blank")
-    reason_text = redact_secrets(truncate(reason_text, 6000)).strip()
+    reason_text = truncate(redact_text(reason_text), 6000).strip()
     if not reason_text:
         raise ValueError("give-up reason is blank after redaction")
 
@@ -2218,7 +2217,7 @@ def give_up_issue(
         return 1
 
     try:
-        core.comment(repo, issue, body)
+        core.comment(repo, issue, redact_text(body))
     except Exception as exc:  # noqa: BLE001 — без объяснения terminal невалиден
         log(f"cannot comment give-up issue #{issue}: {exc}")
         _rollback_give_up_label(core, repo, issue)
@@ -2473,7 +2472,7 @@ def agent_report_block(
     нет): ``transcript`` последнего route-attempt в meta.json, финальный
     ответ ``route-*-answer.md`` из artifact, ``summary`` из harness-state.json.
     Если ничего нет — честная заметка об отсутствии отчёта. Текст обрезается
-    до AGENT_REPORT_MAX_CHARS и проходит redact_secrets.
+    до AGENT_REPORT_MAX_CHARS и проходит redact_text.
     """
     parts, sources = agent_evidence_parts(meta, state, artifact_dir)
     if not parts:
@@ -2483,7 +2482,7 @@ def agent_report_block(
             "в artifact нет route-*-answer.md, в state нет summary. Закрытие без "
             "PR опирается только на пройденный verify.\n"
         )
-    text = redact_secrets("\n\n---\n\n".join(parts))
+    text = redact_text("\n\n---\n\n".join(parts))
     note = ""
     if len(text) > AGENT_REPORT_MAX_CHARS:
         note = f", обрезано до {AGENT_REPORT_MAX_CHARS} символов"
@@ -2532,7 +2531,7 @@ def done_when_coverage_block(
         return (
             "## Покрытие Done when\n\n"
             "Не удалось построить coverage по телу issue "
-            f"(ошибка: `{truncate(str(exc), 500)}`). Критерии **не** считаются "
+            f"(ошибка: `{truncate(redact_text(str(exc)), 500)}`). Критерии **не** считаются "
             "автоматически покрытыми — требуется ручная оценка.\n"
         )
 
@@ -2587,7 +2586,7 @@ def record_deploy_escalation(
     медленным, а progress-сбой вообще не относится к коду. Поэтому счётчик
     ошибок не увеличиваем, PR и ветку не трогаем, issue не закрываем.
     """
-    detail = truncate(reason, 300)
+    detail = truncate(redact_text(reason), 300)
     pr_number = None
     if pr and pr.get("number") is not None:
         try:
@@ -2619,7 +2618,7 @@ def record_deploy_escalation(
         "Merge оставлен в силе: таймаут ожидания или сбой учёта внутри gate "
         "не доказывают, что деплой сломан, поэтому автоматический revert не "
         "выполнялся.\n\n"
-        f"```\n{redact_secrets(truncate(reason, 4000))}\n```\n"
+        f"```\n{truncate(redact_text(reason), 4000)}\n```\n"
     )
     if run_url:
         body += f"\nRun: {run_url}\n"
@@ -2639,7 +2638,7 @@ def record_deploy_escalation(
             "harness:needs-labels",
         ):
             core.remove_label(issue_repo, issue_number, label)
-        core.comment(issue_repo, issue_number, body)
+        core.comment(issue_repo, issue_number, redact_text(body))
     except Exception as exc:  # noqa: BLE001 — эскалация не должна ронять publish
         log(f"cannot escalate unconfirmed deploy: {exc}")
 
@@ -2935,13 +2934,13 @@ def publish(args: argparse.Namespace) -> int:
         )
         upsert_progress(
             core, issue_repo, args.issue,
-            verify={"state": "done", "detail": checks_short[:250]},
+            verify={"state": "done", "detail": truncate(redact_text(checks_short), 250)},
         )
         if not verify_report["ok"]:
             failed = [c for c in verify_report.get("checks", []) if not c["ok"]]
             details = "\n".join(
                 f"- {c['name']}: exit={c.get('exit_code')} timeout={c.get('timed_out')}\n"
-                f"  stderr: {truncate(c.get('stderr') or '', 2000)}"
+                f"  stderr: {truncate(redact_text(c.get('stderr') or ''), 2000)}"
                 for c in failed
             )
             raise HarnessError("verify failed:\n" + details)
@@ -3001,7 +3000,7 @@ def publish(args: argparse.Namespace) -> int:
                         core, issue_repo, args.issue,
                         verify={
                             "state": "done" if final_verify["ok"] else "failed",
-                            "detail": f"final on PR head: {final_short[:250]}",
+                            "detail": f"final on PR head: {truncate(redact_text(final_short), 250)}",
                         },
                     )
                     if not final_verify["ok"]:
@@ -3011,7 +3010,7 @@ def publish(args: argparse.Namespace) -> int:
                         details = "\n".join(
                             f"- {c['name']}: exit={c.get('exit_code')}"
                             f" timeout={c.get('timed_out')}\n"
-                            f"  stderr: {truncate(c.get('stderr') or '', 2000)}"
+                            f"  stderr: {truncate(redact_text(c.get('stderr') or ''), 2000)}"
                             for c in failed_final
                         )
                         raise HarnessError(
@@ -3107,9 +3106,11 @@ def publish(args: argparse.Namespace) -> int:
                         core.comment(
                             issue_repo,
                             args.issue,
-                            "## Harness: готово\n\nПоследняя итерация не изменила файлы, "
-                            "verify пройден, PR не 요구ется — задача закрыта без PR.\n\n"
-                            f"{evidence}",
+                            redact_text(
+                                "## Harness: готово\n\nПоследняя итерация не изменила файлы, "
+                                "verify пройден, PR не 요구ется — задача закрыта без PR.\n\n"
+                                f"{evidence}"
+                            ),
                         )
                         core.close_issue(issue_repo, args.issue)
                         sync_parent_after_close(core, issue_repo, args.issue)
@@ -3273,7 +3274,7 @@ def publish(args: argparse.Namespace) -> int:
                 details = "\n".join(
                     f"- {c['name']}: exit={c.get('exit_code')} "
                     f"timeout={c.get('timed_out')}\n"
-                    f"  stderr: {truncate(c.get('stderr') or '', 2000)}"
+                    f"  stderr: {truncate(redact_text(c.get('stderr') or ''), 2000)}"
                     for c in failed
                 )
                 raise HarnessError("verify failed on updated head:\n" + details)
@@ -3335,7 +3336,7 @@ def publish(args: argparse.Namespace) -> int:
             target_api.post(
                 f"/repos/{target_repo}/issues/{int(pr['number'])}/comments",
                 {
-                    "body": redact_secrets(
+                    "body": redact_text(
                         "## Harness verify\n\n"
                         f"- Guard: {'ok' if guard_report['ok'] else 'fail'}\n"
                         f"- Verify: {checks_line or '—'}\n"
@@ -3549,8 +3550,10 @@ def publish(args: argparse.Namespace) -> int:
             core.comment(
                 issue_repo,
                 args.issue,
-                f"## Dry-run\n\nPR создан без merge: {pr.get('html_url')}\n\n"
-                "Снимите `HARNESS_DRY_RUN`, чтобы разрешить merge.",
+                redact_text(
+                    f"## Dry-run\n\nPR создан без merge: {pr.get('html_url')}\n\n"
+                    "Снимите `HARNESS_DRY_RUN`, чтобы разрешить merge."
+                ),
             )
             return 0
 
@@ -4114,7 +4117,7 @@ def publish(args: argparse.Namespace) -> int:
                 deploy={
                     "state": "failed",
                     "detail": truncate(
-                        f"учёт/конфигурация gate: {type(exc).__name__}: {exc}", 300
+                        redact_text(f"учёт/конфигурация gate: {type(exc).__name__}: {exc}"), 300
                     ),
                 },
             )
@@ -4140,7 +4143,7 @@ def publish(args: argparse.Namespace) -> int:
     except Exception as exc:  # noqa: BLE001
         # F4 P4 (аудит 2026-12-26): сырой traceback необработанного исключения
         # печатает в лог URL/пути/фрагменты внешних данных и секреты мимо
-        # redact_secrets (ветки ниже идут через запись с редактированием).
+        # redact_text (ветки ниже идут через запись с редактированием).
         # Печатаем только тип + отредактированный и усечённый текст; полный
         # traceback — лишь под явным отладочным флагом FAH_DEBUG_TRACEBACK=1.
         if truthy(env("FAH_DEBUG_TRACEBACK")):
@@ -4149,7 +4152,7 @@ def publish(args: argparse.Namespace) -> int:
             log(
                 "unhandled exception: "
                 f"{type(exc).__name__}: "
-                f"{truncate(redact_secrets(str(exc)), 2000)}"
+                f"{truncate(redact_text(str(exc)), 2000)}"
             )
         if isinstance(exc, (HeadSyncError, ReviewerUnavailableError)):
             if getattr(exc, "head", ""):
@@ -4212,9 +4215,7 @@ def main(argv: list[str] | None = None) -> int:
         # Аудит fah-core P1 #1 (2026-12-27): fatal-строка печатается в stderr
         # мимо redaction (внешний except, отдельно от внутреннего в publish).
         # Сначала единый redact-text (env-значения + паттерны), потом усечение.
-        message = truncate(
-            redact_secret_values(redact_secrets(str(exc))), 2000
-        )
+        message = truncate(redact_text(str(exc)), 2000)
         print(f"fatal: {type(exc).__name__}: {message}", file=sys.stderr)
         return 1
 
