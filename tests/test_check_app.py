@@ -8,8 +8,10 @@ import io
 import os
 import subprocess
 import sys
+import threading
 import unittest
 import urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -173,32 +175,118 @@ class TestCheckApp(unittest.TestCase):
         resp_200.__enter__.return_value = resp_200
         resp_200.__exit__.return_value = False
 
-        with patch("check_app.urllib.request.urlopen", return_value=resp_200):
+        with patch.object(check_app._HTTP_OPENER, "open", return_value=resp_200):
             status, data = check_app.api_get("/repos/o/r/actions/variables/HARNESS_PAUSED", "tok")
         self.assertEqual((status, data), (200, {"value": "true"}))
 
-        with patch(
-            "check_app.urllib.request.urlopen",
+        with patch.object(
+            check_app._HTTP_OPENER, "open",
             side_effect=_http_error(403, b'{"message": "Resource not accessible by integration"}'),
         ):
             status, data = check_app.api_get("/repos/o/r/actions/variables/HARNESS_PAUSED", "tok")
         self.assertEqual(status, 403)
         self.assertEqual(data.get("message"), "Resource not accessible by integration")
 
-        with patch(
-            "check_app.urllib.request.urlopen",
+        with patch.object(
+            check_app._HTTP_OPENER, "open",
             side_effect=_http_error(404, b""),
         ):
             status, data = check_app.api_get("/repos/o/r/actions/variables/HARNESS_PAUSED", "tok")
         self.assertEqual((status, data), (404, {}))
 
-        with patch(
-            "check_app.urllib.request.urlopen",
+        with patch.object(
+            check_app._HTTP_OPENER, "open",
             side_effect=_http_error(502, b"<html><body>502 Bad Gateway</body></html>"),
         ):
             status, data = check_app.api_get("/repos/o/r/actions/variables/HARNESS_PAUSED", "tok")
         self.assertEqual(status, 502)
         self.assertIn("502 Bad Gateway", data.get("raw", ""))
+
+    def test_cross_host_redirect_drops_authorization(self) -> None:
+        # 302 на другой localhost (другой порт) не должен унести Bearer-токен.
+        seen: list[tuple[str, str | None]] = []
+
+        def reply(handler: BaseHTTPRequestHandler, status: int, body: bytes = b"") -> None:
+            handler.send_response(status)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(body)))
+            handler.end_headers()
+            if body:
+                handler.wfile.write(body)
+
+        class Second(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                seen.append(("second", self.headers.get("Authorization")))
+                reply(self, 200, b'{"value": "false"}')
+
+            def log_message(self, *args):  # noqa: D401
+                return
+
+        second = ThreadingHTTPServer(("127.0.0.1", 0), Second)
+
+        class First(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                seen.append(("first", self.headers.get("Authorization")))
+                self.send_response(302)
+                self.send_header(
+                    "Location",
+                    f"http://127.0.0.1:{second.server_address[1]}/target",
+                )
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):  # noqa: D401
+                return
+
+        first = ThreadingHTTPServer(("127.0.0.1", 0), First)
+        for srv in (first, second):
+            threading.Thread(
+                target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+            ).start()
+        self.addCleanup(first.server_close)
+        self.addCleanup(second.server_close)
+        self.addCleanup(first.shutdown)
+        self.addCleanup(second.shutdown)
+
+        with patch.object(check_app, "API_BASE", f"http://127.0.0.1:{first.server_address[1]}"):
+            status, data = check_app.api_get("/repos/o/r/actions/variables/HARNESS_PAUSED", "tok-secret")
+
+        self.assertEqual(status, 200)
+        self.assertEqual(data, {"value": "false"})
+        self.assertEqual(
+            seen,
+            [("first", "Bearer tok-secret"), ("second", None)],
+        )
+
+    def test_urlerror_raises_clean_error_and_main_no_traceback(self) -> None:
+        err = urllib.error.URLError("connection refused to api.github.com")
+        with patch.object(check_app._HTTP_OPENER, "open", side_effect=err):
+            with self.assertRaises(check_app.CheckAppError) as ctx:
+                check_app.api_get("/repos/o/r/actions/variables/HARNESS_PAUSED", "tok-secret")
+        self.assertIn("network error", str(ctx.exception))
+        self.assertIn("connection refused", str(ctx.exception))
+        self.assertNotIn("tok-secret", str(ctx.exception))
+
+        secret_key = "SECRET_PRIVATE_KEY_MATERIAL"
+        secret_tok = "SECRET_GH_TOKEN_MATERIAL"
+        ok_check = subprocess.CompletedProcess(
+            args=["openssl", "pkey"], returncode=0, stdout="RSA key ok\n", stderr=""
+        )
+        ok_pub = subprocess.CompletedProcess(
+            args=["openssl", "pkey"], returncode=0, stdout=b"pub-der", stderr=b""
+        )
+        with patch("check_app.subprocess.run", side_effect=[ok_check, ok_pub]), patch.object(
+            check_app._HTTP_OPENER, "open", side_effect=err
+        ):
+            rc, out, err_out = self._run_main(
+                {"APP_PRIVATE_KEY": secret_key, "GH_TOKEN": secret_tok}
+            )
+        self.assertEqual(rc, 1)
+        self.assertIn("error:", err_out)
+        self.assertIn("network error", err_out)
+        self.assertNotIn("Traceback", out + err_out)
+        self.assertNotIn(secret_key, out + err_out)
+        self.assertNotIn(secret_tok, out + err_out)
 
     def test_parse_json_body_fails_closed_on_json_limits(self) -> None:
         # Ответ API не доверенный: лимит цифр int и глубокая вложенность.

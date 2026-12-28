@@ -4,10 +4,14 @@ from __future__ import annotations
 import io
 import json
 import sys
+import threading
 import unittest
 import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
+from scripts import subissues
 from scripts.subissues import (
     GitHub,
     SubissueError,
@@ -190,12 +194,12 @@ class EnsureParentAliveTest(unittest.TestCase):
 
 
 class GitHubHttpTest(unittest.TestCase):
-    """Проверка заголовков/путей через подмену urlopen — реальных запросов нет."""
+    """Проверка заголовков/путей через подмену opener — реальных запросов нет."""
 
     def test_request_sends_required_headers(self) -> None:
         gh = GitHub(token="t0k")
         resp = _mock_response(json.dumps({"number": 7, "state": "open"}).encode())
-        with mock.patch("urllib.request.urlopen", return_value=resp) as urlopen:
+        with mock.patch.object(subissues._HTTP_OPENER, "open", return_value=resp) as urlopen:
             issue = gh.get_issue("o/r", 7)
         self.assertEqual(issue["number"], 7)
         req = urlopen.call_args.args[0]
@@ -208,7 +212,7 @@ class GitHubHttpTest(unittest.TestCase):
     def test_no_token_omits_authorization(self) -> None:
         gh = GitHub(token="")
         resp = _mock_response(b'{"state": "open"}')
-        with mock.patch("urllib.request.urlopen", return_value=resp) as urlopen:
+        with mock.patch.object(subissues._HTTP_OPENER, "open", return_value=resp) as urlopen:
             gh.get_issue("o/r", 7)
         req = urlopen.call_args.args[0]
         headers = {key.lower(): value for key, value in req.header_items()}
@@ -217,7 +221,7 @@ class GitHubHttpTest(unittest.TestCase):
     def test_add_sub_issue_posts_sub_issue_id(self) -> None:
         gh = GitHub(token="t0k")
         resp = _mock_response(b'{"id": 1}')
-        with mock.patch("urllib.request.urlopen", return_value=resp) as urlopen:
+        with mock.patch.object(subissues._HTTP_OPENER, "open", return_value=resp) as urlopen:
             gh.add_sub_issue("o/r", 7, 12345)
         req = urlopen.call_args.args[0]
         self.assertEqual(req.get_method(), "POST")
@@ -228,7 +232,7 @@ class GitHubHttpTest(unittest.TestCase):
         # Двоеточие и пробел в имени метки не должны ломать URL или давать 404.
         gh = GitHub(token="t0k")
         resp = _mock_response(b"{}")
-        with mock.patch("urllib.request.urlopen", return_value=resp) as urlopen:
+        with mock.patch.object(subissues._HTTP_OPENER, "open", return_value=resp) as urlopen:
             gh.remove_label("o/r", 7, "harness:done extra")
         req = urlopen.call_args.args[0]
         self.assertIn("labels/harness%3Adone%20extra", req.full_url)
@@ -236,7 +240,7 @@ class GitHubHttpTest(unittest.TestCase):
     def test_list_sub_issues_returns_list(self) -> None:
         gh = GitHub(token="t0k")
         resp = _mock_response(json.dumps([{"id": 1, "state": "open"}]).encode())
-        with mock.patch("urllib.request.urlopen", return_value=resp):
+        with mock.patch.object(subissues._HTTP_OPENER, "open", return_value=resp):
             children = gh.list_sub_issues("o/r", 7)
         self.assertEqual(children, [{"id": 1, "state": "open"}])
 
@@ -249,7 +253,7 @@ class GitHubHttpTest(unittest.TestCase):
         for raw in payloads:
             with self.subTest(size=len(raw)):
                 resp = _mock_response(raw)
-                with mock.patch("urllib.request.urlopen", return_value=resp):
+                with mock.patch.object(subissues._HTTP_OPENER, "open", return_value=resp):
                     with self.assertRaisesRegex(SubissueError, "invalid JSON"):
                         gh.get_issue("o/r", 7)
 
@@ -258,7 +262,7 @@ class GitHubHttpTest(unittest.TestCase):
         err = urllib.error.HTTPError(
             "https://api.github.com/repos/o/r/issues/7", 404, "Not Found", {}, io.BytesIO(b"{}")
         )
-        with mock.patch("urllib.request.urlopen", side_effect=err):
+        with mock.patch.object(subissues._HTTP_OPENER, "open", side_effect=err):
             with self.assertRaisesRegex(SubissueError, r"GitHub API 404"):
                 gh.get_issue("o/r", 7)
 
@@ -266,6 +270,98 @@ class GitHubHttpTest(unittest.TestCase):
         self.assertEqual(GitHub.get_issue_state({"state": "CLOSED"}), "closed")
         self.assertEqual(GitHub.get_issue_state({"state": "open"}), "open")
         self.assertEqual(GitHub.get_issue_state({}), "")
+
+
+class _RedirectServers:
+    """Два локальных HTTP-сервера: first отдаёт 302 (на second или на себя)."""
+
+    def __init__(self) -> None:
+        self.seen: list[tuple[str, str | None]] = []
+        servers = self
+
+        def reply(handler: BaseHTTPRequestHandler, status: int, body: bytes = b"") -> None:
+            handler.send_response(status)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(body)))
+            handler.end_headers()
+            if body:
+                handler.wfile.write(body)
+
+        class Second(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                servers.seen.append((self.path, self.headers.get("Authorization")))
+                reply(self, 200, b'{"number": 7, "state": "open"}')
+
+            def log_message(self, *args):  # noqa: D401
+                return
+
+        self.second = ThreadingHTTPServer(("127.0.0.1", 0), Second)
+
+        class First(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                servers.seen.append((self.path, self.headers.get("Authorization")))
+                if self.path == "/final":
+                    reply(self, 200, b'{"number": 7, "state": "open"}')
+                    return
+                if self.path == "/same-hop":
+                    target = "/final"
+                else:
+                    # Любой API-путь уводит на другой хост (порт).
+                    target = f"http://127.0.0.1:{servers.second.server_address[1]}/final"
+                self.send_response(302)
+                self.send_header("Location", target)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):  # noqa: D401
+                return
+
+        self.first = ThreadingHTTPServer(("127.0.0.1", 0), First)
+        self.first_url = f"http://127.0.0.1:{self.first.server_address[1]}"
+        for srv in (self.first, self.second):
+            threading.Thread(
+                target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+            ).start()
+
+    def close(self) -> None:
+        for srv in (self.first, self.second):
+            srv.shutdown()
+            srv.server_close()
+
+
+class RedirectAuthorizationTest(unittest.TestCase):
+    """302 на другой хост не уносит Authorization: Bearer (P2)."""
+
+    def setUp(self) -> None:
+        self.net = _RedirectServers()
+        self.addCleanup(self.net.close)
+
+    def test_cross_host_redirect_drops_authorization(self) -> None:
+        gh = GitHub(token="secret-tok", api=self.net.first_url)
+        issue = gh.get_issue("o/r", 7)
+        self.assertEqual(issue["number"], 7)
+        self.assertEqual(
+            self.net.seen,
+            [
+                ("/repos/o/r/issues/7", "Bearer secret-tok"),
+                ("/final", None),
+            ],
+        )
+
+    def test_same_host_redirect_keeps_authorization(self) -> None:
+        req = urllib.request.Request(
+            self.net.first_url + "/same-hop",
+            headers={"Authorization": "Bearer secret-tok"},
+        )
+        with subissues._HTTP_OPENER.open(req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+        self.assertEqual(
+            self.net.seen,
+            [
+                ("/same-hop", "Bearer secret-tok"),
+                ("/final", "Bearer secret-tok"),
+            ],
+        )
 
 
 if __name__ == "__main__":

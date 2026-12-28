@@ -26,6 +26,31 @@ REQUEST_TIMEOUT = 30
 PRIORITY_DEFAULT = "normal"
 
 
+class CrossHostRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Редирект на другой хост — без заголовка Authorization.
+
+    Контракт тот же, что у scripts.common.CrossHostRedirectHandler: токен
+    остаётся только при редиректе внутри того же хоста (например,
+    переименование репозитория), а уход на чужой хост Bearer-токен снимает.
+    Модуль держим самодостаточным, поэтому handler локальный.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is None:
+            return None
+        old_host = urllib.parse.urlsplit(req.full_url).netloc
+        new_host = urllib.parse.urlsplit(newurl).netloc
+        if new_host != old_host:
+            new.headers.pop("Authorization", None)
+            new.headers.pop("authorization", None)
+        return new
+
+
+# Один opener на процесс: снимает Authorization только на cross-host редирект.
+_HTTP_OPENER = urllib.request.build_opener(CrossHostRedirectHandler())
+
+
 class SubissueError(RuntimeError):
     """Ошибка GitHub API или некорректных данных саб-ишью."""
 
@@ -67,7 +92,7 @@ class GitHub:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
+            with _HTTP_OPENER.open(req, timeout=REQUEST_TIMEOUT) as resp:
                 body = resp.read()
         except urllib.error.HTTPError as exc:
             raise SubissueError(f"GitHub API {exc.code}") from exc
