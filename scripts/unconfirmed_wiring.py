@@ -29,12 +29,23 @@
        - live head PR не совпадает с head из маркера (head ушёл);
        - ``mergeable is False`` или ``mergeable_state`` в
          ``unconfirmed.verification.failure_mergeable_states`` (unmergeable);
-       - последний commit-status обязательного контекста из
+       - последний ДОВЕРЕННЫЙ commit-status обязательного контекста из
          ``unconfirmed.verification.required_statuses`` на exact head в
          ``failure``/``error`` (still failing);
-       - последний check-run ``unconfirmed.verification.meta_review_check``
-         на exact head завершён не ``success`` (reject/unavailable/failure и
-         т.п. — сбой гейта на exact head присутствует).
+       - последний ДОВЕРЕННЫЙ check-run
+         ``unconfirmed.verification.meta_review_check`` на exact head завершён
+         не ``success`` (reject/unavailable/failure и т.п. — сбой гейта на
+         exact head присутствует).
+     Доверие к статусам/check-run'ам — то же, что у merge-гейта
+     (``scripts.premerge_gate``): commit-status обязан иметь
+     ``creator.login`` из allowlist (env ``HARNESS_STATUS_CREATOR`` /
+     ``HARNESS_BOT_LOGIN``, дефолт ``free-autonomy-harness-bot[bot]``) и не
+     противоречить SHA; check-run обязан иметь exact ``head_sha`` (без него
+     не доверяется), ``details_url`` строго из verify-репозитория (роль
+     ``verify`` / env ``VERIFY_REPO``) и positive numeric ``app.id`` из
+     allowlist env ``META_REVIEW_APP_ID``. Подложные/недоверенные записи
+     игнорируются (как отсутствие доказательства) -> ``reproduced=None``
+     (``keep``), drop по ним невозможен.
    * ``reproduced=False`` (PR здоров на exact head), только если ВСЁ сразу:
        - PR ``open``, live head == head маркера;
        - ``mergeable is True`` и ``mergeable_state`` пуст или в
@@ -122,9 +133,16 @@ from scripts.common import (  # noqa: E402
     redact_secrets,
 )
 from scripts.premerge_gate import (  # noqa: E402
+    DEFAULT_STATUS_CREATOR,
     EXTERNAL_CONTEXT,
     HARNESS_CONTEXT,
     META_REVIEW_CHECK_NAME,
+    REVIEWER_APP_ENV,
+    STATUS_CREATOR_ENV,
+    _app_id_set,
+    _creator_set,
+    _trusted_check_run,
+    _trusted_status,
 )
 from scripts.unconfirmed_issue import (  # noqa: E402
     ERROR_CLASSES,
@@ -226,6 +244,13 @@ class UnconfirmedConfig:
     redispatch_enabled: bool = DEFAULT_REDISPATCH_ENABLED
     redispatch_target: str = ""
     redispatch_event: str = DEFAULT_REDISPATCH_EVENT
+    # Доверие к доказательствам (как в merge-гейте): allowlist создателей
+    # commit-status, allowlist numeric app.id для check-run и verify-репозиторий,
+    # из которого обязан прийти meta-review. Пустые allowlist = fail-closed
+    # (ни один check-run не доверен -> keep, drop невозможен).
+    status_creators: tuple[str, ...] = (DEFAULT_STATUS_CREATOR,)
+    reviewer_app_ids: tuple[str, ...] = ()
+    review_repo: str = ""
 
 
 def _log(message: str) -> None:
@@ -430,6 +455,33 @@ def load_config(
         except RepoConfigError as exc:
             raise HarnessError(f"unconfirmed: redispatch.target: {exc}") from exc
 
+    # Доверие статусов/check-run'ов: те же env-и и контракт, что у
+    # premerge_gate (HARNESS_STATUS_CREATOR/HARNESS_BOT_LOGIN, META_REVIEW_APP_ID,
+    # VERIFY_REPO). Отсутствие/мусор -> пустой allowlist (fail-closed).
+    raw_creators = _env_text(env_map, STATUS_CREATOR_ENV) or _env_text(
+        env_map, "HARNESS_BOT_LOGIN"
+    )
+    status_creators = tuple(sorted(_creator_set(raw_creators, DEFAULT_STATUS_CREATOR)))
+    raw_app_ids = _env_text(env_map, REVIEWER_APP_ENV)
+    try:
+        reviewer_app_ids = (
+            tuple(sorted(_app_id_set(raw_app_ids))) if raw_app_ids else ()
+        )
+    except HarnessError:
+        reviewer_app_ids = ()
+    raw_review_repo = _env_text(env_map, "VERIFY_REPO") or str(
+        verification.get("review_repo") or ""
+    ).strip()
+    if not raw_review_repo:
+        try:
+            if isinstance(cfg.get("owner"), str) and isinstance(cfg.get("repos"), Mapping):
+                raw_review_repo = canonical_repo("verify", dict(cfg))
+            else:
+                raw_review_repo = canonical_repo("verify")
+        except RepoConfigError:
+            raw_review_repo = ""
+    review_repo = raw_review_repo if REPO_RE.fullmatch(raw_review_repo or "") else ""
+
     return UnconfirmedConfig(
         unconfirmed_label=unconfirmed_label,
         confirmed_label=confirmed_label,
@@ -448,6 +500,9 @@ def load_config(
         redispatch_enabled=redispatch_enabled,
         redispatch_target=redispatch_target,
         redispatch_event=redispatch_event,
+        status_creators=status_creators,
+        reviewer_app_ids=reviewer_app_ids,
+        review_repo=review_repo,
     )
 
 
@@ -802,13 +857,16 @@ def self_check(api: Any, cfg: UnconfirmedConfig, marker: Marker) -> dict[str, An
             error=_safe_error(exc, cfg, api),
         )
     latest = _latest_statuses(statuses)
+    allowed_creators = {item.casefold() for item in cfg.status_creators if item}
     for context in cfg.required_statuses:
         status = latest.get(context)
-        if status is None:
+        if status is None or not _trusted_status(
+            status, marker.repo, marker.head_sha, allowed_creators
+        ):
             return _verification(
                 cfg,
                 None,
-                f"required status {context} missing for {ref} @ {head12}",
+                f"required status {context} missing or untrusted for {ref} @ {head12}",
                 api=api,
             )
         value = str(status.get("state") or "").strip().lower()
@@ -845,15 +903,24 @@ def self_check(api: Any, cfg: UnconfirmedConfig, marker: Marker) -> dict[str, An
             continue
         if str(run.get("name") or "").strip() != cfg.meta_review_check:
             continue
+        # Доверие как у merge-гейта: exact head_sha (без него не доверяем),
+        # details_url строго из verify-репозитория, numeric app.id из allowlist.
         run_head = str(run.get("head_sha") or "").strip().lower()
-        if run_head and run_head != marker.head_sha:
+        if not run_head or run_head != marker.head_sha:
+            continue
+        if not cfg.review_repo or not _trusted_check_run(
+            run,
+            cfg.review_repo,
+            marker.head_sha,
+            set(cfg.reviewer_app_ids),
+        ):
             continue
         review_runs.append(run)
     if not review_runs:
         return _verification(
             cfg,
             None,
-            f"{cfg.meta_review_check} check-run missing for {ref} @ {head12}",
+            f"{cfg.meta_review_check} check-run missing or untrusted for {ref} @ {head12}",
             api=api,
         )
     latest_review = max(review_runs, key=_review_sort_key)
