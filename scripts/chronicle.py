@@ -101,6 +101,7 @@ from scripts.premerge_gate import (  # noqa: E402
     premerge_gate,
 )
 from scripts.daily import TEST_USER_MARKER, parse_test_user_fields  # noqa: E402
+from scripts.repo_new import RepoError, _validate_full_name  # noqa: E402
 
 DEFAULT_ISSUE_REPO = canonical_repo("core")
 DEFAULT_DIARY_ISSUE = 15
@@ -1488,18 +1489,24 @@ def build_site(root: Path, *, index_path: Path | None = None) -> Path:
 
 # -------------------------------------------------------------------------- sync
 def resolve_repo(spec: str, *, default_owner: str = "") -> str:
-    """Имя репозитория → ``owner/name`` (без owner — берётся default_owner)."""
+    """Имя репозитория → ``owner/name`` (без owner — берётся default_owner).
+
+    Валидация — общий канон ``repo_new._validate_full_name``: ровно один
+    ``/``, owner/name из ``[A-Za-z0-9._-]``, без ``..`` и компонентов
+    ``.``/``..``. Значение подставляется в путь GitHub API
+    (``/repos/{repo}/...``), поэтому сырой ввод (traversal, query, fragment,
+    пробелы, ``%2f``, лишние слэши) отклоняется до запроса.
+    """
     raw = str(spec or "").strip()
     if not raw:
         raise HarnessError("repository name is empty")
-    if "/" in raw:
-        owner, name = raw.split("/", 1)
-        if not owner or not name:
-            raise HarnessError(f"invalid repository {spec!r}; expected owner/name")
-        return f"{owner}/{name}"
-    if default_owner:
-        return f"{default_owner}/{raw}"
-    return raw
+    candidate = f"{default_owner}/{raw}" if (default_owner and "/" not in raw) else raw
+    try:
+        return _validate_full_name(candidate)
+    except RepoError:
+        raise HarnessError(
+            f"invalid repository {spec!r}; expected owner/name"
+        ) from None
 
 
 def _managed(path: str) -> bool:
