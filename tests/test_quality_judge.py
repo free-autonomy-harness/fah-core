@@ -412,5 +412,50 @@ class JudgePairTest(unittest.TestCase):
         self.assertIsNone(judge_pair("issue", "alpha", "beta", llm=None))
 
 
+class NonFiniteUsageTest(unittest.TestCase):
+    """NaN/Inf в usage/cost_usd -> fail-open None, а не ValueError/OverflowError."""
+
+    NON_FINITE = (float("nan"), float("inf"), float("-inf"))
+
+    def _usage_responses(self, value: float) -> list[dict]:
+        return [
+            {"text": judge_json(verdict="tie"), "usage": {"total_tokens": value}},
+            {"text": judge_json(verdict="tie"), "usage": {"cost_usd": value}},
+            {"text": judge_json(verdict="tie"), "usage": {"prompt_tokens": value, "completion_tokens": 1}},
+            {"text": judge_json(verdict="tie"), "tokens": value},
+            {"text": judge_json(verdict="tie"), "cost_usd": value},
+        ]
+
+    def test_non_finite_usage_returns_none(self) -> None:
+        for value in self.NON_FINITE:
+            for raw in self._usage_responses(value):
+                with self.subTest(value=value, raw=raw):
+                    self.assertIsNone(
+                        judge_pair("issue", "alpha", "beta", llm=lambda _: raw)
+                    )
+
+    def test_budget_record_rejects_non_finite(self) -> None:
+        from scripts.quality_judge import _Budget
+
+        for value in self.NON_FINITE:
+            for kwargs in ({"tokens": value, "usd": 0.0}, {"tokens": 1, "usd": value}):
+                budget = _Budget(6, 120_000, 0.50)
+                self.assertFalse(budget.record(**kwargs))
+                self.assertEqual(budget.calls, 0)
+                self.assertEqual(budget.tokens, 0)
+                self.assertEqual(budget.usd, 0.0)
+
+    def test_finite_usage_still_works(self) -> None:
+        def llm(prompt: str) -> dict:
+            return {
+                "text": judge_json(verdict="tie"),
+                "usage": {"total_tokens": 100, "cost_usd": 0.01},
+            }
+
+        aggregated = judge_pair("issue", "alpha", "beta", llm=llm)
+        self.assertIsNotNone(aggregated)
+        self.assertEqual(aggregated["verdict"], "tie")
+
+
 if __name__ == "__main__":
     unittest.main()

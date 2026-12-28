@@ -31,6 +31,7 @@ merged        1       merged -> 1, не merged -> 0
 """
 from __future__ import annotations
 
+import math
 import re
 import sys
 from collections.abc import Iterable, Mapping
@@ -151,11 +152,25 @@ _META_FAIL = frozenset(
 
 
 # ------------------------------------------------------------------ helpers
-def _clamp01(value: Any) -> float | None:
-    """Число -> float в 0..1; не число -> None."""
+def _finite_float(value: Any) -> float | None:
+    """Конечное число -> float; bool/не число/NaN/Inf/переполнение -> None."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return max(0.0, min(1.0, float(value)))
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return number
+
+
+def _clamp01(value: Any) -> float | None:
+    """Конечное число -> float в 0..1; не число/NaN/Inf -> None."""
+    number = _finite_float(value)
+    if number is None:
+        return None
+    return max(0.0, min(1.0, number))
 
 
 def _status_text(value: Any) -> str | None:
@@ -165,7 +180,10 @@ def _status_text(value: Any) -> str | None:
     if isinstance(value, bool):
         return "pass" if value else "fail"
     if isinstance(value, (int, float)):
-        return "pass" if value else "fail"
+        number = _finite_float(value)
+        if number is None:
+            return None
+        return "pass" if number else "fail"
     if isinstance(value, Mapping):
         # Идём по ключам до первого содержательного значения: у check-run
         # ``{"status": "completed", "conclusion": "success"}`` решает
@@ -222,7 +240,10 @@ def _truth(value: Any) -> bool | None:
     if isinstance(value, bool):
         return value
     if isinstance(value, (int, float)):
-        return value != 0
+        number = _finite_float(value)
+        if number is None:
+            return None
+        return number != 0
     if isinstance(value, Mapping):
         for key in ("value", "status", "state", "conclusion", "result", "merged"):
             if key in value:
@@ -315,11 +336,11 @@ def _judge_component(value: Any) -> float | None:
             return None
     else:
         raw, maximum = value, 5
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+    raw_number = _finite_float(raw)
+    max_number = _finite_float(maximum)
+    if raw_number is None or max_number is None or max_number <= 0:
         return None
-    if isinstance(maximum, bool) or not isinstance(maximum, (int, float)) or maximum <= 0:
-        return None
-    return _clamp01(float(raw) / float(maximum))
+    return _clamp01(raw_number / max_number)
 
 
 def _count_of(value: Any) -> int | None:
@@ -330,8 +351,12 @@ def _count_of(value: Any) -> int | None:
         return None
     if isinstance(value, (list, tuple, set, frozenset)):
         return len(value)
-    if isinstance(value, (int, float)):
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
         return max(0, int(value))
+    if isinstance(value, int):
+        return max(0, value)
     return None
 
 
@@ -340,7 +365,11 @@ def _regression_component(value: Any) -> float | None:
     count = _count_of(value)
     if count is None:
         return None
-    return 0.5 ** (count / REGRESSION_HALF)
+    try:
+        exponent = count / REGRESSION_HALF
+    except OverflowError:
+        return 0.0  # астрономическое число файлов: штраф под нулём
+    return 0.5**exponent
 
 
 def _patch_component(value: Any) -> float | None:
@@ -361,7 +390,11 @@ def _patch_component(value: Any) -> float | None:
     lines = _count_of(value)
     if lines is None:
         return None
-    return 0.5 ** (lines / PATCH_HALF)
+    try:
+        exponent = lines / PATCH_HALF
+    except OverflowError:
+        return 0.0  # астрономический дифф: штраф под нулём
+    return 0.5**exponent
 
 
 def _merged_component(value: Any) -> float | None:
@@ -381,7 +414,10 @@ def _merged_component(value: Any) -> float | None:
             return 1.0
         return None
     if isinstance(value, (int, float)):
-        return 1.0 if value else 0.0
+        number = _finite_float(value)
+        if number is None:
+            return None
+        return 1.0 if number else 0.0
     text = str(value).strip().lower()
     if not text or text in _UNKNOWN_WORDS:
         return None
@@ -486,7 +522,7 @@ def _score_of(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        return float(value)
+        return _finite_float(value)
     if isinstance(value, Mapping):
         return _score_of(value.get("score"))
     return None

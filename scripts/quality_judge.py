@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -265,10 +266,26 @@ class _Budget:
         )
 
     def record(self, *, tokens: int, usd: float) -> bool:
-        """Учесть вызов; False — бюджет превышен (вызывающему пора остановиться)."""
+        """Учесть вызов; False — бюджет превышен или расход невалиден.
+
+        Нечисловые/неконечные (NaN/Inf) расходы отклоняются до преобразования:
+        fail-open контракт судьи не должен превращаться в исключение.
+        """
+        if isinstance(tokens, bool) or not isinstance(tokens, (int, float)):
+            return False
+        if isinstance(tokens, float) and not math.isfinite(tokens):
+            return False
+        if isinstance(usd, bool) or not isinstance(usd, (int, float)):
+            return False
+        try:
+            usd_number = float(usd)
+        except (OverflowError, ValueError):
+            return False
+        if not math.isfinite(usd_number):
+            return False
         self.calls += 1
         self.tokens += max(0, int(tokens))
-        self.usd += max(0.0, float(usd))
+        self.usd += max(0.0, usd_number)
         return (
             self.calls <= self.max_calls
             and self.tokens <= self.max_tokens
@@ -298,8 +315,12 @@ def _response_text(raw: Any) -> str:
     return ""
 
 
-def _response_usage(raw: Any, prompt: str, text: str) -> tuple[int, float]:
-    """(токены, доллары) ответа: из usage/cost_usd, иначе оценка по символам."""
+def _response_usage(raw: Any, prompt: str, text: str) -> tuple[int, float] | None:
+    """(токены, доллары) ответа: из usage/cost_usd, иначе оценка по символам.
+
+    Нечисловые значения игнорируются (оценка по символам / $0), а вот
+    неконечные числа (NaN/Inf) — невалидный расход: ``None`` (fail-open).
+    """
     tokens: Any = None
     usd: Any = None
     if isinstance(raw, Mapping):
@@ -321,9 +342,21 @@ def _response_usage(raw: Any, prompt: str, text: str) -> tuple[int, float]:
     if isinstance(tokens, bool) or not isinstance(tokens, (int, float)):
         # Грубая оценка: ~4 символа на токен; без прайса стоимость не выдумываем.
         tokens = (len(prompt) + len(text) + 3) // 4
+    elif isinstance(tokens, float) and not math.isfinite(tokens):
+        return None
+    else:
+        tokens = max(0, int(tokens))
     if isinstance(usd, bool) or not isinstance(usd, (int, float)):
         usd = 0.0
-    return max(0, int(tokens)), max(0.0, float(usd))
+    else:
+        try:
+            usd = float(usd)
+        except (OverflowError, ValueError):
+            return None
+        if not math.isfinite(usd):
+            return None
+        usd = max(0.0, usd)
+    return tokens, usd
 
 
 def judge_pair(
@@ -347,7 +380,10 @@ def judge_pair(
         return None
     order = sha256_order(patch_a, patch_b)
     reverse = (order[1], order[0])
-    budget = _Budget(max_calls, max_tokens, max_usd)
+    try:
+        budget = _Budget(max_calls, max_tokens, max_usd)
+    except (OverflowError, TypeError, ValueError):
+        return None
     results: list[dict[str, Any]] = []
     for presentation in (order, reverse):
         if not budget.can_call():
@@ -361,7 +397,10 @@ def judge_pair(
         except Exception:  # noqa: BLE001 — fail-open: судья не блокирует конвейер
             return None
         text = _response_text(raw)
-        tokens, usd = _response_usage(raw, prompt, text)
+        usage = _response_usage(raw, prompt, text)
+        if usage is None:
+            return None
+        tokens, usd = usage
         if not budget.record(tokens=tokens, usd=usd):
             return None
         parsed = parse_judge(text if text else raw)
