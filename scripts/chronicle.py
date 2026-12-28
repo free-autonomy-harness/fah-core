@@ -811,12 +811,26 @@ def audit_facts(
             gh, days=7, now=datetime.now(timezone.utc), diary_issue=diary_issue,
             issue_repo=issue_repo,
         )
-        return {
-            "status": "ok",
+        # Ошибка внутри audit_autonomy (status=error/error/passed=false) не
+        # должна теряться при свёртке в факты дня: иначе старый/частичный отчёт
+        # с passed=True и ошибкой выглядел бы как PASS. Пробрасываем error и
+        # status как есть, passed — только если ошибки нет.
+        status = str(report.get("status") or "ok")
+        error = str(report.get("error") or "")
+        if status == "error" or error:
+            status = "error"
+            passed = False
+        else:
+            passed = bool(report.get("passed"))
+        result: dict[str, Any] = {
+            "status": status,
             "cap_violations": report.get("cap_violations") or [],
             "kernel_pushes": report.get("kernel_pushes") or [],
-            "passed": bool(report.get("passed")),
+            "passed": passed,
         }
+        if error:
+            result["error"] = redact_text(error)[:200]
+        return result
     except Exception as exc:  # noqa: BLE001 — аудит не должен ронять хронику
         return {
             "status": "error",
@@ -830,7 +844,12 @@ def audit_facts(
 
 
 def _audit_badge(audit: dict[str, Any]) -> str:
-    """Бейдж аудита: PASS / FAIL / ОШИБКА (ошибка аудита ≠ провал проверки)."""
+    """Бейдж аудита: PASS / FAIL / ОШИБКА (ошибка аудита ≠ провал проверки).
+
+    Fail-closed: при ``status == "error"`` или непустом ``error`` бейдж —
+    всегда «ОШИБКА», даже если старые/частичные факты сохранили
+    ``passed: true``. Один и тот же бейдж в файле дня (md) и на сайте.
+    """
     status = str(audit.get("status") or "")
     if status == "error" or audit.get("error"):
         return "ОШИБКА"
@@ -840,6 +859,44 @@ def _audit_badge(audit: dict[str, Any]) -> str:
 
 
 # --------------------------------------------------------------------- рендер md
+_MD_URL_UNSAFE_RE = re.compile(r'[\x00-\x20<>"()\\`]')
+
+
+def _md_esc(text: Any) -> str:
+    """Экранировать HTML-метасимволы в markdown-файле дня.
+
+    Файлы дней рендерит GitHub Pages (Jekyll) как markdown с raw HTML без
+    санитайза: ``<img src=x onerror=...>`` в заголовке issue или тексте
+    ошибки исполнился бы на странице дня. Экранируем только ``<``/``>``/``&``:
+    обычный текст (без них) остаётся байт-в-байт, а markdown-структура,
+    ссылки и списки не ломаются.
+    """
+    return (
+        str(text or "")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
+def _md_url(url: Any) -> str:
+    """URL для markdown-ссылки/текста: опасные символы percent-encode.
+
+    Нормальный URL не меняется байт-в-байт; ``)``/пробел/``<``/``>``/``"``
+    и управляющие символы кодируются, чтобы не разорвать ``[label](url)``
+    и не внести raw HTML.
+    """
+    raw = str(url or "").strip()
+    return _MD_URL_UNSAFE_RE.sub(
+        lambda match: urllib.parse.quote(match.group(0), safe=""), raw
+    )
+
+
+def _md_cell(value: Any) -> str:
+    """Текст ячейки markdown-таблицы: html-escape + защита разделителя ``|``."""
+    return _md_esc(value).replace("|", "&#124;")
+
+
 def _bullets(items: list[str], *, empty: str = "—") -> list[str]:
     if not items:
         return [empty]
@@ -848,9 +905,11 @@ def _bullets(items: list[str], *, empty: str = "—") -> list[str]:
 
 def _repo_title(group: dict[str, Any]) -> str:
     """Заголовок секции репозитория: alias + полное имя."""
-    alias = str(group.get("alias") or "")
-    repo = str(group.get("repo") or "")
-    if repo and repo != alias:
+    alias_raw = str(group.get("alias") or "")
+    repo_raw = str(group.get("repo") or "")
+    alias = _md_esc(alias_raw)
+    repo = _md_esc(repo_raw)
+    if repo_raw and repo_raw != alias_raw:
         return f"{alias} (`{repo}`)"
     return alias or "core"
 
@@ -859,7 +918,7 @@ def render_repo_markdown(group: dict[str, Any], issue_repo: str = "") -> list[st
     """Markdown одной секции репозитория (задачи, провалы, вердикты)."""
     alias = str(group.get("alias") or TARGET_CORE_ALIAS)
     lines: list[str] = [f"## {_repo_title(group)}", ""]
-    live_url = str(group.get("live_url") or "")
+    live_url = _md_url(group.get("live_url") or "")
     founding_issue = int(group.get("founding_issue") or 0)
     meta: list[str] = []
     if live_url:
@@ -874,34 +933,35 @@ def render_repo_markdown(group: dict[str, Any], issue_repo: str = "") -> list[st
     lines.extend(["### Задачи", ""])
     if tasks:
         for task in tasks:
-            title = f"#{task.get('number')} {task.get('title') or ''}".rstrip()
+            title = f"#{task.get('number')} {_md_esc(task.get('title') or '')}".rstrip()
             lines.append(f"#### {title}")
             lines.append("")
-            lines.append(f"- Issue: {task.get('url') or '—'}")
-            lines.append(f"- Статус: {task.get('status') or '—'}")
+            lines.append(f"- Issue: {_md_url(task.get('url') or '') or '—'}")
+            lines.append(f"- Статус: {_md_esc(task.get('status') or '—')}")
             if task.get("pr_url"):
-                sha = f" (`{task['merge_sha']}`)" if task.get("merge_sha") else ""
-                lines.append(f"- PR: {task['pr_url']}{sha}")
+                sha = f" (`{_md_esc(task['merge_sha'])}`)" if task.get("merge_sha") else ""
+                lines.append(f"- PR: {_md_url(task['pr_url'])}{sha}")
             events = list(task.get("events") or [])
             if events:
                 trail = " → ".join(
-                    f"{event.get('kind') or ''} {str(event.get('at') or '')[:16]}"
+                    f"{_md_esc(event.get('kind') or '')} "
+                    f"{_md_esc(str(event.get('at') or '')[:16])}"
                     for event in events
                 )
                 lines.append(f"- События: {trail}")
-            lines.append(f"- Итог: {task.get('summary') or '—'}")
+            lines.append(f"- Итог: {_md_esc(task.get('summary') or '—')}")
             lines.append("")
             lines.append("**Сделано**")
             lines.append("")
-            lines.extend(_bullets(list(task.get("done") or [])))
+            lines.extend(_bullets([_md_esc(item) for item in task.get("done") or []]))
             lines.append("")
             lines.append("**Проверено**")
             lines.append("")
-            lines.extend(_bullets(list(task.get("verified") or [])))
+            lines.extend(_bullets([_md_esc(item) for item in task.get("verified") or []]))
             lines.append("")
             lines.append("**Осталось**")
             lines.append("")
-            lines.extend(_bullets(list(task.get("remaining") or [])))
+            lines.extend(_bullets([_md_esc(item) for item in task.get("remaining") or []]))
             lines.append("")
     else:
         lines.extend(["—", ""])
@@ -910,10 +970,12 @@ def render_repo_markdown(group: dict[str, Any], issue_repo: str = "") -> list[st
     failures = list(group.get("failures") or [])
     if failures:
         for failure in failures:
-            lines.append(f"#### #{failure['number']} {failure.get('title') or ''}".rstrip())
+            lines.append(
+                f"#### #{failure['number']} {_md_esc(failure.get('title') or '')}".rstrip()
+            )
             lines.append("")
-            lines.append(f"- Issue: {failure.get('url') or '—'}")
-            lines.append(f"- Ошибка: {failure.get('error') or '—'}")
+            lines.append(f"- Issue: {_md_url(failure.get('url') or '') or '—'}")
+            lines.append(f"- Ошибка: {_md_esc(failure.get('error') or '—')}")
             lines.append("")
     else:
         lines.extend(["—", ""])
@@ -930,10 +992,11 @@ def render_repo_markdown(group: dict[str, Any], issue_repo: str = "") -> list[st
                 issue_repo=issue_repo,
             )
             ref = _issue_ref(issue_url)
-            link = f"[{ref}]({issue_url})" if issue_url else "—"
+            link = f"[{_md_esc(ref)}]({_md_url(issue_url)})" if issue_url else "—"
             lines.append(
-                f"| {verdict.get('verdict') or '—'} | {verdict.get('mismatches') or '—'} "
-                f"| {verdict.get('tasks') or '—'} | {link} |"
+                f"| {_md_cell(verdict.get('verdict') or '—')} "
+                f"| {_md_cell(verdict.get('mismatches') or '—')} "
+                f"| {_md_cell(verdict.get('tasks') or '—')} | {link} |"
             )
         lines.append("")
     else:
@@ -954,7 +1017,7 @@ def render_day_markdown(facts: dict[str, Any]) -> str:
     lines: list[str] = [
         f"# Хроника {day}",
         "",
-        f"_Источник: `{issue_repo}`, дневник #{diary_issue}. Файл генерируется "
+        f"_Источник: `{_md_esc(issue_repo)}`, дневник #{diary_issue}. Файл генерируется "
         "автоматически (`core/scripts/chronicle.py day`) — руками не правится._",
         "",
     ]
@@ -974,20 +1037,33 @@ def render_day_markdown(facts: dict[str, Any]) -> str:
         caps = audit.get("cap_violations") or []
         lines.append(f"- cap-нарушений: {len(caps)}")
         for item in caps:
-            lines.append(f"  - {item.get('date')} {item.get('project')}: {item.get('count')}/день")
+            lines.append(
+                f"  - {_md_esc(item.get('date'))} {_md_esc(item.get('project'))}: "
+                f"{item.get('count')}/день"
+            )
         pushes = audit.get("kernel_pushes") or []
         lines.append(f"- kernel-push вне PR: {len(pushes)}")
         for item in pushes:
-            lines.append(f"  - {item.get('repo')} {item.get('sha')} {item.get('date')}")
+            lines.append(
+                f"  - {_md_esc(item.get('repo'))} {_md_esc(item.get('sha'))} "
+                f"{_md_esc(item.get('date'))}"
+            )
         if audit.get("error"):
-            lines.append(f"- ошибка аудита: {audit['error']}")
+            lines.append(f"- ошибка аудита: {_md_esc(audit['error'])}")
         lines.append("")
 
     lines.append(DAY_MARKER)
     lines.append("")
-    lines.append("```json")
-    lines.append(json.dumps(facts, ensure_ascii=False, indent=2, sort_keys=True))
-    lines.append("```")
+    # Машинный JSON-блок: сырые данные (title/error) не html-экранируем, иначе
+    # сломается parse_day_file/json; но если в данных есть ```, обычный fence
+    # закрылся бы раньше времени и остаток JSON стал бы markdown/HTML. Поэтому
+    # длина забора больше любого run'а обратных кавычек в payload.
+    payload = json.dumps(facts, ensure_ascii=False, indent=2, sort_keys=True)
+    fence_len = max(3, max((len(m.group(0)) for m in re.finditer(r"`+", payload)), default=0) + 1)
+    fence = "`" * fence_len
+    lines.append(f"{fence}json")
+    lines.append(payload)
+    lines.append(fence)
     lines.append("")
     return "\n".join(lines)
 
@@ -1026,9 +1102,10 @@ def parse_day_file(path: Path) -> tuple[str, dict[str, Any] | None, str]:
     # не попадает в json.loads. Closing fence обязателен, но не обязан быть EOF.
     for marker in reversed(matches):
         payload = haystack[marker.end():]
-        opening = re.search(r"(?m)^[^\S\r\n]*```json[^\S\r\n]*\r?\n", payload)
+        opening = re.search(r"(?m)^[^\S\r\n]*(`{3,})json[^\S\r\n]*\r?\n", payload)
         if not opening:
             continue
+        fence_len = len(opening.group(1))
         start = opening.end() + len(re.match(r"\s*", payload[opening.end():]).group(0))
         try:
             facts, end = json.JSONDecoder().raw_decode(payload, start)
@@ -1036,7 +1113,9 @@ def parse_day_file(path: Path) -> tuple[str, dict[str, Any] | None, str]:
             continue
         if not isinstance(facts, dict):
             continue
-        if not re.match(r"\s*```[^\S\r\n]*(?:\r?\n|$)", payload[end:]):
+        if not re.match(
+            r"\s*`{%d,}[^\S\r\n]*(?:\r?\n|$)" % fence_len, payload[end:]
+        ):
             continue
         return day, facts, raw
     return day, None, raw
