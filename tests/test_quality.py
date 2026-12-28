@@ -357,6 +357,70 @@ class QualityScoreTest(unittest.TestCase):
         self.assertEqual(result["caps"], ["reverted"])
 
 
+class NonFiniteGuardTest(unittest.TestCase):
+    """NaN/Inf не считаются известными значениями и не дают perfect-оценку."""
+
+    NON_FINITE = (float("nan"), float("inf"), float("-inf"))
+
+    def test_clamp01_rejects_non_finite(self) -> None:
+        for value in self.NON_FINITE:
+            self.assertIsNone(quality._clamp01(value), value)
+
+    def test_judge_component_rejects_non_finite(self) -> None:
+        for value in self.NON_FINITE:
+            self.assertIsNone(quality._judge_component(value), value)
+            self.assertIsNone(quality._judge_component({"normalized": value}), value)
+            self.assertIsNone(quality._judge_component({"score": value}), value)
+            self.assertIsNone(quality._judge_component({"score": 4, "max": value}), value)
+            self.assertIsNone(
+                quality.quality_score({"judge": value})["components"]["judge"], value
+            )
+
+    def test_nan_judge_does_not_give_perfect_score(self) -> None:
+        # До фикса: _clamp01(nan) == 1.0 -> score 0.666667 (2/3).
+        result = quality.quality_score({"judge": float("nan"), "merged": False})
+        self.assertIsNone(result["components"]["judge"])
+        self.assertEqual(result["score"], 0.0)
+
+    def test_non_finite_counts_and_scores_are_unknown(self) -> None:
+        for value in self.NON_FINITE:
+            with self.subTest(value=value):
+                self.assertIsNone(quality._count_of(value))
+                self.assertIsNone(quality._score_of(value))
+                for key in ("regression", "patch"):
+                    self.assertIsNone(
+                        quality.quality_score({key: value})["components"][key]
+                    )
+                    self.assertIsNone(quality.quality_score({key: value})["score"])
+                outcome = quality.pair_outcome(value, 0.5)
+                self.assertEqual(outcome["outcome"], "excluded")
+                self.assertIsNone(outcome["delta"])
+                self.assertIsNone(quality._truth(value))
+                self.assertIsNone(quality._status_text(value))
+                self.assertIsNone(quality._merged_component(value))
+                self.assertIsNone(quality.quality_score({"verify": value})["components"]["verify"])
+
+    def test_huge_int_does_not_raise(self) -> None:
+        huge = 10**400
+        self.assertEqual(
+            quality.quality_score({"regression": huge})["components"]["regression"], 0.0
+        )
+        self.assertEqual(
+            quality.quality_score({"patch": huge})["components"]["patch"], 0.0
+        )
+        self.assertIsNone(quality._judge_component(huge))
+
+    def test_finite_values_still_work(self) -> None:
+        self.assertEqual(quality._clamp01(-1), 0.0)
+        self.assertEqual(quality._clamp01(2), 1.0)
+        self.assertEqual(quality._judge_component(5), 1.0)
+        self.assertAlmostEqual(quality._judge_component(2.5), 0.5)
+        self.assertEqual(quality._count_of(3.9), 3)
+        self.assertEqual(quality._truth(1), True)
+        self.assertEqual(quality._merged_component(1.0), 1.0)
+        self.assertEqual(quality.pair_outcome(0.5, 0.7)["outcome"], "better")
+
+
 class PairOutcomeTest(unittest.TestCase):
     def test_basic(self) -> None:
         better = quality.pair_outcome(0.5, 0.7)
