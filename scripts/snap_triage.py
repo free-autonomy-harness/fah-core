@@ -18,7 +18,17 @@ Redaction обязательна: если ``scripts.common`` недоступе
 * ``SNAP_TRIAGE_TIMEOUT`` — бюджет triage-запроса в секундах (по умолчанию 20).
   Он всегда передаётся в ``decide`` явно и перекрывает ``models.snap.timeout``
   из ``fah.config.yml``: конфиг клиента действует, только когда timeout не
-  передан.
+  передан;
+* ``HARNESS_SNAP_HARNESS2_ENABLED=1|true|yes|on`` (без учёта регистра) —
+  включает схему Harness2; ``HARNESS_SNAP_HARNESS2_CANDIDATES`` — число
+  кандидатов (int >= 2, по умолчанию 2). Выключенный gate или мусор в env
+  оставляют прежний одиночный путь без изменений.
+
+Harness2 (owner plan 1.1): N кандидатов параллельно отвечают на один и тот
+же вопрос ``route``; ассемблер получает копию state с их ответами под ключом
+``harness2_candidates`` и выносит собственный вердикт. Если ассемблер упал
+или не дал уверенного решения, действует plurality кандидатов (tie → первый
+кандидат по индексу). Решение в любом случае применяет код, а не модель.
 
 Circuit breaker: после :data:`MAX_CONSECUTIVE_FAILURES` подряд исключений
 (подготовка state или вызов Snap) Snap отключается до конца процесса и
@@ -27,9 +37,11 @@ Circuit breaker: после :data:`MAX_CONSECUTIVE_FAILURES` подряд иск
 """
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Iterable, Mapping
 
 _log = logging.getLogger(__name__)
@@ -50,6 +62,14 @@ SNAP_TRIAGE_TIMEOUT_ENV = "SNAP_TRIAGE_TIMEOUT"
 # Kill-switch и alias decision-модели.
 SNAP_DECISIONS_ENV = "HARNESS_SNAP_DECISIONS"
 SNAP_ALIAS = "snap"
+
+# Harness2: env-gate и число кандидатов (только env, без литералов моделей).
+SNAP_HARNESS2_ENABLED_ENV = "HARNESS_SNAP_HARNESS2_ENABLED"
+SNAP_HARNESS2_CANDIDATES_ENV = "HARNESS_SNAP_HARNESS2_CANDIDATES"
+SNAP_HARNESS2_DEFAULT_CANDIDATES = 2
+# Защитный потолок от мусорного огромного env: больше 16 кандидатов не нужно.
+SNAP_HARNESS2_MAX_CANDIDATES = 16
+_HARNESS2_ON = frozenset({"1", "true", "yes", "on"})
 
 # Сколько подряд исключений открывают circuit breaker.
 MAX_CONSECUTIVE_FAILURES = 3
@@ -112,6 +132,30 @@ def _timeout() -> float:
     if not math.isfinite(value) or value <= 0:
         return SNAP_TRIAGE_TIMEOUT
     return value
+
+
+def _harness2_enabled() -> bool:
+    """Env-gate Harness2: 1/true/yes/on без учёта регистра; мусор → off."""
+    value = os.environ.get(SNAP_HARNESS2_ENABLED_ENV)
+    return str(value or "").strip().lower() in _HARNESS2_ON
+
+
+def _harness2_candidates() -> int:
+    """Число кандидатов из env: не задано → 2, мусор или < 2 → 0 (off).
+
+    Слишком большое значение ограничивается :data:`SNAP_HARNESS2_MAX_CANDIDATES`,
+    чтобы один env не мог породить неограниченный пул потоков.
+    """
+    raw = os.environ.get(SNAP_HARNESS2_CANDIDATES_ENV)
+    if raw is None or not str(raw).strip():
+        return SNAP_HARNESS2_DEFAULT_CANDIDATES
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        return 0
+    if value < 2:
+        return 0
+    return min(value, SNAP_HARNESS2_MAX_CANDIDATES)
 
 
 def _targets(values: Iterable[str] | None) -> list[str]:
@@ -283,6 +327,139 @@ def _call_decide(
     return decide(state, questions, alias=SNAP_ALIAS, timeout=timeout)
 
 
+class _SnapTriageFailure(Exception):
+    """Внутренний сигнал: Harness2 не дал ни одного пригодного решения."""
+
+
+def _candidate_answers(
+    decide_fn: DecideFn | None,
+    state: dict[str, Any],
+    questions: list[dict[str, Any]],
+    timeout: float,
+    count: int,
+) -> list[Any]:
+    """N параллельных вызовов Snap; упавшие кандидаты отбрасываются молча.
+
+    Исключения кандидатов не логируются (в них не должно быть секретов) и не
+    считаются сбоем всего triage, пока жив хотя бы один ответ или вердикт
+    ассемблера. Порядок futures сохраняет индекс кандидата.
+    """
+    with ThreadPoolExecutor(max_workers=count) as pool:
+        futures = [
+            pool.submit(_call_decide, decide_fn, state, questions, timeout)
+            for _ in range(count)
+        ]
+    answers: list[Any] = []
+    for future in futures:
+        try:
+            answers.append(future.result())
+        except Exception:  # noqa: BLE001 - сбой кандидата не роняет triage
+            continue
+    return answers
+
+
+def _render_answer(answers: Any) -> str:
+    """Ответ кандидата → JSON-строка для assembler state (redact + лимит).
+
+    ``_validate_state`` принимает dict с произвольными ключами, если значение
+    JSON-сериализуемо и не глубже MAX_JSON_DEPTH. Сериализованная строка
+    снимает вопрос вложенности и несериализуемых fake-ответов; redaction и
+    обрезка до TRIAGE_TEXT_LIMIT не дают раздуть state.
+    """
+    try:
+        text = json.dumps(answers, ensure_ascii=False, sort_keys=True, default=str)
+    except (TypeError, ValueError, RecursionError):
+        try:
+            text = json.dumps(answers, ensure_ascii=False, default=str)
+        except (TypeError, ValueError, RecursionError):
+            text = ""
+    return _redact(text)[:TRIAGE_TEXT_LIMIT]
+
+
+def _assembler_state(
+    state: Mapping[str, Any], answers: list[Any]
+) -> dict[str, Any]:
+    """Копия state + ответы кандидатов как данные; исходный state не мутируется."""
+    return {
+        **state,
+        "harness2_candidates": [_render_answer(item) for item in answers],
+    }
+
+
+def _decision_key(decision: Mapping[str, Any]) -> tuple[Any, Any]:
+    """Ключ голоса кандидата: (action, target или None)."""
+    return (decision.get("action"), decision.get("target"))
+
+
+def _plurality_decision(decisions: list[dict[str, Any]]) -> dict[str, Any]:
+    """Fallback: самое частое решение кандидатов; tie → первый по индексу.
+
+    Голос = (action, target или None). Детерминированный tie-break: обход в
+    порядке кандидатов и строгое ``>`` оставляют первого лидера. Вызывающий
+    гарантирует непустой список.
+    """
+    counts: dict[tuple[Any, Any], int] = {}
+    first: dict[tuple[Any, Any], dict[str, Any]] = {}
+    order: list[tuple[Any, Any]] = []
+    for decision in decisions:
+        key = _decision_key(decision)
+        if key not in counts:
+            order.append(key)
+            counts[key] = 0
+            first[key] = decision
+        counts[key] += 1
+    best_key = order[0]
+    for key in order[1:]:
+        if counts[key] > counts[best_key]:
+            best_key = key
+    return dict(first[best_key])
+
+
+def _snap_triage_harness2(
+    state: dict[str, Any],
+    questions: list[dict[str, Any]],
+    criteria: list[str],
+    timeout: float,
+    decide_fn: DecideFn | None,
+    count: int,
+) -> dict[str, Any]:
+    """Harness2: N кандидатов параллельно + ассемблер со своим вердиктом.
+
+    Кандидаты получают одинаковый state/questions; ответы успешных вызовов
+    кладутся в копию state под ключом ``harness2_candidates`` и уходят
+    ассемблеру с теми же questions и timeout. Вердикт ассемблера приоритетен;
+    при его сбое или отсутствии решения — plurality кандидатов (tie → первый
+    по индексу). Если пригодных решений нет вовсе —
+    :class:`_SnapTriageFailure`, чтобы snap_triage записал ровно один failure
+    и вернул None.
+    """
+    raw_answers = _candidate_answers(decide_fn, state, questions, timeout, count)
+    candidate_decisions = [
+        decision
+        for decision in (
+            _decision_from_answers(item, criteria) for item in raw_answers
+        )
+        if decision is not None
+    ]
+    assembler_decision: dict[str, Any] | None = None
+    try:
+        assembler_answers = _call_decide(
+            decide_fn,
+            _assembler_state(state, raw_answers),
+            questions,
+            timeout,
+        )
+    except Exception:  # noqa: BLE001 - сбой ассемблера → fallback кандидатов
+        assembler_answers = None
+    else:
+        assembler_decision = _decision_from_answers(assembler_answers, criteria)
+    if assembler_decision is not None:
+        return assembler_decision
+    if candidate_decisions:
+        return _plurality_decision(candidate_decisions)
+    raise _SnapTriageFailure
+
+
 def _record_failure() -> None:
     global _consecutive_failures, _circuit_open
     _consecutive_failures += 1
@@ -323,6 +500,13 @@ def snap_triage(
         state = _state(text, targets, _labels(labels))
         questions = _questions(criteria)
         timeout = _timeout()
+        candidates = _harness2_candidates() if _harness2_enabled() else 0
+        if candidates >= 2:
+            decision = _snap_triage_harness2(
+                state, questions, criteria, timeout, decide_fn, candidates
+            )
+            _record_success()
+            return decision
         answers = _call_decide(decide_fn, state, questions, timeout)
     except Exception:  # noqa: BLE001 - Snap не должен ронять вызывающий код
         _record_failure()
