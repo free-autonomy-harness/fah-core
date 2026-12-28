@@ -1334,6 +1334,110 @@ class DailyWorkflowWiringTest(unittest.TestCase):
         for stale in ("harness-work", "harness-core", "harness-console"):
             self.assertNotIn(stale, text)
 
+    # --- browser_steps для test-user (браузерный зонд / схема A/B/C) ---
+    @staticmethod
+    def _dispatch_python(step: dict) -> str:
+        run = step["run"]
+        marker = "python - <<'PY'\n"
+        start = run.index(marker) + len(marker)
+        end = run.index("\nPY", start)
+        return run[start:end]
+
+    def _run_dispatch_script(
+        self, env_value: str | None, projects: list[dict] | None = None
+    ) -> list[tuple]:
+        """Выполнить inline-python шага dispatch против фейкового GitHub."""
+        import scripts.common as common
+
+        step = self._step("Dispatch test-user per live project")
+        body = self._dispatch_python(step)
+        calls: list[tuple] = []
+
+        class FakeGitHub:
+            def __init__(self, token: str) -> None:
+                self.token = token
+
+            def dispatch_workflow(self, repo, workflow, ref, inputs) -> None:
+                calls.append((repo, workflow, ref, inputs))
+
+        if projects is None:
+            projects = [
+                {
+                    "alias": "demo",
+                    "repo": "o/demo",
+                    "branch": "main",
+                    "live_url": "https://example.test/demo/",
+                    "founding_issue": 12,
+                }
+            ]
+        env = {
+            "GH_TOKEN": "fake-token",
+            "WORK_REPO": "o/fah-work",
+            "ISSUE_REPO": "o/fah-core",
+            "DIARY_ISSUE": "15",
+        }
+        if env_value is not None:
+            env["TEST_USER_BROWSER_STEPS"] = env_value
+        buf = io.StringIO()
+        with mock.patch.dict("os.environ", env, clear=True), \
+                mock.patch.object(common, "GitHub", FakeGitHub), \
+                mock.patch.object(daily, "enumerate_projects", return_value=projects), \
+                contextlib.redirect_stdout(buf):
+            exec(compile(body, "<daily-dispatch-test-user>", "exec"), {"__name__": "test"})
+        return calls
+
+    def test_workflow_dispatch_has_browser_steps_toggle_default_true(self) -> None:
+        triggers = self.doc.get("on", self.doc.get(True))
+        inputs = triggers["workflow_dispatch"]["inputs"]
+        item = inputs["test_user_browser_steps"]
+        self.assertEqual(item["type"], "boolean")
+        self.assertIs(item["default"], True)
+        self.assertIs(item["required"], False)
+
+    def test_dispatch_step_wires_browser_steps_env_from_input(self) -> None:
+        step = self._step("Dispatch test-user per live project")
+        self.assertEqual(
+            step["env"]["TEST_USER_BROWSER_STEPS"],
+            "${{ github.event.inputs.test_user_browser_steps || 'true' }}",
+        )
+        # Инпут идёт через env, не интерполяцией в run (CV103).
+        self.assertNotIn("test_user_browser_steps", step["run"])
+
+    def test_dispatch_payload_includes_browser_steps_for_test_user(self) -> None:
+        # schedule/ручной запуск без инпута: дефолт 'true' → зонд включён.
+        for value, expected in (
+            (None, "true"),
+            ("true", "true"),
+            ("false", "false"),
+            ("0", "false"),
+            ("1", "true"),
+        ):
+            with self.subTest(value=value):
+                calls = self._run_dispatch_script(value)
+                self.assertEqual(len(calls), 1)
+                repo, workflow, ref, inputs = calls[0]
+                self.assertEqual(repo, "o/fah-work")
+                self.assertEqual(workflow, "test-user.yml")
+                self.assertEqual(ref, "main")
+                self.assertEqual(inputs["browser_steps"], expected)
+                # Остальные поля dispatch не потеряны.
+                self.assertEqual(inputs["live_url"], "https://example.test/demo/")
+                self.assertEqual(inputs["issue"], "12")
+                self.assertEqual(inputs["target_alias"], "demo")
+                self.assertEqual(inputs["diary_issue"], "15")
+                self.assertEqual(inputs["dry_run"], "false")
+                self.assertEqual(inputs["merge_spec"], "true")
+
+    def test_dispatch_skips_project_without_founding_issue(self) -> None:
+        calls = self._run_dispatch_script(
+            None,
+            projects=[
+                {"alias": "draft", "repo": "o/draft", "branch": "main",
+                 "live_url": "https://example.test/draft/", "founding_issue": None},
+            ],
+        )
+        self.assertEqual(calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()
