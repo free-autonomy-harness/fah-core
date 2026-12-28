@@ -106,6 +106,24 @@ jobs:
             exit 1
           fi
 
+      # T33: actor-гейт ДО создания App-токена. Доверенный checkout main
+      # (без токена) нужен только чтобы запустить scripts/actor_gate.py;
+      # рабочее дерево ниже чекаутится заново уже с токеном.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          path: .actor-gate
+          sparse-checkout: scripts/actor_gate.py
+          persist-credentials: false
+
+      - name: Actor gate
+        env:
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OPERATOR: ${{ vars.HARNESS_OPERATOR }}
+          BOT_ACTOR: ${{ vars.HARNESS_BOT_ACTOR || 'free-autonomy-harness-bot[bot]' }}
+        run: python3 .actor-gate/scripts/actor_gate.py
+
       # App-токен без permission-*: Variables API не имеет отдельного input в
       # create-github-app-token, поэтому токен наследует права установки
       # (как в dispatch.yml) — иначе variable-мост не выставить.
@@ -420,6 +438,24 @@ jobs:
                 ;;
             esac
           fi
+
+      # T33: actor-гейт ДО создания App-токена. Доверенный checkout main
+      # (без токена) нужен только чтобы запустить scripts/actor_gate.py;
+      # рабочее дерево ниже чекаутится заново уже с токеном.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          path: .actor-gate
+          sparse-checkout: scripts/actor_gate.py
+          persist-credentials: false
+
+      - name: Actor gate
+        env:
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OPERATOR: ${{ vars.HARNESS_OPERATOR }}
+          BOT_ACTOR: ${{ vars.HARNESS_BOT_ACTOR || 'free-autonomy-harness-bot[bot]' }}
+        run: python3 .actor-gate/scripts/actor_gate.py
 
       # Токен без `repositories:`: сканируются все target-репо установки App.
       # С ограниченным списком GET /repos/<target> дал бы 404, и детект

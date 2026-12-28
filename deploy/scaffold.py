@@ -49,9 +49,14 @@ if str(ROOT) not in sys.path:
 
 from scripts.common import GitHub, GitHubError, HarnessError, env, truthy  # noqa: E402
 from scripts.premerge_gate import (  # noqa: E402
+    DEFAULT_STATUS_CREATOR,
     REVIEW_MODE_MANUAL_CHANNEL,
+    STATUS_CREATOR_ENV,
+    _creator_set,
+    _trusted_status,
     collect_premerge_inputs,
     dispatch_and_wait_meta_review,
+    fetch_commit_statuses,
     fetch_pull_changed_files,
     gate_block_error,
     gate_verdict,
@@ -285,6 +290,14 @@ def _ensure_branch(api: GitHub, repo: str, branch: str, sha: str) -> None:
     api.post(f"/repos/{repo}/git/refs", {"ref": f"refs/heads/{branch}", "sha": sha})
 
 
+def _status_creators() -> set[str]:
+    """Allowlist creator'ов commit-status: harness-бот (как publish/pr)."""
+    return _creator_set(
+        env(STATUS_CREATOR_ENV, "") or env("HARNESS_BOT_LOGIN", ""),
+        DEFAULT_STATUS_CREATOR,
+    )
+
+
 def wait_for_statuses(
     api: GitHub,
     repo: str,
@@ -295,25 +308,57 @@ def wait_for_statuses(
     poll: int = 15,
     since: str = "",
 ) -> tuple[bool, str]:
-    """Дождаться статусов на коммите. Вернуть (ok, reason).
+    """Дождаться доверенных статусов на exact SHA. Вернуть (ok, reason).
+
+    Источник — creator-bearing `GET /commits/{sha}/statuses`
+    (`fetch_commit_statuses`); combined-статус не принимается, потому что в
+    нём нет creator'а. Каждый статус проверяется `_trusted_status`: exact
+    SHA (endpoint-bound; заданный `sha` не должен противоречить), creator из
+    allowlist `HARNESS_STATUS_CREATOR`/`HARNESS_BOT_LOGIN`/дефолт harness-бота.
+    Без timestamp'а статус не засчитывается (fail-closed): пустой
+    `updated_at`/`created_at` раньше пропускал stale-проверку.
 
     `since` (ISO-UTC) отсекает статусы, оставшиеся от прошлых проверок: без
     этого старый failure немедленно «убивает» свежий dispatch.
     """
+    allowed_creators = _status_creators()
     deadline = time.monotonic() + timeout
     last: dict[str, str] = {}
     while time.monotonic() < deadline:
-        statuses = api.combined_status(repo, sha).get("statuses", [])
-        by_context = {str(s.get("context")): s for s in statuses}
+        raw_statuses = fetch_commit_statuses(api, repo, sha)
+        # Один context может прийти несколько раз: берём последний
+        # доверенный по (updated_at/created_at), как latest_by_context в pr.
+        latest: dict[str, dict[str, Any]] = {}
+        for item in raw_statuses:
+            if not isinstance(item, dict):
+                continue
+            if not _trusted_status(item, repo, sha, allowed_creators):
+                continue
+            context = str(item.get("context") or "")
+            if context not in contexts:
+                continue
+            stamp = str(item.get("updated_at") or item.get("created_at") or "")
+            current = latest.get(context)
+            current_stamp = str(
+                (current or {}).get("updated_at")
+                or (current or {}).get("created_at")
+                or ""
+            )
+            if current is None or (stamp and stamp >= current_stamp):
+                latest[context] = item
         ready = True
         for context in contexts:
-            status = by_context.get(context)
+            status = latest.get(context)
             if status is None:
                 last[context] = "missing"
                 ready = False
                 continue
             updated = str(status.get("updated_at") or status.get("created_at") or "")
-            if since and updated and updated < since:
+            if not updated:
+                last[context] = "missing-timestamp"
+                ready = False
+                continue
+            if since and updated < since:
                 last[context] = "stale"
                 ready = False
                 continue

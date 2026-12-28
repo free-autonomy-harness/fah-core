@@ -965,12 +965,14 @@ class ReconcileFirstIssueTest(unittest.TestCase):
         labels: list[str] | None = None,
         body: str = "",
         title: str | None = None,
+        author: str = "free-autonomy-harness-settings[bot]",
     ) -> dict:
         return {
             "number": number,
             "created_at": created,
             "title": title or "[vite-app] Bootstrap acme/app-vite: репозиторий к работе",
             "body": body,
+            "user": {"login": author},
             "labels": [{"name": name} for name in (
                 labels or ["harness:task", "target:vite-app"]
             )],
@@ -1071,6 +1073,69 @@ class ReconcileFirstIssueTest(unittest.TestCase):
         _, payload = _reconcile_first_issue(gh, self.plan_issue())
         self.assertEqual(payload["number"], 178)
         gh.close_issue.assert_not_called()
+
+    def test_human_issue_with_same_title_is_not_touched(self) -> None:
+        """P2: человеческая issue с тем же title не PATCH-ится и не закрывается."""
+        gh = mock.Mock()
+        gh.list_open_issues.return_value = [
+            self.issue(10, "2026-01-01T00:00:00Z", author="alice", body="ручная")
+        ]
+        gh.create_issue.return_value = {"number": 11}
+        outcome, payload = _reconcile_first_issue(gh, self.plan_issue())
+        self.assertEqual(outcome, "created")
+        self.assertEqual(payload["number"], 11)
+        gh.update_issue.assert_not_called()
+        gh.close_issue.assert_not_called()
+        gh.create_issue.assert_called_once()
+
+    def test_marker_in_middle_of_body_is_not_trusted(self) -> None:
+        """P2: маркер в середине тела (цитата/подделка) не матчит bootstrap."""
+        gh = mock.Mock()
+        gh.list_open_issues.return_value = [
+            self.issue(
+                10,
+                "2026-01-01T00:00:00Z",
+                author="alice",
+                body=f"цитата\n{BOOTSTRAP_ISSUE_MARKER}\nещё текст",
+            )
+        ]
+        gh.create_issue.return_value = {"number": 12}
+        outcome, payload = _reconcile_first_issue(gh, self.plan_issue())
+        self.assertEqual(outcome, "created")
+        self.assertEqual(payload["number"], 12)
+        gh.update_issue.assert_not_called()
+        gh.close_issue.assert_not_called()
+
+    def test_bot_issue_marker_in_middle_does_not_match(self) -> None:
+        """P2: даже бот-ишью с маркером в середине тела не считается bootstrap."""
+        gh = mock.Mock()
+        gh.list_open_issues.return_value = [
+            self.issue(
+                10,
+                "2026-01-01T00:00:00Z",
+                author="free-autonomy-harness-settings[bot]",
+                body=f"цитата\n{BOOTSTRAP_ISSUE_MARKER}\nещё текст",
+                title="другой заголовок",
+            )
+        ]
+        gh.create_issue.return_value = {"number": 12}
+        outcome, payload = _reconcile_first_issue(gh, self.plan_issue())
+        self.assertEqual(outcome, "created")
+        self.assertEqual(payload["number"], 12)
+        gh.update_issue.assert_not_called()
+        gh.close_issue.assert_not_called()
+
+    def test_bot_issue_with_duplicate_title_still_deduplicated(self) -> None:
+        """P2: бот-ишью с тем же title по-прежнему canonical/dedup."""
+        gh = mock.Mock()
+        gh.list_open_issues.return_value = [
+            self.issue(178, "2026-01-01T00:00:00Z", body="а"),
+            self.issue(179, "2026-02-01T00:00:00Z", body="б"),
+        ]
+        outcome, payload = _reconcile_first_issue(gh, self.plan_issue())
+        self.assertEqual(outcome, "deduplicated")
+        self.assertEqual(payload["number"], 178)
+        gh.close_issue.assert_called_once()
 
     def test_canonical_prefers_exact_label_set(self) -> None:
         # RN-8: canonical — ишью с ТОЧНЫМ набором лейблов, а не «старшая».

@@ -123,6 +123,16 @@ FULL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 # Маркер bootstrap-ишью: по нему ищется уже созданная задача (идемпотентность).
 BOOTSTRAP_ISSUE_MARKER = "<!-- harness-bootstrap-issue:v1 -->"
+# Авторы доверенных bootstrap-ишью: их создаёт manage App
+# (free-autonomy-harness-settings) через manage / repo-new; основной
+# harness-бот оставлен для совместимости. Ишью с тем же title от любого
+# другого автора (человек, сторонний бот) не переписываются и не закрываются.
+BOOTSTRAP_ISSUE_BOT_LOGINS = frozenset(
+    {
+        "free-autonomy-harness-bot[bot]",
+        "free-autonomy-harness-settings[bot]",
+    }
+)
 # Единый цвет всех target-лейблов (совпадает с common.label_color).
 TARGET_LABEL_COLOR = "BFD4F2"
 # Лейблы состояния задачи: ишью с ними в работе/на разборе закрывать нельзя.
@@ -770,10 +780,26 @@ def _label_names(item: dict[str, Any]) -> list[str]:
     return names
 
 
+def _has_bootstrap_marker(body: str) -> bool:
+    """Маркер bootstrap-ишью стоит в начале тела (не где-то в середине)."""
+    return str(body or "").lstrip().startswith(BOOTSTRAP_ISSUE_MARKER)
+
+
+def _trusted_bootstrap_author(item: dict[str, Any]) -> bool:
+    """Автор ишью — один из доверенных ботов, создающих bootstrap."""
+    user = item.get("user")
+    if not isinstance(user, dict):
+        return False
+    login = str(user.get("login") or "").strip().casefold()
+    if not login:
+        return False
+    return login in {name.casefold() for name in BOOTSTRAP_ISSUE_BOT_LOGINS}
+
+
 def _bootstrap_body(body: str) -> str:
-    """Тело bootstrap-ишью с маркером: по нему ишью ищется идемпотентно."""
+    """Тело bootstrap-ишью с маркером в начале: по нему ишью ищется идемпотентно."""
     text = str(body or "")
-    if BOOTSTRAP_ISSUE_MARKER in text:
+    if _has_bootstrap_marker(text):
         return text
     return f"{BOOTSTRAP_ISSUE_MARKER}\n\n{text}" if text else BOOTSTRAP_ISSUE_MARKER
 
@@ -800,11 +826,18 @@ def _reconcile_first_issue(
     labels = [str(item) for item in (issue.get("labels") or [])]
     body = _bootstrap_body(str(issue.get("body") or ""))
     wanted = set(labels)
+    # Трогаем только доверенные bootstrap-ишью: автор — бот из allowlist,
+    # а совпадение — либо точный title, либо маркер В НАЧАЛЕ тела. Ишью
+    # человека с тем же title (или с маркером в середине/в цитате) остаётся
+    # нетронутой: её тело не PATCH-ится и она не закрывается как дубликат.
     matches = [
         item
         for item in gh.list_open_issues(issue_repo, labels=labels)
-        if str(item.get("title") or "") == title
-        or BOOTSTRAP_ISSUE_MARKER in str(item.get("body") or "")
+        if _trusted_bootstrap_author(item)
+        and (
+            str(item.get("title") or "") == title
+            or _has_bootstrap_marker(str(item.get("body") or ""))
+        )
     ]
     if not matches:
         # GitHub отклоняет create_issue с несуществующим лейблом: заводим все.

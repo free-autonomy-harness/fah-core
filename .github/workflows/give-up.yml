@@ -31,7 +31,7 @@ concurrency:
 
 jobs:
   give-up:
-    if: ${{ github.ref == 'refs/heads/main' && vars.HARNESS_OPERATOR != '' && github.actor == vars.HARNESS_OPERATOR }}
+    if: ${{ github.ref == 'refs/heads/main' && vars.HARNESS_OPERATOR != '' && github.actor == vars.HARNESS_OPERATOR && github.triggering_actor == vars.HARNESS_OPERATOR }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -42,6 +42,7 @@ jobs:
       - name: Actor gate
         env:
           ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
           HARNESS_OPERATOR: ${{ vars.HARNESS_OPERATOR }}
         run: |
           if [ -z "$HARNESS_OPERATOR" ]; then
@@ -50,6 +51,12 @@ jobs:
           fi
           if [ "$ACTOR" != "$HARNESS_OPERATOR" ]; then
             echo "actor не совпадает с HARNESS_OPERATOR — give-up запрещён" >&2
+            exit 1
+          fi
+          # Re-run: github.actor остаётся исходным, triggering_actor — кто
+          # перезапустил. Чужой re-run бот-прогона не должен пройти гейт.
+          if [ "$TRIGGERING_ACTOR" != "$HARNESS_OPERATOR" ]; then
+            echo "triggering_actor не совпадает с HARNESS_OPERATOR — give-up запрещён" >&2
             exit 1
           fi
           echo "actor gate: совпадение с HARNESS_OPERATOR"
