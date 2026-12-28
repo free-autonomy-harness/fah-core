@@ -869,18 +869,81 @@ class EnsureTargetFilesystemTest(unittest.TestCase):
         self.assertFalse(outside.exists())
         self.assertTrue(link.is_symlink())
 
-    def test_valid_symlink_manifest_is_read(self) -> None:
-        # Не переблокировать: живой симлинк на манифест читается как обычно.
+    def test_valid_symlink_manifest_is_refused(self) -> None:
+        # P2 core-audit4: живой симлинк targets/notes.yml -> outside больше не
+        # читается и не переписывается через цель: reject до чтения/записи.
         directory = self.root / "targets"
         directory.mkdir()
         real = self.root / "real-notes.yml"
-        real.write_text('repo: "o/notes"\nbranch: "main"\n', encoding="utf-8")
+        original = 'repo: "o/notes"\nbranch: "main"\n'
+        real.write_text(original, encoding="utf-8")
         (directory / "notes.yml").symlink_to(real)
-        status, manifest = target_register.ensure_target(
-            "o/notes", "notes", targets_dir=directory
+        with self.assertRaises(HarnessError) as raised:
+            target_register.ensure_target(
+                "o/notes", "notes", targets_dir=directory
+            )
+        self.assertIn("симлинк", str(raised.exception))
+        self.assertEqual(real.read_text(encoding="utf-8"), original)
+        self.assertTrue((directory / "notes.yml").is_symlink())
+
+    def test_valid_symlink_manifest_update_does_not_write_outside(self) -> None:
+        # update require_native_ci false->true раньше шёл path.write_text по
+        # симлинку и переписывал outside. Теперь отказ до чтения/записи.
+        directory = self.root / "targets"
+        directory.mkdir()
+        outside = self.root / "outside.yml"
+        original = (
+            'repo: "o/notes"\nbranch: "main"\nrequire_native_ci: false\n'
         )
-        self.assertEqual(status, "exists")
-        self.assertEqual(manifest["repo"], "o/notes")
+        outside.write_text(original, encoding="utf-8")
+        link = directory / "notes.yml"
+        link.symlink_to(outside)
+        gh = mock.MagicMock()
+        gh.get.side_effect = [
+            [{"name": ".github", "type": "dir"}, {"name": "package.json", "type": "file"}],
+            [{"name": "ci.yml", "type": "file"}],
+        ]
+        with self.assertRaises(HarnessError) as raised:
+            target_register.ensure_target(
+                "o/notes", "notes", gh=gh, targets_dir=directory
+            )
+        self.assertIn("симлинк", str(raised.exception))
+        self.assertEqual(outside.read_text(encoding="utf-8"), original)
+        self.assertTrue(link.is_symlink())
+
+    def test_read_manifest_rejects_symlink_without_reading_outside(self) -> None:
+        # _read_manifest (ensure/reconcile/rename) не следует по симлинку.
+        outside = self.root / "outside.yml"
+        outside.write_text('repo: "o/notes"\nbranch: "main"\n', encoding="utf-8")
+        link = self.root / "notes.yml"
+        link.symlink_to(outside)
+        with self.assertRaises(HarnessError) as raised:
+            target_register._read_manifest(link, "notes")
+        self.assertIn("симлинк", str(raised.exception))
+
+    def test_reconcile_renames_symlink_manifest_not_written_outside(self) -> None:
+        # reconcile_renames: симлинк targets/notes.yml -> outside получает
+        # ошибку плана, outside не изменён (раньше plan/rename читали и
+        # переписывали outside).
+        directory = self.root / "targets"
+        directory.mkdir()
+        outside = self.root / "outside.yml"
+        original = 'repo: "o/old-notes"\nbranch: "main"\n'
+        outside.write_text(original, encoding="utf-8")
+        link = directory / "notes.yml"
+        link.symlink_to(outside)
+        api = mock.MagicMock()
+        api.api = "https://api.github.com"
+        api.get_repo.return_value = {
+            "full_name": "o/new-notes",
+            "url": "https://api.github.com/repos/o/new-notes",
+        }
+        report = target_register.reconcile_renames(api, directory)
+        self.assertEqual(report.renamed, [])
+        self.assertTrue(report.errors)
+        self.assertIn("симлинк", report.errors[0])
+        self.assertEqual(outside.read_text(encoding="utf-8"), original)
+        self.assertTrue(link.is_symlink())
 
     def test_non_finite_manifest_is_domain_error(self) -> None:
         # YAML `.nan`/`.inf` в уже существующем манифесте: status exists ничего
