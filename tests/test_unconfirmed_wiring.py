@@ -43,6 +43,9 @@ PR_REPO = "free-autonomy-harness/fah-core"
 MANAGE = "free-autonomy-harness/fah-manage-settings"
 HEAD = "a" * 40
 OTHER_HEAD = "b" * 40
+BOT_CREATOR = "free-autonomy-harness-bot[bot]"
+REVIEWER_APP_ID = "5919944"
+VERIFY_REPO = "free-autonomy-harness/fah-verify"
 TOKEN_PATTERN = "ghp_" + "A" * 30
 ENV_SECRET_NAME = "FAH_TEST_U6_TOKEN"
 ENV_SECRET_VALUE = "supersecretvalue-u6-token"
@@ -206,10 +209,20 @@ def healthy_pull(number: int = 42, sha: str = HEAD) -> dict:
     }
 
 
+def bot_status(ident: int, context: str, state: str, sha: str = HEAD) -> dict:
+    """Доверенный commit-status от harness-бота (creator из allowlist)."""
+    return {
+        "id": ident,
+        "context": context,
+        "state": state,
+        "creator": {"login": BOT_CREATOR},
+    }
+
+
 def ok_statuses(sha: str = HEAD) -> list[dict]:
     return [
-        {"id": 2, "context": "external/verify", "state": "success", "creator": {"login": "bot"}},
-        {"id": 1, "context": "harness/verify", "state": "success", "creator": {"login": "bot"}},
+        bot_status(2, "external/verify", "success"),
+        bot_status(1, "harness/verify", "success"),
     ]
 
 
@@ -220,6 +233,8 @@ def ok_review(sha: str = HEAD, **extra) -> list[dict]:
         "head_sha": sha,
         "status": "completed",
         "conclusion": "success",
+        "app": {"id": int(REVIEWER_APP_ID), "slug": "free-autonomy-harness-bot"},
+        "details_url": f"https://github.com/{VERIFY_REPO}/actions/runs/123456",
         "output": {"title": "meta-review: approve", "summary": "Verdict: approve"},
     }
     run.update(extra)
@@ -233,6 +248,9 @@ def config(**overrides) -> uw.UnconfirmedConfig:
         "redispatch_event": "producer-complete",
         "max_issues": 20,
         "evidence_limit": 500,
+        "status_creators": (BOT_CREATOR,),
+        "reviewer_app_ids": (REVIEWER_APP_ID,),
+        "review_repo": VERIFY_REPO,
     }
     base.update(overrides)
     return uw.UnconfirmedConfig(**base)
@@ -327,7 +345,7 @@ class SelfCheckTest(unittest.TestCase):
 
     def test_failing_status_is_reproduced(self) -> None:
         statuses = ok_statuses()
-        statuses[0] = {"id": 3, "context": "external/verify", "state": "failure"}
+        statuses[0] = bot_status(3, "external/verify", "failure")
         api = FakeAPI(
             pulls={"42": healthy_pull()},
             statuses={HEAD: statuses},
@@ -359,7 +377,7 @@ class SelfCheckTest(unittest.TestCase):
     def test_missing_required_status_is_keep(self) -> None:
         api = FakeAPI(
             pulls={"42": healthy_pull()},
-            statuses={HEAD: [{"id": 1, "context": "harness/verify", "state": "success"}]},
+            statuses={HEAD: [bot_status(1, "harness/verify", "success")]},
             check_runs={HEAD: ok_review()},
         )
         verify = self.check(api)
@@ -368,7 +386,7 @@ class SelfCheckTest(unittest.TestCase):
 
     def test_pending_status_is_keep(self) -> None:
         statuses = ok_statuses()
-        statuses[0] = {"id": 4, "context": "external/verify", "state": "pending"}
+        statuses[0] = bot_status(4, "external/verify", "pending")
         api = FakeAPI(
             pulls={"42": healthy_pull()},
             statuses={HEAD: statuses},
@@ -425,6 +443,134 @@ class SelfCheckTest(unittest.TestCase):
         verify = uw.self_check(api, config(has_merge_access=False), self.marker())
         self.assertEqual(api.get_paths, [])
         self.assertIs(verify["has_merge_access"], False)
+
+    def test_forged_status_without_trusted_creator_is_keep(self) -> None:
+        statuses = ok_statuses()
+        statuses[0] = {
+            "id": 6, "context": "external/verify", "state": "success",
+            "creator": {"login": "attacker"},
+        }
+        api = FakeAPI(
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: statuses},
+            check_runs={HEAD: ok_review()},
+        )
+        verify = self.check(api)
+        self.assertIsNone(verify["reproduced"])
+        self.assertIn("untrusted", verify["evidence"])
+
+    def test_status_without_creator_is_keep(self) -> None:
+        statuses = ok_statuses()
+        statuses[0] = {"id": 6, "context": "external/verify", "state": "success"}
+        api = FakeAPI(
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: statuses},
+            check_runs={HEAD: ok_review()},
+        )
+        verify = self.check(api)
+        self.assertIsNone(verify["reproduced"])
+
+    def test_status_contradicting_sha_is_keep(self) -> None:
+        statuses = ok_statuses()
+        statuses[0] = dict(bot_status(6, "external/verify", "success"), sha=OTHER_HEAD)
+        api = FakeAPI(
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: statuses},
+            check_runs={HEAD: ok_review()},
+        )
+        verify = self.check(api)
+        self.assertIsNone(verify["reproduced"])
+
+    def test_forged_failure_status_is_keep_not_confirm(self) -> None:
+        statuses = ok_statuses()
+        statuses[0] = {
+            "id": 6, "context": "external/verify", "state": "failure",
+            "creator": {"login": "attacker"},
+        }
+        api = FakeAPI(
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: statuses},
+            check_runs={HEAD: ok_review()},
+        )
+        verify = self.check(api)
+        self.assertIsNone(verify["reproduced"])
+
+    def test_check_run_without_app_id_is_keep(self) -> None:
+        review = ok_review()
+        review[0].pop("app")
+        api = FakeAPI(
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: ok_statuses()},
+            check_runs={HEAD: review},
+        )
+        verify = self.check(api)
+        self.assertIsNone(verify["reproduced"])
+        self.assertIn("untrusted", verify["evidence"])
+
+    def test_check_run_with_foreign_app_is_keep(self) -> None:
+        review = ok_review()
+        review[0]["app"] = {"id": 999999, "slug": "free-autonomy-harness-bot"}
+        api = FakeAPI(
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: ok_statuses()},
+            check_runs={HEAD: review},
+        )
+        verify = self.check(api)
+        self.assertIsNone(verify["reproduced"])
+
+    def test_check_run_without_head_sha_is_keep(self) -> None:
+        review = ok_review()
+        review[0].pop("head_sha")
+        api = FakeAPI(
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: ok_statuses()},
+            check_runs={HEAD: review},
+        )
+        verify = self.check(api)
+        self.assertIsNone(verify["reproduced"])
+
+    def test_check_run_other_sha_is_keep(self) -> None:
+        review = ok_review(sha=OTHER_HEAD)
+        api = FakeAPI(
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: ok_statuses()},
+            check_runs={HEAD: review},
+        )
+        verify = self.check(api)
+        self.assertIsNone(verify["reproduced"])
+
+    def test_check_run_foreign_details_repo_is_keep(self) -> None:
+        review = ok_review()
+        review[0]["details_url"] = (
+            f"https://github.com/{PR_REPO}/actions/runs/123456"
+        )
+        api = FakeAPI(
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: ok_statuses()},
+            check_runs={HEAD: review},
+        )
+        verify = self.check(api)
+        self.assertIsNone(verify["reproduced"])
+
+    def test_forged_reject_check_run_is_keep_not_confirm(self) -> None:
+        review = ok_review(conclusion="failure")
+        review[0].pop("app")
+        api = FakeAPI(
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: ok_statuses()},
+            check_runs={HEAD: review},
+        )
+        verify = self.check(api)
+        self.assertIsNone(verify["reproduced"])
+
+    def test_missing_reviewer_app_allowlist_is_fail_closed(self) -> None:
+        api = FakeAPI(
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: ok_statuses()},
+            check_runs={HEAD: ok_review()},
+        )
+        verify = uw.self_check(api, config(reviewer_app_ids=()), self.marker())
+        self.assertIsNone(verify["reproduced"])
 
     def test_evidence_masks_secrets(self) -> None:
         review = ok_review(
@@ -551,7 +697,7 @@ class WiringTransitionTest(unittest.TestCase):
     def test_still_failing_pr_confirms_without_redispatch(self) -> None:
         issue = make_issue()
         statuses = ok_statuses()
-        statuses[0] = {"id": 5, "context": "external/verify", "state": "failure"}
+        statuses[0] = bot_status(5, "external/verify", "failure")
         api = FakeAPI(
             issues=[issue],
             pulls={"42": healthy_pull()},
@@ -683,6 +829,30 @@ class WiringTransitionTest(unittest.TestCase):
         self.assertEqual(api.dispatch_posts(), [])
         self.assertEqual(issue["state"], "closed")
 
+    def test_forged_evidence_does_not_drop_or_close_issue(self) -> None:
+        issue = make_issue()
+        forged_statuses = [
+            {"id": 2, "context": "external/verify", "state": "success", "creator": {"login": "attacker"}},
+            {"id": 1, "context": "harness/verify", "state": "success"},
+        ]
+        forged_review = ok_review()
+        forged_review[0].pop("app")
+        api = FakeAPI(
+            issues=[issue],
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: forged_statuses},
+            check_runs={HEAD: forged_review},
+        )
+        report, _log = run_wiring(api)
+        self.assertEqual(report.exit_code, 0)
+        self.assertEqual(report.outcomes[0].action, "keep")
+        self.assertEqual(api.dispatch_posts(), [])
+        self.assertEqual(api.updates, [])
+        self.assertEqual(api.comments_added, [])
+        labels = {item["name"] for item in issue["labels"]}
+        self.assertEqual(labels, {"unconfirmed"})
+        self.assertEqual(issue["state"], "open")
+
     def test_idempotent_second_run_is_noop(self) -> None:
         issue = make_issue()
         api = FakeAPI(
@@ -709,7 +879,7 @@ class WiringTransitionTest(unittest.TestCase):
     def test_confirm_idempotent_repeat_is_noop(self) -> None:
         issue = make_issue()
         statuses = ok_statuses()
-        statuses[0] = {"id": 5, "context": "external/verify", "state": "failure"}
+        statuses[0] = bot_status(5, "external/verify", "failure")
         api = FakeAPI(
             issues=[issue],
             pulls={"42": healthy_pull()},
@@ -822,6 +992,9 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(cfg.redispatch_target, MANAGE)
         self.assertEqual(cfg.redispatch_event, "producer-complete")
         self.assertEqual(cfg.required_statuses, ("harness/verify", "external/verify"))
+        self.assertEqual(cfg.status_creators, (BOT_CREATOR,))
+        self.assertEqual(cfg.reviewer_app_ids, ())
+        self.assertEqual(cfg.review_repo, VERIFY_REPO)
         self.assertGreater(cfg.max_issues, 0)
         self.assertGreater(cfg.request_timeout, 0)
         self.assertGreater(cfg.max_pages, 0)
@@ -843,8 +1016,14 @@ class ConfigTest(unittest.TestCase):
             "HARNESS_UNCONFIRMED_NORMAL_LABELS": "a,b",
             "HARNESS_UNCONFIRMED_PR_LABEL": "custom:pr-unconfirmed",
             "HARNESS_UNCONFIRMED_REDISPATCH_TARGET": "o/custom-manage",
+            "HARNESS_STATUS_CREATOR": "trusted-bot[bot]",
+            "META_REVIEW_APP_ID": "4242",
+            "VERIFY_REPO": "o/verify-x",
         }
         cfg = uw.load_config(load_fah_config(), environ=env)
+        self.assertEqual(cfg.status_creators, ("trusted-bot[bot]",))
+        self.assertEqual(cfg.reviewer_app_ids, ("4242",))
+        self.assertEqual(cfg.review_repo, "o/verify-x")
         self.assertIs(cfg.has_merge_access, True)
         self.assertEqual(cfg.max_issues, 3)
         self.assertEqual(cfg.request_timeout, 7)
@@ -894,8 +1073,10 @@ class ConfigTest(unittest.TestCase):
             "HARNESS_UNCONFIRMED_MAX_ISSUES": "-5",
             "HARNESS_UNCONFIRMED_REQUEST_TIMEOUT": "abc",
             "HARNESS_UNCONFIRMED_EVIDENCE_LIMIT": "5",
+            "META_REVIEW_APP_ID": "not-a-number-slug",
         }
         cfg = uw.load_config(load_fah_config(), environ=env)
+        self.assertEqual(cfg.reviewer_app_ids, ())
         self.assertIs(cfg.has_merge_access, False)
         self.assertEqual(cfg.max_issues, uw.DEFAULT_MAX_ISSUES)
         self.assertEqual(cfg.request_timeout, uw.DEFAULT_REQUEST_TIMEOUT)
@@ -926,6 +1107,7 @@ class MainTest(unittest.TestCase):
             "GITHUB_REPOSITORY": CORE,
             "HARNESS_UNCONFIRMED_HAS_MERGE_ACCESS": "true",
             "HARNESS_UNCONFIRMED_REDISPATCH_TARGET": MANAGE,
+            "META_REVIEW_APP_ID": REVIEWER_APP_ID,
         }
         out = io.StringIO()
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
@@ -962,6 +1144,16 @@ class WorkflowTest(unittest.TestCase):
         condition = str(self.job.get("if") or "")
         self.assertIn("github.ref == 'refs/heads/main'", condition)
         self.assertIn("github.event_name != 'workflow_dispatch'", condition)
+
+    def test_step_passes_trust_env_for_statuses_and_review(self) -> None:
+        steps = self.job["steps"]
+        runs = [s for s in steps if "scripts/unconfirmed_wiring.py" in (s.get("run") or "")]
+        self.assertEqual(len(runs), 1)
+        env = runs[0]["env"]
+        self.assertEqual(env["HARNESS_BOT_LOGIN"], BOT_CREATOR)
+        self.assertIn("META_REVIEW_APP_ID", env)
+        self.assertIn("REVIEWER_APP_ID", env["META_REVIEW_APP_ID"])
+        self.assertIn("VERIFY_REPO", env)
 
     def test_permissions_minimal_and_scoped_to_job(self) -> None:
         self.assertEqual(self.doc["permissions"], {"contents": "read"})

@@ -52,6 +52,12 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          # Доверие к доказательствам (тот же контракт, что у merge-гейта):
+          # creator commit-status, numeric app.id ревьюера и verify-репозиторий
+          # для meta-review. Без META_REVIEW_APP_ID wiring fail-closed (keep).
+          HARNESS_BOT_LOGIN: free-autonomy-harness-bot[bot]
+          META_REVIEW_APP_ID: ${{ secrets.REVIEWER_APP_ID || secrets.APP_ID }}
+          VERIFY_REPO: ${{ vars.HARNESS_VERIFY_REPO }}
           # Флаг merge-доступа: пусто -> значение из fah.config.yml (false:
           # консервативно, только escalate/keep без мутаций лейблов).
           HARNESS_UNCONFIRMED_HAS_MERGE_ACCESS: ${{ vars.HARNESS_UNCONFIRMED_HAS_MERGE_ACCESS || '' }}
