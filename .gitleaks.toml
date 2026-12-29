@@ -1,0 +1,15 @@
+# Allowlist для ложных срабатываний gitleaks на GitHub Actions
+# expression'ах вида ${{ secrets.NAME }}: это ссылка на секрет, а не его
+# значение. Правила НЕ отключаются: [extend] useDefault оставляет штатный
+# набор, а allowlist сужает исключение до случая, когда найденное
+# «секретное» значение целиком является expression-токеном
+# secrets.<IDENT> (regexTarget = "secret"). Реальные ключи (nvapi-…,
+# ghp_… и т.п.) по-прежнему ловятся: их значение не начинается с
+# "secrets.".
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "GitHub Actions secret expressions are references, not secrets"
+regexTarget = "secret"
+regexes = ['''^secrets\.[A-Za-z][A-Za-z0-9_]*$''']
