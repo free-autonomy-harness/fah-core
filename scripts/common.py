@@ -255,7 +255,9 @@ def extract_marked_json(body: str, marker: str) -> dict[str, Any] | None:
         match_payload = payload[start : end + 1]
     try:
         data = json.loads(match_payload)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
+        # ValueError: JSONDecodeError и лимит 4300 цифр у int; RecursionError:
+        # глубокая вложенность. Комментарий — внешний ввод, не падаем.
         return None
     return data if isinstance(data, dict) else None
 
@@ -954,7 +956,7 @@ class GitHub:
             return None, resp_headers
         try:
             return json.loads(payload), resp_headers
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
             raise HarnessError(f"invalid JSON from {url}: {payload[:300]!r}") from exc
 
     def request(self, method: str, path: str, data: Any = None, **kwargs: Any) -> Any:
@@ -1937,7 +1939,9 @@ def load_target(
             )
         try:
             data = json.loads(raw)
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
+            # ValueError: JSONDecodeError и лимит 4300 цифр у int;
+            # RecursionError: глубокая вложенность значения переменной.
             raise HarnessError(
                 f"target {alias}: invalid JSON in repo variable {name}: {exc}"
             ) from exc
