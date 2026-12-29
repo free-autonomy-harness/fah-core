@@ -592,7 +592,7 @@ def build_comment(
             f"{marker}\n\n"
             "## Issue watcher: переоткрытие проваленной задачи\n\n"
             f"Причина: {reason}.\n"
-            f"Issue переоткрыто, сняты `{ '`, `'.join(cfg.label_resurrect) }`, "
+            f"Сняты: {', '.join('`' + l + '`' for l in cfg.label_resurrect)}; "
             f"выставлен `{cfg.label_queue}`."
         )
     elif kind == "escalate":
@@ -893,20 +893,29 @@ def _api_get(api: Any, path: str, timeout: int) -> Any:
 
 
 def _list_issues_paged(
-    api: Any, repo: str, *, state: str, cfg: IssueWatcherConfig, max_issues: int
+    api: Any,
+    repo: str,
+    *,
+    state: str,
+    cfg: IssueWatcherConfig,
+    max_issues: int,
+    sort: str = "created",
+    direction: str = "asc",
 ) -> list[dict[str, Any]]:
-    """Ограниченный list issue (open или closed) с пагинацией до max_pages."""
+    """Ограниченный list issue (open или closed) с пагинацией до max_pages.
+
+    open — старейшие первыми (``created/asc``), closed — свежие первыми
+    (``updated/desc``), чтобы окно ``closed_window_days`` не терялось за
+    сотнями старых закрытых issue.
+    """
     out: list[dict[str, Any]] = []
     page = 1
     while page <= cfg.max_pages and len(out) < max_issues:
         path = (
-            f"/repos/{repo}/issues?state={state}&sort=created&direction=asc"
+            f"/repos/{repo}/issues?state={state}&sort={sort}&direction={direction}"
             f"&per_page=100&page={page}"
         )
-        try:
-            batch = _api_get(api, path, cfg.request_timeout)
-        except TypeError:
-            batch = None
+        batch = _api_get(api, path, cfg.request_timeout)
         if batch is None:
             break
         if not isinstance(batch, list):
@@ -1150,6 +1159,7 @@ def process_issue(
             raise ValueError
     except (TypeError, ValueError):
         return Outcome(0, "leave", "invalid issue number", "invalid", error="invalid issue number")
+    decision: Decision | None = None
     try:
         comments = _read_comments(api, repo, number, cfg)
         state = _enrich(issue, comments, cfg, now)
@@ -1174,7 +1184,8 @@ def process_issue(
         outcome = apply_decision(api, repo, issue, decision, cfg)
     except Exception as exc:  # noqa: BLE001 — ошибка одного issue не роняет цикл
         safe = _safe_error(exc, api)
-        _log(f"issue-watcher: issue #{number} {decision.action if 'decision' in locals() else 'plan'} failed: {safe}")
+        action = decision.action if decision is not None else "plan"
+        _log(f"issue-watcher: issue #{number} {action} failed: {safe}")
         return Outcome(number, "leave", "api error", "error", error=safe)
     _log(
         f"issue-watcher: issue #{number} action={outcome.action} "
@@ -1233,7 +1244,13 @@ def run_cycle(
     closed_issues: list[dict[str, Any]] = []
     try:
         raw_closed = _list_issues_paged(
-            api, repo, state="closed", cfg=cfg, max_issues=cfg.max_issues_per_run
+            api,
+            repo,
+            state="closed",
+            cfg=cfg,
+            max_issues=cfg.max_issues_per_run,
+            sort="updated",
+            direction="desc",
         )
         for item in raw_closed:
             closed_at = _parse_ts(item.get("closed_at"))

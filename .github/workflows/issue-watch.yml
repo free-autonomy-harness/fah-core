@@ -1,0 +1,61 @@
+name: core / issue-watch
+# Issue watcher: периодический обход open и недавно закрытых issue fah-core
+# (scripts/issue_watcher.py) и решения delete (закрыть дубликат/устаревшее) /
+# resurrect (вернуть в очередь stuck или проваленную задачу) / leave.
+# Триггер — примерно через сутки после открытия/закрытия (min_age_days в
+# fah.config.yml, секция issue_watcher). Все пороги, лейблы, лимиты и маркер —
+# в fah.config.yml + env-оверрайды HARNESS_ISSUE_WATCHER_*. Детерминированный
+# слой без LLM: провайдерских ключей не требует, только GitHub App token.
+# Отдельный workflow, а не job в dispatch.yml: issues: write нужен только
+# этому контуру, права остальных workflow не расширяются.
+on:
+  schedule:
+    # Раз в сутки; cron — страховка, прогон идемпотентен (маркер в
+    # комментарии исключает повторные мутации).
+    - cron: "29 4 * * *"
+  workflow_dispatch:
+  repository_dispatch:
+    types: [issue-watch]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: core-issue-watch
+  cancel-in-progress: false
+
+jobs:
+  issue-watch:
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: GitHub App token
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Issue watcher (delete / resurrect / leave)
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          # Пусто -> значение из fah.config.yml (issue_watcher.enabled: true).
+          HARNESS_ISSUE_WATCHER_ENABLED: ${{ vars.HARNESS_ISSUE_WATCHER_ENABLED || '' }}
+        run: python scripts/issue_watcher.py
