@@ -50,7 +50,12 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
+from scripts.common import CrossHostRedirectHandler
 from scripts.nvidia_key import select_secret_name
+
+# Тот же opener, что у scripts.common.GitHub: 302 на чужой хост (например,
+# прокси/подменённый base_url или captive redirect) не уносит Bearer-ключ.
+_HTTP_OPENER = urllib.request.build_opener(CrossHostRedirectHandler())
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = ROOT / "fah.config.yml"
@@ -605,7 +610,7 @@ def _post_json(
             break
         request = urllib.request.Request(url, data=body, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(request, timeout=remaining) as response:
+            with _HTTP_OPENER.open(request, timeout=remaining) as response:
                 # Читаем не больше cap+1: превышение отличимо от ровно cap.
                 raw = response.read(MAX_RESPONSE_BODY + 1)
         except urllib.error.HTTPError as exc:

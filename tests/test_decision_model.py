@@ -135,8 +135,10 @@ class DecisionTestCase(unittest.TestCase):
                 os.environ[name] = self._saved_env[name]
 
     def urlopen(self, *outcomes: object) -> mock.MagicMock:
-        """Подменить urllib.request.urlopen последовательностью исходов."""
-        patcher = mock.patch("urllib.request.urlopen", side_effect=list(outcomes))
+        """Подменить HTTP-opener decision_model последовательностью исходов."""
+        patcher = mock.patch.object(
+            decision_model._HTTP_OPENER, "open", side_effect=list(outcomes)
+        )
         fake = patcher.start()
         self.addCleanup(patcher.stop)
         return fake
@@ -1136,13 +1138,12 @@ class MemoryBudgetTest(DecisionTestCase):
     def _child_maxrss(self, body: str) -> int:
         script = (
             "import resource\n"
-            "import urllib.request\n"
             "from pathlib import Path\n"
             "from scripts import decision_model\n"
             "decision_model.CONFIG_PATH = Path('/nonexistent-fah-config.yml')\n"
             "def _no_network(*args, **kwargs):\n"
             "    raise AssertionError('no network expected')\n"
-            "urllib.request.urlopen = _no_network\n"
+            "decision_model._HTTP_OPENER.open = _no_network\n"
             "from scripts.decision_model import decide, DecisionModelError\n"
             + body
             + "\nprint(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)\n"

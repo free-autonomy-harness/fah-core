@@ -68,6 +68,29 @@ except ImportError:  # pragma: no cover - зависит от точки вхо�
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from scripts.usage import aggregate as usage_aggregate
 
+class _CrossHostRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Редирект на другой хост — без Authorization (как common.CrossHostRedirectHandler).
+
+    Модуль документированно самодостаточен (только stdlib, без scripts.common),
+    поэтому handler локальный. На том же хосте Bearer остаётся (rename репо),
+    на чужом — снимается: иначе 302 уносит токен на произвольный хост.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is None:
+            return None
+        old_host = urllib.parse.urlsplit(req.full_url).netloc
+        new_host = urllib.parse.urlsplit(newurl).netloc
+        if new_host != old_host:
+            new.headers.pop("Authorization", None)
+            new.headers.pop("authorization", None)
+        return new
+
+
+# Один opener на процесс: снимает Authorization только на cross-host редирект.
+_HTTP_OPENER = urllib.request.build_opener(_CrossHostRedirectHandler())
+
 API_URL = "https://api.github.com"
 USER_AGENT = "free-autonomy-harness"
 API_VERSION = "2022-11-28"
@@ -242,7 +265,7 @@ class GitHub:
             headers["Content-Type"] = "application/json"
         request = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            with _HTTP_OPENER.open(request, timeout=timeout) as response:
                 payload = response.read()
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")
