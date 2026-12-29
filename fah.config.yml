@@ -134,3 +134,57 @@ unconfirmed:
     temperature: 0.2
     prompt_path: scripts/prompts/unconfirmed_review_prompt.md
     assembler_prompt_path: scripts/prompts/unconfirmed_review_assembler_prompt.md
+
+# Issue watcher (scripts/issue_watcher.py): периодический обход open и
+# недавно закрытых issue fah-core. Триггер — примерно через min_age_days
+# после открытия/закрытия, если задача не завершена. Решения:
+# resurrect (вернуть в очередь), delete (закрыть дубликат/устаревшее),
+# leave. Все пороги, лейблы, лимиты и текст маркера — здесь; env-оверрайды
+# HARNESS_ISSUE_WATCHER_* имеют приоритет (пустой env -> значение конфига).
+# Мусор в секции/env -> fail-closed disabled + redacted warning, ноль мутаций.
+# Секретов здесь нет.
+issue_watcher:
+  # Watcher включён по умолчанию (решение владельца 29.12: контур должен
+  # работать сам; workflow может переопределить vars.HARNESS_ISSUE_WATCHER_ENABLED).
+  enabled: true
+  # Триггер: не трогать issue моложе N дней от открытия/закрытия.
+  min_age_days: 1
+  # Закрыть как устаревшее: open без комментариев и target:/active-лейблов
+  # старше N дней.
+  stale_days: 90
+  # Окно «свежей активности»: комментарии/обновление issue моложе N дней
+  # не дают resurrect'ить (issue в работе).
+  activity_window_days: 1
+  # Максимум возвратов (resurrect) на issue; на пределе — один escalate.
+  max_resurrect_attempts: 3
+  # Лимиты сканирования/API за прогон.
+  max_issues_per_run: 50
+  max_pages: 5
+  request_timeout: 30
+  # Окно «недавно закрытых» issue для resurrect-closed.
+  closed_window_days: 30
+  # Правила delete включаются/выключаются здесь.
+  allow_duplicates: true
+  allow_stale_close: true
+  close_reason: not_planned
+  # Префикс маркера в комментариях watcher'а (idempotency/dedup).
+  marker_prefix: "<!-- issue-watcher v1 -->"
+  labels:
+    # Терминальные лейблы на OPEN issue (противоречие -> resurrect) и
+    # снимаемые при resurrect open.
+    terminal: [harness:blocked, harness:failed, harness:archive, harness:done]
+    # Закрытая issue с failed (и без done) -> resurrect closed.
+    failed: [harness:failed]
+    # Закрытая issue с done — завершена, не провал (failed != done).
+    done: [harness:done]
+    # Снимаются при resurrect closed.
+    resurrect_remove: [harness:failed, harness:archive, harness:blocked, harness:done]
+    # Очередь: выставляется при resurrect.
+    queue: harness:task
+    # Активность: с этими лейблами issue не трогается.
+    active: harness:active
+    active_progress: [harness:active, harness:continue]
+    # Umbrella-issue проекта — вне watcher'а.
+    umbrella: harness:project
+    # Префикс target-лейблов: stale-закрытие их не трогает.
+    target_prefix: "target:"
