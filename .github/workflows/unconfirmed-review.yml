@@ -1,0 +1,82 @@
+name: core / unconfirmed-review
+# U6 фаза 2: ревьюер unconfirmed-issue, запускаемый лейблом `unconfirmed`
+# (scripts/unconfirmed_review.py). Контур без merge-доступа ставит лейбл —
+# ревьюер по панели Harness2 (кандидаты A+B с одним decision-промптом +
+# ассемблер C со своим вердиктом) решает confirm/drop/keep и меняет лейблы:
+# confirm -> confirmed + harness:task, unconfirmed снят; drop -> закрытие
+# not_planned, harness:unconfirmed-dropped, redispatch PR в merge-гейт и
+# снятие ярлыка PR; keep/сбой -> ноль мутаций. Отдельный workflow, а не job
+# в dispatch.yml: issues: write нужен только этому контуру. Модели, лимиты и
+# промпты — в fah.config.yml (unconfirmed.review) и scripts/prompts/.
+on:
+  schedule:
+    # Своя страховочная сетка (основной триггер — лейбл/ручной запуск):
+    # cron идемпотентен, повторный проход по обработанным — noop.
+    - cron: "17 */2 * * *"
+  workflow_dispatch:
+  repository_dispatch:
+    types: [unconfirmed-review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: core-unconfirmed-review
+  cancel-in-progress: false
+
+jobs:
+  unconfirmed-review:
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: GitHub App token
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Unconfirmed review panel (Harness2)
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          # Пусто -> значение из fah.config.yml (enabled: false: ревьюер
+          # выключен, ноль вызовов и мутаций).
+          HARNESS_UNCONFIRMED_REVIEW_ENABLED: ${{ vars.HARNESS_UNCONFIRMED_REVIEW_ENABLED || '' }}
+          # Ключи провайдера — явный allowlist (как в dispatch.yml), без
+          # toJSON(secrets). Недоступный/пустой ключ -> кандидат/ассемблер
+          # недоступен -> fail-closed keep без мутаций. Значения не логируются.
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          NVIDIA_API_KEY_1: ${{ secrets.NVIDIA_API_KEY_1 }}
+          NVIDIA_API_KEY_2: ${{ secrets.NVIDIA_API_KEY_2 }}
+          NVIDIA_API_KEY_3: ${{ secrets.NVIDIA_API_KEY_3 }}
+          NVIDIA_API_KEY_4: ${{ secrets.NVIDIA_API_KEY_4 }}
+          NVIDIA_API_KEY_5: ${{ secrets.NVIDIA_API_KEY_5 }}
+          NVIDIA_API_KEY_6: ${{ secrets.NVIDIA_API_KEY_6 }}
+          NVIDIA_API_KEY_7: ${{ secrets.NVIDIA_API_KEY_7 }}
+          NVIDIA_API_KEY_8: ${{ secrets.NVIDIA_API_KEY_8 }}
+          NVIDIA_API_KEY_9: ${{ secrets.NVIDIA_API_KEY_9 }}
+          NVIDIA_API_KEY_10: ${{ secrets.NVIDIA_API_KEY_10 }}
+          NVIDIA_API_KEY_11: ${{ secrets.NVIDIA_API_KEY_11 }}
+          NVIDIA_API_KEY_12: ${{ secrets.NVIDIA_API_KEY_12 }}
+          NVIDIA_API_KEY_13: ${{ secrets.NVIDIA_API_KEY_13 }}
+          NVIDIA_API_KEY_14: ${{ secrets.NVIDIA_API_KEY_14 }}
+          NVIDIA_API_KEY_15: ${{ secrets.NVIDIA_API_KEY_15 }}
+          NVIDIA_API_KEY_16: ${{ secrets.NVIDIA_API_KEY_16 }}
+        run: python scripts/unconfirmed_review.py
