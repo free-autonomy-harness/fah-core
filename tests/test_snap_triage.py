@@ -8,9 +8,11 @@ fail-closed без scripts.common, таймаут и circuit breaker после 
 from __future__ import annotations
 
 import importlib
+import json
 import math
 import os
 import sys
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -25,6 +27,8 @@ ENV_NAMES = (
     "HARNESS_SNAP_DECISIONS",
     "SNAP_TRIAGE_TIMEOUT",
     "FAH_TEST_API_KEY",
+    "HARNESS_SNAP_HARNESS2_ENABLED",
+    "HARNESS_SNAP_HARNESS2_CANDIDATES",
 )
 
 CRITERIA = ["target:core", "action:create_repo", "action:clarify"]
@@ -449,6 +453,390 @@ class SnapTriageTest(unittest.TestCase):
             )
         self.assertIsNone(decision)
         self.assertEqual(fake.calls, [])
+
+    # ---------------------------------------------------------------- harness2
+    def enable_harness2(self, candidates=None) -> None:
+        os.environ["HARNESS_SNAP_HARNESS2_ENABLED"] = "1"
+        if candidates is not None:
+            os.environ["HARNESS_SNAP_HARNESS2_CANDIDATES"] = str(candidates)
+
+    def harness2_fn(self, candidate_results, assembler_result):
+        """Fake decide_fn: ветка ассемблера по ``harness2_candidates`` в state.
+
+        Индекс кандидата выдаётся под замком по порядку входа; исключение в
+        результате поднимается вместо возврата. Каждый вызов пишется в calls.
+        """
+        calls: list[dict] = []
+        lock = threading.Lock()
+        candidate_index = [0]
+
+        def fake(state, questions, timeout=None):
+            is_assembler = "harness2_candidates" in state
+            with lock:
+                if is_assembler:
+                    index = -1
+                else:
+                    index = candidate_index[0]
+                    candidate_index[0] += 1
+                calls.append(
+                    {
+                        "state": state,
+                        "questions": questions,
+                        "timeout": timeout,
+                        "assembler": is_assembler,
+                        "index": index,
+                    }
+                )
+            if is_assembler:
+                result = assembler_result
+            else:
+                result = candidate_results[index % len(candidate_results)]
+            if isinstance(result, BaseException):
+                raise result
+            return result
+
+        fake.calls = calls  # type: ignore[attr-defined]
+        return fake
+
+    def test_harness2_disabled_default_is_single_call(self) -> None:
+        result, fake = self.triage(answer(full("target:core")))
+        self.assertEqual(result, {"action": "label", "target": "core"})
+        self.assertEqual(len(fake.calls), 1)
+        self.assertNotIn("harness2_candidates", fake.calls[0]["state"])
+        # Прежний fail-soft на неуверенном ответе (margin) не меняется.
+        os.environ.pop("HARNESS_SNAP_HARNESS2_ENABLED", None)
+        result, fake = self.triage(
+            answer(full("target:core", top=0.7, second=0.6))
+        )
+        self.assertIsNone(result)
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(snap_triage._consecutive_failures, 0)
+
+    def test_harness2_enabled_returns_assembler_own_verdict(self) -> None:
+        self.enable_harness2(candidates=3)
+        fake = self.harness2_fn(
+            [
+                answer(full("target:core")),
+                answer(full("action:clarify")),
+                answer(full("target:core")),
+            ],
+            answer(full("action:create_repo")),
+        )
+        decision = snap_triage.snap_triage(
+            "Задача", ["core"], decide_fn=fake
+        )
+        # Ассемблер перебивает plurality кандидатов (2×target:core).
+        self.assertEqual(decision, {"action": "create_repo"})
+        self.assertEqual(len(fake.calls), 4)
+        candidates = [call for call in fake.calls if not call["assembler"]]
+        assemblers = [call for call in fake.calls if call["assembler"]]
+        self.assertEqual(len(candidates), 3)
+        self.assertEqual(len(assemblers), 1)
+        for call in candidates:
+            self.assertNotIn("harness2_candidates", call["state"])
+            self.assertEqual(call["state"]["known_targets"], ["core"])
+        assembler_state = assemblers[0]["state"]
+        self.assertEqual(assembler_state["task"], "Задача")
+        self.assertEqual(assembler_state["known_targets"], ["core"])
+        self.assertEqual(assembler_state["labels"], [])
+        rendered = assembler_state["harness2_candidates"]
+        self.assertEqual(len(rendered), 3)
+        # Рендер — JSON-строки ответов; порядок соответствует futures,
+        # поэтому состав проверяем без привязки к индексу потока.
+        choices = [
+            json.loads(item)["route"]["choice"] for item in rendered
+        ]
+        self.assertEqual(
+            sorted(choices), ["action:clarify", "target:core", "target:core"]
+        )
+        self.assertEqual(
+            assemblers[0]["questions"][0]["criteria"], candidates[0]["questions"][0]["criteria"]
+        )
+        self.assertEqual(
+            assemblers[0]["timeout"], candidates[0]["timeout"]
+        )
+        self.assertEqual(snap_triage._consecutive_failures, 0)
+
+    def test_harness2_enabled_defaults_to_two_candidates(self) -> None:
+        for value in ("1", "true", "TRUE", "Yes", " on "):
+            with self.subTest(enabled=value):
+                os.environ["HARNESS_SNAP_HARNESS2_ENABLED"] = value
+                os.environ.pop("HARNESS_SNAP_HARNESS2_CANDIDATES", None)
+                fake = self.harness2_fn(
+                    [answer(full("target:core")), answer(full("target:core"))],
+                    answer(full("target:core")),
+                )
+                decision = snap_triage.snap_triage(
+                    "Задача", ["core"], decide_fn=fake
+                )
+                self.assertEqual(decision, {"action": "label", "target": "core"})
+                self.assertEqual(len(fake.calls), 3)
+                self.assertEqual(
+                    sum(1 for call in fake.calls if call["assembler"]), 1
+                )
+
+    def test_harness2_assembler_raises_plurality_fallback(self) -> None:
+        self.enable_harness2(candidates=3)
+        fake = self.harness2_fn(
+            [
+                answer(full("target:core")),
+                answer(full("action:clarify")),
+                answer(full("action:clarify")),
+            ],
+            RuntimeError("assembler down"),
+        )
+        decision = snap_triage.snap_triage(
+            "Задача", ["core"], decide_fn=fake
+        )
+        self.assertEqual(decision, {"action": "clarify"})
+        self.assertEqual(len(fake.calls), 4)
+        # Fallback — успешный triage: failure-счётчик не растёт.
+        self.assertEqual(snap_triage._consecutive_failures, 0)
+        self.assertFalse(snap_triage._circuit_open)
+
+    def test_harness2_plurality_tie_prefers_first_candidate(self) -> None:
+        self.enable_harness2(candidates=2)
+        fake = self.harness2_fn(
+            [
+                answer(full("target:core")),
+                answer(full("action:clarify")),
+            ],
+            RuntimeError("assembler down"),
+        )
+        decision = snap_triage.snap_triage(
+            "Задача", ["core"], decide_fn=fake
+        )
+        self.assertEqual(len(fake.calls), 3)
+        assembler = [call for call in fake.calls if call["assembler"]][0]
+        rendered = assembler["state"]["harness2_candidates"]
+        # Оба кандидата дали разные ответы → ничья 1:1.
+        choices = sorted(json.loads(item)["route"]["choice"] for item in rendered)
+        self.assertEqual(choices, ["action:clarify", "target:core"])
+        # Ничья → первый кандидат по индексу (rendered[0] = futures[0]).
+        expected = snap_triage._decision_from_answers(
+            json.loads(rendered[0]), CRITERIA
+        )
+        self.assertIsNotNone(expected)
+        self.assertEqual(decision, expected)
+
+    def test_plurality_helper_tie_and_majority(self) -> None:
+        core = {"action": "label", "target": "core"}
+        clarify = {"action": "clarify"}
+        create = {"action": "create_repo"}
+        self.assertEqual(snap_triage._plurality_decision([core, clarify]), core)
+        self.assertEqual(snap_triage._plurality_decision([clarify, core]), clarify)
+        self.assertEqual(
+            snap_triage._plurality_decision([core, clarify, clarify, core, core]),
+            core,
+        )
+        self.assertEqual(
+            snap_triage._plurality_decision([create, core, clarify]),
+            create,
+        )
+        self.assertEqual(snap_triage._decision_key(core), ("label", "core"))
+        self.assertEqual(snap_triage._decision_key(create), ("create_repo", None))
+
+    def test_harness2_assembler_garbage_falls_back_to_candidates(self) -> None:
+        self.enable_harness2(candidates=3)
+        fake = self.harness2_fn(
+            [
+                answer(full("target:core")),
+                answer(full("target:core")),
+                answer(full("action:clarify")),
+            ],
+            {"route": "garbage"},
+        )
+        decision = snap_triage.snap_triage(
+            "Задача", ["core"], decide_fn=fake
+        )
+        # Мусорный ответ ассемблера → plurality кандидатов (2×target:core).
+        self.assertEqual(decision, {"action": "label", "target": "core"})
+        self.assertEqual(len(fake.calls), 4)
+        self.assertEqual(snap_triage._consecutive_failures, 0)
+
+    def test_harness2_all_candidates_raise_but_assembler_decides(self) -> None:
+        self.enable_harness2(candidates=2)
+        fake = self.harness2_fn(
+            [RuntimeError("down"), RuntimeError("down")],
+            answer(full("action:create_repo")),
+        )
+        decision = snap_triage.snap_triage(
+            "Задача", ["core"], decide_fn=fake
+        )
+        self.assertEqual(decision, {"action": "create_repo"})
+        self.assertEqual(len(fake.calls), 3)
+        assembler = [call for call in fake.calls if call["assembler"]][0]
+        self.assertEqual(assembler["state"]["harness2_candidates"], [])
+        self.assertEqual(snap_triage._consecutive_failures, 0)
+
+    def test_harness2_failed_or_garbage_candidates_dropped(self) -> None:
+        self.enable_harness2(candidates=3)
+        fake = self.harness2_fn(
+            [
+                RuntimeError("candidate 0 down"),
+                {},
+                answer(full("action:clarify")),
+            ],
+            RuntimeError("assembler down"),
+        )
+        decision = snap_triage.snap_triage(
+            "Задача", ["core"], decide_fn=fake
+        )
+        self.assertEqual(decision, {"action": "clarify"})
+        self.assertEqual(len(fake.calls), 4)
+        # 3 кандидата + ассемблер: в state ассемблера только успешные ответы,
+        # упавший кандидат отброшен.
+        assembler = [call for call in fake.calls if call["assembler"]][0]
+        self.assertEqual(len(assembler["state"]["harness2_candidates"]), 2)
+        self.assertEqual(snap_triage._consecutive_failures, 0)
+
+    def test_harness2_all_candidates_and_assembler_raise_is_one_failure(self) -> None:
+        self.enable_harness2(candidates=2)
+        fake = self.harness2_fn(
+            [RuntimeError("down"), RuntimeError("down")],
+            RuntimeError("down"),
+        )
+        self.assertIsNone(
+            snap_triage.snap_triage("Задача", ["core"], decide_fn=fake)
+        )
+        self.assertEqual(len(fake.calls), 3)
+        self.assertEqual(snap_triage._consecutive_failures, 1)
+        self.assertFalse(snap_triage._circuit_open)
+        # Одна ошибка на весь Harness2-вызов: после трёх вызовов breaker открыт.
+        for _ in range(2):
+            self.assertIsNone(
+                snap_triage.snap_triage("Задача", ["core"], decide_fn=fake)
+            )
+        self.assertTrue(snap_triage._circuit_open)
+        self.assertEqual(snap_triage._consecutive_failures, 3)
+
+    def test_harness2_no_valid_decision_anywhere_is_failure(self) -> None:
+        self.enable_harness2(candidates=2)
+        fake = self.harness2_fn(
+            [{}, {"route": "garbage"}],
+            {},
+        )
+        self.assertIsNone(
+            snap_triage.snap_triage("Задача", ["core"], decide_fn=fake)
+        )
+        self.assertEqual(len(fake.calls), 3)
+        self.assertEqual(snap_triage._consecutive_failures, 1)
+
+    def test_harness2_garbage_env_falls_back_to_single_call(self) -> None:
+        cases = [
+            {"HARNESS_SNAP_HARNESS2_ENABLED": "maybe"},
+            {"HARNESS_SNAP_HARNESS2_ENABLED": "2"},
+            {"HARNESS_SNAP_HARNESS2_ENABLED": ""},
+            {"HARNESS_SNAP_HARNESS2_ENABLED": "1", "HARNESS_SNAP_HARNESS2_CANDIDATES": "abc"},
+            {"HARNESS_SNAP_HARNESS2_ENABLED": "1", "HARNESS_SNAP_HARNESS2_CANDIDATES": "1"},
+            {"HARNESS_SNAP_HARNESS2_ENABLED": "1", "HARNESS_SNAP_HARNESS2_CANDIDATES": "0"},
+            {"HARNESS_SNAP_HARNESS2_ENABLED": "1", "HARNESS_SNAP_HARNESS2_CANDIDATES": "-3"},
+            {"HARNESS_SNAP_HARNESS2_ENABLED": "1", "HARNESS_SNAP_HARNESS2_CANDIDATES": "2.5"},
+            {"HARNESS_SNAP_HARNESS2_ENABLED": "1", "HARNESS_SNAP_HARNESS2_CANDIDATES": "nan"},
+        ]
+        for env in cases:
+            with self.subTest(env=env):
+                for name in (
+                    "HARNESS_SNAP_HARNESS2_ENABLED",
+                    "HARNESS_SNAP_HARNESS2_CANDIDATES",
+                ):
+                    os.environ.pop(name, None)
+                os.environ.update(env)
+                decision, fake = self.triage(answer(full("target:core")))
+                self.assertEqual(
+                    decision, {"action": "label", "target": "core"}
+                )
+                self.assertEqual(len(fake.calls), 1)
+                self.assertNotIn("harness2_candidates", fake.calls[0]["state"])
+
+    def test_harness2_candidates_value_from_env_is_exact(self) -> None:
+        self.enable_harness2(candidates=5)
+        fake = self.harness2_fn(
+            [answer(full("target:core"))],
+            answer(full("action:clarify")),
+        )
+        decision = snap_triage.snap_triage(
+            "Задача", ["core"], decide_fn=fake
+        )
+        self.assertEqual(decision, {"action": "clarify"})
+        self.assertEqual(len(fake.calls), 6)
+
+    def test_harness2_success_resets_failure_streak_once(self) -> None:
+        self.enable_harness2(candidates=2)
+        failing = self.decide_fn(RuntimeError("down"))
+        for _ in range(2):
+            self.assertIsNone(
+                snap_triage.snap_triage("Задача", ["core"], decide_fn=failing)
+            )
+        self.assertEqual(snap_triage._consecutive_failures, 2)
+        fake = self.harness2_fn(
+            [answer(full("target:core")), answer(full("action:clarify"))],
+            RuntimeError("assembler down"),
+        )
+        with mock.patch.object(
+            snap_triage, "_record_success", wraps=snap_triage._record_success
+        ) as record_success:
+            decision = snap_triage.snap_triage(
+                "Задача", ["core"], decide_fn=fake
+            )
+        self.assertEqual(decision, {"action": "label", "target": "core"})
+        self.assertEqual(record_success.call_count, 1)
+        self.assertEqual(snap_triage._consecutive_failures, 0)
+        self.assertFalse(snap_triage._circuit_open)
+
+    def test_harness2_single_failure_records_exactly_once(self) -> None:
+        self.enable_harness2(candidates=2)
+        fake = self.harness2_fn(
+            [RuntimeError("down"), RuntimeError("down")],
+            RuntimeError("down"),
+        )
+        with mock.patch.object(
+            snap_triage, "_record_failure", side_effect=snap_triage._record_failure
+        ) as record_failure:
+            self.assertIsNone(
+                snap_triage.snap_triage("Задача", ["core"], decide_fn=fake)
+            )
+        self.assertEqual(record_failure.call_count, 1)
+        self.assertEqual(snap_triage._consecutive_failures, 1)
+
+    def test_harness2_kill_switch_short_circuits_before_any_call(self) -> None:
+        self.enable_harness2(candidates=2)
+        os.environ["HARNESS_SNAP_DECISIONS"] = "0"
+        fake = self.harness2_fn(
+            [answer(full("target:core")), answer(full("target:core"))],
+            answer(full("target:core")),
+        )
+        self.assertIsNone(
+            snap_triage.snap_triage("Задача", ["core"], decide_fn=fake)
+        )
+        self.assertEqual(fake.calls, [])
+
+    def test_harness2_open_circuit_short_circuits_before_any_call(self) -> None:
+        self.enable_harness2(candidates=2)
+        snap_triage._circuit_open = True
+        fake = self.harness2_fn(
+            [answer(full("target:core")), answer(full("target:core"))],
+            answer(full("target:core")),
+        )
+        self.assertIsNone(
+            snap_triage.snap_triage("Задача", ["core"], decide_fn=fake)
+        )
+        self.assertEqual(fake.calls, [])
+
+    def test_harness2_candidate_answers_rendered_redacted_and_truncated(self) -> None:
+        token = "ghp_" + "H" * 30
+        huge = {"route": {"type": "choice", "choice": token, "note": "x" * 10000}}
+        rendered = snap_triage._render_answer(huge)
+        self.assertNotIn(token, rendered)
+        self.assertLessEqual(len(rendered), snap_triage.TRIAGE_TEXT_LIMIT)
+        # Несериализуемый fake-ответ не роняет рендер.
+        self.assertIsInstance(snap_triage._render_answer(object()), str)
+        # Исходный state не мутируется сборкой assembler state.
+        state = {"task": "t", "known_targets": ["core"], "labels": []}
+        assembler_state = snap_triage._assembler_state(state, [{"route": {}}])
+        self.assertNotIn("harness2_candidates", state)
+        self.assertEqual(assembler_state["task"], "t")
+        self.assertEqual(len(assembler_state["harness2_candidates"]), 1)
 
 
 if __name__ == "__main__":
