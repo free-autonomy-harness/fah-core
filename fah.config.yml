@@ -115,8 +115,11 @@ unconfirmed:
   # ассемблер C со своим вердиктом (assembler_prompt_path); сбой ассемблера →
   # fail-closed keep без мутаций. Модели — только alias'ы из models: выше
   # (литералов моделей в коде нет); кандидат i берёт candidate_models[i % n],
-  # пустой элемент не допускается. enabled: false (дефолт) — ревьюер выключен;
-  # мусор в секции/env → fail-closed disabled + redacted warning, ноль мутаций.
+  # пустой элемент не допускается. enabled: true (дефолт: автономная работа
+  # harness без ручных рычагов оператора); отключение — enabled: false здесь
+  # или непустой env HARNESS_UNCONFIRMED_REVIEW_ENABLED=0/false; пустой env →
+  # значение из конфига, мусор в секции/env → fail-closed disabled + redacted
+  # warning, ноль мутаций.
   # Env-оверрайды: HARNESS_UNCONFIRMED_REVIEW_ENABLED,
   # HARNESS_UNCONFIRMED_REVIEW_CANDIDATES, HARNESS_UNCONFIRMED_REVIEW_TIMEOUT,
   # HARNESS_UNCONFIRMED_REVIEW_MODELS (алиасы через запятую),
@@ -126,7 +129,7 @@ unconfirmed:
   # Секреты провайдера (NVIDIA_API_KEY*) в workflow передаются по allowlist;
   # выбор имени ключа — существующий селектор scripts/nvidia_key.py.
   review:
-    enabled: false
+    enabled: true
     candidates: 2
     candidate_models: [snap]
     assembler_model: snap
