@@ -856,31 +856,51 @@ class GitHubError(HarnessError):
         super().__init__(f"GitHub API {status} for {url}: {clean[:800]}")
 
 
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _origin(url: str) -> tuple[str, str, object]:
+    """(scheme, host, port) с нормализованными регистром и портом по умолчанию.
+
+    Невалидный порт (нечисловой/вне 0..65535) — уникальный sentinel: origin
+    никогда не совпадёт с каноническим (fail-closed).
+    """
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    try:
+        port = parts.port
+    except ValueError:
+        return scheme, host, object()
+    if port is None:
+        port = _DEFAULT_PORTS.get(scheme)
+    return scheme, host, port
+
+
 class CrossHostRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Редирект на ДРУГОЙ хост — без заголовка Authorization.
+    """Редирект на ДРУГОЙ origin (scheme+host+port) — без заголовка Authorization.
 
     GitHub отдаёт zip артефакта редиректом на pre-signed S3-URL. Заголовок
     `Authorization: Bearer <App-токен>` от api.github.com ломает подпись S3:
     storage отвечает 401 `InvalidAuthenticationInfo` («access token was
     missing or malformed») — живой баг 2026-12-12, run 48955727455: скачивание
     артефакта агента падало всегда, и ab-batch списывал это на «истёкший
-    App-токен (TTL 1 ч)». На ТОМ ЖЕ хосте (переименование репо) токен
-    оставляем — там редирект остаётся внутри GitHub API.
+    App-токен (TTL 1 ч)». Токен остаётся ТОЛЬКО при точном совпадении origin
+    (переименование репо на том же https) — смена хоста/порта или даунгрейд
+    https->http на том же хосте снимает его (как в subissues #486).
     """
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new is None:
             return None
-        old_host = urllib.parse.urlsplit(req.full_url).netloc
-        new_host = urllib.parse.urlsplit(newurl).netloc
-        if new_host != old_host:
+        if _origin(newurl) != _origin(req.full_url):
             new.headers.pop("Authorization", None)
             new.headers.pop("authorization", None)
         return new
 
 
-# Один opener на процесс: снимает Authorization только на cross-host редирект.
+# Один opener на процесс: снимает Authorization при смене origin (вкл. downgrade).
 _HTTP_OPENER = urllib.request.build_opener(CrossHostRedirectHandler())
 
 

@@ -68,27 +68,46 @@ except ImportError:  # pragma: no cover - зависит от точки вхо�
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from scripts.usage import aggregate as usage_aggregate
 
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _origin(url: str) -> tuple[str, str, object]:
+    """(scheme, host, port) с нормализованными регистром и портом по умолчанию.
+
+    Невалидный порт — уникальный sentinel: origin никогда не совпадёт.
+    """
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    try:
+        port = parts.port
+    except ValueError:
+        return scheme, host, object()
+    if port is None:
+        port = _DEFAULT_PORTS.get(scheme)
+    return scheme, host, port
+
+
 class _CrossHostRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Редирект на другой хост — без Authorization (как common.CrossHostRedirectHandler).
+    """Редирект на другой origin (scheme+host+port) — без Authorization.
 
     Модуль документированно самодостаточен (только stdlib, без scripts.common),
-    поэтому handler локальный. На том же хосте Bearer остаётся (rename репо),
-    на чужом — снимается: иначе 302 уносит токен на произвольный хост.
+    поэтому handler локальный. Bearer остаётся только при точном совпадении
+    origin (rename репо на том же https), иначе 302/даунгрейд https->http
+    уносит токен в открытый канал/на чужой хост.
     """
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new is None:
             return None
-        old_host = urllib.parse.urlsplit(req.full_url).netloc
-        new_host = urllib.parse.urlsplit(newurl).netloc
-        if new_host != old_host:
+        if _origin(newurl) != _origin(req.full_url):
             new.headers.pop("Authorization", None)
             new.headers.pop("authorization", None)
         return new
 
 
-# Один opener на процесс: снимает Authorization только на cross-host редирект.
+# Один opener на процесс: снимает Authorization при смене origin (вкл. downgrade).
 _HTTP_OPENER = urllib.request.build_opener(_CrossHostRedirectHandler())
 
 API_URL = "https://api.github.com"
@@ -276,7 +295,12 @@ class GitHub:
             return payload
         if not payload:
             return None
-        return json.loads(payload)
+        try:
+            return json.loads(payload)
+        except (ValueError, RecursionError) as exc:
+            # ValueError: битый JSON и лимит 4300 цифр у int; RecursionError:
+            # глубокая вложенность. Ответ API внешний.
+            raise GitHubError(f"invalid JSON from {url}: {type(exc).__name__}") from exc
 
     # ------------------------------------------------------------------ issues
     def get_issue(self, repo: str, number: int) -> dict[str, Any]:

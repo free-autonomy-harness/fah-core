@@ -87,7 +87,7 @@ class JsonLimitsTest(unittest.TestCase):
         for raw in payloads:
             with self.subTest(size=len(raw)):
                 resp = _mock_response(raw)
-                with mock.patch("urllib.request.urlopen", return_value=resp):
+                with mock.patch("scripts.repo_new._HTTP_OPENER.open", return_value=resp):
                     with self.assertRaisesRegex(RepoError, "invalid JSON"):
                         gh.request("GET", "/x")
 
@@ -97,7 +97,7 @@ class JsonLimitsTest(unittest.TestCase):
         gh = GitHub(token=token)
         raw = b"not json " + token.encode() + b" " + b"x" * 500
         resp = _mock_response(raw)
-        with mock.patch("urllib.request.urlopen", return_value=resp):
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", return_value=resp):
             with self.assertRaisesRegex(RepoError, "invalid JSON") as caught:
                 gh.request("GET", "/x")
         self.assertNotIn(token, str(caught.exception))
@@ -114,7 +114,7 @@ class InvalidJsonSnippetBoundaryTokenTest(unittest.TestCase):
         gh = GitHub(token=self.TOKEN)
         raw = b"x" * offset + self.TOKEN.encode() + b"y" * 100
         resp = _mock_response(raw)
-        with mock.patch("urllib.request.urlopen", return_value=resp):
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", return_value=resp):
             with self.assertRaises(RepoError) as caught:
                 gh.request("GET", "/x")
         return str(caught.exception)
@@ -135,7 +135,7 @@ class InvalidJsonSnippetBoundaryTokenTest(unittest.TestCase):
         gh = GitHub(token=self.TOKEN)
         raw = b"not json " + self.TOKEN.encode() + b" " + b"x" * 500
         resp = _mock_response(raw)
-        with mock.patch("urllib.request.urlopen", return_value=resp):
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", return_value=resp):
             with self.assertRaises(RepoError) as caught:
                 gh.request("GET", "/x")
         message = str(caught.exception)
@@ -156,7 +156,7 @@ class HttpErrorBodyLimitsTest(unittest.TestCase):
         token = "ghp-secret-token"
         body = (f"invalid token {token} " + "x" * 10_000_000).encode()
         gh = GitHub(token=token)
-        with mock.patch("urllib.request.urlopen", side_effect=self._http_error(body)):
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", side_effect=self._http_error(body)):
             with self.assertRaises(RepoError) as caught:
                 gh.request("GET", "/x")
         self.assertLessEqual(len(caught.exception.body), repo_new.MAX_ERROR_BODY)
@@ -166,7 +166,7 @@ class HttpErrorBodyLimitsTest(unittest.TestCase):
         token = "ghp-secret-token"
         body = f'{{"message": "bad token {token}"}}'.encode()
         gh = GitHub(token=token)
-        with mock.patch("urllib.request.urlopen", side_effect=self._http_error(body)):
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", side_effect=self._http_error(body)):
             with self.assertRaises(RepoError) as caught:
                 gh.request("GET", "/x")
         self.assertEqual(caught.exception.body, '{"message": "bad token ***"}')
@@ -178,7 +178,7 @@ class HttpErrorBodyLimitsTest(unittest.TestCase):
         read = mock.Mock(wraps=exc.read)
         exc.read = read
         gh = GitHub(token="t")
-        with mock.patch("urllib.request.urlopen", side_effect=exc):
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", side_effect=exc):
             with self.assertRaises(RepoError):
                 gh.request("GET", "/x")
         read.assert_called_once_with(repo_new.MAX_ERROR_BODY)
@@ -205,7 +205,7 @@ class HttpErrorBodyBoundaryTokenTest(unittest.TestCase):
             + b"y" * 100
         )
         gh = GitHub(token=self.TOKEN)
-        with mock.patch("urllib.request.urlopen", side_effect=self._http_error(body)):
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", side_effect=self._http_error(body)):
             with self.assertRaises(RepoError) as caught:
                 gh.request("GET", "/x")
         return caught.exception.body
@@ -226,7 +226,7 @@ class HttpErrorBodyBoundaryTokenTest(unittest.TestCase):
     def test_full_token_is_still_redacted(self) -> None:
         gh = GitHub(token=self.TOKEN)
         with mock.patch(
-            "urllib.request.urlopen",
+            "scripts.repo_new._HTTP_OPENER.open",
             side_effect=self._http_error(f"boom {self.TOKEN} boom".encode()),
         ):
             with self.assertRaises(RepoError) as caught:
@@ -250,7 +250,7 @@ class ErrorBodyReadFailureTest(unittest.TestCase):
         exc = self._http_error()
         exc.read = mock.Mock(side_effect=http.client.IncompleteRead(b"partial", 100))
         gh = GitHub(token="t0k")
-        with mock.patch("urllib.request.urlopen", side_effect=exc):
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", side_effect=exc):
             with self.assertRaises(RepoError) as caught:
                 gh.request("GET", "/x")
         message = str(caught.exception)
@@ -263,7 +263,7 @@ class ErrorBodyReadFailureTest(unittest.TestCase):
                 exc = self._http_error()
                 exc.read = mock.Mock(side_effect=error)
                 gh = GitHub(token="t0k")
-                with mock.patch("urllib.request.urlopen", side_effect=exc):
+                with mock.patch("scripts.repo_new._HTTP_OPENER.open", side_effect=exc):
                     with self.assertRaises(RepoError):
                         gh.request("GET", "/x")
 
@@ -273,7 +273,7 @@ class ErrorBodyReadFailureTest(unittest.TestCase):
         exc = self._http_error(409)
         exc.read = mock.Mock(side_effect=http.client.IncompleteRead(b"", 1))
         gh = GitHub(token="t0k")
-        with mock.patch("urllib.request.urlopen", side_effect=exc):
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", side_effect=exc):
             with self.assertRaises(RepoError) as caught:
                 gh.request("GET", "/x")
         self.assertEqual(caught.exception.status, 409)
@@ -287,7 +287,7 @@ class SuccessReadFailureTest(unittest.TestCase):
         resp = _mock_response(b"")
         resp.read.side_effect = ConnectionResetError("connection reset by peer")
         resp.__exit__.return_value = False  # не подавлять исключение в `with`
-        with mock.patch("urllib.request.urlopen", return_value=resp):
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", return_value=resp):
             with self.assertRaises(RepoError) as caught:
                 gh.request("GET", "/x")
         message = str(caught.exception)
@@ -300,7 +300,7 @@ class SuccessReadFailureTest(unittest.TestCase):
         resp = _mock_response(b"")
         resp.read.side_effect = OSError("read failed")
         resp.__exit__.return_value = False
-        with mock.patch("urllib.request.urlopen", return_value=resp):
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", return_value=resp):
             with self.assertRaises(RepoError):
                 gh.request("GET", "/x")
 
@@ -314,9 +314,9 @@ class PathInErrorMessageTest(unittest.TestCase):
     def _error(self, *, error=None, response=None) -> RepoError:
         gh = GitHub(token=self.TOKEN)
         if response is not None:
-            patcher = mock.patch("urllib.request.urlopen", return_value=response)
+            patcher = mock.patch("scripts.repo_new._HTTP_OPENER.open", return_value=response)
         else:
-            patcher = mock.patch("urllib.request.urlopen", side_effect=error)
+            patcher = mock.patch("scripts.repo_new._HTTP_OPENER.open", side_effect=error)
         with patcher:
             with self.assertRaises(RepoError) as caught:
                 gh.request("GET", self.HUGE_PATH)
@@ -343,7 +343,7 @@ class PathInErrorMessageTest(unittest.TestCase):
     def test_normal_path_is_printed_in_full(self) -> None:
         gh = GitHub(token=self.TOKEN)
         with mock.patch(
-            "urllib.request.urlopen", side_effect=urllib.error.URLError("boom")
+            "scripts.repo_new._HTTP_OPENER.open", side_effect=urllib.error.URLError("boom")
         ):
             with self.assertRaises(RepoError) as caught:
                 gh.request("GET", "/repos/acme/app")
@@ -408,7 +408,7 @@ class CallerStringErrorMessageTest(unittest.TestCase):
             "https://api.github.com/x", 409, "Conflict", {}, io.BytesIO(b"{}")
         )
         current = _mock_response(b'{"build_type": "workflow"}')
-        with mock.patch("urllib.request.urlopen", side_effect=[err, current]):
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", side_effect=[err, current]):
             with self.assertRaises(RepoError) as caught:
                 gh.enable_pages_from_branch(f"{self.HUGE}/{self.HUGE}")
         message = str(caught.exception)
@@ -421,7 +421,7 @@ class CallerStringErrorMessageTest(unittest.TestCase):
             "https://api.github.com/x", 409, "Conflict", {}, io.BytesIO(b"{}")
         )
         current = _mock_response(b'{"build_type": "workflow"}')
-        with mock.patch("urllib.request.urlopen", side_effect=[err, current]):
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", side_effect=[err, current]):
             with self.assertRaises(RepoError) as caught:
                 gh.enable_pages_from_branch("acme/app", self.HUGE, self.HUGE)
         message = str(caught.exception)
@@ -436,7 +436,7 @@ class CallerStringErrorMessageTest(unittest.TestCase):
             "https://api.github.com/x", 409, "Conflict", {}, io.BytesIO(b"{}")
         )
         current = _mock_response(b'{"build_type": "workflow"}')
-        with mock.patch("urllib.request.urlopen", side_effect=[err, current]):
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", side_effect=[err, current]):
             with self.assertRaises(RepoError) as caught:
                 gh.enable_pages_from_branch(
                     f"{self.HUGE}/{self.HUGE}", self.HUGE, self.HUGE
@@ -451,7 +451,7 @@ class CallerStringErrorMessageTest(unittest.TestCase):
             "https://api.github.com/x", 409, "Conflict", {}, io.BytesIO(b"{}")
         )
         current = _mock_response(b'{"build_type": "workflow"}')
-        with mock.patch("urllib.request.urlopen", side_effect=[err, current]):
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", side_effect=[err, current]):
             with self.assertRaises(RepoError) as caught:
                 gh.enable_pages_from_branch("acme/app", "main", "/docs")
         self.assertIn("(main/docs)", str(caught.exception))
@@ -474,7 +474,7 @@ class CallerStringErrorMessageTest(unittest.TestCase):
         # Худший случай сниппета: 200 байт по 4 символа (\xNN) + 10MB path.
         gh = GitHub(token="t0k")
         resp = _mock_response(b"\xff" * 10_000_000)
-        with mock.patch("urllib.request.urlopen", return_value=resp):
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", return_value=resp):
             with self.assertRaises(RepoError) as caught:
                 gh.request("GET", "/x/" + "a" * 10_000_000)
         message = str(caught.exception)
@@ -516,7 +516,7 @@ class CallerStringErrorMessageTest(unittest.TestCase):
             "(owner пуст), ставить нечего",
         )
         resp = _mock_response(b"not json")
-        with mock.patch("urllib.request.urlopen", return_value=resp):
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", return_value=resp):
             with self.assertRaises(RepoError) as caught:
                 gh.request("GET", "/x")
         self.assertEqual(
@@ -532,7 +532,7 @@ class ReasonRedactionTest(unittest.TestCase):
 
     def _message(self, error: BaseException) -> str:
         gh = GitHub(token=self.TOKEN)
-        with mock.patch("urllib.request.urlopen", side_effect=error):
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", side_effect=error):
             with self.assertRaises(RepoError) as caught:
                 gh.request("GET", "/x")
         return str(caught.exception)
@@ -803,7 +803,7 @@ class PlanRepoBootstrapTest(unittest.TestCase):
 
     def test_plan_is_pure_no_network(self) -> None:
         with mock.patch(
-            "urllib.request.urlopen", side_effect=AssertionError("no network")
+            "scripts.repo_new._HTTP_OPENER.open", side_effect=AssertionError("no network")
         ):
             plan = plan_repo_bootstrap("app-vite", org="acme", alias="vite", template="vite")
         self.assertTrue(plan["steps"])
@@ -911,7 +911,7 @@ class LeafPlanTest(unittest.TestCase):
 
     def test_leaf_plan_is_pure_no_network(self) -> None:
         with mock.patch(
-            "urllib.request.urlopen", side_effect=AssertionError("no network")
+            "scripts.repo_new._HTTP_OPENER.open", side_effect=AssertionError("no network")
         ):
             plan = self.plan()
         self.assertTrue(plan["steps"])
@@ -1205,7 +1205,7 @@ class InitialCommitPlanTest(unittest.TestCase):
 
     def test_plan_stays_pure_with_initial_commit(self) -> None:
         with mock.patch(
-            "urllib.request.urlopen", side_effect=AssertionError("no network")
+            "scripts.repo_new._HTTP_OPENER.open", side_effect=AssertionError("no network")
         ):
             plan = self.plan()
         self.assertTrue(plan["initial_commit"]["content"])
@@ -1312,7 +1312,7 @@ class CreateInitialCommitTest(unittest.TestCase):
         repo_resp = _mock_response(b'{"default_branch": "main"}')
         put_resp = _mock_response(b'{"content": {"path": "README.md"}}')
         with mock.patch(
-            "urllib.request.urlopen", side_effect=[repo_resp, put_resp]
+            "scripts.repo_new._HTTP_OPENER.open", side_effect=[repo_resp, put_resp]
         ) as urlopen:
             self.assertEqual(
                 create_initial_commit(gh, "acme/app-vite", dict(self.STEP)),
@@ -1435,7 +1435,7 @@ class PagesBranchTest(unittest.TestCase):
     def test_posts_source_branch_and_path(self) -> None:
         gh = GitHub(token="t0k")
         resp = _mock_response(b'{"build_type": "legacy"}')
-        with mock.patch("urllib.request.urlopen", return_value=resp) as urlopen:
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", return_value=resp) as urlopen:
             result = gh.enable_pages_from_branch("o/r", "main", "/")
         self.assertEqual(result, "created")
         req = urlopen.call_args.args[0]
@@ -1448,7 +1448,7 @@ class PagesBranchTest(unittest.TestCase):
     def test_defaults_to_main_root(self) -> None:
         gh = GitHub(token="t0k")
         resp = _mock_response(b'{"build_type": "legacy"}')
-        with mock.patch("urllib.request.urlopen", return_value=resp) as urlopen:
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", return_value=resp) as urlopen:
             gh.enable_pages_from_branch("o/r")
         req = urlopen.call_args.args[0]
         self.assertEqual(
@@ -1466,7 +1466,7 @@ class PagesBranchTest(unittest.TestCase):
         )
         ok = _mock_response(b'{"build_type": "legacy"}')
         with mock.patch(
-            "urllib.request.urlopen", side_effect=[err, current, ok]
+            "scripts.repo_new._HTTP_OPENER.open", side_effect=[err, current, ok]
         ) as urlopen:
             result = gh.enable_pages_from_branch("o/r")
         self.assertEqual(result, "updated")
@@ -1486,7 +1486,7 @@ class PagesBranchTest(unittest.TestCase):
             b'{"build_type": "legacy", "source": {"branch": "main", "path": "/"}}'
         )
         with mock.patch(
-            "urllib.request.urlopen", side_effect=[err, current]
+            "scripts.repo_new._HTTP_OPENER.open", side_effect=[err, current]
         ) as urlopen:
             result = gh.enable_pages_from_branch("o/r")
         self.assertEqual(result, "exists")
@@ -1501,7 +1501,7 @@ class PagesBranchTest(unittest.TestCase):
         )
         current = _mock_response(b'{"build_type": "workflow"}')
         with mock.patch(
-            "urllib.request.urlopen", side_effect=[err, current]
+            "scripts.repo_new._HTTP_OPENER.open", side_effect=[err, current]
         ) as urlopen:
             with self.assertRaisesRegex(RepoError, "workflow"):
                 gh.enable_pages_from_branch("o/r")
@@ -1512,7 +1512,7 @@ class PagesBranchTest(unittest.TestCase):
         err = urllib.error.HTTPError(
             "https://api.github.com/repos/o/r/pages", 404, "Not Found", {}, io.BytesIO(b"{}")
         )
-        with mock.patch("urllib.request.urlopen", side_effect=err):
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", side_effect=err):
             with self.assertRaises(RepoError):
                 gh.enable_pages_from_branch("o/r")
 
@@ -1584,7 +1584,7 @@ class GitHubHttpTest(unittest.TestCase):
     def test_request_sends_required_headers(self) -> None:
         gh = GitHub(token="t0k")
         resp = _mock_response(b'{"full_name": "o/r"}')
-        with mock.patch("urllib.request.urlopen", return_value=resp) as urlopen:
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", return_value=resp) as urlopen:
             gh.get_repo("o/r")
         req = urlopen.call_args.args[0]
         self.assertTrue(req.full_url.endswith("/repos/o/r"))
@@ -1597,7 +1597,7 @@ class GitHubHttpTest(unittest.TestCase):
     def test_no_token_omits_authorization(self) -> None:
         gh = GitHub(token="")
         resp = _mock_response(b"{}")
-        with mock.patch("urllib.request.urlopen", return_value=resp) as urlopen:
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", return_value=resp) as urlopen:
             gh.get_repo("o/r")
         req = urlopen.call_args.args[0]
         headers = {key.lower(): value for key, value in req.header_items()}
@@ -1606,7 +1606,7 @@ class GitHubHttpTest(unittest.TestCase):
     def test_create_repo_in_org_posts_name_description_private(self) -> None:
         gh = GitHub(token="t0k")
         resp = _mock_response(b'{"full_name": "acme/app"}')
-        with mock.patch("urllib.request.urlopen", return_value=resp) as urlopen:
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", return_value=resp) as urlopen:
             repo = gh.create_repo("app", description="d", private=False, org="acme")
         self.assertEqual(repo["full_name"], "acme/app")
         req = urlopen.call_args.args[0]
@@ -1620,7 +1620,7 @@ class GitHubHttpTest(unittest.TestCase):
     def test_create_repo_without_org_posts_to_user(self) -> None:
         gh = GitHub(token="t0k")
         resp = _mock_response(b'{"full_name": "me/app"}')
-        with mock.patch("urllib.request.urlopen", return_value=resp) as urlopen:
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", return_value=resp) as urlopen:
             gh.create_repo("app")
         req = urlopen.call_args.args[0]
         self.assertTrue(req.full_url.endswith("/user/repos"))
@@ -1629,7 +1629,7 @@ class GitHubHttpTest(unittest.TestCase):
         # P4.4: homepage = Pages URL для сайтов (при создании репо).
         gh = GitHub(token="t0k")
         resp = _mock_response(b'{"full_name": "acme/app"}')
-        with mock.patch("urllib.request.urlopen", return_value=resp) as urlopen:
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", return_value=resp) as urlopen:
             gh.create_repo(
                 "app", org="acme", homepage="https://acme.github.io/app/"
             )
@@ -1642,7 +1642,7 @@ class GitHubHttpTest(unittest.TestCase):
         gh = GitHub(token="t0k")
         gh.ensure_homepage = mock.Mock(return_value="updated")
         resp = _mock_response(b'{"full_name": "acme/app"}')
-        with mock.patch("urllib.request.urlopen", return_value=resp):
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", return_value=resp):
             gh.create_repo("app", org="acme", homepage="https://acme.github.io/app/")
         gh.ensure_homepage.assert_called_once_with(
             "acme/app", "https://acme.github.io/app/"
@@ -1654,7 +1654,7 @@ class GitHubHttpTest(unittest.TestCase):
         resp = _mock_response(
             b'{"full_name": "acme/app", "homepage": "https://acme.github.io/app/"}'
         )
-        with mock.patch("urllib.request.urlopen", return_value=resp):
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", return_value=resp):
             gh.create_repo("app", org="acme", homepage="https://acme.github.io/app/")
         gh.ensure_homepage.assert_not_called()
 
@@ -1663,7 +1663,7 @@ class GitHubHttpTest(unittest.TestCase):
         # «Deploy from a branch» без ветки не включается.
         gh = GitHub(token="t0k")
         resp = _mock_response(b'{"full_name": "acme/app"}')
-        with mock.patch("urllib.request.urlopen", return_value=resp) as urlopen:
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", return_value=resp) as urlopen:
             gh.create_repo(
                 "app", description="d", private=False, org="acme", auto_init=True
             )
@@ -1683,7 +1683,7 @@ class GitHubHttpTest(unittest.TestCase):
         # прежнее (никакого auto_init).
         gh = GitHub(token="t0k")
         resp = _mock_response(b'{"full_name": "acme/app"}')
-        with mock.patch("urllib.request.urlopen", return_value=resp) as urlopen:
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", return_value=resp) as urlopen:
             gh.create_repo("app", description="d", private=False, org="acme")
         req = urlopen.call_args.args[0]
         self.assertEqual(
@@ -1694,7 +1694,7 @@ class GitHubHttpTest(unittest.TestCase):
     def test_create_issue_sends_labels(self) -> None:
         gh = GitHub(token="t0k")
         resp = _mock_response(b'{"number": 1}')
-        with mock.patch("urllib.request.urlopen", return_value=resp) as urlopen:
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", return_value=resp) as urlopen:
             gh.create_issue("o/r", "T", "B", labels=["harness:task"])
         req = urlopen.call_args.args[0]
         self.assertEqual(req.get_method(), "POST")
@@ -1707,7 +1707,7 @@ class GitHubHttpTest(unittest.TestCase):
     def test_create_issue_without_labels_omits_field(self) -> None:
         gh = GitHub(token="t0k")
         resp = _mock_response(b'{"number": 1}')
-        with mock.patch("urllib.request.urlopen", return_value=resp) as urlopen:
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", return_value=resp) as urlopen:
             gh.create_issue("o/r", "T", "B")
         req = urlopen.call_args.args[0]
         # Поле labels не отправляется, когда оно не передано.
@@ -1718,7 +1718,7 @@ class GitHubHttpTest(unittest.TestCase):
         first = _mock_response(json.dumps([{"name": "a"}] * 100).encode())
         second = _mock_response(json.dumps([{"name": "b"}]).encode())
         with mock.patch(
-            "urllib.request.urlopen", side_effect=[first, second]
+            "scripts.repo_new._HTTP_OPENER.open", side_effect=[first, second]
         ) as urlopen:
             labels = gh.list_labels("o/r")
         self.assertEqual(len(labels), 101)
@@ -1729,7 +1729,7 @@ class GitHubHttpTest(unittest.TestCase):
         err = urllib.error.HTTPError(
             "https://api.github.com/repos/o/r", 404, "Not Found", {}, io.BytesIO(b"{}")
         )
-        with mock.patch("urllib.request.urlopen", side_effect=err):
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", side_effect=err):
             with self.assertRaisesRegex(RepoError, r"GitHub API 404"):
                 gh.get_repo("o/r")
 
@@ -1743,7 +1743,7 @@ class GitHubHttpTest(unittest.TestCase):
             {},
             io.BytesIO(b'{"message": "bad credentials ghp-secret-token"}'),
         )
-        with mock.patch("urllib.request.urlopen", side_effect=err):
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", side_effect=err):
             with self.assertRaises(RepoError) as caught:
                 gh.get_repo("o/r")
         self.assertNotIn("ghp-secret-token", str(caught.exception))
@@ -1753,7 +1753,7 @@ class GitHubHttpTest(unittest.TestCase):
         # RN-6: socket timeout не должен вылетать сырым TimeoutError.
         gh = GitHub(token="t0k")
         with mock.patch(
-            "urllib.request.urlopen", side_effect=TimeoutError("timed out")
+            "scripts.repo_new._HTTP_OPENER.open", side_effect=TimeoutError("timed out")
         ):
             with self.assertRaisesRegex(RepoError, "timeout"):
                 gh.get_repo("o/r")
@@ -1762,7 +1762,7 @@ class GitHubHttpTest(unittest.TestCase):
         # RN-6: RemoteDisconnected/IncompleteRead и т.п. → RepoError.
         gh = GitHub(token="t0k")
         with mock.patch(
-            "urllib.request.urlopen",
+            "scripts.repo_new._HTTP_OPENER.open",
             side_effect=http.client.RemoteDisconnected("remote closed"),
         ):
             with self.assertRaisesRegex(RepoError, "protocol error"):
@@ -1779,7 +1779,7 @@ class SecurityHardeningTest(unittest.TestCase):
         gh = GitHub(token=token)
         raw = b"not json " + token.encode("utf-8") + b" tail"
         resp = _mock_response(raw)
-        with mock.patch("urllib.request.urlopen", return_value=resp):
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", return_value=resp):
             with self.assertRaisesRegex(RepoError, "invalid JSON") as caught:
                 gh.request("GET", "/x")
         message = str(caught.exception)
@@ -1800,14 +1800,14 @@ class SecurityHardeningTest(unittest.TestCase):
         ]
         for url in bad_urls:
             with self.subTest(url=url):
-                with mock.patch("urllib.request.urlopen") as urlopen:
+                with mock.patch("scripts.repo_new._HTTP_OPENER.open") as urlopen:
                     with self.assertRaisesRegex(RepoError, "untrusted URL"):
                         gh.request("GET", url)
                 urlopen.assert_not_called()
 
     def test_request_rejects_prefix_mismatch_for_api_with_path(self) -> None:
         gh = GitHub(token="ghp-secret", api="https://ghe.internal/api/v3")
-        with mock.patch("urllib.request.urlopen") as urlopen:
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open") as urlopen:
             with self.assertRaisesRegex(RepoError, "untrusted URL"):
                 gh.request("GET", "https://ghe.internal/other/endpoint")
         urlopen.assert_not_called()
@@ -1815,7 +1815,7 @@ class SecurityHardeningTest(unittest.TestCase):
     def test_request_allows_matching_api_url(self) -> None:
         gh = GitHub(token="ghp-secret")
         resp = _mock_response(b'{"ok": true}')
-        with mock.patch("urllib.request.urlopen", return_value=resp) as urlopen:
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", return_value=resp) as urlopen:
             result = gh.request("GET", "https://api.github.com/repos/o/r")
         self.assertEqual(result, {"ok": True})
         self.assertEqual(
@@ -1854,7 +1854,7 @@ class SecurityHardeningTest(unittest.TestCase):
             ]
             for fn in calls:
                 with self.subTest(bad=bad):
-                    with mock.patch("urllib.request.urlopen") as urlopen:
+                    with mock.patch("scripts.repo_new._HTTP_OPENER.open") as urlopen:
                         with self.assertRaisesRegex(RepoError, "full_name"):
                             fn()
                     urlopen.assert_not_called()
@@ -1863,7 +1863,7 @@ class SecurityHardeningTest(unittest.TestCase):
         gh = GitHub(token="t0k")
         oversized = b"{" + b" " * repo_new.MAX_RESPONSE_BODY
         resp = _mock_response(oversized)
-        with mock.patch("urllib.request.urlopen", return_value=resp):
+        with mock.patch("scripts.repo_new._HTTP_OPENER.open", return_value=resp):
             with self.assertRaisesRegex(RepoError, "response too large"):
                 gh.request("GET", "/x")
         resp.read.assert_called_once_with(repo_new.MAX_RESPONSE_BODY + 1)

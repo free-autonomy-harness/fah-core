@@ -56,6 +56,43 @@ from typing import Any
 
 API_URL = "https://api.github.com"
 USER_AGENT = "free-autonomy-harness"
+
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _origin(url: str) -> tuple[str, str, object]:
+    """(scheme, host, port) с нормализованными регистром и портом по умолчанию."""
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    try:
+        port = parts.port
+    except ValueError:
+        return scheme, host, object()
+    if port is None:
+        port = _DEFAULT_PORTS.get(scheme)
+    return scheme, host, port
+
+
+class CrossHostRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Редирект на другой origin (scheme+host+port) — без Authorization.
+
+    Токен остаётся только при точном совпадении origin; смена хоста/порта или
+    даунгрейд https->http снимает заголовок.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is None:
+            return None
+        if _origin(newurl) != _origin(req.full_url):
+            new.headers.pop("Authorization", None)
+            new.headers.pop("authorization", None)
+        return new
+
+
+# Один opener на процесс: снимает Authorization при смене origin.
+_HTTP_OPENER = urllib.request.build_opener(CrossHostRedirectHandler())
 ACCEPT = "application/vnd.github+json"
 API_VERSION = "2022-11-28"
 REQUEST_TIMEOUT = 30
@@ -249,14 +286,23 @@ class GitHub:
         if body is not None:
             req.add_header("Content-Type", "application/json")
         try:
-            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
+            with _HTTP_OPENER.open(req, timeout=REQUEST_TIMEOUT) as resp:
                 raw = resp.read(MAX_RESPONSE_BYTES + 1)
                 if len(raw) > MAX_RESPONSE_BYTES:
                     raise GitHubError(
                         f"response too large for {self._redact(url)}: "
                         f"> {MAX_RESPONSE_BYTES} bytes"
                     )
-                return json.loads(raw) if raw else None
+                if not raw:
+                    return None
+                try:
+                    return json.loads(raw)
+                except (ValueError, RecursionError) as exc:
+                    # ValueError: битый JSON и лимит 4300 цифр у int;
+                    # RecursionError: глубокая вложенность. Ответ API внешний.
+                    raise GitHubError(
+                        f"invalid JSON from {self._redact(url)}: {type(exc).__name__}"
+                    ) from exc
         except urllib.error.HTTPError as exc:
             try:
                 detail = exc.read(4096)

@@ -48,6 +48,43 @@ from typing import Any
 
 API = "https://api.github.com"
 USER_AGENT = "free-autonomy-harness"
+
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _origin(url: str) -> tuple[str, str, object]:
+    """(scheme, host, port) с нормализованными регистром и портом по умолчанию."""
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    try:
+        port = parts.port
+    except ValueError:
+        return scheme, host, object()
+    if port is None:
+        port = _DEFAULT_PORTS.get(scheme)
+    return scheme, host, port
+
+
+class CrossHostRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Редирект на другой origin (scheme+host+port) — без Authorization.
+
+    Токен остаётся только при точном совпадении origin (rename репо на том же
+    https); смена хоста/порта или даунгрейд https->http снимает заголовок.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is None:
+            return None
+        if _origin(newurl) != _origin(req.full_url):
+            new.headers.pop("Authorization", None)
+            new.headers.pop("authorization", None)
+        return new
+
+
+# Один opener на процесс: снимает Authorization при смене origin.
+_HTTP_OPENER = urllib.request.build_opener(CrossHostRedirectHandler())
 # Тело HTTP-ошибки внешнего API не ограничено: RepoError хранит его целиком
 # (в сообщение попадают первые 600 символов), поэтому читаем не больше
 # 64 KiB — гигабайтное тело не должно съесть память до редакции токена.
@@ -229,7 +266,7 @@ class GitHub:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
+            with _HTTP_OPENER.open(req, timeout=60) as resp:
                 payload = resp.read(MAX_RESPONSE_BODY + 1)
         except urllib.error.HTTPError as exc:
             # Тело ошибки читаем с cap: оно внешнее и может быть любого размера.

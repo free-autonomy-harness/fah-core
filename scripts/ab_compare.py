@@ -101,7 +101,9 @@ def load_report(path: Path) -> dict[str, Any] | None:
     """Прочитать отчёт; None — если это не JSON-объект с массивом pairs."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
+        # ValueError: JSONDecodeError/UnicodeDecodeError и лимит 4300 цифр у int;
+        # RecursionError: глубокая вложенность (отчёт — внешний артефакт).
         return None
     if not isinstance(data, dict) or not isinstance(data.get("pairs"), list):
         return None
