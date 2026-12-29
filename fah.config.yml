@@ -89,7 +89,8 @@ unconfirmed:
     max_issues: 20
     # Таймаут одного GitHub API запроса, сек.
     request_timeout: 30
-    # Максимум страниц на списки статусов/check-runs.
+    # Максимум страниц на списки статусов/check-runs и dedup-скан комментариев
+    # escalate (unconfirmed_wiring).
     max_pages: 5
     # Бюджет evidence/комментария (символов).
     evidence_limit: 500

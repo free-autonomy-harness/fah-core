@@ -1210,10 +1210,15 @@ class GitHub:
     def delete_comment(self, repo: str, comment_id: int) -> None:
         self.delete(f"/repos/{repo}/issues/comments/{comment_id}")
 
-    def issue_comments(self, repo: str, number: int) -> list[dict[str, Any]]:
+    def issue_comments(
+        self, repo: str, number: int, *, max_pages: int | None = None
+    ) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
+        limit = None if max_pages is None else max(0, int(max_pages))
+        if limit == 0:
+            return out
         page = 1
-        while True:
+        while limit is None or page <= limit:
             batch = self.get(
                 f"/repos/{repo}/issues/{number}/comments?per_page=100&page={page}"
             ) or []
