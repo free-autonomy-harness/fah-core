@@ -298,11 +298,13 @@ class Fixture:
         self.comments[13] = [{
             "created_at": f"{DAY}T09:00:00Z",
             "html_url": "u13",
+            "user": {"login": "free-autonomy-harness-bot[bot]"},
             "body": "## ✅ Тестовый пользователь: результат соответствует изначальному ишью",
         }]
         self.comments[16] = [{
             "created_at": f"{DAY}T09:00:00Z",
             "html_url": "u16",
+            "user": {"login": "free-autonomy-harness-bot[bot]"},
             "body": "## ⚠️ Тестовый пользователь: у изначального ишью остались пробелы",
         }]
 

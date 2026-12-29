@@ -21,7 +21,14 @@ from publish.pr import (  # noqa: E402
     status_marker,
     wait_for_checks,
 )
-from scripts.common import GitHub, HarnessError, env, git, truthy  # noqa: E402
+from scripts.common import (  # noqa: E402
+    GIVE_UP_LABEL,
+    GitHub,
+    HarnessError,
+    env,
+    git,
+    truthy,
+)
 from scripts.premerge_gate import (  # noqa: E402
     REVIEW_MODE_MANUAL_CHANNEL,
     collect_premerge_inputs,
@@ -32,6 +39,17 @@ from scripts.premerge_gate import (  # noqa: E402
     premerge_gate,
 )
 from verify.run import verify as run_verify  # noqa: E402
+
+
+def give_up_is_active(core: GitHub, repo: str, issue: int) -> bool:
+    """Terminal give-up guard: reuse the canonical publish/run semantics.
+
+    Imported lazily because ``publish.run`` imports this module at top level
+    (circular import otherwise).  A failed live label read is fail-closed.
+    """
+    from publish.run import give_up_is_active as run_give_up_is_active
+
+    return run_give_up_is_active(core, repo, issue)
 
 # Видимая пометка обхода gate: попадает в issue (reason отчёта об ошибке) и в
 # progress-блок, чтобы FORCE_MERGE-merge не выглядел обычным merge.
@@ -47,6 +65,9 @@ def merge_pr_with_gate(
     number: int,
     sha: str,
     *,
+    core: GitHub | None = None,
+    issue_repo: str = "",
+    issue_number: int = 0,
     gate_inputs: dict[str, Any],
     title: str | None = None,
     message: str | None = None,
@@ -62,6 +83,18 @@ def merge_pr_with_gate(
     ok, reasons = premerge_gate(gate_inputs)
     if not ok:
         raise gate_block_error("revert merge", gate_inputs, (ok, list(reasons)))
+
+    # Terminal guard принадлежит самому merge-helper (как в publish/run.py):
+    # прямой вызов и FORCE_MERGE тоже обязаны быть fail-closed.
+    if core is None or not issue_repo or int(issue_number or 0) <= 0:
+        raise HarnessError(
+            "revert merge blocked: cannot verify give-up (core issue context missing)"
+        )
+    if give_up_is_active(core, issue_repo, int(issue_number)):
+        raise HarnessError(
+            f"issue #{issue_number}: merge blocked by {GIVE_UP_LABEL} "
+            "or unavailable live labels"
+        )
 
     if forced:
         marker = "Premerge gate: forced merge (FORCE_MERGE)."
@@ -127,9 +160,16 @@ def revert_merge(
     reason: str,
     run_url: str | None = None,
     *,
+    core: GitHub | None = None,
     issue_repo: str = "",
     issue_number: int = 0,
 ) -> dict[str, Any]:
+    if core is None:
+        core_token = env("CORE_TOKEN")
+        if core_token:
+            core = GitHub(core_token)
+    if not issue_repo:
+        issue_repo = env("ISSUE_REPO")
     workdir = Path(tempfile.mkdtemp(prefix="harness-revert-"))
     target = workdir / "target"
     try:
@@ -226,10 +266,10 @@ def revert_merge(
         # is collected, so a stale review cannot authorize the merge.
         force_merge = truthy(env("FORCE_MERGE"))
         review_run = None
+        review_channel = str(
+            manifest.get("alias") or repo.split("/", 1)[-1]
+        ).strip().lower()
         if not force_merge:
-            review_channel = str(
-                manifest.get("alias") or repo.split("/", 1)[-1]
-            ).strip().lower()
             review_run = dispatch_and_wait_meta_review(
                 api,
                 verify_repo,
@@ -259,8 +299,15 @@ def revert_merge(
             raise HarnessError(f"revert PR checks failed: {message}")
 
         def recheck_after_head_change(new_head: str) -> tuple[bool, str]:
-            """Gate на новый HEAD: revert-патч не менялся, base мог уехать."""
-            nonlocal external_since
+            """Gate на новый HEAD: revert-патч не менялся, base мог уехать.
+
+            Как в ``publish/run.py``: на новом SHA заново диспатчится
+            свежий meta-review, пересобираются gate inputs и заново
+            оценивается premerge gate.  Без этого старый review_run_id и
+            старые gate evidence от прежнего SHA авторизовали бы merge
+            нового head.
+            """
+            nonlocal external_since, review_run, gate_inputs
             set_status(
                 api, repo, new_head, "success",
                 "revert to last known good (base updated)", run_url,
@@ -298,7 +345,26 @@ def revert_merge(
                         },
                     },
                 )
-            return wait_for_checks(
+            # Старый review относится к прежнему SHA и не может авторизовать
+            # новый head: только свежий независимый ревью ровно этого SHA
+            # (как в publish/run.py — до ожидания checks).
+            review_run = None
+            if not force_merge:
+                review_run = dispatch_and_wait_meta_review(
+                    api,
+                    verify_repo,
+                    verify_token,
+                    repo,
+                    int(pr["number"]),
+                    new_head,
+                    timeout=int(env("META_REVIEW_WAIT_SECONDS", "1800")),
+                    mode=REVIEW_MODE_MANUAL_CHANNEL,
+                    channel_id=review_channel,
+                    issue_repo=issue_repo,
+                    issue_number=issue_number,
+                    head_ref=revert_branch,
+                )
+            ok, reason = wait_for_checks(
                 api,
                 repo,
                 new_head,
@@ -309,6 +375,40 @@ def revert_merge(
                 pr_number=int(pr["number"]),
                 timeout=int(env("REVERT_WAIT_SECONDS", "600")),
             )
+            if not ok:
+                return False, reason
+            updated_files = fetch_pull_changed_files(
+                api,
+                repo,
+                int(pr["number"]),
+                expected_count=pr.get("changed_files"),
+            )
+            updated_inputs = collect_premerge_inputs(
+                api,
+                repo,
+                new_head,
+                finished=True,
+                force_merge=force_merge,
+                review_run_id=(review_run or {}).get("id"),
+                review_repo=verify_repo,
+                require_native_ci=bool(manifest.get("require_native_ci", True)),
+                require_external=external_enabled,
+                changed_files=updated_files,
+                changed_files_complete=True,
+                immune_paths=list(manifest.get("immune_paths") or ()),
+            )
+            gate_ok, reasons = premerge_gate(updated_inputs)
+            if not gate_ok:
+                raise gate_block_error(
+                    "updated-head revert merge", updated_inputs, (gate_ok, list(reasons))
+                )
+            gate_inputs.clear()
+            gate_inputs.update(updated_inputs)
+            # Give-up мог появиться, пока шёл recheck; последний контроль
+            # перед возвратом True.
+            if give_up_is_active(core, issue_repo, issue_number):
+                return False, "give-up terminal during revert merge recheck"
+            return True, reason
 
         # Фетч обязателен и при FORCE_MERGE: immune-пути gate проверяет ДО
         # forced-bypass, без полного списка forced revert fail-closed.
@@ -338,13 +438,29 @@ def revert_merge(
             repo,
             int(pr["number"]),
             sha,
+            core=core,
+            issue_repo=issue_repo,
+            issue_number=issue_number,
             gate_inputs=gate_inputs,
             title=f"Revert harness merge {merge_sha[:12]}",
             message=reason,
             wait_checks=recheck_after_head_change,
         )
+        # Фактический head, который ушёл в merge (base-update/recheck мог
+        # сменить его): вызывающий не должен считать смерженным старый sha.
+        merged_head = sha
+        if isinstance(result, dict):
+            candidate = str(result.get("head") or "").strip()
+            if candidate:
+                merged_head = candidate
         # Признак обхода gate нужен вызывающему: он обязан показать FORCE_MERGE
         # в отчёте issue/progress, а не молча смержить revert.
-        return {"pull": pr, "merge": result, "sha": sha, "forced": force_merge}
+        return {
+            "pull": pr,
+            "merge": result,
+            "sha": merged_head,
+            "verified_sha": sha,
+            "forced": force_merge,
+        }
     finally:
         shutil.rmtree(workdir, ignore_errors=True)

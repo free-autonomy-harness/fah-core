@@ -422,6 +422,8 @@ class RevertDirectReviewTest(unittest.TestCase):
         api = mock.Mock()
         api.create_pull.return_value = {"number": 9, "html_url": "https://example/pr/9"}
         api.pull_files.return_value = [{"filename": "reverted.py"}]
+        core = mock.Mock()
+        core.get_issue.return_value = {"number": 7, "labels": [], "body": ""}
         return (
             mock.patch.dict(
                 os.environ,
@@ -491,6 +493,7 @@ class RevertDirectReviewTest(unittest.TestCase):
                 or {"sha": "b" * 40},
             ),
             api,
+            core,
         )
 
     def test_revert_runs_real_verify_then_review_then_gate_then_merge(self) -> None:
@@ -511,6 +514,7 @@ class RevertDirectReviewTest(unittest.TestCase):
             gate_patch,
             merge_patch,
             api,
+            core,
         ) = patches
 
         with (
@@ -536,6 +540,9 @@ class RevertDirectReviewTest(unittest.TestCase):
                 {"alias": "target", "require_external_verify": False},
                 "post-merge verify failed",
                 "https://example/run/1",
+                core=core,
+                issue_repo="o/core",
+                issue_number=7,
             )
 
         self.assertEqual(result["sha"], HEAD)
@@ -572,6 +579,7 @@ class RevertDirectReviewTest(unittest.TestCase):
                     gate_patch,
                     merge_patch,
                     api,
+                    core,
                 ) = patches
                 with (
                     env_patch,
@@ -596,6 +604,9 @@ class RevertDirectReviewTest(unittest.TestCase):
                             "target-token",
                             {"alias": "target", "require_external_verify": False},
                             "post-merge verify failed",
+                            core=core,
+                            issue_repo="o/core",
+                            issue_number=7,
                         )
 
                 self.assertEqual(status_mock.call_args.args[3], "failure")
@@ -623,6 +634,7 @@ class RevertDirectReviewTest(unittest.TestCase):
             gate_patch,
             merge_patch,
             api,
+            core,
         ) = patches
 
         with (
@@ -649,6 +661,9 @@ class RevertDirectReviewTest(unittest.TestCase):
                     "target-token",
                     {"alias": "target", "require_external_verify": False},
                     "post-merge verify failed",
+                    core=core,
+                    issue_repo="o/core",
+                    issue_number=7,
                 )
 
         verify_mock.assert_called_once()
@@ -674,6 +689,7 @@ class RevertDirectReviewTest(unittest.TestCase):
             gate_patch,
             merge_patch,
             api,
+            core,
         ) = patches
 
         with (
@@ -698,6 +714,9 @@ class RevertDirectReviewTest(unittest.TestCase):
                 "target-token",
                 {"alias": "target", "require_external_verify": False},
                 "post-merge verify failed",
+                core=core,
+                issue_repo="o/core",
+                issue_number=7,
             )
 
         verify_mock.assert_called_once()
@@ -772,10 +791,12 @@ class RevertRecheckExternalTest(unittest.TestCase):
                 super().post(path, payload)
 
         captured: dict = {}
+        core = mock.Mock()
+        core.get_issue.return_value = {"number": 7, "labels": [], "body": ""}
 
         def fake_merge(api_, repo_, number_, sha_, **kwargs):
             captured["wait_checks"] = kwargs["wait_checks"]
-            return {"sha": "b" * 40}
+            return {"sha": "b" * 40, "head": sha_}
 
         with (
             mock.patch.dict(
@@ -814,16 +835,17 @@ class RevertRecheckExternalTest(unittest.TestCase):
             mock.patch.object(
                 publish_revert,
                 "dispatch_and_wait_meta_review",
-                return_value={"id": 44},
+                return_value={"id": 45},
             ),
             mock.patch.object(
                 publish_revert,
                 "collect_premerge_inputs",
-                return_value={
-                    "head_sha": HEAD,
+                side_effect=lambda api_, repo_, sha_, **kwargs: {
+                    "head_sha": sha_,
                     "checks": [],
                     "native_tests": [],
                     "review_success": True,
+                    "review_run_id": kwargs.get("review_run_id"),
                     "finished": True,
                     "force_merge": False,
                 },
@@ -846,6 +868,9 @@ class RevertRecheckExternalTest(unittest.TestCase):
                 },
                 "post-merge verify failed",
                 "https://example/run/1",
+                core=core,
+                issue_repo="o/core",
+                issue_number=7,
             )
             result = captured["wait_checks"](NEW_HEAD)
         return result, events

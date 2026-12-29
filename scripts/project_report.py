@@ -59,6 +59,61 @@ USER_AGENT = "free-autonomy-harness"
 ACCEPT = "application/vnd.github+json"
 API_VERSION = "2022-11-28"
 REQUEST_TIMEOUT = 30
+# Предел чтения ответа API: защита от бесконечного/огромного тела.
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+# Паттерны секретов и имена env-секретов (как в scripts/common.py), но
+# локально: скрипт самодостаточен (только stdlib) и запускается напрямую.
+_SECRET_VALUE_RES = (
+    re.compile(r"nvapi-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"ghp_[A-Za-z0-9]{20,}"),
+    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"sk-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"AKIA[0-9A-Z]{16}"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+)
+_SECRET_ENV_SUFFIXES = ("_TOKEN", "_KEY", "_SECRET", "_PRIVATE_KEY")
+_SECRET_ENV_NAMES = frozenset({"GH_TOKEN", "GITHUB_TOKEN", "APP_PRIVATE_KEY"})
+_SECRET_ENV_INDEX = re.compile(r"_\d+$")
+
+
+def _redact_text(text: Any) -> str:
+    """Redact env-секреты и известные token-паттерны (standalone-версия)."""
+    out = str(text)
+    values: dict[str, None] = {}
+    for name, value in os.environ.items():
+        upper = name.upper()
+        index_base = _SECRET_ENV_INDEX.sub("", upper)
+        is_secret = (
+            upper in _SECRET_ENV_NAMES
+            or upper.endswith(_SECRET_ENV_SUFFIXES)
+            or index_base in _SECRET_ENV_NAMES
+            or index_base.endswith(_SECRET_ENV_SUFFIXES)
+        )
+        if not is_secret or len(value) < 8:
+            continue
+        values[value] = None
+    for value in sorted(values, key=len, reverse=True):
+        out = out.replace(value, "***")
+    for rx in _SECRET_VALUE_RES:
+        out = rx.sub("***", out)
+    return out
+
+
+def _redact_explicit(text: str, secrets: list[str]) -> str:
+    out = str(text)
+    for secret in sorted(
+        (s for s in secrets if s and len(s) >= 4), key=len, reverse=True
+    ):
+        out = out.replace(secret, "***")
+    return out
+# Автор официального вердикта тест-юзера (пишет work/test-user через App
+# бота; GitHub отдаёт login с суффиксом [bot]).  Комментарий с явно чужим
+# автором не принимается даже с правильным заголовком.
+VERDICT_BOT_LOGINS = frozenset({
+    "free-autonomy-harness-bot[bot]",
+    "free-autonomy-harness-bot",
+})
 
 # Маркер проектного отчёта в дневнике (P2.9): по нему дневной дайджест и
 # архиватор (`scripts/diary_archive.py`) опознают однотипные комментарии.
@@ -151,8 +206,39 @@ class GitHub:
         self.token = token or os.environ.get("GH_TOKEN", "")
         self.api = api.rstrip("/")
 
+    def _redact(self, text: Any) -> str:
+        """Redact token/env-секреты и известные паттерны перед логом/ошибкой."""
+        out = _redact_text(str(text))
+        if self.token:
+            out = _redact_explicit(out, [self.token])
+        return out
+
+    def _safe_url(self, path: str) -> str:
+        """Allowlist: только относительные пути или URL этого же API.
+
+        ``Authorization: Bearer`` уходит лишь на ``self.api`` (или его
+        origin-совместимый префикс); произвольный http(s)-URL — ошибка, а не
+        повод отправить токен на чужой хост.
+        """
+        if not path.startswith("http"):
+            return self.api + path
+        base = self.api
+        parsed = urllib.parse.urlsplit(path)
+        expected = urllib.parse.urlsplit(base)
+        if (
+            parsed.scheme.lower() != expected.scheme.lower()
+            or parsed.netloc.lower() != expected.netloc.lower()
+            or not (parsed.path == expected.path
+                    or parsed.path.startswith(expected.path.rstrip("/") + "/"))
+        ):
+            raise GitHubError(
+                "refusing to send credentials to non-API URL: "
+                f"{self._redact(path)[:200]}"
+            )
+        return path
+
     def _request(self, method: str, path: str, data: Any = None) -> Any:
-        url = path if path.startswith("http") else self.api + path
+        url = self._safe_url(path)
         body = json.dumps(data).encode() if data is not None else None
         req = urllib.request.Request(url, data=body, method=method)
         if self.token:
@@ -164,14 +250,27 @@ class GitHub:
             req.add_header("Content-Type", "application/json")
         try:
             with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
-                raw = resp.read()
+                raw = resp.read(MAX_RESPONSE_BYTES + 1)
+                if len(raw) > MAX_RESPONSE_BYTES:
+                    raise GitHubError(
+                        f"response too large for {self._redact(url)}: "
+                        f"> {MAX_RESPONSE_BYTES} bytes"
+                    )
                 return json.loads(raw) if raw else None
         except urllib.error.HTTPError as exc:
+            try:
+                detail = exc.read(4096)
+            except Exception:  # noqa: BLE001 — тело ошибки не должно маскировать статус
+                detail = b""
+            detail_repr = self._redact(repr(detail[:200]))
             raise GitHubError(
-                f"HTTP {exc.code} for {url}: {exc.read()[:200]!r}", exc.code
+                f"HTTP {exc.code} for {self._redact(url)}: {detail_repr}",
+                exc.code,
             ) from exc
         except (urllib.error.URLError, TimeoutError) as exc:
-            raise GitHubError(f"network error for {url}: {exc}") from exc
+            raise GitHubError(
+                f"network error for {self._redact(url)}: {self._redact(exc)}"
+            ) from exc
 
     def get_issue(self, repo: str, number: int) -> dict[str, Any]:
         return self._request("GET", f"/repos/{repo}/issues/{int(number)}") or {}
@@ -208,10 +307,11 @@ class GitHub:
         return items
 
     def list_pulls(self, repo: str, state: str = "closed", per_page: int = 100) -> list[dict[str, Any]]:
-        data = self._request(
-            "GET", f"/repos/{repo}/pulls?state={state}&per_page={per_page}&sort=updated&direction=desc"
+        """Все PR репозитория постранично (не только первая сотня)."""
+        return self._paginate(
+            f"/repos/{repo}/pulls?state={state}&sort=updated&direction=desc",
+            per_page,
         )
-        return data if isinstance(data, list) else []
 
     def list_commits(self, repo: str, sha: str = "main", per_page: int = 30) -> list[dict[str, Any]]:
         data = self._request(
@@ -384,10 +484,55 @@ def _verdict_mark(body: str) -> str:
     return ""
 
 
+def _is_trusted_verdict_author(comment: dict[str, Any]) -> bool:
+    """Вердикт официальный только от бота harness/test-user, не от любого автора.
+
+    Комментарий-подделка с ``## ✅ Тестовый пользователь: …`` от чужого
+    логина (или без автора) отклоняется: нужен ``user.login`` бота harness
+    (``free-autonomy-harness-bot[bot]`` или настроенный ``HARNESS_BOT_LOGIN``).
+    """
+    if "user" not in comment:
+        return False
+    user = comment.get("user")
+    if not isinstance(user, dict):
+        return False
+    login = str(user.get("login") or "").strip().lower()
+    if not login:
+        return False
+    allowed = {name.lower() for name in VERDICT_BOT_LOGINS}
+    bot_env = str(os.environ.get("HARNESS_BOT_LOGIN") or "").strip().lower()
+    if bot_env:
+        allowed.add(bot_env)
+        allowed.add(bot_env.removesuffix("[bot]"))
+    return login in allowed
+
+
+VERDICT_HEADER_RE = re.compile(
+    r"^\s*#{1,6}\s*(?P<header>[^\n]*)$"
+)
+
+
+def _verdict_header(body: str) -> str:
+    """Заголовок вердикта: первая строка — markdown-заголовок ``# ...``.
+
+    Официальный формат: ``## ✅ Тестовый пользователь: ...``.  Цитата или
+    текст с заголовком в глубине строки/комментария не принимаются.
+    """
+    lines = str(body or "").splitlines()
+    first = lines[0] if lines else ""
+    match = VERDICT_HEADER_RE.match(first)
+    return match.group("header").strip() if match else ""
+
+
 def collect_last_verdict(
     gh: Any, issue_repo: str, founding_issue: int, *, strict: bool = False
 ) -> dict[str, Any] | None:
     """Последний вердикт тест-юзера на founding-issue (✅/⚠️/🧪).
+
+    Официальный вердикт: автор — бот harness/test-user, а заголовок
+    ``Тестовый пользователь`` и значок стоят в ПЕРВОЙ строке комментария.
+    Комментарий любого другого автора или цитата в глубине текста не
+    принимаются (иначе карточку/дневник можно подделать обычным постом).
 
     ``strict=True`` (карточка P4.7) пробрасывает ошибку чтения комментариев:
     карточка не должна молча соврать «вердиктов нет», если API не ответил.
@@ -401,17 +546,24 @@ def collect_last_verdict(
         if strict:
             raise
         return None
-    for comment in reversed(comments):
-        body = str(comment.get("body") or "")
-        if VERDICT_TITLE not in body:
+    for comment in reversed(comments or []):
+        if not isinstance(comment, dict):
             continue
-        first = body.splitlines()[0] if body.splitlines() else body
-        ok = VERDICT_OK in first if body.splitlines() else VERDICT_OK in body
+        if not _is_trusted_verdict_author(comment):
+            continue
+        body = str(comment.get("body") or "")
+        header = _verdict_header(body)
+        if VERDICT_TITLE not in header:
+            continue
+        mark = _verdict_mark(body)
+        if not mark:
+            continue
+        ok = VERDICT_OK in header
         excerpt = " ".join(body.split())[:EXCERPT_LIMIT]
         return {
             "at": str(comment.get("created_at") or ""),
             "ok": ok,
-            "mark": _verdict_mark(body),
+            "mark": mark,
             "url": str(comment.get("html_url") or ""),
             "excerpt": excerpt,
         }

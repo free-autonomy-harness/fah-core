@@ -31,6 +31,24 @@ class ChronicleWorkflowTest(unittest.TestCase):
         self.assertIn("schedule", triggers)
         self.assertTrue(triggers["schedule"][0]["cron"])
 
+    def test_inputs_live_under_workflow_dispatch_not_workflow_run(self) -> None:
+        """P3: inputs поддерживаются только workflow_dispatch."""
+        triggers = self.data.get("on", self.data.get(True))
+        dispatch = triggers["workflow_dispatch"]
+        self.assertIsInstance(dispatch, dict)
+        self.assertIn("inputs", dispatch)
+        expected = {
+            "date", "issue_repo", "diary_issue", "chronicle_repo",
+            "base_branch", "publish", "force_merge",
+        }
+        self.assertEqual(set(dispatch["inputs"]), expected)
+        for name, spec in dispatch["inputs"].items():
+            self.assertIn("type", spec, name)
+            self.assertIn("default", spec, name)
+        # workflow_run не имеет (невалидного) блока inputs.
+        self.assertNotIn("inputs", triggers["workflow_run"])
+        self.assertEqual(triggers["workflow_run"]["types"], ["completed"])
+
     def test_inputs_are_not_interpolated_in_run_blocks(self) -> None:
         problems = []
         for step in self.steps:
