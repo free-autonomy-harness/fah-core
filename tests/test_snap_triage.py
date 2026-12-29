@@ -761,6 +761,22 @@ class SnapTriageTest(unittest.TestCase):
         self.assertEqual(decision, {"action": "clarify"})
         self.assertEqual(len(fake.calls), 6)
 
+    def test_harness2_candidates_env_capped_at_max(self) -> None:
+        # > 16 — мусор: одиночный путь, без сотен потоков/futures.
+        self.enable_harness2(candidates=17)
+        decision, fake = self.triage(answer(full("target:core")))
+        self.assertEqual(decision, {"action": "label", "target": "core"})
+        self.assertEqual(len(fake.calls), 1)
+        self.assertNotIn("harness2_candidates", fake.calls[0]["state"])
+        self.enable_harness2(candidates=10**6)
+        self.assertEqual(snap_triage._harness2_candidates(), 0)
+        # Ровно граница — ещё harness2 (16 кандидатов + ассемблер).
+        self.enable_harness2(candidates=16)
+        fake = self.harness2_fn([answer(full("target:core"))], answer(full("action:clarify")))
+        decision = snap_triage.snap_triage("Задача", ["core"], decide_fn=fake)
+        self.assertEqual(decision, {"action": "clarify"})
+        self.assertEqual(len(fake.calls), 17)
+
     def test_harness2_success_resets_failure_streak_once(self) -> None:
         self.enable_harness2(candidates=2)
         failing = self.decide_fn(RuntimeError("down"))
