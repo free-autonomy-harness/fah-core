@@ -29,15 +29,20 @@ PRIORITY_DEFAULT = "normal"
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 
 
-def _origin(url: str) -> tuple[str, str, int | None]:
-    """(scheme, host, port) с нормализованными регистром и портом по умолчанию."""
+def _origin(url: str) -> tuple[str, str, object]:
+    """(scheme, host, port) с нормализованными регистром и портом по умолчанию.
+
+    Невалидный порт (нечисловой или вне 0..65535) — fail-closed: возвращаем
+    уникальный sentinel, который не равен ни порту по умолчанию, ни другому
+    sentinel'у, поэтому такой URL никогда не совпадёт с каноническим origin.
+    """
     parts = urllib.parse.urlsplit(url)
     scheme = parts.scheme.lower()
     host = (parts.hostname or "").lower()
     try:
         port = parts.port
     except ValueError:
-        port = None
+        return scheme, host, object()
     if port is None:
         port = _DEFAULT_PORTS.get(scheme)
     return scheme, host, port
@@ -46,12 +51,14 @@ def _origin(url: str) -> tuple[str, str, int | None]:
 class CrossHostRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Редирект на другой origin (scheme+host+port) — без заголовка Authorization.
 
-    Контракт тот же, что у scripts.common.CrossHostRedirectHandler: токен
-    остаётся только при редиректе внутри того же хоста (например,
-    переименование репозитория), а уход на чужой хост Bearer-токен снимает.
-    Сравнивается весь origin, а не только netloc: даунгрейд
-    https://api.github.com -> http://api.github.com (тот же хост, но plain
-    HTTP) тоже снимает Authorization, чтобы токен не ушёл открытым текстом.
+    Контракт строже, чем у scripts.common.CrossHostRedirectHandler (там
+    сейчас сравнивается только netloc, #485 переведёт его на origin
+    отдельно): здесь сравнивается весь origin (scheme+host+port), токен
+    остаётся только при точном совпадении origin (например, переименование
+    репозитория или явный порт по умолчанию :443). Уход на другой
+    хост/порт или даунгрейд https://api.github.com -> http://api.github.com
+    (тот же хост, но plain HTTP) снимает Authorization, чтобы токен не ушёл
+    открытым текстом. Невалидный порт трактуется fail-closed (см. _origin).
     Модуль держим самодостаточным, поэтому handler локальный.
     """
 
@@ -67,7 +74,8 @@ class CrossHostRedirectHandler(urllib.request.HTTPRedirectHandler):
         return new
 
 
-# Один opener на процесс: снимает Authorization только на cross-host редирект.
+# Один opener на процесс: снимает Authorization при любом изменении origin
+# (scheme+host+port), включая даунгрейд https->http на том же хосте.
 _HTTP_OPENER = urllib.request.build_opener(CrossHostRedirectHandler())
 
 

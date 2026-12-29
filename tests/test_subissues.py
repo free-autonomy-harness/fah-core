@@ -418,6 +418,26 @@ class RedirectDowngradeTest(unittest.TestCase):
         )
         self.assertNotIn("Authorization", new.headers)
 
+    def test_invalid_port_fail_closed(self) -> None:
+        # Невалидный/вне диапазона порт не должен совпасть с каноническим origin.
+        self.assertNotEqual(
+            subissues._origin("https://api.github.com:99999"),
+            subissues._origin("https://api.github.com"),
+        )
+        self.assertNotEqual(
+            subissues._origin("https://api.github.com:bad"),
+            subissues._origin("https://api.github.com"),
+        )
+        self.assertNotEqual(
+            subissues._origin("https://api.github.com:99999"),
+            subissues._origin("https://api.github.com:99999"),
+        )
+        new = self._redirect(
+            "https://api.github.com/repos/o/r/issues/1",
+            "https://api.github.com:99999/repos/o/r/issues/2",
+        )
+        self.assertNotIn("Authorization", new.headers)
+
 
 if __name__ == "__main__":
     unittest.main()
