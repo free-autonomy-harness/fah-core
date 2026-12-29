@@ -58,6 +58,7 @@ jobs:
       pending_status_id: ${{ steps.prepare.outputs.pending_status_id }}
       prepare_started_at: ${{ steps.prepare.outputs.prepare_started_at }}
       already_verified: ${{ steps.prepare.outputs.already_verified }}
+      producer_deferred: ${{ steps.prepare.outputs.producer_deferred }}
       plan_json: ${{ steps.prepare.outputs.plan_json }}
     steps:
       - uses: actions/checkout@v4
@@ -138,6 +139,9 @@ jobs:
           # Кап попыток producer'а на exact SHA (декларативно, без значения в
           # коде): пусто/мусор = прежнее поведение без капа.
           HARNESS_MAX_PRODUCER_ATTEMPTS: ${{ vars.HARNESS_MAX_PRODUCER_ATTEMPTS }}
+          # Скользящее окно бюджета попыток, минуты (default 60, min 1.0,
+          # мусор -> default); симметрично manage merge.retry.
+          HARNESS_PRODUCER_ATTEMPTS_COOLDOWN_MINUTES: ${{ vars.HARNESS_PRODUCER_ATTEMPTS_COOLDOWN_MINUTES }}
           PLAN_PATH: ${{ runner.temp }}/verify-pr-plan.json
           VERIFY_PR_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
@@ -207,7 +211,7 @@ jobs:
 
   report:
     needs: [prepare, check]
-    if: ${{ github.ref == 'refs/heads/main' && always() && needs.prepare.result != 'cancelled' && needs.prepare.result != 'skipped' && needs.prepare.outputs.already_verified != 'true' }}
+    if: ${{ github.ref == 'refs/heads/main' && always() && needs.prepare.result != 'cancelled' && needs.prepare.result != 'skipped' && needs.prepare.outputs.already_verified != 'true' && needs.prepare.outputs.producer_deferred != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -294,6 +298,7 @@ jobs:
           PREPARE_STARTED_AT: ${{ needs.prepare.outputs.prepare_started_at }}
           PR_NUMBER: ${{ inputs.pr }}
           HEAD_SHA_PIN: ${{ inputs.head_sha }}
+          PRODUCER_DEFERRED: ${{ needs.prepare.outputs.producer_deferred }}
           VERIFY_PR_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
