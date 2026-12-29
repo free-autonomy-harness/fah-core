@@ -7,8 +7,11 @@
   * malformed ref / пустой список после маркера -> invalid, а не «нет
     зависимости»;
   * done = closed + ``harness:done``; open/closed-без-лейбла -> pending;
-  * ошибка API -> error (fail-closed), cross-repo ошибки на publish-пути
-    терпимы (warning), но cross-repo pending блокирует;
+  * ошибка API -> error (fail-closed); на publish-пути (tolerate=True)
+    терпим только 404 по кросс-репо зависимости (warning), но 5xx/403/
+    сетевые/неожиданные ошибки кросс-репо и cross-repo pending блокируют
+    (state=error/pending, ok=False — merge при недоказанной зависимости
+    запрещён);
   * invalid: цикл, self-dependency, PR вместо issue, cap глубины/узлов;
   * кэш payload'ов в рамках инстанса и ``clear_cache``;
   * ``dep_status_detail`` и свойства ``DepStatus``.
@@ -270,17 +273,69 @@ class DependencyCheckerTest(unittest.TestCase):
         status = self.check("Depends-on: #2", api)
         self.assertEqual(status.state, "error")
 
-    def test_cross_repo_error_tolerated_on_publish_path(self) -> None:
+    def test_cross_repo_404_tolerated_on_publish_path(self) -> None:
         api = FakeAPI(errors={("o/other", 5): GitHubError(404, "no access", "url")})
         status = self.check(
             "Depends-on: o/other#5", api, tolerate_cross_repo_errors=True
         )
         self.assertEqual(status.state, "ok")
+        self.assertTrue(status.ok)
         self.assertEqual(status.errors, [])
         self.assertTrue(status.warnings)
+        self.assertEqual(len(api.calls), 1)
         # Без tolerate та же ошибка блокирует.
         blocked = self.check("Depends-on: o/other#5", api)
         self.assertEqual(blocked.state, "error")
+        self.assertFalse(blocked.ok)
+        self.assertTrue(blocked.blocking)
+
+    def test_cross_repo_5xx_blocks_even_with_tolerate(self) -> None:
+        # P1 core-audit5: 500 по кросс-репо зависимости при tolerate=True
+        # не может гаситься в warning: зависимость не доказана -> fail-closed.
+        api = FakeAPI(errors={("o/other", 5): GitHubError(500, "boom", "url")})
+        status = self.check(
+            "Depends-on: o/other#5", api, tolerate_cross_repo_errors=True
+        )
+        self.assertNotEqual(status.state, "ok")
+        self.assertEqual(status.state, "error")
+        self.assertFalse(status.ok)
+        self.assertFalse(status.satisfied)
+        self.assertTrue(status.blocking)
+        self.assertTrue(status.errors)
+        self.assertIn("o/other#5", status.errors[0])
+        self.assertIn("500", status.errors[0])
+        self.assertEqual(status.warnings, [])
+
+    def test_cross_repo_non_404_errors_block_even_with_tolerate(self) -> None:
+        for exc, needle in (
+            (GitHubError(502, "bad gateway", "url"), "502"),
+            (GitHubError(403, "forbidden", "url"), "403"),
+            (GitHubError(429, "rate limit", "url"), "429"),
+            (RuntimeError("mock exploded"), "RuntimeError"),
+            (HarnessError("api down"), "api down"),
+        ):
+            with self.subTest(exc=needle):
+                api = FakeAPI(errors={("o/other", 5): exc})
+                status = self.check(
+                    "Depends-on: o/other#5", api, tolerate_cross_repo_errors=True
+                )
+                self.assertEqual(status.state, "error")
+                self.assertFalse(status.ok)
+                self.assertTrue(status.blocking)
+                self.assertTrue(status.errors)
+                self.assertIn("o/other#5", status.errors[0])
+                self.assertIn(needle, status.errors[0])
+                self.assertEqual(status.warnings, [])
+
+    def test_cross_repo_normal_200_ok_still_works_with_tolerate(self) -> None:
+        api = FakeAPI({("o/other", 5): done_payload(5)})
+        status = self.check(
+            "Depends-on: o/other#5", api, tolerate_cross_repo_errors=True
+        )
+        self.assertEqual(status.state, "ok")
+        self.assertTrue(status.ok)
+        self.assertEqual(status.errors, [])
+        self.assertEqual(status.warnings, [])
 
     def test_same_repo_error_blocks_even_with_tolerate(self) -> None:
         api = FakeAPI(errors={(REPO, 5): GitHubError(500, "boom", "url")})
@@ -288,6 +343,33 @@ class DependencyCheckerTest(unittest.TestCase):
             "Depends-on: #5", api, tolerate_cross_repo_errors=True
         )
         self.assertEqual(status.state, "error")
+
+    def test_same_repo_404_blocks_even_with_tolerate(self) -> None:
+        api = FakeAPI(errors={(REPO, 5): GitHubError(404, "not found", "url")})
+        status = self.check(
+            "Depends-on: #5", api, tolerate_cross_repo_errors=True
+        )
+        self.assertEqual(status.state, "error")
+        self.assertFalse(status.ok)
+        self.assertTrue(status.errors)
+        self.assertEqual(status.warnings, [])
+
+    def test_cross_repo_500_alongside_404_blocks(self) -> None:
+        api = FakeAPI(
+            errors={
+                ("o/other", 5): GitHubError(404, "no access", "url"),
+                ("o/other", 6): GitHubError(500, "boom", "url"),
+            }
+        )
+        status = self.check(
+            "Depends-on: o/other#5, o/other#6",
+            api,
+            tolerate_cross_repo_errors=True,
+        )
+        self.assertEqual(status.state, "error")
+        self.assertFalse(status.ok)
+        self.assertTrue(status.errors)
+        self.assertTrue(status.warnings)
 
     def test_cross_repo_pending_still_blocks_with_tolerate(self) -> None:
         api = FakeAPI({("o/other", 5): issue_payload(5)})

@@ -14,7 +14,8 @@
     позднем gate -> park (fail-closed), merge не вызывается;
   * body=None (пустое тело issue, как его отдаёт GitHub) — не ошибка
     чтения: проверка идёт по пустому телу, park-петли нет;
-  * cross-repo ошибка API на publish-пути терпима, same-repo — блокирует.
+  * на publish-пути терпим только 404 по кросс-репо зависимости; 5xx/
+    прочие ошибки кросс-репо и любые same-repo блокируют merge (park).
 """
 from __future__ import annotations
 
@@ -250,7 +251,7 @@ class PublishEarlyGateTest(unittest.TestCase):
         self.assertEqual(self.run_publish(get_issue), 0)
         self.core.add_labels.assert_called_once_with(CORE, 9, ["harness:publish"])
 
-    def test_cross_repo_api_error_is_tolerated(self) -> None:
+    def test_cross_repo_404_api_error_is_tolerated(self) -> None:
         def get_issue(repo: str, number: int):
             if number == 9:
                 return root_issue("Depends-on: o/other#5")
@@ -261,6 +262,23 @@ class PublishEarlyGateTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.core.add_labels.assert_not_called()
         failure.assert_called_once()
+
+    def test_cross_repo_500_api_error_parks_fail_closed(self) -> None:
+        # P1 core-audit5: 500 по кросс-репо зависимости не должен пропускать
+        # publish дальше (merge при недоказанной зависимости запрещён).
+        def get_issue(repo: str, number: int):
+            if number == 9:
+                return root_issue("Depends-on: o/other#5")
+            raise GitHubError(500, "boom", "url")
+
+        with mock.patch.object(publish_run, "load_meta") as load_meta:
+            code = self.run_publish(get_issue)
+        self.assertEqual(code, 0)
+        load_meta.assert_not_called()
+        self.core.add_labels.assert_called_once_with(CORE, 9, ["harness:publish"])
+        body = self.core.comment.call_args.args[2]
+        self.assertIn("o/other#5", body)
+        self.assertIn("500", body)
 
 
 class PublishLateGateTest(unittest.TestCase):
@@ -459,6 +477,29 @@ class PublishLateGateTest(unittest.TestCase):
         body = core.comment.call_args.args[2]
         self.assertIn("не удалось перечитать issue #9", body)
         self.assertIn("GitHubError", body)
+
+    def test_cross_repo_500_at_late_gate_parks_before_merge(self) -> None:
+        # P1 core-audit5: ошибка API по кросс-репо зависимости между ранним
+        # и поздним gate не должна пропустить merge (недоказанная зависимость).
+        phase = {"late": False}
+
+        def get_issue(repo: str, number: int):
+            if number == 9:
+                return root_issue("Depends-on: o/other#5")
+            if phase["late"]:
+                raise GitHubError(500, "boom", "url")
+            raise GitHubError(404, "no access", "url")
+
+        core, merge, success, failure = self.run_publish(
+            get_issue, mark_before_late=lambda: phase.__setitem__("late", True)
+        )
+        merge.assert_not_called()
+        success.assert_not_called()
+        failure.assert_not_called()
+        core.add_labels.assert_any_call(CORE, 9, ["harness:publish"])
+        body = core.comment.call_args.args[2]
+        self.assertIn("o/other#5", body)
+        self.assertIn("500", body)
 
     def test_null_body_at_late_gate_is_empty_body_not_error(self) -> None:
         # GitHub отдаёт body=None для issue с пустым телом. Если считать это
