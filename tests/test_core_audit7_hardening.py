@@ -18,6 +18,11 @@ from scripts.common import (
 )
 
 BOT = DEFAULT_BOT_LOGIN
+# Глубина, на которой json.loads гарантированно уходит в RecursionError
+# (на Python 3.14 порог ~100k: 20000 парсится без ошибки, и тест был бы
+# вакуумным — extract_marked_json возвращал None из-за isinstance, а
+# load_state падал в HarnessError("state must be a JSON object")).
+DEEP_NESTING = "[" * 100000 + "]" * 100000
 
 
 class ClosedUnmergedPrIsNotSuccessTest(unittest.TestCase):
@@ -89,7 +94,11 @@ class MarkedJsonBoundsTest(unittest.TestCase):
         self.assertIsNone(parse_state_comment(body))
 
     def test_extract_marked_json_deep_nesting_returns_none(self) -> None:
-        body = self._body(PROGRESS_MARKER, "[" * 20000 + "]" * 20000)
+        # Сам парсер обязан падать RecursionError на этой глубине, иначе тест
+        # вакуумный (None вернулся бы из-за isinstance(data, dict)).
+        with self.assertRaises(RecursionError):
+            json.loads(DEEP_NESTING)
+        body = self._body(PROGRESS_MARKER, DEEP_NESTING)
         self.assertIsNone(extract_marked_json(body, PROGRESS_MARKER))
 
     def test_extract_marked_json_valid_still_parses(self) -> None:
@@ -100,6 +109,14 @@ class MarkedJsonBoundsTest(unittest.TestCase):
         bridge = lambda name: '{"alias": ' + "9" * 5000 + "}"  # noqa: E731
         with self.assertRaises(HarnessError):
             load_target("nosuch-audit7-target", bridge=bridge)
+
+    def test_load_target_bridge_deep_nesting_is_harness_error(self) -> None:
+        with self.assertRaises(RecursionError):
+            json.loads(DEEP_NESTING)
+        bridge = lambda name: DEEP_NESTING  # noqa: E731
+        with self.assertRaises(HarnessError) as ctx:
+            load_target("nosuch-audit7-target", bridge=bridge)
+        self.assertNotIsInstance(ctx.exception, RecursionError)
 
     def test_github_invalid_json_huge_int_is_harness_error(self) -> None:
         from scripts.common import GitHub
@@ -124,6 +141,31 @@ class MarkedJsonBoundsTest(unittest.TestCase):
             with self.assertRaises(HarnessError):
                 gh.get("/x")
 
+    def test_github_invalid_json_deep_nesting_is_harness_error(self) -> None:
+        from scripts.common import GitHub
+
+        with self.assertRaises(RecursionError):
+            json.loads(DEEP_NESTING)
+        gh = GitHub(token="t0k")
+        gh.api = "https://api.github.com"
+
+        class Resp:
+            status = 200
+            headers = {}
+
+            def read(self):
+                return DEEP_NESTING.encode()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        with mock.patch("scripts.common._HTTP_OPENER.open", return_value=Resp()):
+            with self.assertRaises(HarnessError):
+                gh.get("/x")
+
 
 class StateLoadJsonBoundsTest(unittest.TestCase):
     def test_huge_int_is_harness_error(self) -> None:
@@ -131,8 +173,13 @@ class StateLoadJsonBoundsTest(unittest.TestCase):
             state_script.load_state('{"iteration": ' + "9" * 5000 + "}")
 
     def test_deep_nesting_is_harness_error(self) -> None:
-        with self.assertRaises(HarnessError):
-            state_script.load_state("[" * 20000 + "]" * 20000)
+        # Без RecursionError json.loads отдал бы list и load_state упал бы в
+        # HarnessError("state must be a JSON object") — мимо нужной ветки.
+        with self.assertRaises(RecursionError):
+            json.loads(DEEP_NESTING)
+        with self.assertRaises(HarnessError) as ctx:
+            state_script.load_state(DEEP_NESTING)
+        self.assertIn("not valid JSON", str(ctx.exception))
 
     def test_infinite_iteration_is_harness_error(self) -> None:
         # 1e999 парсится json.loads в float('inf'): int(inf) -> OverflowError

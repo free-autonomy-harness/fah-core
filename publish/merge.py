@@ -967,9 +967,12 @@ def merge_pr(
     merge изменившегося head запрещён.
 
     Merge 405/409 (base ушёл вперёд / конфликт / PR уже смержен) → обновляем
-    base и повторяем. На 405/409 PR перечитывается: если он уже merged/closed
-    с merge_commit_sha, возвращается успех, а не MergeConflictError. PR при
-    конфликте не закрывается.
+    base и повторяем. На 405/409 PR перечитывается: если он уже merged
+    (merged=true) с merge_commit_sha, возвращается успех, а не
+    MergeConflictError. Закрытый без merge PR (state=closed, merged=false, с
+    непустым merge_commit_sha — им GitHub заполняет и неслитые PR) успехом не
+    считается: закрытый PR → HeadSyncError(pr_closed), иначе MergeError.
+    PR при конфликте не закрывается.
     """
     last_error: Exception | None = None
     head = sha
