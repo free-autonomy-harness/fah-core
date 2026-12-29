@@ -30,7 +30,13 @@ from scripts.common import (
     upsert_progress,
     utcnow,
 )
-from scripts.premerge_gate import fetch_commit_statuses
+from scripts.premerge_gate import (
+    DEFAULT_STATUS_CREATOR,
+    STATUS_CREATOR_ENV,
+    _creator_set,
+    _trusted_status,
+    fetch_commit_statuses,
+)
 
 EXTERNAL_CONTEXT = "external/verify"
 DEFAULT_WORKFLOWS = ("pages build and deployment", "Deploy to GitHub Pages")
@@ -476,21 +482,32 @@ def wait_live_status(
             "live verify target_url is not configured; refusing untrusted "
             "external/verify statuses (merge НЕ откатывается)"
         )
+    # Creator allowlist тот же, что у publish/pr.py и premerge_gate:
+    # HARNESS_STATUS_CREATOR / HARNESS_BOT_LOGIN или дефолтный harness-бот.
+    allowed_creators = _creator_set(
+        env(STATUS_CREATOR_ENV, "") or env("HARNESS_BOT_LOGIN", ""),
+        DEFAULT_STATUS_CREATOR,
+    )
     deadline = time.monotonic() + max(0, int(timeout))
     while time.monotonic() < deadline:
-        # SHA-bound list source (main #266): combined_status остаётся только
-        # fallback'ом внутри helper'а для legacy-doubles. Fallback не привязан
-        # к SHA endpoint'ом, поэтому для него сверяем sha ответа (PR-side
-        # guard от чужого head).
+        # Только SHA-bound list endpoint (creator-bearing): combined-статус
+        # не несёт creator'а и доверенным evidence быть не может. Combined
+        # читаем лишь как defense-in-depth: если он вернул sha, это обязан
+        # быть exact merge SHA (чужой head — отказ, статусы не принимаются).
         statuses = fetch_commit_statuses(api, repo, sha)
         data = api.combined_status(repo, sha) or {}
         api_sha = str(data.get("sha") or "") if isinstance(data, dict) else ""
+        if api_sha and api_sha.casefold() != sha.casefold():
+            time.sleep(max(0, poll))
+            continue
         for item in statuses:
             if not isinstance(item, dict):
                 continue
             if item.get("context") != EXTERNAL_CONTEXT:
                 continue
-            if api_sha and api_sha.casefold() != sha.casefold():
+            # Creator + exact SHA: status обязан быть от доверенного бота и,
+            # если несёт sha, совпадать с merge SHA (endpoint уже привязан).
+            if not _trusted_status(item, repo, sha, allowed_creators):
                 continue
             if not _is_fresh(str(item.get("created_at") or ""), since):
                 continue

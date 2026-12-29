@@ -73,6 +73,26 @@ class HeartbeatTest(unittest.TestCase):
         updated = api.update_comment.call_args.args[2]
         self.assertIn("агент выполняется", updated)
 
+    def test_heartbeat_deletes_only_bot_ledger_comments(self) -> None:
+        """P2: маркер ledger в человеческом комментарии не даёт его удалить."""
+        api = mock.Mock()
+        human = {
+            "id": 101,
+            "body": "<!-- harness-run-ledger v1 -->\nмой текст",
+            "user": {"login": "alice"},
+        }
+        bot = bot_comment("<!-- harness-run-ledger v1 -->\nстарый архив", comment_id=102)
+        progress = bot_comment(render_progress({"agent": {"state": "done"}}), comment_id=103)
+        api.issue_comments.return_value = [human, bot, progress]
+
+        health.heartbeat(
+            api, "o/r", [{"number": 9, "updated_at": "2026-11-30T15:00:00Z"}]
+        )
+
+        deleted = [call.args[1] for call in api.delete_comment.call_args_list]
+        self.assertEqual(deleted, [102])
+        self.assertNotIn(101, deleted)
+
     def test_heartbeat_does_not_resurrect_finished_agent(self) -> None:
         """H7: между чтением и записью work/agent завершил этап."""
         api = mock.Mock()

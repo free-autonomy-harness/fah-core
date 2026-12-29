@@ -106,6 +106,12 @@ def heartbeat(api: GitHub, repo: str, issues: list[dict]) -> None:
         number = int(issue["number"])
         comments = api.issue_comments(repo, number)
         for comment in comments:
+            # Удаляем только legacy ledger-комментарии бота: маркер в теле
+            # человеческого комментария (цитата/подделка) не повод удалять
+            # чужой текст (fail-closed).
+            author = str((comment.get("user") or {}).get("login") or "")
+            if author != bot:
+                continue
             if "<!-- harness-run-ledger v1 -->" in str(comment.get("body") or ""):
                 try:
                     api.delete_comment(repo, int(comment["id"]))

@@ -33,10 +33,17 @@ PREFIX = "/repos/o/harness-sandbox/"
 class FakeAPI:
     """Минимальный contents/git/pr API: файлы в словаре, sha считаем сами."""
 
-    def __init__(self, files: dict[str, str] | None = None, *, external: str = "success") -> None:
+    def __init__(
+        self,
+        files: dict[str, str] | None = None,
+        *,
+        external: str = "success",
+        external_creator: str = "free-autonomy-harness-bot[bot]",
+    ) -> None:
         self.files = dict(files or {})
         self.branch_files: dict[str, dict[str, str]] = {}
         self.external = external
+        self.external_creator = external_creator
         self.external_updated_at = ""
         self.puts: list[tuple[str, dict]] = []
         self.posts: list[tuple[str, dict]] = []
@@ -89,6 +96,7 @@ class FakeAPI:
         return {}
 
     def combined_status(self, repo: str, ref: str) -> dict:
+        # combined-ответ не содержит creator: scaffold обязан его не принимать.
         items = [
             {
                 "context": context,
@@ -110,6 +118,35 @@ class FakeAPI:
                 }
             )
         return {"statuses": items}
+
+    def commit_statuses(self, repo: str, ref: str) -> list[dict]:
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        creator = {"login": "free-autonomy-harness-bot[bot]"}
+        items = [
+            {
+                "context": context,
+                "state": state,
+                "description": description,
+                "created_at": self.status_times.get((sha, context)) or now,
+                "updated_at": self.status_times.get((sha, context)) or now,
+                "creator": creator,
+            }
+            for sha, context, state, description in self.statuses
+            if sha == ref
+        ]
+        if self.external != "none":
+            stamp = self.external_updated_at or now
+            items.append(
+                {
+                    "context": "external/verify",
+                    "state": self.external,
+                    "description": "external",
+                    "created_at": stamp,
+                    "updated_at": stamp,
+                    "creator": {"login": self.external_creator},
+                }
+            )
+        return items
 
     def list_pulls(self, repo: str, *, state: str = "open", head: str | None = None, base: str | None = None) -> list[dict]:
         return list(self.pulls)
@@ -315,6 +352,81 @@ class WaitStatusesTest(unittest.TestCase):
         ok, reason = wait_for_statuses(api, "o/harness-sandbox", "sha", [HARNESS_CONTEXT], timeout=1, poll=1)
         self.assertFalse(ok)
         self.assertIn("timeout", reason)
+
+    def test_untrusted_creator_is_ignored(self) -> None:
+        """P2: external/verify от чужого creator'а не засчитывается."""
+        api = FakeAPI(files(), external="success", external_creator="someone-else")
+        ok, reason = wait_for_statuses(
+            api, "o/harness-sandbox", "sha", ["external/verify"], timeout=1, poll=1
+        )
+        self.assertFalse(ok)
+        self.assertIn("timeout", reason)
+
+    def test_combined_status_without_creator_is_rejected(self) -> None:
+        """P2: combined-статус (без creator) не проходит fail-closed."""
+        class CombinedOnly:
+            def combined_status(self, repo, ref):
+                return {
+                    "statuses": [
+                        {
+                            "context": "external/verify",
+                            "state": "success",
+                            "updated_at": "2026-12-02T00:00:05Z",
+                            # реальный combined-ответ не содержит creator
+                        }
+                    ]
+                }
+        ok, reason = wait_for_statuses(
+            CombinedOnly(), "o/harness-sandbox", "sha", ["external/verify"],
+            timeout=1, poll=1,
+        )
+        self.assertFalse(ok)
+        self.assertIn("timeout", reason)
+
+    def test_empty_timestamp_fails_closed(self) -> None:
+        """P2: статус без updated_at/created_at не пропускает stale-проверку."""
+        class EmptyStampAPI:
+            def commit_statuses(self, repo, ref):
+                return [
+                    {
+                        "context": "external/verify",
+                        "state": "success",
+                        "created_at": "",
+                        "updated_at": "",
+                        "creator": {
+                            "login": "free-autonomy-harness-bot[bot]"
+                        },
+                    }
+                ]
+        ok, reason = wait_for_statuses(
+            EmptyStampAPI(), "o/harness-sandbox", "sha", ["external/verify"],
+            timeout=1, poll=1,
+        )
+        self.assertFalse(ok)
+        self.assertIn("missing-timestamp", reason)
+
+    def test_status_for_other_sha_is_rejected(self) -> None:
+        """P2: per-status sha, не совпадающий с head SHA, не засчитывается."""
+        class ForeignShaAPI:
+            def get(self, path):
+                return None
+            def commit_statuses(self, repo, ref):
+                return [
+                    {
+                        "context": "external/verify",
+                        "state": "success",
+                        "sha": "other-sha",
+                        "created_at": "2026-12-02T00:00:05Z",
+                        "creator": {
+                            "login": "free-autonomy-harness-bot[bot]"
+                        },
+                    }
+                ]
+        ok, reason = wait_for_statuses(
+            ForeignShaAPI(), "o/harness-sandbox", "sha", ["external/verify"],
+            timeout=1, poll=1,
+        )
+        self.assertFalse(ok)
 
     def test_stale_failure_is_ignored(self) -> None:
         api = FakeAPI(files(), external="failure")

@@ -121,6 +121,16 @@ class FakeTarget:
     def combined_status(self, repo, sha):
         return {"sha": self.combined_sha or sha, "statuses": self.statuses}
 
+    def commit_statuses(self, repo, sha):
+        items = []
+        for item in self.statuses:
+            copy = dict(item)
+            copy.setdefault(
+                "creator", {"login": "free-autonomy-harness-bot[bot]"}
+            )
+            items.append(copy)
+        return items
+
     def create_status(self, repo, sha, context, state, description="", target_url=None):
         self.status_calls.append((repo, sha, context, state, description, target_url))
         return dict(self.pending)
@@ -351,6 +361,51 @@ class LiveStatusTest(unittest.TestCase):
             )
             with self.assertRaises(DeploymentTimeout, msg=url):
                 self.wait(api)
+
+    def test_live_rejects_untrusted_creator(self) -> None:
+        """P2: external/verify от чужого creator'а не считается доказательством."""
+        status = {
+            "context": "external/verify",
+            "state": "success",
+            "created_at": "2026-12-14T12:00:05Z",
+            "target_url": TRUSTED_STATUS_URL,
+            "creator": {"login": "some-other-bot[bot]"},
+        }
+        api = FakeTarget(statuses=[status])
+        with self.assertRaises(DeploymentTimeout):
+            self.wait(api)
+        # Тот же статус от harness-бота принимается.
+        status["creator"] = {"login": "free-autonomy-harness-bot[bot]"}
+        api = FakeTarget(statuses=[status])
+        self.assertTrue(self.wait(api))
+
+    def test_live_rejects_combined_only_without_creator(self) -> None:
+        """P2: combined-статус без creator не принимается (нужен list endpoint)."""
+        status = {
+            "context": "external/verify",
+            "state": "success",
+            "created_at": "2026-12-14T12:00:05Z",
+            "target_url": TRUSTED_STATUS_URL,
+        }
+
+        class CombinedOnly(FakeTarget):
+            def commit_statuses(self, repo, sha):
+                return [dict(status)]
+
+        api = CombinedOnly()
+        with self.assertRaises(DeploymentTimeout):
+            self.wait(api)
+
+    def test_live_rejects_foreign_head_even_if_list_has_no_sha(self) -> None:
+        """P2: список привязан к exact merge SHA (combined sha больше не спасает)."""
+        status = {
+            "context": "external/verify",
+            "state": "success",
+            "created_at": "2026-12-14T12:00:05Z",
+            "target_url": TRUSTED_STATUS_URL,
+        }
+        api = FakeTarget(statuses=[status])
+        self.assertTrue(self.wait(api, since="2026-12-14T12:00:00Z"))
 
     def test_live_requires_configured_target_url(self) -> None:
         """Без trusted-префикса не принимается даже trusted-looking статус."""
