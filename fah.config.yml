@@ -108,32 +108,6 @@ unconfirmed:
     enabled: true
     target: manage
     event_type: producer-complete
-  # U6 фаза 2: ревьюер unconfirmed-issue (scripts/unconfirmed_review.py).
-  # Триггер — сам лейбл unconfirmed (плюс schedule/ручной запуск workflow
-  # .github/workflows/unconfirmed-review.yml). Панель Harness2: candidates
-  # параллельных кандидатов с ОДНИМ decision-промптом из файла prompt_path +
-  # ассемблер C со своим вердиктом (assembler_prompt_path); сбой ассемблера →
-  # fail-closed keep без мутаций. Модели — только alias'ы из models: выше
-  # (литералов моделей в коде нет); кандидат i берёт candidate_models[i % n],
-  # пустой элемент не допускается. enabled: false (дефолт) — ревьюер выключен;
-  # мусор в секции/env → fail-closed disabled + redacted warning, ноль мутаций.
-  # Env-оверрайды: HARNESS_UNCONFIRMED_REVIEW_ENABLED,
-  # HARNESS_UNCONFIRMED_REVIEW_CANDIDATES, HARNESS_UNCONFIRMED_REVIEW_TIMEOUT,
-  # HARNESS_UNCONFIRMED_REVIEW_MODELS (алиасы через запятую),
-  # HARNESS_UNCONFIRMED_REVIEW_ASSEMBLER_MODEL,
-  # HARNESS_UNCONFIRMED_REVIEW_PROMPT_PATH,
-  # HARNESS_UNCONFIRMED_REVIEW_ASSEMBLER_PROMPT_PATH.
-  # Секреты провайдера (NVIDIA_API_KEY*) в workflow передаются по allowlist;
-  # выбор имени ключа — существующий селектор scripts/nvidia_key.py.
-  review:
-    enabled: false
-    candidates: 2
-    candidate_models: [snap]
-    assembler_model: snap
-    candidate_timeout_seconds: 60
-    temperature: 0.2
-    prompt_path: scripts/prompts/unconfirmed_review_prompt.md
-    assembler_prompt_path: scripts/prompts/unconfirmed_review_assembler_prompt.md
 
 # Issue watcher (scripts/issue_watcher.py): периодический обход open и
 # недавно закрытых issue fah-core. Триггер — примерно через min_age_days
@@ -157,7 +131,7 @@ issue_watcher:
   activity_window_days: 1
   # Максимум возвратов (resurrect) на issue; на пределе — один escalate.
   max_resurrect_attempts: 3
-  # Лимиты сканирования/API за прогон.
+  # Лимит обрабатываемых issue за прогон.
   max_issues_per_run: 50
   max_pages: 5
   request_timeout: 30

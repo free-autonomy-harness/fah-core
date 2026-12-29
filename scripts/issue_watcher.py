@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Issue-watcher: периодический обход issue fah-core (delete/resurrect/leave).
+"""Issue-watcher: периодический обход issue core-репозитория
+(delete/resurrect/leave).
 
 Слой автоматизирует края жизненного цикла issue (владелец, 29.12): триггер
 примерно через сутки после открытия, если задача не завершена; все пороги,
@@ -85,7 +86,7 @@ ENV_MIN_AGE_DAYS = ENV_PREFIX + "MIN_AGE_DAYS"
 ENV_STALE_DAYS = ENV_PREFIX + "STALE_DAYS"
 ENV_ACTIVITY_WINDOW_DAYS = ENV_PREFIX + "ACTIVITY_WINDOW_DAYS"
 ENV_MAX_RESURRECT_ATTEMPTS = ENV_PREFIX + "MAX_RESURRECT_ATTEMPTS"
-ENV_MAX_ISSUES = ENV_PREFIX + "MAX_ISSUES"
+ENV_MAX_ISSUES_PER_RUN = ENV_PREFIX + "MAX_ISSUES_PER_RUN"
 ENV_MAX_PAGES = ENV_PREFIX + "MAX_PAGES"
 ENV_REQUEST_TIMEOUT = ENV_PREFIX + "REQUEST_TIMEOUT"
 ENV_CLOSED_WINDOW_DAYS = ENV_PREFIX + "CLOSED_WINDOW_DAYS"
@@ -111,7 +112,7 @@ DEFAULT_MIN_AGE_DAYS = 1
 DEFAULT_STALE_DAYS = 90
 DEFAULT_ACTIVITY_WINDOW_DAYS = 1
 DEFAULT_MAX_RESURRECT_ATTEMPTS = 3
-DEFAULT_MAX_ISSUES = 50
+DEFAULT_MAX_ISSUES_PER_RUN = 50
 DEFAULT_MAX_PAGES = 5
 DEFAULT_REQUEST_TIMEOUT = 30
 DEFAULT_CLOSED_WINDOW_DAYS = 30
@@ -186,7 +187,7 @@ class IssueWatcherConfig:
     stale_days: int = DEFAULT_STALE_DAYS
     activity_window_days: int = DEFAULT_ACTIVITY_WINDOW_DAYS
     max_resurrect_attempts: int = DEFAULT_MAX_RESURRECT_ATTEMPTS
-    max_issues: int = DEFAULT_MAX_ISSUES
+    max_issues_per_run: int = DEFAULT_MAX_ISSUES_PER_RUN
     max_pages: int = DEFAULT_MAX_PAGES
     request_timeout: int = DEFAULT_REQUEST_TIMEOUT
     closed_window_days: int = DEFAULT_CLOSED_WINDOW_DAYS
@@ -300,12 +301,10 @@ def load_config(
     if not isinstance(section, Mapping):
         return fail("issue_watcher не mapping — disabled (fail-closed)")
 
-    labels = section.get("labels")
-    labels = _mapping(labels) if labels is not None else {}
-    if section.get("labels") is not None and not isinstance(labels, Mapping):
+    raw_labels = section.get("labels")
+    if raw_labels is not None and not isinstance(raw_labels, Mapping):
         return fail("issue_watcher.labels не mapping — disabled (fail-closed)")
-    if not isinstance(labels, Mapping):
-        return fail("issue_watcher.labels не mapping — disabled (fail-closed)")
+    labels: Mapping[str, Any] = raw_labels if isinstance(raw_labels, Mapping) else {}
 
     # enabled
     env_enabled = _env_text(env_map, ENV_ENABLED)
@@ -335,7 +334,9 @@ def load_config(
     min_age_days, err = setting_int(ENV_MIN_AGE_DAYS, "min_age_days", DEFAULT_MIN_AGE_DAYS)
     if err:
         return fail(err + " — disabled (fail-closed)")
-    stale_days, err = setting_int(ENV_STALE_DAYS, "stale_days", DEFAULT_STALE_DAYS)
+    stale_days, err = setting_int(
+        ENV_STALE_DAYS, "stale_days", DEFAULT_STALE_DAYS, minimum=1
+    )
     if err:
         return fail(err + " — disabled (fail-closed)")
     activity_window_days, err = setting_int(
@@ -351,7 +352,9 @@ def load_config(
     )
     if err:
         return fail(err + " — disabled (fail-closed)")
-    max_issues, err = setting_int(ENV_MAX_ISSUES, "max_issues", DEFAULT_MAX_ISSUES, minimum=1)
+    max_issues_per_run, err = setting_int(
+        ENV_MAX_ISSUES_PER_RUN, "max_issues_per_run", DEFAULT_MAX_ISSUES_PER_RUN, minimum=1
+    )
     if err:
         return fail(err + " — disabled (fail-closed)")
     max_pages, err = setting_int(ENV_MAX_PAGES, "max_pages", DEFAULT_MAX_PAGES, minimum=1)
@@ -369,7 +372,7 @@ def load_config(
         return fail(err + " — disabled (fail-closed)")
     assert None not in (
         min_age_days, stale_days, activity_window_days, max_resurrect_attempts,
-        max_issues, max_pages, request_timeout, closed_window_days,
+        max_issues_per_run, max_pages, request_timeout, closed_window_days,
     )
 
     def setting_bool(
@@ -483,7 +486,7 @@ def load_config(
         stale_days=stale_days,
         activity_window_days=activity_window_days,
         max_resurrect_attempts=max_resurrect_attempts,
-        max_issues=max_issues,
+        max_issues_per_run=max_issues_per_run,
         max_pages=max_pages,
         request_timeout=request_timeout,
         closed_window_days=closed_window_days,
@@ -659,7 +662,7 @@ def decide(
 
     # Умбрелла проекта — вне очереди и вне watcher'а.
     if cfg.label_umbrella in labels:
-        return leave("umbrella harness:project", "umbrella")
+        return leave("umbrella issue", "umbrella")
 
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
@@ -756,7 +759,7 @@ def decide(
                 count_attempt=True,
             )
 
-        # --- DELETE (b): stale, zero comments, no target:/active labels
+        # --- DELETE (b): stale, zero comments, no target/active labels
         if cfg.allow_stale_close and age >= stale:
             has_target = any(
                 label.startswith(cfg.target_label_prefix) for label in labels
@@ -770,7 +773,7 @@ def decide(
             ):
                 reason = (
                     f"open issue старше {cfg.stale_days} дн. без комментариев, "
-                    "target:- и active-лейблов"
+                    f"{cfg.target_label_prefix}- и active-лейблов"
                 )
                 return Decision(
                     action="delete",
@@ -1053,27 +1056,29 @@ def apply_decision(
         _ensure_label(api, repo, label)
     mutated = False
     if decision.action == "resurrect":
+        result = [label for label in current if label not in set(decision.remove_labels)]
+        for label in decision.add_labels:
+            if label not in result:
+                result.append(label)
+        update = getattr(api, "update_issue", None)
         if decision.reopen:
-            update = getattr(api, "update_issue", None)
+            fields: dict[str, Any] = {"state": "open"}
+            if result != current:
+                fields["labels"] = result
             if callable(update):
-                update(repo, number, state="open")
+                update(repo, number, **fields)
             else:
-                api.patch(
-                    f"/repos/{repo}/issues/{number}",
-                    {"state": "open"},
-                )
+                api.patch(f"/repos/{repo}/issues/{number}", fields)
             mutated = True
-        mutated = (
-            _apply_labels(
+        else:
+            mutated = _apply_labels(
                 api, repo, number, current, decision.add_labels, decision.remove_labels
             )
-            or mutated
-        )
         if decision.comment:
             api.comment(repo, number, decision.comment)
         return Outcome(
             number, "resurrect", decision.reason, decision.code,
-            mutated=True, commented=bool(decision.comment),
+            mutated=mutated, commented=bool(decision.comment),
         )
 
     if decision.action == "delete":
@@ -1217,7 +1222,7 @@ def run_cycle(
     current = current.astimezone(timezone.utc)
     try:
         open_issues = _list_issues_paged(
-            api, repo, state="open", cfg=cfg, max_issues=cfg.max_issues
+            api, repo, state="open", cfg=cfg, max_issues=cfg.max_issues_per_run
         )
     except Exception as exc:  # noqa: BLE001
         report.fatal_error = _safe_error(exc, api)
@@ -1228,7 +1233,7 @@ def run_cycle(
     closed_issues: list[dict[str, Any]] = []
     try:
         raw_closed = _list_issues_paged(
-            api, repo, state="closed", cfg=cfg, max_issues=cfg.max_issues
+            api, repo, state="closed", cfg=cfg, max_issues=cfg.max_issues_per_run
         )
         for item in raw_closed:
             closed_at = _parse_ts(item.get("closed_at"))
