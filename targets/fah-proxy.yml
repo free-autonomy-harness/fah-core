@@ -3,6 +3,7 @@
 # проверки повторяют CI репозитория (npm ci / typecheck / vitest).
 repo: "free-autonomy-harness/fah-proxy"
 branch: "main"
+agent_dispatch: false
 require_native_ci: true
 require_external_verify: true
 auto_labels: ["allow-tests"]

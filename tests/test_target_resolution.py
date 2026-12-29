@@ -108,5 +108,45 @@ class TargetsDirIsolationTest(unittest.TestCase):
                 self.assertEqual(unknown_target_hint(), "known targets: none")
 
 
+class AgentDispatchFlagTest(unittest.TestCase):
+    """agent_dispatch: явный флаг манифеста, строгий bool, fail-closed."""
+
+    def _write_and_load(self, body: str, alias: str = "t"):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / f"{alias}.yml").write_text(body, encoding="utf-8")
+            with mock.patch.object(common, "TARGETS_DIR", root):
+                return load_target(alias)
+
+    def test_default_true_when_flag_absent(self) -> None:
+        manifest = self._write_and_load("repo: o/r\nbranch: main\n")
+        self.assertIs(manifest["agent_dispatch"], True)
+
+    def test_false_is_preserved(self) -> None:
+        manifest = self._write_and_load(
+            "repo: o/r\nbranch: main\nagent_dispatch: false\n"
+        )
+        self.assertIs(manifest["agent_dispatch"], False)
+
+    def test_garbage_value_fails_closed(self) -> None:
+        for bad in ('"false"', "0", "null", "[false]", "{a: 1}", '"no"'):
+            with self.subTest(bad=bad):
+                with self.assertRaises(HarnessError) as ctx:
+                    self._write_and_load(
+                        f"repo: o/r\nbranch: main\nagent_dispatch: {bad}\n"
+                    )
+                self.assertIn("agent_dispatch", str(ctx.exception))
+
+    def test_infra_manifests_disable_agent_dispatch(self) -> None:
+        for alias in ("fah-manage-settings", "fah-verify", "fah-proxy"):
+            with self.subTest(alias=alias):
+                self.assertIs(load_target(alias)["agent_dispatch"], False)
+
+    def test_agent_targets_keep_agent_dispatch(self) -> None:
+        for alias in ("fain", "work", "core", "fah-docs"):
+            with self.subTest(alias=alias):
+                self.assertIs(load_target(alias)["agent_dispatch"], True)
+
+
 if __name__ == "__main__":
     unittest.main()
