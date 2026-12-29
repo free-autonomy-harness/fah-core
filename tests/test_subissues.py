@@ -364,5 +364,80 @@ class RedirectAuthorizationTest(unittest.TestCase):
         )
 
 
+class RedirectDowngradeTest(unittest.TestCase):
+    """redirect_request: https->http на том же хосте снимает Authorization."""
+
+    def _redirect(self, url: str, newurl: str):
+        handler = subissues.CrossHostRedirectHandler()
+        req = urllib.request.Request(url, headers={"Authorization": "Bearer t0k"})
+        new = handler.redirect_request(req, None, 302, "Found", {}, newurl)
+        self.assertIsNotNone(new)
+        return new
+
+    def test_https_to_http_same_hostname_drops_authorization(self) -> None:
+        new = self._redirect(
+            "https://api.github.com/repos/o/r/issues/1",
+            "http://api.github.com/repos/o/r/issues/1",
+        )
+        self.assertNotIn("Authorization", new.headers)
+        self.assertNotIn("authorization", new.headers)
+
+    def test_https_to_http_same_hostname_and_port_drops_authorization(self) -> None:
+        new = self._redirect(
+            "https://api.github.com:443/repos/o/r/issues/1",
+            "http://api.github.com:443/repos/o/r/issues/1",
+        )
+        self.assertNotIn("Authorization", new.headers)
+
+    def test_cross_host_redirect_drops_authorization(self) -> None:
+        new = self._redirect(
+            "https://api.github.com/repos/o/r/issues/1",
+            "https://objects.githubusercontent.com/blob?sig=x",
+        )
+        self.assertNotIn("Authorization", new.headers)
+
+    def test_same_origin_keeps_authorization(self) -> None:
+        new = self._redirect(
+            "https://api.github.com/repos/o/r/issues/1",
+            "https://api.github.com/repos/o/r/issues/2",
+        )
+        self.assertEqual(new.headers.get("Authorization"), "Bearer t0k")
+
+    def test_default_port_normalized_for_same_origin(self) -> None:
+        new = self._redirect(
+            "https://api.github.com/repos/o/r/issues/1",
+            "https://api.github.com:443/repos/o/r/issues/2",
+        )
+        self.assertEqual(new.headers.get("Authorization"), "Bearer t0k")
+
+    def test_scheme_change_on_same_host_drops_authorization(self) -> None:
+        # Строгое сравнение origin: любая смена схемы снимает токен.
+        new = self._redirect(
+            "http://api.github.com/repos/o/r/issues/1",
+            "https://api.github.com/repos/o/r/issues/2",
+        )
+        self.assertNotIn("Authorization", new.headers)
+
+    def test_invalid_port_fail_closed(self) -> None:
+        # Невалидный/вне диапазона порт не должен совпасть с каноническим origin.
+        self.assertNotEqual(
+            subissues._origin("https://api.github.com:99999"),
+            subissues._origin("https://api.github.com"),
+        )
+        self.assertNotEqual(
+            subissues._origin("https://api.github.com:bad"),
+            subissues._origin("https://api.github.com"),
+        )
+        self.assertNotEqual(
+            subissues._origin("https://api.github.com:99999"),
+            subissues._origin("https://api.github.com:99999"),
+        )
+        new = self._redirect(
+            "https://api.github.com/repos/o/r/issues/1",
+            "https://api.github.com:99999/repos/o/r/issues/2",
+        )
+        self.assertNotIn("Authorization", new.headers)
+
+
 if __name__ == "__main__":
     unittest.main()
