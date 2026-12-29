@@ -299,7 +299,10 @@ def _coerce_news_snapshot(value: Any) -> tuple[Any, bool]:
             if not text.strip():
                 return _MISSING, False
             parsed = json.loads(text)
-        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+        except (ValueError, RecursionError):
+            # ValueError покрывает JSONDecodeError, UnicodeDecodeError
+            # (не-UTF-8 bytes) и лимит 4300 цифр у int; RecursionError —
+            # глубокая вложенность. Это невалидный снимок, не падение.
             return _MISSING, False
         return (_MISSING, False) if _json_too_deep(parsed) else (parsed, True)
     return (_MISSING, False) if _json_too_deep(value) else (value, True)
@@ -596,7 +599,12 @@ def merge_json_three_way(
 
 
 def _show_blob(repo_dir: Path, rev: str, path: str) -> str | None:
-    proc = git(repo_dir, "show", f"{rev}:{path}", check=False)
+    try:
+        proc = git(repo_dir, "show", f"{rev}:{path}", check=False)
+    except UnicodeDecodeError:
+        # git() декодирует stdout как UTF-8: не-UTF-8 blob — невалидный
+        # снимок (fail-closed), а не падение merge.
+        return None
     return proc.stdout if proc.returncode == 0 else None
 
 
@@ -645,7 +653,8 @@ def resolve_generated_conflicts(
                 pr_value = (
                     json.loads(pr_text) if pr_text is not None else _MISSING
                 )
-            except (json.JSONDecodeError, TypeError, RecursionError):
+            except (ValueError, TypeError, RecursionError):
+                # ValueError покрывает JSONDecodeError и лимит 4300 цифр у int.
                 return False
             discard, reason = _news_snapshot_decision(
                 base_value, main_value, pr_value
@@ -667,7 +676,8 @@ def resolve_generated_conflicts(
             base_value = json.loads(base_text) if base_text is not None else _MISSING
             main_value = json.loads(main_text)
             pr_value = json.loads(pr_text) if pr_text is not None else _MISSING
-        except (json.JSONDecodeError, TypeError, RecursionError):
+        except (ValueError, TypeError, RecursionError):
+            # ValueError покрывает JSONDecodeError и лимит 4300 цифр у int.
             return False
         try:
             merged, conflicts = merge_json_three_way(base_value, main_value, pr_value)
@@ -717,7 +727,8 @@ def _apply_main_owned_news_after_rebase(
             base_value = json.loads(base_text) if base_text is not None else _MISSING
             main_value = json.loads(main_text)
             pr_value = json.loads(pr_text) if pr_text is not None else _MISSING
-        except (json.JSONDecodeError, TypeError, RecursionError):
+        except (ValueError, TypeError, RecursionError):
+            # ValueError покрывает JSONDecodeError и лимит 4300 цифр у int.
             _audit_news_decision(path, "refuse", "invalid json snapshot")
             return False
         discard, reason = _news_snapshot_decision(
