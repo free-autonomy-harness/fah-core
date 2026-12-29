@@ -330,6 +330,44 @@ class EventStoreCorruptBytesTest(unittest.TestCase):
             read_events(self.path)
         self.assertIn("symlink", str(raised.exception))
 
+    def test_append_symlink_toctou_is_rejected_by_o_nofollow(self) -> None:
+        # Мутант O_NOFOLLOW->0 выживал: is_symlink()-проверку можно обойти
+        # (гонка подмены после lstat или monkeypatch), и тогда только
+        # O_NOFOLLOW даёт ELOOP. Без него append дописал бы JSON в victim.
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        victim = self.path.parent / "victim.txt"
+        victim.write_bytes(b"ORIGINAL\n")
+        os.symlink(victim, self.path)
+        with mock.patch.object(Path, "is_symlink", lambda _self: False):
+            with self.assertRaises(EventError) as raised:
+                append_event(self.path, {"type": "daily_digest", "title": "Daily"})
+        self.assertIn("symlink", str(raised.exception))
+        self.assertEqual(victim.read_bytes(), b"ORIGINAL\n")
+
+    def test_read_symlink_toctou_is_rejected_by_o_nofollow(self) -> None:
+        # Аналогично для чтения: без O_NOFOLLOW read_events прочитал бы
+        # victim через симлинк, хотя is_symlink-проверка обойдена.
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        victim = self.path.parent / "victim.txt"
+        victim.write_bytes(_line("existing"))
+        os.symlink(victim, self.path)
+        with mock.patch.object(Path, "is_symlink", lambda _self: False):
+            with self.assertRaises(EventError) as raised:
+                read_events(self.path)
+        self.assertIn("symlink", str(raised.exception))
+
+    @unittest.skipUnless(Path("/dev/null").exists(), "/dev/null is required")
+    def test_non_regular_store_is_domain_error(self) -> None:
+        # Мутант S_ISREG выживал: /dev/null (символьное устройство) не
+        # симлинк, и без fstat-проверки read_events отдал бы [] как пустой
+        # store, а append_event «успешно» записал бы событие в устройство.
+        with self.assertRaises(EventError) as raised:
+            read_events(Path("/dev/null"))
+        self.assertIn("not a regular file", str(raised.exception))
+        with self.assertRaises(EventError) as raised:
+            append_event(Path("/dev/null"), {"type": "daily_digest", "title": "Daily"})
+        self.assertIn("not a regular file", str(raised.exception))
+
     def test_append_still_writes_regular_store_byte_for_byte(self) -> None:
         record, created = append_event(
             self.path, {"type": "daily_digest", "title": "Daily"}

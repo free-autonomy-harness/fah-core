@@ -945,6 +945,60 @@ class EnsureTargetFilesystemTest(unittest.TestCase):
         self.assertEqual(outside.read_text(encoding="utf-8"), original)
         self.assertTrue(link.is_symlink())
 
+    def test_read_manifest_symlink_toctou_is_rejected_by_o_nofollow(self) -> None:
+        # Мутант O_NOFOLLOW->0 выживал: при обойдённой is_symlink-проверке
+        # (гонка/подмена) открытие шло по симлинку. Только O_NOFOLLOW даёт
+        # ELOOP -> HarnessError; без него victim был бы прочитан.
+        outside = self.root / "outside.yml"
+        outside.write_text('repo: "o/notes"\nbranch: "main"\n', encoding="utf-8")
+        link = self.root / "notes.yml"
+        link.symlink_to(outside)
+        with mock.patch.object(Path, "is_symlink", lambda _self: False):
+            with self.assertRaises(HarnessError) as raised:
+                target_register._read_manifest_bytes(link, "notes")
+        message = str(raised.exception)
+        self.assertTrue(
+            "симлинк" in message or "symbolic links" in message,
+            message,
+        )
+        self.assertEqual(
+            outside.read_text(encoding="utf-8"),
+            'repo: "o/notes"\nbranch: "main"\n',
+        )
+
+    def test_write_manifest_symlink_toctou_is_rejected_by_o_nofollow(self) -> None:
+        # Аналогично для записи: без O_NOFOLLOW _write_manifest_text
+        # перезаписал бы victim через симлинк при обойдённой проверке.
+        outside = self.root / "outside.yml"
+        original = 'repo: "o/old-notes"\nbranch: "main"\n'
+        outside.write_text(original, encoding="utf-8")
+        link = self.root / "notes.yml"
+        link.symlink_to(outside)
+        with mock.patch.object(Path, "is_symlink", lambda _self: False):
+            with self.assertRaises(HarnessError) as raised:
+                target_register._write_manifest_text(
+                    link, 'repo: "o/new-notes"\nbranch: "main"\n', "notes"
+                )
+        self.assertTrue(
+            "симлинк" in str(raised.exception)
+            or "не удалось записать" in str(raised.exception)
+        )
+        self.assertEqual(outside.read_text(encoding="utf-8"), original)
+
+    @unittest.skipUnless(Path("/dev/null").exists(), "/dev/null is required")
+    def test_non_regular_manifest_is_domain_error(self) -> None:
+        # Мутант S_ISREG выживал: /dev/null — не симлинк, и без fstat
+        # _read_manifest_bytes вернул бы b"", а запись «успешно» ушла бы в
+        # устройство.
+        with self.assertRaises(HarnessError) as raised:
+            target_register._read_manifest_bytes(Path("/dev/null"), "notes")
+        self.assertIn("не обычный файл", str(raised.exception))
+        with self.assertRaises(HarnessError) as raised:
+            target_register._write_manifest_text(
+                Path("/dev/null"), 'repo: "o/notes"\n', "notes"
+            )
+        self.assertIn("не обычный файл", str(raised.exception))
+
     def test_non_finite_manifest_is_domain_error(self) -> None:
         # YAML `.nan`/`.inf` в уже существующем манифесте: status exists ничего
         # не рендерил (render-путь ловил, ensure-путь нет), а --json-out писал
