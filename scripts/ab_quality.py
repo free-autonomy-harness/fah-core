@@ -19,10 +19,14 @@ from typing import Any
 
 
 def load_json_any(path: Path) -> Any:
-    """JSON любого типа или None; битый файл — отсутствие evidence, не crash."""
+    """JSON любого типа или None; битый файл — отсутствие evidence, не crash.
+
+    ValueError покрывает JSONDecodeError/UnicodeDecodeError и лимит 4300 цифр
+    у int; RecursionError — глубокую вложенность (артефакт агента внешний).
+    """
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         return None
 
 

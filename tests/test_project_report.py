@@ -540,7 +540,7 @@ class GitHubRequestHardeningTest(unittest.TestCase):
     def test_foreign_url_with_token_is_refused(self) -> None:
         gh = self._client()
         with mock.patch(
-            "scripts.project_report.urllib.request.urlopen"
+            "scripts.project_report._HTTP_OPENER.open"
         ) as urlopen:
             for url in (
                 "https://evil.example/steal",
@@ -577,7 +577,7 @@ class GitHubRequestHardeningTest(unittest.TestCase):
 
         gh = self._client()
         with mock.patch(
-            "scripts.project_report.urllib.request.urlopen", return_value=HugeResp()
+            "scripts.project_report._HTTP_OPENER.open", return_value=HugeResp()
         ):
             with self.assertRaisesRegex(project_report.GitHubError, "too large"):
                 gh.get_issue("o/r", 1)
@@ -596,7 +596,7 @@ class GitHubRequestHardeningTest(unittest.TestCase):
             io.BytesIO(f"leaked {token_env} and env secret".encode()),
         )
         with mock.patch(
-            "scripts.project_report.urllib.request.urlopen", side_effect=err
+            "scripts.project_report._HTTP_OPENER.open", side_effect=err
         ):
             with mock.patch.dict(
                 os.environ, {"GH_TOKEN": "envsecretvalue1234567890"}, clear=False
