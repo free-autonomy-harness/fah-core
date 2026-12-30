@@ -553,11 +553,16 @@ def parse_marker(body: Any) -> Marker | None:
     error_class = error_class.strip().lower()
     if error_class not in ERROR_CLASSES:
         return None
+    try:
+        pr_number = int(match.group("pr"))
+    except ValueError:
+        # Номер PR из >4300 цифр (внешний маркер issue): мусор → None.
+        return None
     # Канонический вид: без лишних пробелов/экранов.
     raw = f"<!-- unconfirmed:{ref}:{head}:{error_class} -->"
     return Marker(
         repo=f"{match.group('owner')}/{match.group('repo')}",
-        pr=int(match.group("pr")),
+        pr=pr_number,
         head_sha=head,
         error_class=error_class,
         raw=raw,

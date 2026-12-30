@@ -276,8 +276,13 @@ def parse_patch_text(text: str) -> tuple[int, list[str]]:
             continue
         match = _HUNK_RE.match(line)
         if match:
-            old_left = int(match.group(1)) if match.group(1) is not None else 1
-            new_left = int(match.group(2)) if match.group(2) is not None else 1
+            try:
+                old_left = int(match.group(1)) if match.group(1) is not None else 1
+                new_left = int(match.group(2)) if match.group(2) is not None else 1
+            except ValueError:
+                # Заголовок хунка с >4300 цифрами (patch.diff внешний): это
+                # невалидный хунк, строки считаются как вне хунка.
+                old_left = new_left = 0
             continue
         if old_left > 0 or new_left > 0:
             if line.startswith("\\"):  # "\ No newline at end of file"
@@ -364,14 +369,20 @@ def diff_text_size(text: str) -> int | None:
     return parse_patch_text(text)[0]
 
 
-def patch_size_value(value: Any) -> int | None:
+_PATCH_SIZE_MAX_DEPTH = 64
+
+
+def _patch_size_value(value: Any, depth: int = 0) -> int | None:
     """Размер патча из числа, diff-текста, списка фрагментов или diffstat-dict.
 
     Dict: сначала ``total_lines``/``total``/``lines``/``patch_size``, иначе
     ``additions``|``insertions`` + ``deletions`` (оба обязательны). Любой
     нечитаемый фрагмент списка делает весь результат unknown (None), а не
-    частичной суммой.
+    частичной суммой. Вложенность глубже ``_PATCH_SIZE_MAX_DEPTH`` (внешний
+    JSON) → None, а не RecursionError.
     """
+    if depth > _PATCH_SIZE_MAX_DEPTH:
+        return None
     numeric = int_or_none(value)
     if numeric is not None:
         return numeric
@@ -380,7 +391,7 @@ def patch_size_value(value: Any) -> int | None:
     if isinstance(value, list):
         total = 0
         for item in value:
-            size = patch_size_value(item)
+            size = _patch_size_value(item, depth + 1)
             if size is None:
                 return None
             total += size
@@ -389,7 +400,7 @@ def patch_size_value(value: Any) -> int | None:
         return None
     for key in ("total_lines", "total", "lines", "patch_size"):
         if key in value:
-            return patch_size_value(value[key])
+            return _patch_size_value(value[key], depth + 1)
     additions = deletions = None
     for key in ("additions", "insertions"):
         if key in value:
@@ -400,6 +411,11 @@ def patch_size_value(value: Any) -> int | None:
     if additions is not None and deletions is not None:
         return additions + deletions
     return None
+
+
+def patch_size_value(value: Any) -> int | None:
+    """Размер патча из числа, diff-текста, списка фрагментов или diffstat-dict."""
+    return _patch_size_value(value, 0)
 
 
 def patch_size_from_sources(sources: list[dict[str, Any]]) -> int | None:

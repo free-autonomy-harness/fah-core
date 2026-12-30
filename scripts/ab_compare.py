@@ -104,14 +104,54 @@ def redact_text(text: str) -> str:
 
 
 def redact_payload(obj: Any) -> Any:
-    """Рекурсивный redaction произвольной JSON-структуры."""
+    """Итеративный redaction произвольной JSON-структуры.
+
+    Без рекурсии: внешний отчёт с глубокой вложенностью (валидный JSON)
+    не должен ронять compare() RecursionError; каждая строка/ключ всё равно
+    редактируются.
+    """
     if isinstance(obj, str):
         return redact_text(obj)
+    container: Any
     if isinstance(obj, list):
-        return [redact_payload(item) for item in obj]
-    if isinstance(obj, dict):
-        return {redact_text(str(key)): redact_payload(value) for key, value in obj.items()}
-    return obj
+        container = []
+    elif isinstance(obj, dict):
+        container = {}
+    else:
+        return obj
+    stack: list[tuple[Any, Any]] = [(obj, container)]
+    while stack:
+        src, dst = stack.pop()
+        if isinstance(src, list):
+            for item in src:
+                if isinstance(item, str):
+                    dst.append(redact_text(item))
+                elif isinstance(item, list):
+                    child: list[Any] = []
+                    dst.append(child)
+                    stack.append((item, child))
+                elif isinstance(item, dict):
+                    child_map: dict[str, Any] = {}
+                    dst.append(child_map)
+                    stack.append((item, child_map))
+                else:
+                    dst.append(item)
+        else:
+            for key, value in src.items():
+                redacted_key = redact_text(str(key))
+                if isinstance(value, str):
+                    dst[redacted_key] = redact_text(value)
+                elif isinstance(value, list):
+                    child_list: list[Any] = []
+                    dst[redacted_key] = child_list
+                    stack.append((value, child_list))
+                elif isinstance(value, dict):
+                    child_dict: dict[str, Any] = {}
+                    dst[redacted_key] = child_dict
+                    stack.append((value, child_dict))
+                else:
+                    dst[redacted_key] = value
+    return container
 
 
 # ---------------------------------------------------------------- discovery

@@ -260,7 +260,12 @@ def _busy_stream_id(run: Any, *, now_ts: float) -> int | None:
         raise ReviewStreamPayloadError(
             f"lease {lease_id} output.title {title!r} is not exactly 'stream=<N>'"
         )
-    stream = int(match.group(1))
+    try:
+        stream = int(match.group(1))
+    except ValueError:
+        raise ReviewStreamPayloadError(
+            f"lease {lease_id} output.title stream is not a usable integer"
+        ) from None
     if stream < 1:
         return None
     if stream not in STREAM_IDS:
