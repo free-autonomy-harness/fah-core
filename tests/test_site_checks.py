@@ -435,6 +435,38 @@ class LinkProblemsTests(unittest.TestCase):
                 )
 
 
+class RootNormalizationTests(unittest.TestCase):
+    def test_relative_root_normalized_without_false_positives(self) -> None:
+        # Точечная нормализация root: ../site ведёт себя как абсолютный корень
+        # — страницы абсолютные, нет ложного "link leaves the repository".
+        with tempfile.TemporaryDirectory() as tmp:
+            site = Path(tmp) / "site"
+            site.mkdir()
+            (site / "index.html").write_text(
+                '<html><body><a href="about.html">about</a></body></html>',
+                encoding="utf-8",
+            )
+            (site / "about.html").write_text(
+                "<html><body>about</body></html>", encoding="utf-8"
+            )
+            work = Path(tmp) / "work"
+            work.mkdir()
+            prev_cwd = Path.cwd()
+            os.chdir(work)
+            try:
+                relative = entry_pages(Path("../site"))
+                absolute = entry_pages(Path(tmp) / "site")
+                self.assertEqual(
+                    sorted(p.name for p in relative),
+                    sorted(p.name for p in absolute),
+                )
+                self.assertTrue(all(p.is_absolute() for p in relative))
+                self.assertEqual(structure_problems(Path("../site")), [])
+                self.assertEqual(link_problems(Path("../site")), [])
+            finally:
+                os.chdir(prev_cwd)
+
+
 class MainCliTests(unittest.TestCase):
     def test_cli_structure_and_links(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
