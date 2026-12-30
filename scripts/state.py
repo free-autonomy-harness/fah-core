@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -33,16 +35,54 @@ from scripts.common import (  # noqa: E402
 )
 
 
+MAX_STATE_FILE_BYTES = 1024 * 1024
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+
+
+def _read_state_file(path: str) -> str:
+    """Прочитать @файл состояния: только обычный файл без symlink/FIFO, с лимитом.
+
+    read_text() следовал symlink (читал чужой файл) и вешал процесс на FIFO;
+    не-UTF-8 файл давал сырой UnicodeDecodeError мимо HarnessError.
+    """
+    p = Path(path)
+    try:
+        st = p.lstat()
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise OSError("not a regular file")
+        fd = os.open(str(p), os.O_RDONLY | _NOFOLLOW | _NONBLOCK)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                raise OSError("not a regular file")
+            if fst.st_size > MAX_STATE_FILE_BYTES:
+                raise OSError(
+                    f"file too large: {fst.st_size} > {MAX_STATE_FILE_BYTES}"
+                )
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = os.read(fd, min(65536, MAX_STATE_FILE_BYTES + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+                if total > MAX_STATE_FILE_BYTES:
+                    raise OSError(f"file too large: > {MAX_STATE_FILE_BYTES}")
+        finally:
+            os.close(fd)
+        return b"".join(chunks).decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        # FileNotFoundError/PermissionError/симлинк/FIFO/не-UTF-8 не должны
+        # вылетать трейсбеком мимо harness-ошибки.
+        raise HarnessError(f"cannot read state file {path}: {exc}") from exc
+
+
 def load_state(raw: str) -> dict[str, Any]:
     """--state принимает JSON строку или @путь к файлу."""
     if raw.startswith("@"):
-        path = raw[1:]
-        try:
-            text = Path(path).read_text(encoding="utf-8")
-        except OSError as exc:
-            # FileNotFoundError/PermissionError и т.п. не должны вылетать
-            # трейсбеком мимо harness-ошибки.
-            raise HarnessError(f"cannot read state file {path}: {exc}") from exc
+        text = _read_state_file(raw[1:])
     else:
         text = raw
     try:

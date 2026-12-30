@@ -13,9 +13,45 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import os
 import re
+import stat
 from pathlib import Path
 from typing import Any
+
+# Артефакты агента внешние: только обычный файл без symlink/FIFO и с лимитом
+# (read_text следовал symlink и вешал процесс на FIFO).
+MAX_JSON_ANY_BYTES = 4 * 1024 * 1024
+MAX_PATCH_FILE_BYTES = 16 * 1024 * 1024
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+
+
+def _read_regular_bounded(path: Path, max_bytes: int = MAX_JSON_ANY_BYTES) -> bytes:
+    """Прочитать обычный файл без symlink/FIFO и не больше max_bytes."""
+    st = path.lstat()
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise OSError(f"not a regular file: {path}")
+    fd = os.open(str(path), os.O_RDONLY | _NOFOLLOW | _NONBLOCK)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise OSError(f"not a regular file: {path}")
+        if fst.st_size > max_bytes:
+            raise OSError(f"file too large: {fst.st_size} > {max_bytes}")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, max_bytes + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > max_bytes:
+                raise OSError(f"file too large: > {max_bytes}")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
 
 
 def load_json_any(path: Path) -> Any:
@@ -23,9 +59,10 @@ def load_json_any(path: Path) -> Any:
 
     ValueError покрывает JSONDecodeError/UnicodeDecodeError и лимит 4300 цифр
     у int; RecursionError — глубокую вложенность (артефакт агента внешний).
+    Symlink/FIFO/каталог и файлы больше 4 МиБ отклоняются до чтения.
     """
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(_read_regular_bounded(Path(path)).decode("utf-8"))
     except (OSError, ValueError, RecursionError):
         return None
 
@@ -276,20 +313,35 @@ def patch_stats_from_dir(run_dir: Path) -> tuple[int | None, list[str] | None]:
     run_dir = Path(run_dir)
     for name in ("patch.diff", "patch"):
         path = run_dir / name
-        if path.is_file():
-            try:
-                text = path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                return None, None
-            return parse_patch_text(text)
-    partials = sorted(
-        (path for path in run_dir.glob("patch-partial-*.patch") if path.is_file()),
-        key=lambda path: (path.stat().st_mtime, path.name),
-    )
+        try:
+            st = path.lstat()
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return None, None
+        try:
+            text = _read_regular_bounded(path, MAX_PATCH_FILE_BYTES).decode(
+                "utf-8", errors="replace"
+            )
+        except OSError:
+            return None, None
+        return parse_patch_text(text)
+    partials: list[tuple[float, str, Path]] = []
+    for path in run_dir.glob("patch-partial-*.patch"):
+        try:
+            st = path.lstat()
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            continue
+        partials.append((st.st_mtime, path.name, path))
+    partials.sort(key=lambda item: (item[0], item[1]))
     if not partials:
         return None, None
     try:
-        text = partials[-1].read_text(encoding="utf-8", errors="replace")
+        text = _read_regular_bounded(partials[-1][2], MAX_PATCH_FILE_BYTES).decode(
+            "utf-8", errors="replace"
+        )
     except OSError:
         return None, None
     return parse_patch_text(text)
@@ -506,6 +558,14 @@ def review_passed_from_sources(sources: list[dict[str, Any]]) -> bool | None:
 _PR_URL_RE = re.compile(r"/pull/(\d+)(?:[/?#].*)?$")
 
 
+def _safe_pr_number(digits: str) -> int | None:
+    """Номер PR из URL; >4300 цифр (лимит int()) — мусор, а не ValueError."""
+    try:
+        return int(digits)
+    except ValueError:
+        return None
+
+
 def pr_from_sources(
     sources: list[dict[str, Any]],
 ) -> tuple[int | None, bool | None]:
@@ -528,13 +588,17 @@ def pr_from_sources(
             if url_text:
                 match = _PR_URL_RE.search(url_text)
                 if match:
-                    return int(match.group(1)), True
+                    number = _safe_pr_number(match.group(1))
+                    if number is not None:
+                        return number, True
         for key in ("pr_url", "pull_url", "html_url", "url"):
             url_text = str_or_none(source.get(key))
             if url_text:
                 match = _PR_URL_RE.search(url_text)
                 if match:
-                    return int(match.group(1)), True
+                    number = _safe_pr_number(match.group(1))
+                    if number is not None:
+                        return number, True
     return None, None
 
 

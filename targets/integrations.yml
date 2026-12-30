@@ -24,7 +24,7 @@ verify:
     timeout_seconds: 60
   - name: no-client-secrets
     run: |
-      if grep -RInE '(TELEGRAM|NVIDIA|OPENAI|ANTHROPIC)_[A-Z_]*(KEY|TOKEN|SECRET)[[:space:]]*[:=][[:space:]]*["'"'"'][A-Za-z0-9_-]{16,}' \
+      if grep -rInE '(TELEGRAM|NVIDIA|OPENAI|ANTHROPIC)_[A-Z_]*(KEY|TOKEN|SECRET)[[:space:]]*[:=][[:space:]]*["'"'"'][A-Za-z0-9_-]{16,}' \
         --exclude-dir=.git --exclude-dir=__pycache__ . ; then
         echo "hardcoded secret found"; exit 1
       fi

@@ -35,8 +35,9 @@ verify:
   # быть не должно; любые обращения к секретам из клиентского кода/бандла — fail.
   - name: no-client-secrets
     run: |
-      if grep -RInE 'import\.meta\.env\.[A-Z_]*(KEY|TOKEN|SECRET)|VITE_[A-Z_]*(KEY|TOKEN|SECRET)' \
+      if grep -rInE 'import\.meta\.env\.[A-Z_]*(KEY|TOKEN|SECRET)|VITE_[A-Z_]*(KEY|TOKEN|SECRET)' \
         --include='*.js' --include='*.jsx' --include='*.ts' --include='*.tsx' --include='*.html' --include='*.mjs' \
+        --include='*.cjs' --include='*.mts' --include='*.cts' \
         --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=dist \
         --exclude-dir=build --exclude-dir=coverage . ; then
         echo "client-side secret reference found"; exit 1
@@ -44,7 +45,7 @@ verify:
     timeout_seconds: 60
   - name: no-hardcoded-secrets
     run: |
-      if grep -RInE '(TELEGRAM|NVIDIA|OPENAI|ANTHROPIC)_[A-Z_]*(KEY|TOKEN|SECRET)[[:space:]]*[:=][[:space:]]*["'"'"'][A-Za-z0-9_-]{16,}' \
+      if grep -rInE '(TELEGRAM|NVIDIA|OPENAI|ANTHROPIC)_[A-Z_]*(KEY|TOKEN|SECRET)[[:space:]]*[:=][[:space:]]*["'"'"'][A-Za-z0-9_-]{16,}' \
         --exclude-dir=.git --exclude-dir=__pycache__ . ; then
         echo "hardcoded secret found"; exit 1
       fi
