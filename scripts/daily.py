@@ -145,7 +145,7 @@ TEST_USER_LIMIT = 10
 # зеркальный мини-парсер того же блока + тот же хеш-пин карты
 # (REPO_MAP_SHA256 в common.py; расхождение = fail-closed).
 _REPO_MAP_SHA256 = (
-    "610077fd48a4db0ef5d8d0f72ff1cf93118baf4d87a8d18134606542e05fdcc0"
+    "4c3f6fc9ca0d09f0b64d98b0a8904f66f1bed7e7a11831d7bbfb400cf4c2a269"
 )
 
 

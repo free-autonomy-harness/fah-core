@@ -14,6 +14,7 @@ repos:
   docs: fah-docs
   connection: fah-connection
   console: fah-console
+  proxy: fah-proxy
 
 # T33: allowlist операторов ручных workflow_dispatch (scripts/actor_gate.py).
 # Только логины GitHub (публичные идентификаторы, НЕ секреты/токены/ключи).
