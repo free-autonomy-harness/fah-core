@@ -946,6 +946,44 @@ def _audit_badge(audit: dict[str, Any]) -> str:
 _MD_URL_UNSAFE_RE = re.compile(r'[\x00-\x20<>"()\\`]')
 
 
+def _safe_str(value: Any) -> str:
+    """Безопасная строка для рендера: None → "", ValueError → «…».
+
+    Факты дня — JSON из файла дня (внешнее дерево): гигантский int внутри
+    значения/контейнера не должен ронять render_site/render_day_markdown
+    ValueError'ом из int→str.
+    """
+    if value is None:
+        return ""
+    try:
+        return str(value)
+    except (TypeError, ValueError):
+        return "…"
+
+
+def _safe_int(value: Any) -> int:
+    """Целый из недоверенных фактов: мусор/huge-int → 0."""
+    if isinstance(value, bool):
+        return 0
+    try:
+        number = int(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return number if 0 <= number < 10 ** 18 else 0
+
+
+def _dict_items(value: Any) -> list[dict[str, Any]]:
+    """Только dict-элементы списка (не-dict в фактах не роняет рендер)."""
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [item for item in value if isinstance(item, dict)]
+
+
+def _list_items(value: Any) -> list[Any]:
+    """Список для рендера: list/tuple → как есть, иное → []."""
+    return list(value) if isinstance(value, (list, tuple)) else []
+
+
 def _md_esc(text: Any) -> str:
     """Экранировать HTML-метасимволы в markdown-файле дня.
 
@@ -956,7 +994,7 @@ def _md_esc(text: Any) -> str:
     ссылки и списки не ломаются.
     """
     return (
-        str(text or "")
+        _safe_str(text)
         .replace("&", "&amp;")
         .replace("<", "&lt;")
         .replace(">", "&gt;")
@@ -970,7 +1008,7 @@ def _md_url(url: Any) -> str:
     и управляющие символы кодируются, чтобы не разорвать ``[label](url)``
     и не внести raw HTML.
     """
-    raw = str(url or "").strip()
+    raw = _safe_str(url).strip()
     return _MD_URL_UNSAFE_RE.sub(
         lambda match: urllib.parse.quote(match.group(0), safe=""), raw
     )
@@ -1003,7 +1041,7 @@ def render_repo_markdown(group: dict[str, Any], issue_repo: str = "") -> list[st
     alias = str(group.get("alias") or TARGET_CORE_ALIAS)
     lines: list[str] = [f"## {_repo_title(group)}", ""]
     live_url = _md_url(group.get("live_url") or "")
-    founding_issue = int(group.get("founding_issue") or 0)
+    founding_issue = _safe_int(group.get("founding_issue"))
     meta: list[str] = []
     if live_url:
         meta.append(f"живой сайт: {live_url}")
@@ -1013,7 +1051,7 @@ def render_repo_markdown(group: dict[str, Any], issue_repo: str = "") -> list[st
         lines.append("_" + " · ".join(meta) + "_")
         lines.append("")
 
-    tasks = list(group.get("tasks") or [])
+    tasks = _dict_items(group.get("tasks"))
     lines.extend(["### Задачи", ""])
     if tasks:
         for task in tasks:
@@ -1025,7 +1063,7 @@ def render_repo_markdown(group: dict[str, Any], issue_repo: str = "") -> list[st
             if task.get("pr_url"):
                 sha = f" (`{_md_esc(task['merge_sha'])}`)" if task.get("merge_sha") else ""
                 lines.append(f"- PR: {_md_url(task['pr_url'])}{sha}")
-            events = list(task.get("events") or [])
+            events = _dict_items(task.get("events"))
             if events:
                 trail = " → ".join(
                     f"{_md_esc(event.get('kind') or '')} "
@@ -1037,25 +1075,25 @@ def render_repo_markdown(group: dict[str, Any], issue_repo: str = "") -> list[st
             lines.append("")
             lines.append("**Сделано**")
             lines.append("")
-            lines.extend(_bullets([_md_esc(item) for item in task.get("done") or []]))
+            lines.extend(_bullets([_md_esc(item) for item in _list_items(task.get("done"))]))
             lines.append("")
             lines.append("**Проверено**")
             lines.append("")
-            lines.extend(_bullets([_md_esc(item) for item in task.get("verified") or []]))
+            lines.extend(_bullets([_md_esc(item) for item in _list_items(task.get("verified"))]))
             lines.append("")
             lines.append("**Осталось**")
             lines.append("")
-            lines.extend(_bullets([_md_esc(item) for item in task.get("remaining") or []]))
+            lines.extend(_bullets([_md_esc(item) for item in _list_items(task.get("remaining"))]))
             lines.append("")
     else:
         lines.extend(["—", ""])
 
     lines.extend(["### Провалы и найденные баги", ""])
-    failures = list(group.get("failures") or [])
+    failures = _dict_items(group.get("failures"))
     if failures:
         for failure in failures:
             lines.append(
-                f"#### #{_md_esc(failure['number'])} {_md_esc(failure.get('title') or '')}".rstrip()
+                f"#### #{_md_esc(failure.get('number'))} {_md_esc(failure.get('title') or '')}".rstrip()
             )
             lines.append("")
             lines.append(f"- Issue: {_md_url(failure.get('url') or '') or '—'}")
@@ -1065,14 +1103,14 @@ def render_repo_markdown(group: dict[str, Any], issue_repo: str = "") -> list[st
         lines.extend(["—", ""])
 
     lines.extend(["### Вердикты тестирующего юзера", ""])
-    verdicts = list(group.get("verdicts") or [])
+    verdicts = _dict_items(group.get("verdicts"))
     if verdicts:
         lines.append("| вердикт | расхождений | задач | ссылка |")
         lines.append("|---|---|---|---|")
         for verdict in verdicts:
             issue_url = verdict_issue_url(
                 verdict,
-                founding_issue=int(group.get("founding_issue") or 0),
+                founding_issue=_safe_int(group.get("founding_issue")),
                 issue_repo=issue_repo,
             )
             ref = _issue_ref(issue_url)
@@ -1095,9 +1133,9 @@ def render_day_markdown(facts: dict[str, Any]) -> str:
     провалы и вердикты тест-юзера. Фонового шума (прогоны Actions,
     «дневной дайджест») в файле нет.
     """
-    day = str(facts.get("date") or "")
-    issue_repo = str(facts.get("issue_repo") or "")
-    diary_issue = int(facts.get("diary_issue") or 0)
+    day = _safe_str(facts.get("date"))
+    issue_repo = _safe_str(facts.get("issue_repo"))
+    diary_issue = _safe_int(facts.get("diary_issue"))
     lines: list[str] = [
         f"# Хроника {day}",
         "",
@@ -1106,7 +1144,7 @@ def render_day_markdown(facts: dict[str, Any]) -> str:
         "",
     ]
 
-    repos = list(facts.get("repos") or [])
+    repos = _dict_items(facts.get("repos"))
     if repos:
         for group in repos:
             lines.extend(render_repo_markdown(group, issue_repo=issue_repo))
@@ -1213,7 +1251,7 @@ def parse_day_file(path: Path) -> tuple[str, dict[str, Any] | None, str]:
 
 # ------------------------------------------------------------------------ сайт
 def _esc(text: Any) -> str:
-    return html.escape(str(text or ""), quote=True)
+    return html.escape(_safe_str(text), quote=True)
 
 
 def _link(url: str, label: str = "") -> str:
@@ -1250,7 +1288,7 @@ def verdict_issue_url(
         return url
     try:
         founding = int(founding_issue or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         founding = 0
     repo = str(issue_repo or "").strip()
     if founding > 0 and REPO_SLUG_RE.match(repo):
@@ -1282,9 +1320,9 @@ def day_repos(
     repos = facts.get("repos")
     if isinstance(repos, list):
         return [group for group in repos if isinstance(group, dict)]
-    tasks = list(facts.get("tasks") or [])
-    failures = list(facts.get("failures") or [])
-    verdicts = list(facts.get("verdicts") or [])
+    tasks = _dict_items(facts.get("tasks"))
+    failures = _dict_items(facts.get("failures"))
+    verdicts = _dict_items(facts.get("verdicts"))
     if not tasks and not failures and not verdicts:
         return []
     # v1: задачи и провалы относятся к fah-core (v1 не знал про проекты),
@@ -1377,7 +1415,7 @@ def render_site(days: list[dict[str, Any]], *, known: Any = None) -> str:
         live_url = str(meta.get("live_url") or "")
         if live_url:
             extra.append(_link(live_url, "живой сайт"))
-        founding_issue = int(meta.get("founding_issue") or 0)
+        founding_issue = _safe_int(meta.get("founding_issue"))
         if founding_issue:
             extra.append(f"родительское ишью: #{founding_issue}")
         if extra:
@@ -1485,9 +1523,9 @@ def _task_details_html(task: dict[str, Any]) -> str:
     pr_url = str(task.get("pr_url") or "")
     merge_sha = str(task.get("merge_sha") or "")
     sections = (
-        ("Сделано", list(task.get("done") or [])),
-        ("Проверено", list(task.get("verified") or [])),
-        ("Осталось", list(task.get("remaining") or [])),
+        ("Сделано", _list_items(task.get("done"))),
+        ("Проверено", _list_items(task.get("verified"))),
+        ("Осталось", _list_items(task.get("remaining"))),
     )
     body: list[str] = []
     if pr_url:
@@ -1516,12 +1554,14 @@ def _render_day_card(
     ``show_audit=False`` — аудит на этой дате уже показан в другой секции
     (аудит один на день, не по разу на репозиторий).
     """
-    day = str(item.get("date") or "")
+    day = _safe_str(item.get("date"))
     group = item.get("group") or {}
+    if not isinstance(group, dict):
+        group = {}
     anchor = f"d-{alias}-{day}"
-    tasks = list(group.get("tasks") or [])
-    failures = list(group.get("failures") or [])
-    verdicts = list(group.get("verdicts") or [])
+    tasks = _dict_items(group.get("tasks"))
+    failures = _dict_items(group.get("failures"))
+    verdicts = _dict_items(group.get("verdicts"))
     done_count = sum(1 for task in tasks if _task_done(task))
     active_count = len(tasks) - done_count
 
@@ -1562,7 +1602,7 @@ def _render_day_card(
     if tasks:
         parts.append("<h4>Задачи</h4><ul>")
         for task in tasks:
-            title = f"#{task.get('number')} {task.get('title') or ''}".strip()
+            title = f"#{_safe_str(task.get('number'))} {_safe_str(task.get('title'))}".strip()
             link = _link(str(task.get("url") or ""), title)
             status = f" — {_esc(task.get('status') or '')}" if task.get("status") else ""
             parts.append(
@@ -1573,7 +1613,7 @@ def _render_day_card(
     if failures:
         parts.append("<h4>Провалы и найденные баги</h4><ul>")
         for failure in failures:
-            title = f"#{failure.get('number')} {failure.get('title') or ''}".strip()
+            title = f"#{_safe_str(failure.get('number'))} {_safe_str(failure.get('title'))}".strip()
             parts.append(
                 f"<li>{_link(str(failure.get('url') or ''), title)} — "
                 f"{_esc(failure.get('error') or '—')}</li>"
@@ -1581,7 +1621,7 @@ def _render_day_card(
         parts.append("</ul>")
     if verdicts:
         issue_repo = str((item.get("facts") or {}).get("issue_repo") or "")
-        founding_issue = int(group.get("founding_issue") or 0)
+        founding_issue = _safe_int(group.get("founding_issue"))
         parts.append("<h4>Вердикты тестирующего юзера</h4><ul>")
         for verdict in verdicts:
             issue_url = verdict_issue_url(

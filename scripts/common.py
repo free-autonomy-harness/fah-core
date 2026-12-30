@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import base64
+import errno
 import fnmatch
 import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import urllib.error
@@ -119,8 +121,10 @@ def load_fah_config(path: Path | None = None) -> dict:
     try:
         import yaml  # ленивый импорт: common импортируется везде
 
-        with cfg_path.open(encoding="utf-8") as fh:
-            loaded = yaml.safe_load(fh)
+        loaded = yaml.safe_load(
+            _read_nofollow_bytes(cfg_path, MAX_CONFIG_BYTES)
+            .decode("utf-8")
+        )
         if isinstance(loaded, dict):
             data = loaded
     except Exception:
@@ -1838,6 +1842,54 @@ def live_issue_labels(api: Any, repo: str, issue: int) -> set[str]:
         raise HarnessError(f"invalid issue labels for {repo}#{issue}: {exc}") from exc
 
 
+# Лимит локальных YAML-конфигов (fah.config.yml, targets/*.yml): реальные
+# файлы — единицы КБ, 256 КиБ с большим запасом (как module_manifest).
+MAX_CONFIG_BYTES = 256 * 1024
+MAX_MANIFEST_BYTES = 256 * 1024
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+
+
+def _read_nofollow_bytes(path: Path, max_bytes: int | None = None) -> bytes:
+    """Прочитать регулярный файл без следования симлинку и с лимитом байт.
+
+    fah.config.yml и targets/*.yml — файлы рабочего дерева (checkout/PR):
+    симлинк или не обычный файл (каталог/FIFO/устройство) не открываются
+    (lstat + O_NOFOLLOW|O_NONBLOCK + fstat(S_ISREG)), лимит проверяется до
+    чтения целиком; повторная проверка длины ловит гонку роста. Ошибки —
+    ValueError/OSError (вызывающий маппит в свою доменную ошибку).
+    """
+    lst = os.lstat(path)
+    if stat.S_ISLNK(lst.st_mode):
+        raise ValueError(f"{path}: symlink refused (fail-closed)")
+    try:
+        fd = os.open(path, os.O_RDONLY | _NOFOLLOW | _NONBLOCK)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"{path}: symlink refused (fail-closed)") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{path}: not a regular file (fail-closed)")
+        if max_bytes is not None and st.st_size > max_bytes:
+            raise ValueError(
+                f"{path}: file too large ({st.st_size} bytes > {max_bytes})"
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read() if max_bytes is None else fh.read(max_bytes + 1)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if max_bytes is not None and len(raw) > max_bytes:
+        raise ValueError(f"{path}: file too large (> {max_bytes} bytes)")
+    return raw
+
+
 def _manifest_file_data(path: Path) -> dict[str, Any]:
     """Сырой YAML манифеста target'а (без defaults и полной валидации).
 
@@ -1849,7 +1901,10 @@ def _manifest_file_data(path: Path) -> dict[str, Any]:
     except ImportError as exc:  # pragma: no cover
         raise HarnessError("PyYAML is required (pip install -r requirements.txt)") from exc
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        raw = _read_nofollow_bytes(path, MAX_MANIFEST_BYTES)
+        data = yaml.safe_load(raw.decode("utf-8")) or {}
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise HarnessError(f"target {path.stem}: cannot read manifest: {exc}") from exc
     except yaml.YAMLError as exc:
         raise HarnessError(f"target {path.stem}: invalid YAML: {exc}") from exc
     if not isinstance(data, dict):
@@ -2232,13 +2287,14 @@ def read_json(path: str | Path, *, max_bytes: int | None = MAX_JSON_BYTES) -> An
         size = p.stat().st_size
         if size > max_bytes:
             raise ValueError(f"JSON file too large: {size} bytes > {max_bytes}")
-        with p.open("rb") as fh:
-            raw = fh.read(max_bytes + 1)
-        if len(raw) > max_bytes:
-            raise ValueError(f"JSON file too large: > {max_bytes} bytes")
-    else:
-        raw = p.read_bytes()
-    return json.loads(raw.decode("utf-8"))
+    try:
+        raw = _read_nofollow_bytes(p, max_bytes)
+    except OSError as exc:
+        raise ValueError(f"cannot read JSON file: {exc}") from exc
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except RecursionError as exc:
+        raise ValueError("invalid JSON: nesting too deep") from exc
 
 
 def utcnow() -> str:
