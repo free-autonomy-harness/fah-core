@@ -2189,6 +2189,120 @@ class SymlinkSafetyTest(unittest.TestCase):
             self.assertEqual(days[0]["date"], "2026-12-27")
             self.assertEqual(days[0]["path"], "2026-12/2026-12-27.md")
 
+    def test_parse_day_file_rejects_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            root = self._tree(tmp)
+            secret = self._secret(tmp)
+            link = root / "2026-12" / "2026-12-27.md"
+            link.symlink_to(secret)
+            with self.assertRaises(HarnessError):
+                chronicle.parse_day_file(link)
+
+    def test_tree_read_symlink_toctou_is_rejected_by_o_nofollow(self) -> None:
+        # Мутант O_NOFOLLOW->0 выживал: при обойдённом lstat-чеке open пошёл
+        # бы по симлинку и прочитал внешний файл. Только O_NOFOLLOW даёт ELOOP.
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            root = self._tree(tmp)
+            secret = self._secret(tmp)
+            link = root / "2026-12" / "2026-12-27.md"
+            link.symlink_to(secret)
+            with mock.patch.object(
+                chronicle.os, "lstat", return_value=os.stat(secret)
+            ):
+                self.assertIsNone(chronicle._read_regular_nofollow(link))
+            self.assertEqual(secret.read_text(encoding="utf-8"), "OUTSIDE-CONTENT")
+
+
+class BoundedReadsTest(unittest.TestCase):
+    """Файлы дерева хроники — недоверенный вход: лимит размера и глубина JSON."""
+
+    def _day_md(self, json_payload: str) -> str:
+        return (
+            "# Хроника 2026-12-27\n\n"
+            + chronicle.DAY_MARKER
+            + "\n\n```json\n"
+            + json_payload
+            + "\n```\n"
+        )
+
+    def _tree(self, tmp: Path) -> Path:
+        root = tmp / "tree"
+        (root / "2026-12").mkdir(parents=True)
+        return root
+
+    def test_oversized_tree_file_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            root = self._tree(tmp)
+            big = root / "2026-12" / "2026-12-27.md"
+            with big.open("wb") as fh:
+                fh.truncate(chronicle.MAX_TREE_FILE_BYTES + 1)
+            with self.assertRaises(HarnessError):
+                chronicle.collect_tree_files(root, redact=False)
+            with self.assertRaises(HarnessError):
+                chronicle.collect_days(root)
+            with self.assertRaises(HarnessError):
+                chronicle.parse_day_file(big)
+
+    def test_file_at_limit_is_read(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            root = self._tree(tmp)
+            path = root / "2026-12" / "2026-12-27.md"
+            base = self._day_md('{"version": 2, "date": "2026-12-27", "repos": []}')
+            pad = chronicle.MAX_TREE_FILE_BYTES - len(base.encode("utf-8"))
+            path.write_bytes(base.encode("utf-8") + b"\n" * pad)
+            self.assertEqual(path.stat().st_size, chronicle.MAX_TREE_FILE_BYTES)
+            day, facts, raw = chronicle.parse_day_file(path)
+            self.assertEqual(day, "2026-12-27")
+            self.assertEqual(facts["version"], 2)
+            self.assertEqual(raw, base + "\n" * pad)
+            self.assertIn("2026-12/2026-12-27.md", chronicle.collect_tree_files(root))
+
+    def test_deep_json_block_is_rejected_without_traceback(self) -> None:
+        # 150 уровней: raw_decode ещё проходит, depth-guard отвергает блок.
+        deep = "[" * 150 + "1" + "]" * 150
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            path = tmp / "2026-12-27.md"
+            path.write_text(
+                self._day_md('{"version": 2, "x": ' + deep + "}"),
+                encoding="utf-8",
+            )
+            day, facts, _raw = chronicle.parse_day_file(path)
+        self.assertEqual(day, "2026-12-27")
+        self.assertIsNone(facts)
+
+    def test_huge_nesting_bomb_is_rejected_without_recursion_error(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            root = self._tree(tmp)
+            path = root / "2026-12" / "2026-12-27.md"
+            path.write_text(
+                self._day_md('{"version": 2, "x": ' + "[" * 50000),
+                encoding="utf-8",
+            )
+            day, facts, _raw = chronicle.parse_day_file(path)
+            self.assertIsNone(facts)
+            self.assertEqual(chronicle.collect_days(root)[0]["facts"], None)
+
+    def test_json_at_depth_limit_is_accepted(self) -> None:
+        # Cap включительный: dict + (MAX_DAY_JSON_DEPTH - 1) вложенных списков.
+        depth = chronicle.MAX_DAY_JSON_DEPTH - 1
+        nested = "[" * depth + "1" + "]" * depth
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            path = tmp / "2026-12-27.md"
+            path.write_text(
+                self._day_md('{"version": 2, "x": ' + nested + "}"),
+                encoding="utf-8",
+            )
+            _day, facts, _raw = chronicle.parse_day_file(path)
+        self.assertIsNotNone(facts)
+        self.assertEqual(facts["version"], 2)
+
 
 class MarkdownXssEscapeTest(unittest.TestCase):
     """P2: сырой HTML из GitHub-данных не попадает в markdown дня как HTML."""

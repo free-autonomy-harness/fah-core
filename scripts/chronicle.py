@@ -63,10 +63,12 @@ from __future__ import annotations
 
 import argparse
 import base64
+import errno
 import html
 import json
 import os
 import re
+import stat
 import sys
 import urllib.parse
 from datetime import date, datetime, timedelta, timezone
@@ -163,6 +165,88 @@ MANAGED_PATTERNS = (
 )
 
 ISSUE_LIMIT = 200
+
+# Файлы дерева хроники пишет агент/прогон (недоверенный вход): реальный файл
+# дня — единицы-десятки КБ, 4 МиБ с большим запасом. Лимит выровнен с
+# scripts.common.MAX_JSON_BYTES и publish/prepare.MAX_META_BYTES (4 МиБ);
+# больше — fail-closed HarnessError до чтения целиком (как _read_capped).
+MAX_TREE_FILE_BYTES = 4 * 1024 * 1024
+# Глубина JSON-блока фактов в файле дня: реальные факты — 3-5 уровней,
+# 100 как scripts.decision_model.MAX_JSON_DEPTH и publish/prepare.MAX_STR_DEPTH.
+# Глубже — блок отвергается до рендера (без RecursionError в недрах).
+MAX_DAY_JSON_DEPTH = 100
+
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def _read_regular_nofollow(
+    path: Path, *, max_bytes: int = MAX_TREE_FILE_BYTES
+) -> str | None:
+    """Прочитать UTF-8 файл дерева без следования симлинку и с лимитом байт.
+
+    ``rglob``/``is_file``/``read_text`` следуют симлинку и читают файл любого
+    размера. Здесь lstat + O_NOFOLLOW + fstat(S_ISREG): симлинк (в т.ч.
+    подменённый после проверки пути) или не обычный файл не открываются —
+    возвращаем None (для обхода дерева это тот же skip, что у
+    ``_is_safe_tree_path``). Слишком большой файл — fail-closed HarnessError
+    до чтения целиком; повторная проверка длины ловит гонку роста после stat.
+    """
+    lst = os.lstat(path)
+    if stat.S_ISLNK(lst.st_mode):
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | _NOFOLLOW)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOENT):
+            # ELOOP — подмена на симлинк между lstat и open.
+            return None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if st.st_size > max_bytes:
+            raise HarnessError(
+                f"{path}: file too large ({st.st_size} bytes > {max_bytes}; fail-closed)"
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(max_bytes + 1)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if len(raw) > max_bytes:
+        raise HarnessError(
+            f"{path}: file too large (> {max_bytes} bytes; fail-closed)"
+        )
+    return raw.decode("utf-8")
+
+
+_MISSING = object()
+
+
+def _json_too_deep(value: Any, limit: int = MAX_DAY_JSON_DEPTH) -> bool:
+    """Итеративно: превышает ли JSON-значение depth-limit (как в prepare.py).
+
+    Стек итераторов, а не узлов: память O(depth), а не O(width). Без
+    рекурсии и без str()/repr() — на вложенной бомбе проверка дешёвая.
+    """
+    stack: list[tuple[Any, int]] = [(iter((value,)), 0)]
+    while stack:
+        iterator, depth = stack[-1]
+        node = next(iterator, _MISSING)
+        if node is _MISSING:
+            stack.pop()
+        elif depth > limit:
+            return True
+        elif isinstance(node, dict):
+            stack.append((iter(node.values()), depth + 1))
+        elif isinstance(node, (list, tuple)):
+            stack.append((iter(node), depth + 1))
+    return False
 
 
 # --------------------------------------------------------------------- утилиты
@@ -1089,7 +1173,9 @@ def parse_day_file(path: Path) -> tuple[str, dict[str, Any] | None, str]:
     репозиториям) и ``v1`` (уже опубликованные дни — их история не
     переписывается, а сайт продолжает их показывать).
     """
-    raw = Path(path).read_text(encoding="utf-8")
+    raw = _read_regular_nofollow(Path(path))
+    if raw is None:
+        raise HarnessError(f"{path}: not a regular file (symlink rejected; fail-closed)")
     day = Path(path).stem
     haystack = raw
     matches = list(DAY_MARKER_RE.finditer(haystack))
@@ -1109,9 +1195,13 @@ def parse_day_file(path: Path) -> tuple[str, dict[str, Any] | None, str]:
         start = opening.end() + len(re.match(r"\s*", payload[opening.end():]).group(0))
         try:
             facts, end = json.JSONDecoder().raw_decode(payload, start)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
+            # ValueError покрывает JSONDecodeError и лимит 4300 цифр у int;
+            # RecursionError — глубокая вложенность: блок невалиден, не падаем.
             continue
         if not isinstance(facts, dict):
+            continue
+        if _json_too_deep(facts):
             continue
         if not re.match(
             r"\s*`{%d,}[^\S\r\n]*(?:\r?\n|$)" % fence_len, payload[end:]
@@ -1614,8 +1704,14 @@ def collect_tree_files(root: Path, *, redact: bool = True) -> dict[str, str]:
         if any(part.startswith(".") for part in path.relative_to(root).parts):
             continue
         try:
-            content = path.read_text(encoding="utf-8")
+            content = _read_regular_nofollow(path)
+        except HarnessError:
+            raise
         except (OSError, UnicodeDecodeError):
+            continue
+        if content is None:
+            # Симлинк/не обычный файл (в т.ч. подмена между проверкой пути и
+            # open): не читаем, как и прежний skip в обходе дерева.
             continue
         files[rel] = redact_text(content) if redact else content
     return files
