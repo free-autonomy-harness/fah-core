@@ -1965,6 +1965,33 @@ class Harness2TriageTest(unittest.TestCase):
         self.assertEqual(decision["target"], "fain")
         self.assertEqual(len(calls), 1)
 
+    def test_section_without_enabled_uses_single_call(self) -> None:
+        """Секция triage.harness2 без ключа enabled — выключена (fail-closed).
+
+        Отсутствие enabled не должно включать Harness2 по умолчанию: только
+        явный enabled: true (или env-оверрайд) открывает параллельных
+        кандидатов и ассемблера.
+        """
+        calls: list[str] = []
+
+        def fake_call(text, *, model, api_key, **kwargs):
+            calls.append(model)
+            return '{"action": "clarify"}'
+
+        cfg = {
+            "models": {"snap": {"model": "route/snap-model"}},
+            "triage": {
+                "harness2": {"candidates": 2, "candidate_timeout_seconds": 30},
+            },
+        }
+        env = self._env({"NVIDIA_API_KEY": "k-h2-noenabled"})
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(dispatch, "_load_fah_config", return_value=cfg), \
+             mock.patch.object(dispatch, "call_triage_model", side_effect=fake_call):
+            decision = dispatch._llm_triage("Задача")
+        self.assertEqual(decision["action"], "clarify")
+        self.assertEqual(calls, [dispatch.DEFAULT_TRIAGE_MODEL])
+
     def test_section_absent_uses_single_call(self) -> None:
         calls: list[str] = []
 
