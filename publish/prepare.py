@@ -2,8 +2,11 @@
 """publish/prepare: чтение и проверка meta.json от work/agent."""
 from __future__ import annotations
 
+import errno
 import json
+import os
 import re
+import stat
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -23,10 +26,20 @@ MAX_META_BYTES = 4 * 1024 * 1024
 # читают его как файл: guard rule max_patch_bytes = 2 МиБ, 16 МиБ — запас
 # на патч до guard. Больше — fail-closed до git apply/чтения.
 MAX_PATCH_BYTES = 16 * 1024 * 1024
+# harness-state.json пишет агент (корневой файл артефакта, рядом с meta.json):
+# тот же предел, что у meta.json и MAX_JSON_BYTES в common.py.
+HARNESS_STATE_FILE = "harness-state.json"
+MAX_STATE_BYTES = MAX_META_BYTES
+# O_NOFOLLOW закрывает гонку подмены файла симлинком после lstat-проверки.
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
 class _FileTooLarge(ValueError):
     """Файл артефакта больше допустимого лимита."""
+
+
+class _NotRegularFile(ValueError):
+    """Путь артефакта — не обычный файл (каталог/FIFO/устройство)."""
 
 
 def _read_capped(path: Path, max_bytes: int) -> bytes:
@@ -40,6 +53,43 @@ def _read_capped(path: Path, max_bytes: int) -> bytes:
         raise _FileTooLarge(f"{size} bytes > {max_bytes} bytes")
     with path.open("rb") as fh:
         raw = fh.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise _FileTooLarge(f"> {max_bytes} bytes")
+    return raw
+
+
+def _read_regular_nofollow(path: Path, max_bytes: int) -> bytes:
+    """Прочитать обычный файл без следования симлинку и не больше max_bytes.
+
+    Артефакт — вывод недоверенного контейнера: симлинк или не-обычный файл
+    (каталог/FIFO/устройство) отклоняются до open/read. O_NOFOLLOW и
+    fstat(fd) закрывают гонку подмены после lstat; stat/read ловят рост файла
+    после проверки размера. Ошибки — OSError (errno) на сторону вызывающего.
+    """
+    # lstat: сам путь не должен быть симлинком (exists() следует по ссылке);
+    # не-обычный файл (каталог, FIFO, устройство) отсекается ДО open, иначе
+    # open FIFO на чтение заблокировался бы до писателя.
+    mode = path.lstat().st_mode
+    if stat.S_ISLNK(mode):
+        raise OSError(errno.ELOOP, f"{path.name} is a symlink")
+    if not stat.S_ISREG(mode):
+        raise _NotRegularFile(f"{path.name} is not a regular file")
+    fd = os.open(path, os.O_RDONLY | _NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise _NotRegularFile(f"{path.name} is not a regular file")
+        if st.st_size > max_bytes:
+            raise _FileTooLarge(f"{st.st_size} bytes > {max_bytes} bytes")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(max_bytes + 1)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     if len(raw) > max_bytes:
         raise _FileTooLarge(f"> {max_bytes} bytes")
     return raw
@@ -66,6 +116,55 @@ def load_meta(artifact_dir: Path) -> dict[str, Any]:
         raise HarnessError(f"invalid artifact meta.json in {artifact_dir}: {exc}") from exc
     if not isinstance(data, dict):
         raise HarnessError("meta.json must be an object")
+    return data
+
+
+def load_artifact_state(artifact_dir: Path) -> dict[str, Any] | None:
+    """Прочитать harness-state.json из КОРНЯ артефакта (fallback publish).
+
+    fah-work исключил harness-state.json из patch.diff и кладёт авторитетный
+    state агента рядом с meta.json/patch.diff. Файла нет — None (state не
+    прислан, fail-closed остаётся на premerge gate). Симлинк/не-обычный файл,
+    превышение размера, битый JSON, не-объект и глубокая вложенность —
+    доменная ошибка HarnessError (как take_state для state из патча).
+    """
+    path = artifact_dir / HARNESS_STATE_FILE
+    try:
+        raw = _read_regular_nofollow(path, MAX_STATE_BYTES)
+    except FileNotFoundError:
+        # Файла нет (lstat(path) -> ENOENT): state не прислан, fail-closed
+        # остаётся на premerge gate. Битый симлинк сюда не попадает: его
+        # lstat успешен и отклоняется как symlink ниже.
+        return None
+    except _FileTooLarge as exc:
+        raise HarnessError(
+            f"invalid {HARNESS_STATE_FILE}: too large in {artifact_dir} "
+            f"(max {MAX_STATE_BYTES} bytes): {exc}"
+        ) from exc
+    except _NotRegularFile as exc:
+        raise HarnessError(
+            f"invalid {HARNESS_STATE_FILE}: not a regular file"
+        ) from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise HarnessError(
+                f"invalid {HARNESS_STATE_FILE}: symlink is not allowed"
+            ) from exc
+        raise HarnessError(f"invalid {HARNESS_STATE_FILE}: {exc}") from exc
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        # ValueError покрывает JSONDecodeError/UnicodeDecodeError и лимит цифр
+        # int; RecursionError — глубокая вложенность на рекурсивном json.loads.
+        raise HarnessError(f"invalid {HARNESS_STATE_FILE}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise HarnessError(f"{HARNESS_STATE_FILE} must be an object")
+    if _too_deep(data):
+        # Глубокая вложенность из итеративного json.loads (Python 3.14):
+        # дальше state уходит в normalize_state/show/state_comment.
+        raise HarnessError(
+            f"invalid {HARNESS_STATE_FILE}: nested too deeply (limit {MAX_STR_DEPTH})"
+        )
     return data
 
 

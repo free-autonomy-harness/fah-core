@@ -67,6 +67,7 @@ from publish.pr import (  # noqa: E402
 )
 from publish.prepare import (  # noqa: E402
     MAX_ERROR_TEXT,
+    load_artifact_state,
     load_meta,
     load_patch,
     validate_meta,
@@ -2823,6 +2824,14 @@ def publish(args: argparse.Namespace) -> int:
         clone_target(target_repo, base_sha, target_dir, target_token)
         apply_patch(target_dir, patch)
         state = take_state(target_dir)
+        if state is None:
+            # Живой баг 2026-12-28: fah-work исключил harness-state.json из
+            # patch.diff, поэтому авторитетный state агента ищем в корне
+            # артефакта (рядом с meta.json/patch.diff). State из патча имеет
+            # приоритет (обратная совместимость). Отсутствие файла — state
+            # остаётся None (fail-closed premerge gate), битый файл —
+            # HarnessError ниже в общем except -> record_failure.
+            state = load_artifact_state(artifact_dir)
         # Итерация может легально не менять код (только обновить state/проверить
         # интеграцию). Тогда guard на пустом diff падать не должен.
         state_only = state is not None and not has_staged_changes(target_dir)

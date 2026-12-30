@@ -17,6 +17,7 @@ from publish.prepare import (
     _clip as meta_clip,
     _too_deep as meta_too_deep,
     _too_long,
+    load_artifact_state,
     load_meta,
     load_patch,
     validate_meta,
@@ -1067,6 +1068,105 @@ class PublishTest(unittest.TestCase):
                 take_state(self.repo)
         self.assertIn("invalid harness-state.json", str(caught.exception))
         self.assertTrue(path.exists())
+
+    def test_artifact_state_missing_returns_none(self) -> None:
+        artifact = Path(self.tmp.name) / "artifact-empty"
+        artifact.mkdir()
+        self.assertIsNone(load_artifact_state(artifact))
+
+    def test_artifact_state_reads_root_regular_file(self) -> None:
+        artifact = Path(self.tmp.name) / "artifact-ok"
+        artifact.mkdir()
+        (artifact / "harness-state.json").write_text(
+            '{"iteration": 1, "finished": true, "plan": ["a"]}\n', encoding="utf-8"
+        )
+        state = load_artifact_state(artifact)
+        self.assertEqual(state, {"iteration": 1, "finished": True, "plan": ["a"]})
+
+    def test_artifact_state_rejects_invalid_json_and_non_dict(self) -> None:
+        artifact = Path(self.tmp.name) / "artifact-bad"
+        artifact.mkdir()
+        path = artifact / "harness-state.json"
+        bad = [
+            "{broken",
+            "[]",
+            '"text"',
+            "null",
+            '{"a": ' * 100000 + "1" + "}" * 100000,
+        ]
+        if sys.get_int_max_str_digits():
+            bad.append('{"n": ' + "9" * 5000 + "}")
+        for raw in bad:
+            with self.subTest(size=len(raw)):
+                path.write_text(raw, encoding="utf-8")
+                with self.assertRaises(HarnessError) as caught:
+                    load_artifact_state(artifact)
+                self.assertIn("harness-state.json", str(caught.exception))
+
+    def test_artifact_state_rejects_symlink(self) -> None:
+        artifact = Path(self.tmp.name) / "artifact-link"
+        artifact.mkdir()
+        outside = Path(self.tmp.name) / "outside-state.json"
+        outside.write_text('{"finished": true}', encoding="utf-8")
+        (artifact / "harness-state.json").symlink_to(outside)
+        with self.assertRaises(HarnessError) as caught:
+            load_artifact_state(artifact)
+        self.assertIn("symlink", str(caught.exception))
+        # Цель симлинка не прочитана/не изменена.
+        self.assertEqual(outside.read_text(encoding="utf-8"), '{"finished": true}')
+        # Битый симлинк тоже отклоняется, а не трактуется как «файла нет».
+        link = artifact / "harness-state.json"
+        link.unlink()
+        link.symlink_to(Path(self.tmp.name) / "missing-state.json")
+        with self.assertRaises(HarnessError) as caught:
+            load_artifact_state(artifact)
+        self.assertIn("symlink", str(caught.exception))
+
+    def test_artifact_state_toctou_symlink_rejected_by_o_nofollow(self) -> None:
+        # Гонка подмены после lstat: без O_NOFOLLOW open прочитал бы victim.
+        artifact = Path(self.tmp.name) / "artifact-toctou"
+        artifact.mkdir()
+        outside = Path(self.tmp.name) / "victim-state.json"
+        outside.write_text('{"finished": true}', encoding="utf-8")
+        (artifact / "harness-state.json").symlink_to(outside)
+        real_lstat = Path.lstat
+
+        def fake_lstat(self_path: Path, *args: object, **kwargs: object):
+            result = real_lstat(self_path, *args, **kwargs)
+            if self_path.name == "harness-state.json":
+                # Показать обычный файл, хотя на диске симлинк.
+                return os.stat_result(
+                    (0o100644, result.st_ino, result.st_dev, result.st_nlink,
+                     result.st_uid, result.st_gid, result.st_size,
+                     result.st_atime, result.st_mtime, result.st_ctime)
+                )
+            return result
+
+        with mock.patch.object(Path, "lstat", fake_lstat):
+            with self.assertRaises(HarnessError) as caught:
+                load_artifact_state(artifact)
+        self.assertIn("symlink", str(caught.exception))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "dir lstat semantics")
+    def test_artifact_state_rejects_non_regular_file(self) -> None:
+        artifact = Path(self.tmp.name) / "artifact-dir"
+        artifact.mkdir()
+        (artifact / "harness-state.json").mkdir()
+        with self.assertRaises(HarnessError) as caught:
+            load_artifact_state(artifact)
+        self.assertIn("regular file", str(caught.exception))
+
+    def test_artifact_state_oversized_is_harness_error(self) -> None:
+        from publish import prepare
+
+        artifact = Path(self.tmp.name) / "artifact-big"
+        artifact.mkdir()
+        path = artifact / "harness-state.json"
+        path.write_text('{"finished": true}', encoding="utf-8")
+        with mock.patch.object(prepare, "MAX_STATE_BYTES", 8):
+            with self.assertRaises(HarnessError) as caught:
+                prepare.load_artifact_state(artifact)
+        self.assertIn("too large", str(caught.exception))
 
     def test_find_open_pr_ignores_other_base(self) -> None:
         api = mock.Mock()
