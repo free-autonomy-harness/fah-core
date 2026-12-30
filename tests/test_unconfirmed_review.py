@@ -11,8 +11,9 @@
     dropped-лейбл, closed not_planned, redispatch PR, снятие ярлыка PR;
     keep/мусор/сбой ассемблера -> НОЛЬ мутаций;
   * self_check error -> keep без панели; ошибки чтения -> noop;
-  * конфиг: enabled=false по умолчанию, env-оверрайды, мусор -> fail-closed
-    disabled, без литералов моделей, кастомные alias'ы из models:;
+  * конфиг: enabled=true по умолчанию (opt-out через env/конфиг), env-оверрайды,
+    мусор -> fail-closed disabled, без литералов моделей, кастомные alias'ы из
+    models:;
   * redaction: токен ключа не попадает в лог/ошибки;
   * workflow: cron + workflow_dispatch + repository_dispatch, guard main,
     минимальные права, allowlist секретов без toJSON(secrets);
@@ -810,15 +811,33 @@ class PanelContractTest(unittest.TestCase):
 
 
 class ConfigTest(unittest.TestCase):
-    def test_real_config_disabled_by_default(self) -> None:
+    def test_real_config_enabled_by_default(self) -> None:
         raw = load_fah_config()
         review = raw["unconfirmed"]["review"]
-        self.assertIs(review["enabled"], False)
+        self.assertIs(review["enabled"], True)
         self.assertEqual(review["candidates"], 2)
         cfg = ur.load_config(raw, environ={})
-        self.assertFalse(cfg.enabled)
+        self.assertTrue(cfg.enabled, cfg.error)
         self.assertEqual(cfg.error, "")
-        self.assertFalse(cfg.active)
+        self.assertTrue(cfg.active)
+        # Публичный путь загрузчика (config=None, пустой env) — тоже enabled.
+        with mock.patch.dict(os.environ, {}, clear=True):
+            public = ur.load_config()
+        self.assertTrue(public.enabled, public.error)
+        self.assertTrue(public.active)
+
+    def test_empty_env_falls_back_to_config_enabled(self) -> None:
+        raw = load_fah_config()
+        for env in (
+            {},
+            {"HARNESS_UNCONFIRMED_REVIEW_ENABLED": ""},
+            {"HARNESS_UNCONFIRMED_REVIEW_ENABLED": "   "},
+        ):
+            with self.subTest(env=env):
+                cfg = ur.load_config(raw, environ=env)
+                self.assertTrue(cfg.enabled, cfg.error)
+                self.assertEqual(cfg.error, "")
+                self.assertTrue(cfg.active)
 
     def test_section_present_enabled_env(self) -> None:
         cfg = ur.load_config(load_fah_config(), environ=enabled_env())
@@ -880,6 +899,7 @@ class ConfigTest(unittest.TestCase):
         raw = load_fah_config()
         for env in (
             {"HARNESS_UNCONFIRMED_REVIEW_ENABLED": "junk"},
+            {"HARNESS_UNCONFIRMED_REVIEW_ENABLED": "truee"},
             enabled_env(HARNESS_UNCONFIRMED_REVIEW_CANDIDATES="0"),
             enabled_env(HARNESS_UNCONFIRMED_REVIEW_CANDIDATES="abc"),
             enabled_env(HARNESS_UNCONFIRMED_REVIEW_TIMEOUT="-1"),
@@ -896,11 +916,14 @@ class ConfigTest(unittest.TestCase):
         raw = load_fah_config()
         raw = json.loads(json.dumps(raw))
         raw["unconfirmed"]["review"]["enabled"] = True
-        cfg = ur.load_config(
-            raw, environ={"HARNESS_UNCONFIRMED_REVIEW_ENABLED": "false"}
-        )
-        self.assertFalse(cfg.enabled)
-        self.assertEqual(cfg.error, "")
+        for value in ("false", "0"):
+            with self.subTest(value=value):
+                cfg = ur.load_config(
+                    raw, environ={"HARNESS_UNCONFIRMED_REVIEW_ENABLED": value}
+                )
+                self.assertFalse(cfg.enabled)
+                self.assertEqual(cfg.error, "")
+                self.assertFalse(cfg.active)
 
     def test_no_model_literals_or_repo_literals_in_module(self) -> None:
         source = (ROOT / "scripts" / "unconfirmed_review.py").read_text(encoding="utf-8")
@@ -1028,7 +1051,7 @@ class RedactionTest(unittest.TestCase):
             load_fah_config(),
             environ={"NVIDIA_API_KEY": "nvapi-" + "Q" * 26},
         )
-        self.assertFalse(cfg.enabled)
+        self.assertTrue(cfg.enabled, cfg.error)
         review_cfg = config(env=enabled_env(), raw=load_fah_config())
         route = review_cfg.routes["snap"]
         self.assertEqual(ur.select_key(review_cfg, route, 0), "NVIDIA_API_KEY_2")
