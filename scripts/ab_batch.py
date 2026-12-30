@@ -62,12 +62,14 @@ from __future__ import annotations
 
 import argparse
 import base64
+import errno
 import functools
 import hashlib
 import json
 import math
 import os
 import re
+import stat
 import shutil
 import subprocess
 import sys
@@ -87,6 +89,7 @@ from scripts.common import (  # noqa: E402
     GitHub,
     GitHubError,
     HarnessError,
+    MAX_JSON_BYTES,
     canonical_repo,
     issue_labels,
     load_target,
@@ -121,6 +124,66 @@ from scripts.usage import aggregate  # noqa: E402
 DRY_RUN_VAR = "HARNESS_DRY_RUN"
 PIN_VAR = "HERMES_DISABLED_ROUTES"
 MODES = ("baseline", "retrieved")
+
+# Пределы чтения файлов, которые приходят из окружения/артефактов прогона:
+# реальные манифест/отчёт/usage/meta/memory — единицы-десятки КБ. 4 МиБ
+# выровнено с scripts.common.MAX_JSON_BYTES (read_json) и
+# publish/prepare.MAX_META_BYTES / scripts/usage.MAX_USAGE_FILE_BYTES.
+MAX_AB_JSON_BYTES = MAX_JSON_BYTES
+# Подпись openssl (RS256, PKCS#1 v1.5) для RSA-2048 — 256 байт; 64 КиБ с
+# большим запасом на любой RSA-ключ GitHub App. Сигнатура хэшируется целиком
+# или чтение падает fail-closed, префикс никогда не возвращается.
+MAX_SIGNATURE_BYTES = 64 * 1024
+# O_NOFOLLOW закрывает гонку подмены файла симлинком после lstat-проверки.
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def _read_bounded_bytes(path: Path, max_bytes: int) -> bytes:
+    """Прочитать обычный файл без следования симлинку и не больше max_bytes.
+
+    Файлы манифеста/отчёта/артефакта могут прийти из checkout/PR: симлинк
+    или не обычный файл (каталог/FIFO/устройство) отклоняются до open/read
+    (lstat + O_NOFOLLOW + fstat(S_ISREG), как в
+    chronicle._read_regular_nofollow / publish/prepare._read_regular_nofollow).
+    Превышение размера — OSError(errno.EFBIG) до чтения целиком; повторное
+    чтение max_bytes+1 ловит гонку роста после fstat.
+    """
+    lst = path.lstat()
+    if stat.S_ISLNK(lst.st_mode):
+        raise OSError(errno.ELOOP, f"{path.name} is a symlink")
+    if not stat.S_ISREG(lst.st_mode):
+        raise OSError(errno.EINVAL, f"{path.name} is not a regular file")
+    fd = os.open(path, os.O_RDONLY | _NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"{path.name} is not a regular file")
+        if st.st_size > max_bytes:
+            raise OSError(
+                errno.EFBIG,
+                f"{path.name}: file too large "
+                f"({st.st_size} bytes > {max_bytes}; fail-closed)",
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(max_bytes + 1)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if len(raw) > max_bytes:
+        raise OSError(
+            errno.EFBIG,
+            f"{path.name}: file too large (> {max_bytes} bytes; fail-closed)",
+        )
+    return raw
+
+
+def _read_bounded_text(path: Path, max_bytes: int = MAX_AB_JSON_BYTES) -> str:
+    """UTF-8 текст через _read_bounded_bytes (ошибки — OSError/UnicodeDecodeError)."""
+    return _read_bounded_bytes(path, max_bytes).decode("utf-8")
 
 # Реестр arm-фич: закрытый словарь «имя фичи -> что она включает в agent.yml».
 # memory_mode остаётся единственным memory-input: memory-фичи взаимоисключающие,
@@ -198,7 +261,7 @@ def usage_file_has_cost(path: object) -> bool:
     if name is None:
         return False
     try:
-        data = json.loads(Path(name).read_text(encoding="utf-8"))
+        data = json.loads(_read_bounded_text(Path(name)))
     except (OSError, ValueError, RecursionError):
         return False
     if not isinstance(data, dict):
@@ -563,7 +626,15 @@ class AppTokenSource:
                     "AppTokenSource: openssl не смог подписать JWT (нужен openssl в PATH): "
                     + _redact_err((proc.stderr or "").strip())[:300]
                 )
-            return sig_path.read_bytes()
+            # Сигнатура хэшируется/кодируется целиком: _read_bounded_bytes
+            # читает весь файл или падает OSError до возврата (никаких префиксов).
+            try:
+                return _read_bounded_bytes(sig_path, MAX_SIGNATURE_BYTES)
+            except OSError as exc:
+                raise HarnessError(
+                    "AppTokenSource: openssl не смог подписать JWT (sig read: "
+                    + _redact_err(exc)[:300] + ")"
+                ) from exc
 
     # ------------------------------------------------------------- installation
     def _ensure_installation_id(self, api: GitHub) -> int:
@@ -864,7 +935,10 @@ def parse_new_pairs(
 
 def load_pairs_file(path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Прочитать манифест (YAML или JSON) → (pairs, defaults)."""
-    text = path.read_text(encoding="utf-8")
+    try:
+        text = _read_bounded_text(path)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise HarnessError(f"манифест {path}: не читается ({safe_text(exc, 200)})") from exc
     data: Any
     if path.suffix == ".json" or text.lstrip().startswith(("{", "[")):
         data = json.loads(text)
@@ -993,10 +1067,11 @@ def load_report(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {"version": 1, "pairs": []}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(_read_bounded_text(path))
     except (OSError, ValueError, RecursionError) as exc:
         # ValueError покрывает JSONDecodeError/UnicodeDecodeError и лимит
-        # 4300 цифр у int; RecursionError — глубокая вложенность.
+        # 4300 цифр у int; RecursionError — глубокая вложенность; OSError —
+        # в т.ч. превышение MAX_AB_JSON_BYTES и симлинк (fail-closed).
         return _empty_report(
             f"отчёт {path}: не читается ({type(exc).__name__}: {safe_text(exc, 200)})"
         )
@@ -1284,12 +1359,13 @@ class Batch:
         meta: dict[str, Any] = {}
         if meta_path.exists():
             try:
-                loaded_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                loaded_meta = json.loads(_read_bounded_text(meta_path))
             except (ValueError, RecursionError):
                 # ValueError покрывает JSONDecodeError/UnicodeDecodeError и
                 # лимит 4300 цифр у int; RecursionError — глубокая вложенность.
                 metrics["error"] = "artifact: meta.json не парсится"
             except OSError as exc:
+                # OSError — в т.ч. превышение MAX_AB_JSON_BYTES и симлинк.
                 # Каталог вместо файла или нет прав на чтение: артефакт битый,
                 # но сбор метрик не падает.
                 metrics["error"] = _redact_err(f"artifact: meta.json: {exc.strerror or exc}")
@@ -1348,14 +1424,15 @@ class Batch:
             memory: Any = None
             memory_loaded = False
             try:
-                memory = json.loads(memory_path.read_text(encoding="utf-8"))
+                memory = json.loads(_read_bounded_text(memory_path))
                 memory_loaded = True
             except (ValueError, RecursionError):
                 # Битый memory.json не должен ронять сбор метрик.
                 pass
             except OSError as exc:
-                # Каталог вместо файла или нет прав на чтение: как у meta.json,
-                # фиксируем явную ошибку артефакта, а не глушим её.
+                # Каталог вместо файла, нет прав на чтение, превышение
+                # MAX_AB_JSON_BYTES или симлинк: как у meta.json, фиксируем
+                # явную ошибку артефакта, а не глушим её.
                 metrics["error"] = _redact_err(f"artifact: memory.json: {exc.strerror or exc}")
             if isinstance(memory, dict):
                 lesson_ids = memory.get("lesson_ids")

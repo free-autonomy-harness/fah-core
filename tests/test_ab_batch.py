@@ -15,7 +15,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts import ab_batch, slot_lease  # noqa: E402
-from scripts.common import GitHubError, HarnessError  # noqa: E402
+from scripts.common import GitHubError, HarnessError, MAX_JSON_BYTES  # noqa: E402
 
 CORE = "o/fah-core"
 WORK = "o/fah-work"
@@ -246,6 +246,8 @@ class LayoutArtifactGitHub(FakeGitHub):
             elif kind == "unreadable":
                 path.write_text("{}", encoding="utf-8")
                 path.chmod(0)
+            elif isinstance(kind, tuple) and kind[0] == "symlink":
+                path.symlink_to(kind[1])
             else:
                 path.write_text(kind, encoding="utf-8")
         return dest
@@ -2268,6 +2270,201 @@ class ArmFeaturesRunTest(unittest.TestCase):
         # без arm_features в шаблоне сохранённый набор не теряется
         pair = batch._known_new_pair({"pair": "pair14"}, mapping)
         self.assertEqual(ab_batch.pair_features(pair, "retrieved"), ["memory_lessons"])
+
+
+class BoundedReadsTest(unittest.TestCase):
+    """Bounded no-follow reads for ab_batch manifest/report/usage/meta/signature."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def test_limit_aligned_with_core_read_json(self):
+        self.assertEqual(ab_batch.MAX_AB_JSON_BYTES, MAX_JSON_BYTES)
+
+    def _symlink(self, name: str, target_name: str) -> Path:
+        target = self.root / target_name
+        target.write_text("{}", encoding="utf-8")
+        link = self.root / name
+        link.symlink_to(target)
+        return link
+
+    def test_manifest_oversized_is_clean_harness_error(self):
+        path = self.root / "m.yml"
+        body = "pairs:\n  - {pair: pair11, baseline: 46, retrieved: 47}\n"
+        path.write_text(
+            body + "#" * (ab_batch.MAX_AB_JSON_BYTES + 1), encoding="utf-8"
+        )
+        with self.assertRaises(HarnessError) as ctx:
+            ab_batch.load_pairs_file(path)
+        msg = str(ctx.exception)
+        self.assertIn("манифест", msg)
+        self.assertIn("не читается", msg)
+        self.assertIn("file too large", msg)
+
+    def test_manifest_symlink_is_rejected_not_followed(self):
+        outside = self.root / "outside.yml"
+        outside.write_text(
+            "pairs:\n  - {pair: pair11, baseline: 46, retrieved: 47}\n",
+            encoding="utf-8",
+        )
+        link = self.root / "m.yml"
+        link.symlink_to(outside)
+        with self.assertRaises(HarnessError) as ctx:
+            ab_batch.load_pairs_file(link)
+        self.assertIn("манифест", str(ctx.exception))
+        self.assertIn("symlink", str(ctx.exception))
+
+    def test_manifest_at_limit_parses_identically(self):
+        base = (
+            "target: fain\n"
+            "pairs:\n"
+            "  - {pair: pair11, baseline: 46, retrieved: 47}\n"
+        )
+        small = self.root / "small.yml"
+        small.write_text(base, encoding="utf-8")
+        exact_text = base.replace("pair11", "pair11")
+        pad = ab_batch.MAX_AB_JSON_BYTES - len(base.encode("utf-8"))
+        self.assertGreater(pad, 0)
+        exact_text = base + "#" * (pad - 1) + "\n"
+        self.assertEqual(
+            len(exact_text.encode("utf-8")), ab_batch.MAX_AB_JSON_BYTES
+        )
+        exact = self.root / "exact.yml"
+        exact.write_text(exact_text, encoding="utf-8")
+        self.assertEqual(
+            ab_batch.load_pairs_file(exact), ab_batch.load_pairs_file(small)
+        )
+
+    def test_report_oversized_is_skipped_cleanly(self):
+        path = self.root / "report.json"
+        path.write_text(
+            '{"version": 1, "pairs": []}' + " " * (ab_batch.MAX_AB_JSON_BYTES + 1),
+            encoding="utf-8",
+        )
+        report = ab_batch.load_report(path)
+        self.assertEqual(report["pairs"], [])
+        self.assertTrue(
+            any("не читается" in w and "too large" in w
+                for w in report.get("warnings") or []),
+            report.get("warnings"),
+        )
+
+    def test_report_symlink_is_skipped_cleanly(self):
+        link = self._symlink("report.json", "real.json")
+        report = ab_batch.load_report(link)
+        self.assertEqual(report["pairs"], [])
+        self.assertTrue(
+            any("не читается" in w for w in report.get("warnings") or []),
+            report.get("warnings"),
+        )
+
+    def test_usage_oversized_and_symlink_are_not_cost(self):
+        big = self.root / "usage-big.json"
+        big.write_text(
+            '{"estimated_cost_usd": 1.0}'
+            + " " * (ab_batch.MAX_AB_JSON_BYTES + 1),
+            encoding="utf-8",
+        )
+        self.assertFalse(ab_batch.usage_file_has_cost(str(big)))
+        link = self._symlink("usage-link.json", "usage-real.json")
+        self.assertFalse(ab_batch.usage_file_has_cost(str(link)))
+
+    def test_usage_at_limit_is_cost(self):
+        prefix = '{"estimated_cost_usd": 1.0'
+        suffix = "}"
+        pad = ab_batch.MAX_AB_JSON_BYTES - len(prefix) - len(suffix)
+        raw = (prefix + " " * pad + suffix).encode("utf-8")
+        self.assertEqual(len(raw), ab_batch.MAX_AB_JSON_BYTES)
+        path = self.root / "usage-exact.json"
+        path.write_bytes(raw)
+        self.assertTrue(ab_batch.usage_file_has_cost(str(path)))
+
+    def _collect(self, layout):
+        api = LayoutArtifactGitHub(layout)
+        batch = ab_batch.Batch(api, make_config(self.tmp.name, pairs=[]))
+        return batch.collect_metrics(570)
+
+    def test_meta_oversized_uses_existing_oserror_path(self):
+        layout = {
+            "meta.json": make_meta()
+            + " " * (ab_batch.MAX_AB_JSON_BYTES + 1),
+        }
+        metrics = self._collect(layout)
+        self.assertTrue(metrics["error"].startswith("artifact: meta.json:"))
+        self.assertIn("too large", metrics["error"])
+        self.assertIsNone(metrics["attempts"])
+
+    def test_memory_oversized_uses_existing_oserror_path(self):
+        layout = {
+            "meta.json": make_meta(),
+            "memory.json": '{"lesson_ids": []}'
+            + " " * (ab_batch.MAX_AB_JSON_BYTES + 1),
+        }
+        metrics = self._collect(layout)
+        self.assertTrue(metrics["error"].startswith("artifact: memory.json:"))
+        self.assertIn("too large", metrics["error"])
+        self.assertIsNone(metrics["lessons"])
+
+    def test_meta_symlink_not_followed(self):
+        target = self.root / "secret-meta.json"
+        target.write_text(make_meta(), encoding="utf-8")
+        layout = {"meta.json": ("symlink", str(target))}
+        metrics = self._collect(layout)
+        self.assertTrue(metrics["error"].startswith("artifact: meta.json:"))
+        self.assertIsNone(metrics["attempts"])
+
+    def test_meta_at_limit_parses_identically(self):
+        meta = make_meta()
+        raw = meta.encode("utf-8")
+        exact = raw + b" " * (ab_batch.MAX_AB_JSON_BYTES - len(raw))
+        self.assertEqual(len(exact), ab_batch.MAX_AB_JSON_BYTES)
+        default_metrics = BatchBoundsHelper.collect(meta)
+        exact_metrics = BatchBoundsHelper.collect(exact.decode("utf-8"))
+        self.assertEqual(exact_metrics, default_metrics)
+
+    def test_oversized_signature_fails_closed_not_prefix(self):
+        source = ab_batch.AppTokenSource(
+            "1", "key", [CORE], signer=lambda d: b"s"
+        )
+
+        def fake_run(cmd, **kwargs):
+            out = Path(cmd[cmd.index("-out") + 1])
+            out.write_bytes(b"x" * (ab_batch.MAX_SIGNATURE_BYTES + 1))
+            return mock.Mock(returncode=0, stderr="")
+
+        with mock.patch.object(ab_batch.subprocess, "run", fake_run):
+            with self.assertRaises(HarnessError) as ctx:
+                source._sign_rs256(b"payload")
+        self.assertIn("openssl", str(ctx.exception))
+        self.assertIn("too large", str(ctx.exception))
+
+    def test_signature_at_limit_returned_whole(self):
+        source = ab_batch.AppTokenSource(
+            "1", "key", [CORE], signer=lambda d: b"s"
+        )
+        payload = b"y" * ab_batch.MAX_SIGNATURE_BYTES
+
+        def fake_run(cmd, **kwargs):
+            out = Path(cmd[cmd.index("-out") + 1])
+            out.write_bytes(payload)
+            return mock.Mock(returncode=0, stderr="")
+
+        with mock.patch.object(ab_batch.subprocess, "run", fake_run):
+            self.assertEqual(source._sign_rs256(b"payload"), payload)
+
+
+class BatchBoundsHelper:
+    """Минимальный wrapper для сбора метрик с произвольным meta.json."""
+
+    @staticmethod
+    def collect(meta_text: str) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            api = FakeGitHub()
+            api.artifacts[571] = {"meta.json": meta_text}
+            batch = ab_batch.Batch(api, make_config(tmp, pairs=[]))
+            return batch.collect_metrics(571)
 
 
 if __name__ == "__main__":
