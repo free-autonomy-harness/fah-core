@@ -23,6 +23,7 @@ NVIDIA_API_KEY_2/4/6… — с Q1 не смешивается, а в core кон
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
@@ -40,6 +41,34 @@ _MAX_KEY_INDEX = 16
 _KEY_RE = re.compile(r"NVIDIA_API_KEY_([0-9]+)$")
 
 _QUEUES = ("issue", "service")
+
+# Предел размера операторского конфига (--config): реальный fah.config.yml —
+# единицы-десятки КБ, 256 КиБ с запасом. Выровнено с
+# scripts/module_manifest.MAX_MANIFEST_BYTES (и daily.MAX_CONFIG_BYTES);
+# операторский локальный файл: только size cap, symlink-семантика прежняя.
+MAX_CONFIG_BYTES = 256 * 1024
+
+
+def _read_config_text(path: Path) -> str:
+    """Прочитать UTF-8 конфиг не больше MAX_CONFIG_BYTES (stat + cap+1).
+
+    Превышение — OSError(errno.EFBIG) до open/read; main маппит OSError в
+    ValueError «config ... is not readable» без текста конфига.
+    """
+    size = path.stat().st_size
+    if size > MAX_CONFIG_BYTES:
+        raise OSError(
+            errno.EFBIG,
+            f"{path.name}: file too large ({size} bytes > {MAX_CONFIG_BYTES}; fail-closed)",
+        )
+    with path.open("rb") as fh:
+        raw = fh.read(MAX_CONFIG_BYTES + 1)
+    if len(raw) > MAX_CONFIG_BYTES:
+        raise OSError(
+            errno.EFBIG,
+            f"{path.name}: file too large (> {MAX_CONFIG_BYTES} bytes; fail-closed)",
+        )
+    return raw.decode("utf-8")
 
 
 def _secret_value(secrets: Mapping[str, object], name: str) -> str:
@@ -152,7 +181,7 @@ def main() -> int:
         if not isinstance(secrets, dict):
             raise ValueError("ALL_SECRETS_JSON must be a JSON object")
         try:
-            config = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
+            config = yaml.safe_load(_read_config_text(Path(args.config)))
         except yaml.YAMLError:
             # Текст ошибки PyYAML может процитировать строку конфига — не выводим его.
             raise ValueError(f"config {args.config} is not valid YAML") from None

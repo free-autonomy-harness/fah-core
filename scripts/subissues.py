@@ -22,6 +22,10 @@ USER_AGENT = "free-autonomy-harness"
 API_VERSION = "2022-11-28"
 ACCEPT = "application/vnd.github+json"
 REQUEST_TIMEOUT = 30
+# Предел тела ответа GitHub API: ответы — единицы-десятки КБ, 4 МиБ — тот же
+# запас, что scripts.common.MAX_JSON_BYTES (read_json) и
+# publish/prepare.MAX_META_BYTES / scripts/diary_archive.MAX_RESPONSE_BYTES.
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
 PRIORITY_DEFAULT = "normal"
 
@@ -121,11 +125,16 @@ class GitHub:
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with _HTTP_OPENER.open(req, timeout=REQUEST_TIMEOUT) as resp:
-                body = resp.read()
+                body = resp.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as exc:
             raise SubissueError(f"GitHub API {exc.code}") from exc
         except urllib.error.URLError as exc:
             raise SubissueError(f"GitHub API network error for {url}: {exc.reason}") from exc
+        if len(body) > MAX_RESPONSE_BYTES:
+            # Ответ больше лимита не разбираем: fail-closed, а не OOM.
+            raise SubissueError(
+                f"GitHub API response for {url} exceeds {MAX_RESPONSE_BYTES} bytes"
+            )
         if not body:
             return None
         try:
