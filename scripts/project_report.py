@@ -451,7 +451,10 @@ _NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 
 def _read_manifest_text(path: Path) -> str:
     """Прочитать манифест без следования симлинку и не больше лимита."""
-    lst = os.lstat(path)
+    try:
+        lst = os.lstat(path)
+    except OSError as exc:
+        raise GitHubError(f"cannot stat {path}: {exc}") from exc
     if stat.S_ISLNK(lst.st_mode):
         raise GitHubError(f"{path}: symlink refused (fail-closed)")
     try:
@@ -461,16 +464,22 @@ def _read_manifest_text(path: Path) -> str:
             raise GitHubError(f"{path}: symlink refused (fail-closed)") from exc
         raise GitHubError(f"cannot read {path}: {exc}") from exc
     try:
-        st = os.fstat(fd)
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            raise GitHubError(f"cannot stat {path}: {exc}") from exc
         if not stat.S_ISREG(st.st_mode):
             raise GitHubError(f"{path}: not a regular file (fail-closed)")
         if st.st_size > MAX_MANIFEST_BYTES:
             raise GitHubError(
                 f"{path}: file too large ({st.st_size} bytes > {MAX_MANIFEST_BYTES})"
             )
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            raw = fh.read(MAX_MANIFEST_BYTES + 1)
+        try:
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                raw = fh.read(MAX_MANIFEST_BYTES + 1)
+        except OSError as exc:
+            raise GitHubError(f"cannot read {path}: {exc}") from exc
     finally:
         if fd >= 0:
             try:
@@ -496,6 +505,29 @@ def _manifest_int(value: Any) -> int:
     return number if 0 <= number < 10 ** 18 else 0
 
 
+def _manifest_str(value: Any, path: Path, field: str, default: str = "") -> str:
+    """Строковое поле манифеста: huge-int (>4300 цифр) → GitHubError.
+
+    ``str(int)`` в Python 3.11+ кидает ValueError на int длиннее лимита
+    int→str; сырой ValueError не должен уходить мимо доменной ошибки.
+    """
+    if not value:
+        return default
+    try:
+        return str(value)
+    except (TypeError, ValueError) as exc:
+        raise GitHubError(
+            f"{path}: field {field!r} is not a valid string: {type(exc).__name__}"
+        ) from exc
+
+
+def _safe_exc_text(exc: BaseException, limit: int = 200) -> str:
+    try:
+        return str(exc)[:limit]
+    except (TypeError, ValueError):
+        return type(exc).__name__
+
+
 def load_projects(targets_dir: Path) -> list[dict[str, Any]]:
     """Манифесты target-проектов: alias, repo, founding_issue, url (если есть)."""
     try:
@@ -510,7 +542,8 @@ def load_projects(targets_dir: Path) -> list[dict[str, Any]]:
             doc = yaml.safe_load(text) or {}
         except (yaml.YAMLError, ValueError, RecursionError) as exc:
             raise GitHubError(
-                f"cannot parse {path}: {type(exc).__name__}: {str(exc)[:200]}"
+                f"cannot parse {path}: {type(exc).__name__}: "
+                f"{_safe_exc_text(exc)}"
             ) from exc
         if not isinstance(doc, dict) or not doc.get("repo"):
             continue
@@ -522,13 +555,19 @@ def load_projects(targets_dir: Path) -> list[dict[str, Any]]:
         if not isinstance(deployment, dict):
             deployment = {}
         projects.append({
-            "alias": str(doc.get("alias") or path.stem),
-            "repo": str(doc["repo"]),
+            "alias": _manifest_str(
+                doc.get("alias"), path, "alias", default=path.stem
+            ),
+            "repo": _manifest_str(doc["repo"], path, "repo"),
             # SPEC.md читается с ветки проекта из манифеста (как test_user
             # --spec-branch), а не с угаданного main.
-            "branch": str(doc.get("branch") or "main"),
+            "branch": _manifest_str(
+                doc.get("branch"), path, "branch", default="main"
+            ),
             "founding_issue": _manifest_int(doc.get("founding_issue")),
-            "url": str(deployment.get("url") or ""),
+            "url": _manifest_str(
+                deployment.get("url"), path, "deployment.url"
+            ),
         })
     return projects
 

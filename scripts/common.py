@@ -2284,7 +2284,11 @@ def read_json(path: str | Path, *, max_bytes: int | None = MAX_JSON_BYTES) -> An
     if max_bytes is not None:
         if max_bytes < 0:
             raise ValueError(f"max_bytes must be non-negative: {max_bytes}")
-        size = p.stat().st_size
+        try:
+            size = p.stat().st_size
+        except OSError as exc:
+            # Файл исчез/битый симлинк: доменная ошибка, не сырой OSError.
+            raise ValueError(f"cannot read JSON file: {exc}") from exc
         if size > max_bytes:
             raise ValueError(f"JSON file too large: {size} bytes > {max_bytes}")
     try:

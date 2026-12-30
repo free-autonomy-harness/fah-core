@@ -228,6 +228,18 @@ jobs:
           ref: main
           persist-credentials: false
 
+      # Defense-in-depth: report (always()) не должен минтить status-токен,
+      # если prepare отклонён (в т.ч. actor-гейтом): гейт и здесь, до pip
+      # install и до создания App-токенов. Авторизованный оператор/бот
+      # проходит гейт и постит fail-closed failure, как и раньше.
+      - name: Actor gate
+        env:
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OPERATOR: ${{ vars.HARNESS_OPERATOR }}
+          BOT_ACTOR: ${{ vars.HARNESS_BOT_ACTOR || 'free-autonomy-harness-bot[bot]' }}
+        run: python3 scripts/actor_gate.py
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"

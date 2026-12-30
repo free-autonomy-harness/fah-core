@@ -5,7 +5,7 @@ P3:
 * scripts/common.py: ``read_json`` следовал симлинку и вешал FIFO (stat+
   open), deep-JSON кидал сырой RecursionError; ``_manifest_file_data``
   (resolve_target_alias/load_target/target_alias) читал manifest-симлинк и
-  FIFO без лимита, падал сырым ValueError/RecursionError из YAML; 
+  FIFO без лимита, падал сырым ValueError/RecursionError из YAML;
   ``load_fah_config`` следовал симлинку.
 * scripts/project_report.py: ``load_projects`` читал manifest-симлинк/FIFO
   без лимита, падал сырым ValueError/RecursionError из YAML и int() на
@@ -95,6 +95,12 @@ class CommonNoFollowReadTest(unittest.TestCase):
         path.write_text(DEEP_JSON, encoding="utf-8")
         with self.assertRaises(ValueError):
             read_json(path)
+
+    def test_read_json_stat_oserror_is_value_error(self) -> None:
+        from scripts.common import read_json
+
+        with self.assertRaises(ValueError):
+            read_json(self.tmp / "missing.json")
 
     def _load_target_with(self, filename: str) -> subprocess.CompletedProcess:
         return _run_py(
@@ -209,6 +215,48 @@ class ProjectReportManifestReadTest(unittest.TestCase):
         projects = project_report.load_projects(self.root)
         self.assertEqual(projects[0]["founding_issue"], 0)
 
+    def test_lstat_oserror_is_github_error(self) -> None:
+        # Гонка исчезновения файла: os.lstat кидает FileNotFoundError/OSError,
+        # наружу обязан уйти GitHubError (не сырой OSError).
+        from scripts import project_report
+
+        (self.root / "a.yml").write_text("repo: o/r\n", encoding="utf-8")
+        with mock.patch(
+            "scripts.project_report.os.lstat",
+            side_effect=FileNotFoundError("gone"),
+        ):
+            with self.assertRaises(project_report.GitHubError):
+                project_report.load_projects(self.root)
+
+    def test_huge_int_string_fields_are_github_error(self) -> None:
+        # str(int) > 4300 цифр кидает ValueError в Python 3.11+; поля
+        # alias/repo/branch/url не должны пропускать его мимо GitHubError.
+        from scripts import project_report
+
+        huge = "0x" + "f" * 5000  # YAML int с 20000 hex-цифр (int, не str)
+        for field in ("alias", "repo", "branch"):
+            with self.subTest(field=field):
+                text = f"repo: o/r\n{field}: {huge}\n"
+                if field == "repo":
+                    text = f"repo: {huge}\n"
+                (self.root / "a.yml").write_text(text, encoding="utf-8")
+                with self.assertRaises(project_report.GitHubError):
+                    project_report.load_projects(self.root)
+        (self.root / "a.yml").write_text(
+            f"repo: o/r\ndeployment:\n  url: {huge}\n", encoding="utf-8"
+        )
+        with self.assertRaises(project_report.GitHubError):
+            project_report.load_projects(self.root)
+        # Контроль: нормальный манифест по-прежнему читается.
+        (self.root / "a.yml").write_text(
+            "repo: o/r\nalias: a\nbranch: b\ndeployment:\n  url: https://x\n",
+            encoding="utf-8",
+        )
+        projects = project_report.load_projects(self.root)
+        self.assertEqual(projects[0]["alias"], "a")
+        self.assertEqual(projects[0]["branch"], "b")
+        self.assertEqual(projects[0]["url"], "https://x")
+
 
 class ChronicleMalformedFactsTest(unittest.TestCase):
     def _site(self, facts: dict) -> str:
@@ -287,6 +335,27 @@ class ActorGateRemainingWorkflowsTest(unittest.TestCase):
                 text = str(gate.get("env")) + str(gate.get("run"))
                 self.assertNotIn("${{ inputs.", text)
                 self.assertNotIn("secrets.", text)
+
+    def test_verify_pr_report_job_is_gated_before_status_token(self) -> None:
+        # Defense-in-depth: report (always()) не минтит status-токен, если
+        # prepare отклонён actor-гейтом; гейт стоит после checkout и до
+        # pip install/status-token.
+        doc = yaml.safe_load(
+            (WF_DIR / "verify-pr.yml").read_text(encoding="utf-8")
+        )
+        steps = doc["jobs"]["report"]["steps"]
+        gates = [s for s in steps if s.get("name") == "Actor gate"]
+        self.assertEqual(len(gates), 1)
+        gate_idx = steps.index(gates[0])
+        self.assertGreater(gate_idx, 0)
+        self.assertEqual(steps[gate_idx - 1].get("uses"), "actions/checkout@v4")
+        for idx, step in enumerate(steps):
+            if str(step.get("uses", "")).startswith(
+                "actions/create-github-app-token"
+            ):
+                self.assertLess(gate_idx, idx)
+            if "pip install" in str(step.get("run") or ""):
+                self.assertLess(gate_idx, idx)
 
 
 if __name__ == "__main__":
