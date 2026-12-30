@@ -67,6 +67,7 @@ class FakeAPI:
         update_error: Exception | None = None,
         remove_label_error: Exception | None = None,
         comments: dict[int, list[dict]] | None = None,
+        comments_error: Exception | None = None,
     ) -> None:
         self.issues = list(issues or [])
         self.list_error = list_error
@@ -78,7 +79,9 @@ class FakeAPI:
         self.update_error = update_error
         self.remove_label_error = remove_label_error
         self.comments: dict[int, list[dict]] = comments or {}
+        self.comments_error = comments_error
         self.get_paths: list[str] = []
+        self.comment_pages_read: list[str] = []
         self.posts: list[tuple[str, dict]] = []
         self.updates: list[tuple[str, int, dict]] = []
         self.comments_added: list[tuple[str, int, str]] = []
@@ -117,10 +120,43 @@ class FakeAPI:
             if isinstance(value, dict):
                 return value
             return {"total_count": len(value), "check_runs": list(value)}
+        if "/issues/" in path and path.split("?", 1)[0].endswith("/comments"):
+            number = int(path.split("/issues/", 1)[1].split("/comments", 1)[0])
+            self.comment_pages_read.append(path)
+            if self.comments_error is not None:
+                raise self.comments_error
+            page = 1
+            for part in path.split("?", 1)[1].split("&") if "?" in path else []:
+                if part.startswith("page="):
+                    page = int(part.split("=", 1)[1])
+            per_page = 100
+            for part in path.split("?", 1)[1].split("&") if "?" in path else []:
+                if part.startswith("per_page="):
+                    per_page = int(part.split("=", 1)[1])
+            items = list(self.comments.get(number, []))
+            start = (page - 1) * per_page
+            return items[start : start + per_page]
         raise AssertionError(f"unexpected GET {path}")
 
-    def issue_comments(self, repo: str, number: int):
-        return list(self.comments.get(number, []))
+    def issue_comments(self, repo: str, number: int, *, max_pages: int | None = None):
+        if self.comments_error is not None:
+            raise self.comments_error
+        items = list(self.comments.get(number, []))
+        limit = None if max_pages is None else max(0, int(max_pages))
+        if limit == 0:
+            return []
+        out: list[dict] = []
+        page = 1
+        while limit is None or page <= limit:
+            self.comment_pages_read.append(
+                f"/repos/{repo}/issues/{number}/comments?per_page=100&page={page}"
+            )
+            batch = items[(page - 1) * 100 : page * 100]
+            out.extend(batch)
+            if len(batch) < 100:
+                break
+            page += 1
+        return out
 
     # --- мутации --------------------------------------------------------
     def ensure_label(self, repo: str, name: str, *args, **kwargs) -> None:
@@ -745,6 +781,168 @@ class WiringTransitionTest(unittest.TestCase):
         self.assertEqual(first.outcomes[0].action, "escalate")
         self.assertTrue(first.outcomes[0].commented)
         self.assertFalse(second.outcomes[0].commented)
+        self.assertEqual(len(api.comments_added), 1)
+
+    def test_no_merge_access_escalate_dedup_second_cycle_logs_one_line(self) -> None:
+        issue = make_issue()
+        api = FakeAPI(issues=[issue])
+        with redirect_stdout(io.StringIO()):
+            first = uw.run_cycle(api, CORE, config(has_merge_access=False))
+            second, log_text = run_wiring(api, config(has_merge_access=False))
+        self.assertEqual(first.outcomes[0].action, "escalate")
+        self.assertTrue(first.outcomes[0].commented)
+        self.assertEqual(second.outcomes[0].action, "escalate")
+        self.assertFalse(second.outcomes[0].commented)
+        self.assertFalse(second.outcomes[0].mutated)
+        self.assertEqual(second.outcomes[0].error, "")
+        self.assertEqual(second.exit_code, 0)
+        self.assertEqual(len(api.comments_added), 1)
+        self.assertEqual(second.outcomes[0].action, "escalate")
+        dedup_lines = [line for line in log_text.splitlines() if "dedup" in line]
+        self.assertEqual(len(dedup_lines), 1)
+        self.assertIn("пропуск", dedup_lines[0])
+        self.assertNotIn(api.token, log_text)
+        labels = {item["name"] for item in issue["labels"]}
+        self.assertEqual(labels, {"unconfirmed"})
+        self.assertEqual(api.updates, [])
+
+    def test_changed_head_posts_new_escalate_comment(self) -> None:
+        issue = make_issue(head=HEAD)
+        api = FakeAPI(issues=[issue])
+        with redirect_stdout(io.StringIO()):
+            first = uw.run_cycle(api, CORE, config(has_merge_access=False))
+        self.assertTrue(first.outcomes[0].commented)
+        # Маркер issue обновился на новый head -> evidence меняется -> пост снова.
+        issue["body"] = make_issue(head=OTHER_HEAD)["body"]
+        with redirect_stdout(io.StringIO()):
+            second = uw.run_cycle(api, CORE, config(has_merge_access=False))
+        self.assertEqual(second.outcomes[0].action, "escalate")
+        self.assertTrue(second.outcomes[0].commented)
+        self.assertEqual(len(api.comments_added), 2)
+        self.assertIn(OTHER_HEAD[:12], api.comments_added[1][2])
+        self.assertNotEqual(api.comments_added[0][2], api.comments_added[1][2])
+
+    def test_changed_error_class_posts_new_escalate_comment(self) -> None:
+        issue = make_issue(error_class="owner")
+        api = FakeAPI(issues=[issue])
+        with redirect_stdout(io.StringIO()):
+            first = uw.run_cycle(api, CORE, config(has_merge_access=False))
+        self.assertTrue(first.outcomes[0].commented)
+        # Тот же PR/head, но класс сменился owner -> infra (эскалация по
+        # has_merge_access=false): сигнатура другая -> новый комментарий.
+        issue["body"] = make_issue(error_class="infra")["body"]
+        with redirect_stdout(io.StringIO()):
+            second = uw.run_cycle(api, CORE, config(has_merge_access=False))
+        self.assertEqual(second.outcomes[0].action, "escalate")
+        self.assertTrue(second.outcomes[0].commented)
+        self.assertEqual(len(api.comments_added), 2)
+        self.assertNotEqual(api.comments_added[0][2], api.comments_added[1][2])
+
+    def test_escalate_after_confirm_transition_is_unaffected(self) -> None:
+        # confirm -> issue теряет unconfirmed; последующий прогон noop, а не
+        # escalate-dedup: пути confirm/drop не задеты.
+        issue = make_issue()
+        statuses = ok_statuses()
+        statuses[0] = bot_status(5, "external/verify", "failure")
+        api = FakeAPI(
+            issues=[issue],
+            pulls={"42": healthy_pull()},
+            statuses={HEAD: statuses},
+            check_runs={HEAD: ok_review()},
+        )
+        with redirect_stdout(io.StringIO()):
+            first = uw.run_cycle(api, CORE, config())
+            second = uw.run_cycle(api, CORE, config())
+        self.assertEqual(first.outcomes[0].action, "confirm")
+        self.assertEqual(second.outcomes[0].action, "noop")
+        self.assertEqual(len(api.comments_added), 1)
+        self.assertEqual(api.comment_pages_read, [], "escalate-скан не должен трогаться")
+
+    def test_drop_after_escalate_is_unaffected(self) -> None:
+        issue = make_issue()
+        api = FakeAPI(issues=[issue])
+        with redirect_stdout(io.StringIO()):
+            first = uw.run_cycle(api, CORE, config(has_merge_access=False))
+        self.assertEqual(first.outcomes[0].action, "escalate")
+        self.assertEqual(len(api.comments_added), 1)
+        # Появился merge-доступ и здоровый PR -> drop штатно выполняется.
+        api.pulls = {"42": healthy_pull()}
+        api.statuses = {HEAD: ok_statuses()}
+        api.check_runs = {HEAD: ok_review()}
+        with redirect_stdout(io.StringIO()):
+            second = uw.run_cycle(api, CORE, config())
+        self.assertEqual(second.outcomes[0].action, "drop")
+        self.assertTrue(second.outcomes[0].mutated)
+        self.assertEqual(len(api.comments_added), 2)
+        self.assertIn("not planned", api.comments_added[1][2].lower().replace("`", ""))
+
+    def test_comments_api_error_skips_escalate_comment_fail_safe(self) -> None:
+        issue = make_issue()
+        api = FakeAPI(
+            issues=[issue],
+            comments_error=GitHubError(
+                503, f"unavailable {TOKEN_PATTERN}", "url"
+            ),
+        )
+        with mock.patch.dict(os.environ, {ENV_SECRET_NAME: ENV_SECRET_VALUE}, clear=False):
+            report, log_text = run_wiring(api, config(has_merge_access=False))
+        self.assertEqual(report.exit_code, 1)
+        outcome = report.outcomes[0]
+        self.assertEqual(outcome.action, "escalate")
+        self.assertFalse(outcome.commented)
+        self.assertFalse(outcome.mutated)
+        self.assertTrue(outcome.error)
+        self.assertEqual(api.comments_added, [], "при сбое чтения комментарий не постится")
+        self.assertEqual(api.updates, [])
+        self.assertEqual(api.posts, [])
+        self.assertEqual(api.dispatch_posts(), [])
+        labels = {item["name"] for item in issue["labels"]}
+        self.assertEqual(labels, {"unconfirmed"})
+        self.assertEqual(issue["state"], "open")
+        for text in (log_text, outcome.error, outcome.reason):
+            self.assertNotIn(TOKEN_PATTERN, text)
+            self.assertNotIn(ENV_SECRET_VALUE, text)
+            self.assertNotIn(api.token, text)
+
+    def test_escalate_comment_dedup_scan_respects_max_pages(self) -> None:
+        issue = make_issue()
+        api = FakeAPI(issues=[issue])
+        with redirect_stdout(io.StringIO()):
+            first = uw.run_cycle(api, CORE, config(has_merge_access=False))
+        self.assertEqual(len(api.comments_added), 1)
+        posted = api.comments_added[0][2]
+        # Комментарий ушёл бы на 2-ю страницу (после 100 чужих): лимит 1
+        # страницу не видит его -> пост; лимит 2 страницы видит -> пропуск.
+        api.comments[10] = [{"body": "чужой"}] * 100 + [{"body": posted}]
+        api.comment_pages_read.clear()
+        with redirect_stdout(io.StringIO()):
+            limited = uw.run_cycle(api, CORE, config(has_merge_access=False, max_pages=1))
+        self.assertEqual(limited.outcomes[0].action, "escalate")
+        self.assertTrue(limited.outcomes[0].commented)
+        self.assertEqual(len(api.comment_pages_read), 1)
+        self.assertIn("page=1", api.comment_pages_read[0])
+        self.assertEqual(len(api.comments_added), 2)
+        api.comment_pages_read.clear()
+        with redirect_stdout(io.StringIO()):
+            found = uw.run_cycle(api, CORE, config(has_merge_access=False, max_pages=2))
+        self.assertEqual(found.outcomes[0].action, "escalate")
+        self.assertFalse(found.outcomes[0].commented)
+        self.assertEqual(len(api.comment_pages_read), 2)
+        self.assertIn("page=2", api.comment_pages_read[1])
+        self.assertEqual(len(api.comments_added), 2)
+
+    def test_escalate_comment_dedup_scan_stops_at_short_page(self) -> None:
+        issue = make_issue()
+        api = FakeAPI(issues=[issue])
+        with redirect_stdout(io.StringIO()):
+            first = uw.run_cycle(api, CORE, config(has_merge_access=False))
+        posted = api.comments_added[0][2]
+        api.comments[10] = [{"body": "чужой"}] * 2 + [{"body": posted}]
+        api.comment_pages_read.clear()
+        with redirect_stdout(io.StringIO()):
+            second = uw.run_cycle(api, CORE, config(has_merge_access=False, max_pages=5))
+        self.assertFalse(second.outcomes[0].commented)
+        self.assertEqual(len(api.comment_pages_read), 1, "короткая страница = конец истории")
         self.assertEqual(len(api.comments_added), 1)
 
     def test_no_merge_access_escalates_without_mutations(self) -> None:

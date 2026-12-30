@@ -82,7 +82,15 @@
          на PR, пока идёт штатный цикл issue: PR ждёт). Менять его на
          ``confirmed``/снимать — не задача wiring'а; поведение явное.
        - ``escalate``: лейблы/закрытие/redispatch не трогаются; один
-         дедуплицированный комментарий-пинг владельца/мерджера.
+         дедуплицированный комментарий-пинг владельца/мерджера. Перед
+         публикацией сканируются комментарии issue (не больше
+         ``limits.max_pages`` страниц) на точное нормализованное тело уже
+         опубликованного wiring'ом escalate-комментария для того же
+         (PR ref, exact head, class из маркера); идентичный найден -> пропуск
+         с одной redacted строкой лога, изменились head/class/evidence ->
+         комментарий публикуется снова. Ошибка чтения комментариев ->
+         fail-safe: комментарий пропущен, лейблы не меняются, ошибка
+         redacted в outcome/log.
        - ``keep``: никаких мутаций и комментариев (проверка неполная).
        - ``noop``: ничего.
 
@@ -1028,16 +1036,109 @@ def _update_labels(
     return True
 
 
-def _comment_once(api: Any, core_repo: str, number: int, body: str) -> bool:
-    """Комментарий-пинг без спама: не дублировать уже имеющийся такой же."""
+def _normalize_comment_body(value: Any) -> str:
+    """Каноническая форма тела комментария для структурного exact-match dedup.
+
+    Не fuzzy-match: только удаление NUL, унификация переводов строк и
+    хвостовых пробелов. Любое изменение evidence/заголовка/класса меняет
+    нормализованное тело и приводит к публикации нового комментария.
+    """
+    if not isinstance(value, str):
+        return ""
+    text = value.replace("\x00", "")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return "\n".join(line.rstrip() for line in text.strip().split("\n"))
+
+
+def _fetch_issue_comments_bounded(
+    api: Any, core_repo: str, number: int, cfg: UnconfirmedConfig
+) -> list[Mapping[str, Any]]:
+    """Комментарии issue для dedup-скана: не больше ``limits.max_pages`` страниц."""
+    if cfg.max_pages <= 0:
+        return []
     reader = getattr(api, "issue_comments", None)
-    if callable(reader):
-        existing = reader(core_repo, number) or []
-        wanted = body.strip()
-        for item in existing:
-            text = item.get("body") if isinstance(item, Mapping) else getattr(item, "body", None)
-            if isinstance(text, str) and text.strip() == wanted:
-                return False
+    # Приоритет bounded-чтения: issue_comments(max_pages=...) либо GET с
+    # per_page/page не больше limits.max_pages; безлимитный обход запрещён.
+    getter = getattr(api, "get", None)
+    if callable(reader) and not callable(getter):
+        try:
+            existing = reader(core_repo, number, max_pages=cfg.max_pages) or []
+        except TypeError as exc:
+            if "max_pages" not in str(exc) and "keyword" not in str(exc):
+                raise
+            raise HarnessError(
+                "unconfirmed-wiring: comments API не поддерживает лимит страниц"
+            ) from exc
+        if not isinstance(existing, Sequence) or isinstance(existing, (str, bytes)):
+            raise HarnessError("unconfirmed-wiring: некорректный ответ comments API")
+        return [item for item in existing if isinstance(item, Mapping)]
+    if callable(reader) and callable(getter):
+        # Реальный GitHub.issue_comments принимает max_pages; фейки без него
+        # не должны обходить лимит страниц — уходим на bounded GET.
+        try:
+            existing = reader(core_repo, number, max_pages=cfg.max_pages)
+        except TypeError:
+            existing = None
+        if existing is not None:
+            existing = existing or []
+            if not isinstance(existing, Sequence) or isinstance(existing, (str, bytes)):
+                raise HarnessError("unconfirmed-wiring: некорректный ответ comments API")
+            return [item for item in existing if isinstance(item, Mapping)]
+    if not callable(getter):
+        raise HarnessError("unconfirmed-wiring: comments API недоступен")
+    out: list[Mapping[str, Any]] = []
+    for page in range(1, cfg.max_pages + 1):
+        path = (
+            f"/repos/{core_repo}/issues/{number}/comments"
+            f"?per_page={_PER_PAGE}&page={page}"
+        )
+        payload = _api_get(api, path, cfg.request_timeout)
+        if isinstance(payload, Mapping):
+            raw = payload.get("comments")
+            if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+                raise HarnessError("unconfirmed-wiring: некорректный ответ comments API")
+            batch = list(raw)
+        elif isinstance(payload, Sequence) and not isinstance(payload, (str, bytes)):
+            batch = list(payload)
+        else:
+            raise HarnessError("unconfirmed-wiring: некорректный ответ comments API")
+        out.extend(item for item in batch if isinstance(item, Mapping))
+        if len(batch) < _PER_PAGE:
+            break
+    return out
+
+
+def _post_escalate_comment_once(
+    api: Any,
+    core_repo: str,
+    number: int,
+    body: str,
+    cfg: UnconfirmedConfig,
+    marker: Marker,
+) -> bool:
+    """Опубликовать escalate-комментарий, если идентичного ещё нет.
+
+    Сигнатура структурная: точное нормализованное тело, которое детерминированно
+    строится из маркера issue (ref, exact head, class) и evidence. Скан ограничен
+    ``limits.max_pages`` страницами; ошибка чтения пробрасывается вызывающему
+    (fail-safe: комментарий не публикуется).
+    """
+    wanted = _normalize_comment_body(body)
+    if not wanted:
+        api.comment(core_repo, number, body)
+        return True
+    existing = _fetch_issue_comments_bounded(api, core_repo, number, cfg)
+    for item in existing:
+        if _normalize_comment_body(item.get("body")) == wanted:
+            note = _mask_text(
+                f"unconfirmed-wiring: issue #{number} escalate: идентичный комментарий уже есть "
+                f"({marker.repo}#{marker.pr} @ {marker.head_sha[:12]}, class={marker.error_class})"
+                " — пропуск (dedup)",
+                min(cfg.evidence_limit, 240),
+                api=api,
+            )
+            _log(note)
+            return False
     api.comment(core_repo, number, body)
     return True
 
@@ -1122,7 +1223,26 @@ def apply_transition(
     if plan.action in ("noop", "keep"):
         return Outcome(number, plan.action, plan.reason)
     if plan.action == "escalate":
-        commented = _comment_once(api, core_repo, number, plan.comment) if plan.comment else False
+        if not plan.comment:
+            return Outcome(number, "escalate", plan.reason, mutated=False, commented=False)
+        try:
+            commented = _post_escalate_comment_once(
+                api, core_repo, number, plan.comment, cfg, marker
+            )
+        except Exception as exc:  # noqa: BLE001 — fail-safe: не спамить при сбое чтения
+            safe = _safe_error(exc, cfg, api)
+            _log(
+                f"unconfirmed-wiring: issue #{number} escalate: чтение комментариев "
+                f"не удалось ({safe}) — комментарий пропущен (fail-safe)"
+            )
+            return Outcome(
+                number,
+                "escalate",
+                plan.reason,
+                mutated=False,
+                commented=False,
+                error=safe,
+            )
         return Outcome(
             number, "escalate", plan.reason, mutated=False, commented=commented
         )
