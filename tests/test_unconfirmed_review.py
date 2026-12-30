@@ -15,7 +15,9 @@
     disabled, без литералов моделей, кастомные alias'ы из models:;
   * redaction: токен ключа не попадает в лог/ошибки;
   * workflow: cron + workflow_dispatch + repository_dispatch, guard main,
-    минимальные права, allowlist секретов без toJSON(secrets).
+    минимальные права, allowlist секретов без toJSON(secrets);
+    ручной one-shot запуск: inputs issue_number/force_enable, force только
+    для workflow_dispatch, digits-валидация issue_number и условный --issue.
 """
 from __future__ import annotations
 
@@ -23,7 +25,10 @@ import ast
 import io
 import json
 import os
+import re
+import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -1163,6 +1168,157 @@ class WorkflowTest(unittest.TestCase):
         from scripts.check_config import check_workflow_yaml
 
         check_workflow_yaml(self.text)
+
+    # --- ручной one-shot запуск (workflow_dispatch inputs) ---
+
+    def _panel_step(self) -> dict:
+        steps = self.job["steps"]
+        runs = [
+            s for s in steps if "scripts/unconfirmed_review.py" in (s.get("run") or "")
+        ]
+        self.assertEqual(len(runs), 1)
+        return runs[0]
+
+    def test_dispatch_inputs_have_safe_defaults(self) -> None:
+        inputs = self.on["workflow_dispatch"]["inputs"]
+        self.assertEqual(set(inputs), {"issue_number", "force_enable"})
+        issue = inputs["issue_number"]
+        self.assertEqual(issue["type"], "string")
+        self.assertIs(issue["required"], False)
+        self.assertEqual(issue["default"], "")
+        force = inputs["force_enable"]
+        self.assertEqual(force["type"], "boolean")
+        self.assertIs(force["required"], False)
+        self.assertIs(force["default"], False)
+        # Комментарий фиксирует one-shot семантику и неизменность дефолтов.
+        for phrase in ("ОДНОРАЗОВЫЙ", "workflow_dispatch", "schedule",
+                       "repository_dispatch", "force_enable"):
+            self.assertIn(phrase, self.text)
+
+    def test_force_enable_env_expression_gated_on_dispatch(self) -> None:
+        env = self._panel_step()["env"]
+        expr = env["HARNESS_UNCONFIRMED_REVIEW_ENABLED"]
+        # Строгое выражение: force только при event_name == workflow_dispatch
+        # и inputs.force_enable; иначе fallback на vars, затем '' (config).
+        self.assertEqual(
+            expr,
+            "${{ (github.event_name == 'workflow_dispatch' && inputs.force_enable)"
+            " && 'true' || vars.HARNESS_UNCONFIRMED_REVIEW_ENABLED || '' }}",
+        )
+        # Гейт по event_name стоит ДО inputs.force_enable: для schedule и
+        # repository_dispatch ветка force недостижима.
+        gate_pos = expr.index("github.event_name == 'workflow_dispatch'")
+        force_pos = expr.index("inputs.force_enable")
+        vars_pos = expr.index("vars.HARNESS_UNCONFIRMED_REVIEW_ENABLED")
+        self.assertLess(gate_pos, force_pos)
+        self.assertLess(force_pos, vars_pos)
+        self.assertIn("&& 'true' ||", expr)
+        self.assertTrue(expr.endswith("|| '' }}"))
+        # Дефолт force_enable=false -> выражение падает в vars/config.
+        self.assertIs(self.on["workflow_dispatch"]["inputs"]["force_enable"]["default"], False)
+
+    def test_issue_number_env_only_from_dispatch_and_never_in_run(self) -> None:
+        step = self._panel_step()
+        env = step["env"]
+        self.assertEqual(
+            env["ISSUE_NUMBER"],
+            "${{ github.event_name == 'workflow_dispatch' && inputs.issue_number || '' }}",
+        )
+        # Никакой прямой интерполяции inputs/github.event.inputs в run.
+        for s in self.job["steps"]:
+            run = s.get("run")
+            if isinstance(run, str):
+                self.assertIsNone(
+                    re.search(r"\$\{\{\s*(inputs\.|github\.event\.inputs\.)", run),
+                    f"inputs интерполированы в run шага {s.get('name')!r}",
+                )
+
+    def _run_panel_script(self, issue_number: str) -> tuple[subprocess.CompletedProcess, list[str]]:
+        """Исполнить run-шаг настоящим bash с подменой `python` стабом."""
+        script = self._panel_step()["run"]
+        self.assertIn("scripts/unconfirmed_review.py", script)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bindir = root / "bin"
+            bindir.mkdir()
+            args_log = root / "args.log"
+            stub = bindir / "python"
+            stub.write_text(
+                "#!/usr/bin/env bash\n"
+                f"printf '%s\\n' \"$*\" >> {str(args_log)!r}\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            proc = subprocess.run(
+                ["bash", "-c", script],
+                cwd=root,
+                env={
+                    **os.environ,
+                    "PATH": f"{bindir}:{os.environ.get('PATH', '')}",
+                    "ISSUE_NUMBER": issue_number,
+                },
+                capture_output=True,
+                text=True,
+            )
+            logged = (
+                args_log.read_text(encoding="utf-8").splitlines()
+                if args_log.exists()
+                else []
+            )
+        return proc, logged
+
+    def test_run_step_without_issue_number_calls_script_plain(self) -> None:
+        proc, logged = self._run_panel_script("")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(logged, ["scripts/unconfirmed_review.py"])
+
+    def test_run_step_with_issue_number_passes_issue_flag(self) -> None:
+        for value in ("395", "408", "0", "123456"):
+            proc, logged = self._run_panel_script(value)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(logged, [f"scripts/unconfirmed_review.py --issue {value}"])
+
+    def test_run_step_rejects_non_digit_issue_number_fail_closed(self) -> None:
+        for bad in ("abc", "12 3", "42; rm -rf /", "$(id)", "-7", "42\n99", "1.5", "+3"):
+            proc, logged = self._run_panel_script(bad)
+            self.assertNotEqual(proc.returncode, 0, f"{bad!r} должен быть отвергнут")
+            self.assertEqual(logged, [], f"скрипт не должен вызываться для {bad!r}")
+            self.assertIn("issue_number", proc.stderr)
+            self.assertIn("цифр", proc.stderr)
+
+    def test_run_step_validates_digits_before_calling_script(self) -> None:
+        run = self._panel_step()["run"]
+        self.assertIn("set -euo pipefail", run)
+        validate_pos = run.index('=~ ^[0-9]+$')
+        call_pos = run.index("--issue")
+        self.assertLess(validate_pos, call_pos)
+        self.assertIn("exit 1", run)
+        self.assertIn('python scripts/unconfirmed_review.py --issue "$ISSUE_NUMBER"', run)
+        self.assertIn("python scripts/unconfirmed_review.py\n", run + "\n")
+
+    def test_triggers_permissions_and_guard_unchanged(self) -> None:
+        # Набор триггеров не расширен (нет pull_request и т.п.).
+        self.assertEqual(
+            set(self.on), {"schedule", "workflow_dispatch", "repository_dispatch"}
+        )
+        self.assertNotIn("pull_request", self.on)
+        self.assertNotIn("pull_request_target", self.on)
+        self.assertEqual(self.doc["permissions"], {"contents": "read"})
+        self.assertEqual(
+            self.job["permissions"], {"contents": "read", "issues": "write"}
+        )
+        self.assertEqual(self.doc["concurrency"]["group"], "core-unconfirmed-review")
+        self.assertIs(self.doc["concurrency"]["cancel-in-progress"], False)
+        condition = str(self.job.get("if") or "")
+        self.assertIn("github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'", condition)
+        # Никаких новых секретов/прав: allowlist ключей прежний.
+        env = self._panel_step()["env"]
+        key_names = {k for k in env if k.startswith("NVIDIA_API_KEY")}
+        self.assertEqual(
+            key_names,
+            {"NVIDIA_API_KEY"} | {f"NVIDIA_API_KEY_{i}" for i in range(1, 17)},
+        )
 
 
 if __name__ == "__main__":

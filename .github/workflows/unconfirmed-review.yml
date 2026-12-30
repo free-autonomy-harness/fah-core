@@ -8,12 +8,32 @@ name: core / unconfirmed-review
 # снятие ярлыка PR; keep/сбой -> ноль мутаций. Отдельный workflow, а не job
 # в dispatch.yml: issues: write нужен только этому контуру. Модели, лимиты и
 # промпты — в fah.config.yml (unconfirmed.review) и scripts/prompts/.
+#
+# Ручной запуск (workflow_dispatch): вход `issue_number` ограничивает проход
+# одним issue (пусто = все открытые unconfirmed, как обычно). Вход
+# `force_enable=true` — ОДНОРАЗОВЫЙ override только для этого ручного запуска:
+# на время шага панели HARNESS_UNCONFIRMED_REVIEW_ENABLED='true', даже если
+# repository variable не задана/выключена. Schedule и repository_dispatch
+# никогда не форсируют: для них поведение прежнее (config fah.config.yml,
+# перекрытый vars.HARNESS_UNCONFIRMED_REVIEW_ENABLED). Дефолты не меняются:
+# без force_enable ручной запуск тоже идёт по config/vars.
 on:
   schedule:
     # Своя страховочная сетка (основной триггер — лейбл/ручной запуск):
     # cron идемпотентен, повторный проход по обработанным — noop.
     - cron: "17 */2 * * *"
   workflow_dispatch:
+    inputs:
+      issue_number:
+        description: "Обработать только этот issue (пусто = все открытые unconfirmed)"
+        required: false
+        type: string
+        default: ""
+      force_enable:
+        description: "Одноразово включить ревьюер в этом ручном запуске (schedule/repository_dispatch не форсируют)"
+        required: false
+        type: boolean
+        default: false
   repository_dispatch:
     types: [unconfirmed-review]
 
@@ -56,9 +76,16 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          # Пусто -> значение из fah.config.yml (enabled: false: ревьюер
-          # выключен, ноль вызовов и мутаций).
-          HARNESS_UNCONFIRMED_REVIEW_ENABLED: ${{ vars.HARNESS_UNCONFIRMED_REVIEW_ENABLED || '' }}
+          # force_enable=true форсирует 'true' ТОЛЬКО для workflow_dispatch
+          # (одноразовый ручной override, repo variable не нужна). Иначе —
+          # vars.HARNESS_UNCONFIRMED_REVIEW_ENABLED, пусто -> значение из
+          # fah.config.yml (enabled: false: ревьюер выключен, ноль вызовов и
+          # мутаций). Для schedule/repository_dispatch inputs пуст/недоступен,
+          # ветка force не срабатывает.
+          HARNESS_UNCONFIRMED_REVIEW_ENABLED: ${{ (github.event_name == 'workflow_dispatch' && inputs.force_enable) && 'true' || vars.HARNESS_UNCONFIRMED_REVIEW_ENABLED || '' }}
+          # Номер одного issue (только workflow_dispatch; для остальных событий
+          # пусто). В run не интерполируется — только через env.
+          ISSUE_NUMBER: ${{ github.event_name == 'workflow_dispatch' && inputs.issue_number || '' }}
           # Ключи провайдера — явный allowlist (как в dispatch.yml), без
           # toJSON(secrets). Недоступный/пустой ключ -> кандидат/ассемблер
           # недоступен -> fail-closed keep без мутаций. Значения не логируются.
@@ -79,4 +106,14 @@ jobs:
           NVIDIA_API_KEY_14: ${{ secrets.NVIDIA_API_KEY_14 }}
           NVIDIA_API_KEY_15: ${{ secrets.NVIDIA_API_KEY_15 }}
           NVIDIA_API_KEY_16: ${{ secrets.NVIDIA_API_KEY_16 }}
-        run: python scripts/unconfirmed_review.py
+        run: |
+          set -euo pipefail
+          if [ -n "${ISSUE_NUMBER:-}" ]; then
+            if ! [[ "$ISSUE_NUMBER" =~ ^[0-9]+$ ]]; then
+              echo "issue_number должен состоять только из цифр, получено: $ISSUE_NUMBER" >&2
+              exit 1
+            fi
+            python scripts/unconfirmed_review.py --issue "$ISSUE_NUMBER"
+          else
+            python scripts/unconfirmed_review.py
+          fi
