@@ -99,13 +99,15 @@ class _ReadSpy:
 
 
 def _spy_open(calls: list[int]):
-    real_open = Path.open
+    # Чтение идёт через os.open + os.fdopen (lstat + O_NOFOLLOW + fstat):
+    # оборачиваем fdopen, чтобы видеть аргументы read(n).
+    real_fdopen = os.fdopen
 
-    def fake_open(self, *args, **kwargs):
-        fh = real_open(self, *args, **kwargs)
+    def fake_fdopen(fd, *args, **kwargs):
+        fh = real_fdopen(fd, *args, **kwargs)
         return _ReadSpy(fh, calls)
 
-    return fake_open
+    return fake_fdopen
 
 
 def _forbid_read_bytes():
@@ -145,7 +147,7 @@ class BenchManifestReadCapTest(unittest.TestCase):
         path.write_bytes(oversized)
         calls: list[int] = []
         with mock.patch.object(Path, "read_bytes", _forbid_read_bytes()), \
-                mock.patch.object(Path, "open", _spy_open(calls)):
+                mock.patch.object(os, "fdopen", _spy_open(calls)):
             with self.assertRaises(BenchManifestError) as ctx:
                 load_bench_manifest(path)
         self.assertIn("файл слишком большой", str(ctx.exception))
@@ -160,7 +162,7 @@ class BenchManifestReadCapTest(unittest.TestCase):
         limit = len(payload) + 10
         with mock.patch.object(bench_manifest, "MAX_BENCH_MANIFEST_BYTES", limit), \
                 mock.patch.object(Path, "read_bytes", _forbid_read_bytes()), \
-                mock.patch.object(Path, "open", _spy_open(calls)), \
+                mock.patch.object(os, "fdopen", _spy_open(calls)), \
                 mock.patch.object(Path, "stat", _fake_stat_size(path, len(payload))):
             with self.assertRaises(BenchManifestError) as ctx:
                 load_bench_manifest(path)
@@ -185,10 +187,44 @@ class BenchManifestReadCapTest(unittest.TestCase):
         with mock.patch.object(
             bench_manifest, "MAX_BENCH_MANIFEST_BYTES", len(payload) - 1
         ), mock.patch.object(Path, "read_bytes", _forbid_read_bytes()), \
-                mock.patch.object(Path, "open", _spy_open(calls)):
+                mock.patch.object(os, "fdopen", _spy_open(calls)):
             with self.assertRaises(BenchManifestError):
                 load_bench_manifest(path)
         self.assertEqual(calls, [])
+
+    def test_symlink_bench_manifest_is_rejected(self) -> None:
+        # bench.json приходит из checkout/PR: симлинк не легитимен,
+        # fail-closed в существующей форме ошибки чтения.
+        outside = self.tmp / "outside.json"
+        outside.write_text(
+            json.dumps(_bench_payload(), ensure_ascii=False), encoding="utf-8"
+        )
+        link = self.tmp / "bench.json"
+        link.symlink_to(outside)
+        with self.assertRaises(BenchManifestError) as ctx:
+            load_bench_manifest(link)
+        self.assertIn("не читается", str(ctx.exception))
+        self.assertIn("symlink", str(ctx.exception))
+
+    def test_symlink_toctou_bench_manifest_rejected_by_o_nofollow(self) -> None:
+        # Мутант O_NOFOLLOW->0 выживал бы: при обойдённом lstat-чеке open
+        # пошёл бы по симлинку и прочитал внешний файл. Только O_NOFOLLOW
+        # даёт ELOOP.
+        outside = self.tmp / "outside.json"
+        outside.write_text(
+            json.dumps(_bench_payload(), ensure_ascii=False), encoding="utf-8"
+        )
+        link = self.tmp / "bench.json"
+        link.symlink_to(outside)
+        with mock.patch.object(
+            bench_manifest.Path, "lstat", return_value=os.lstat(outside)
+        ), mock.patch.object(
+            bench_manifest.Path, "stat", return_value=os.stat(outside)
+        ):
+            with self.assertRaises(BenchManifestError) as ctx:
+                load_bench_manifest(link)
+        self.assertIn("не читается", str(ctx.exception))
+        self.assertIn("Too many levels of symbolic links", str(ctx.exception))
 
 
 class ModuleManifestReadCapTest(unittest.TestCase):
@@ -210,7 +246,7 @@ class ModuleManifestReadCapTest(unittest.TestCase):
         path.write_bytes(oversized)
         calls: list[int] = []
         with mock.patch.object(Path, "read_bytes", _forbid_read_bytes()), \
-                mock.patch.object(Path, "open", _spy_open(calls)):
+                mock.patch.object(os, "fdopen", _spy_open(calls)):
             with self.assertRaises(ModuleManifestError) as ctx:
                 load_module_manifest(path)
         self.assertIn("файл слишком большой", str(ctx.exception))
@@ -224,7 +260,7 @@ class ModuleManifestReadCapTest(unittest.TestCase):
         limit = len(raw) + 10
         with mock.patch.object(module_manifest, "MAX_MANIFEST_BYTES", limit), \
                 mock.patch.object(Path, "read_bytes", _forbid_read_bytes()), \
-                mock.patch.object(Path, "open", _spy_open(calls)), \
+                mock.patch.object(os, "fdopen", _spy_open(calls)), \
                 mock.patch.object(Path, "stat", _fake_stat_size(path, len(raw))):
             with self.assertRaises(ModuleManifestError) as ctx:
                 load_module_manifest(path)
@@ -247,10 +283,47 @@ class ModuleManifestReadCapTest(unittest.TestCase):
         with mock.patch.object(
             module_manifest, "MAX_MANIFEST_BYTES", size - 1
         ), mock.patch.object(Path, "read_bytes", _forbid_read_bytes()), \
-                mock.patch.object(Path, "open", _spy_open(calls)):
+                mock.patch.object(os, "fdopen", _spy_open(calls)):
             with self.assertRaises(ModuleManifestError):
                 load_module_manifest(path)
         self.assertEqual(calls, [])
+
+    def test_symlink_module_manifest_and_registry_rejected(self) -> None:
+        # module.yml и modules.json приходят из checkout/registry: симлинк
+        # не легитимен, fail-closed в существующей форме ошибки чтения.
+        outside_yml = self.tmp / "outside.yml"
+        outside_yml.write_text(VALID_MODULE_YAML, encoding="utf-8")
+        link_yml = self.tmp / "link.yml"
+        link_yml.symlink_to(outside_yml)
+        with self.assertRaises(ModuleManifestError) as ctx:
+            load_module_manifest(link_yml)
+        self.assertIn("не читается", str(ctx.exception))
+        self.assertIn("symlink", str(ctx.exception))
+        outside_json = self.tmp / "outside.json"
+        outside_json.write_text(
+            json.dumps({"version": 1, "modules": []}), encoding="utf-8"
+        )
+        link_json = self.tmp / "link.json"
+        link_json.symlink_to(outside_json)
+        with self.assertRaises(ModuleManifestError) as ctx:
+            module_manifest.validate_modules_registry(link_json)
+        self.assertIn("не читается", str(ctx.exception))
+        self.assertIn("symlink", str(ctx.exception))
+
+    def test_symlink_toctou_module_manifest_rejected_by_o_nofollow(self) -> None:
+        outside = self.tmp / "outside.yml"
+        outside.write_text(VALID_MODULE_YAML, encoding="utf-8")
+        link = self.tmp / "module.yml"
+        link.symlink_to(outside)
+        with mock.patch.object(
+            module_manifest.Path, "lstat", return_value=os.lstat(outside)
+        ), mock.patch.object(
+            module_manifest.Path, "stat", return_value=os.stat(outside)
+        ):
+            with self.assertRaises(ModuleManifestError) as ctx:
+                load_module_manifest(link)
+        self.assertIn("не читается", str(ctx.exception))
+        self.assertIn("Too many levels of symbolic links", str(ctx.exception))
 
     def test_registry_oversized_rejected_without_full_read(self) -> None:
         path = self.tmp / "modules.json"
@@ -258,7 +331,7 @@ class ModuleManifestReadCapTest(unittest.TestCase):
         path.write_bytes(raw + b" " * (module_manifest.MAX_REGISTRY_BYTES + 10))
         calls: list[int] = []
         with mock.patch.object(Path, "read_bytes", _forbid_read_bytes()), \
-                mock.patch.object(Path, "open", _spy_open(calls)):
+                mock.patch.object(os, "fdopen", _spy_open(calls)):
             with self.assertRaises(ModuleManifestError) as ctx:
                 module_manifest.validate_modules_registry(path)
         self.assertIn("файл слишком большой", str(ctx.exception))

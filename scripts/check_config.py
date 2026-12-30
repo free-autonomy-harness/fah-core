@@ -2,6 +2,9 @@
 """Config check: валидация targets, guard rules и workflow-файлов core."""
 from __future__ import annotations
 
+import errno
+import os
+import stat
 import sys
 from pathlib import Path
 
@@ -73,15 +76,41 @@ def check_workflow_yaml(text: str) -> None:
 MAX_WORKFLOW_FILE_BYTES = 1024 * 1024
 
 
+# O_NOFOLLOW закрывает гонку подмены файла симлинком после lstat-проверки.
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
 def _read_capped(path: Path, max_bytes: int) -> str:
-    """Прочитать UTF-8 файл не больше max_bytes байт (stat + max_bytes+1)."""
+    """Прочитать UTF-8 файл не больше max_bytes байт (stat + max_bytes+1).
+
+    workflow-файлы приходят из checkout/PR: симлинк или не обычный файл
+    отклоняются до open/read (lstat + O_NOFOLLOW + fstat(S_ISREG), как в
+    chronicle._read_regular_nofollow / daily._read_regular_nofollow).
+    """
+    lst = path.lstat()
+    if stat.S_ISLNK(lst.st_mode):
+        raise OSError(errno.ELOOP, f"{path.name} is a symlink")
+    if not stat.S_ISREG(lst.st_mode):
+        raise OSError(errno.EINVAL, f"{path.name} is not a regular file")
     size = path.stat().st_size
     if size > max_bytes:
         raise HarnessError(
             f"file too large: {size} bytes > {max_bytes} (fail-closed)"
         )
-    with path.open("rb") as fh:
-        raw = fh.read(max_bytes + 1)
+    fd = os.open(path, os.O_RDONLY | _NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"{path.name} is not a regular file")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(max_bytes + 1)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     if len(raw) > max_bytes:
         raise HarnessError(f"file too large: > {max_bytes} bytes (fail-closed)")
     return raw.decode("utf-8")

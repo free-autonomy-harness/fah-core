@@ -83,8 +83,11 @@ tests/test_module_manifest.py держит схему и код в соглас�
 """
 from __future__ import annotations
 
+import errno
 import json
+import os
 import re
+import stat
 import sys
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -214,20 +217,45 @@ def _load_yaml_strict(text: str) -> Any:
     return yaml.load(text, Loader=_StrictLoader)
 
 
+# O_NOFOLLOW закрывает гонку подмены файла симлинком после lstat-проверки.
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
 def _read_text(path: Path, limit: int) -> str:
     """Прочитать UTF-8 файл не больше limit байт (stat + чтение limit+1).
 
-    stat отсекает гигантский файл до open/read; повторная проверка длины
-    ловит гонку роста файла после stat. Превышение — ModuleManifestError.
+    module.yml/modules.json приходят из checkout/registry: симлинк или не
+    обычный файл отклоняются до open/read (lstat + O_NOFOLLOW +
+    fstat(S_ISREG), как в chronicle._read_regular_nofollow /
+    daily._read_regular_nofollow). stat отсекает гигантский файл до
+    open/read; повторная проверка длины ловит гонку роста файла после stat.
+    Превышение — ModuleManifestError.
     """
     try:
+        lst = path.lstat()
+        if stat.S_ISLNK(lst.st_mode):
+            raise OSError(errno.ELOOP, f"{path.name} is a symlink")
+        if not stat.S_ISREG(lst.st_mode):
+            raise OSError(errno.EINVAL, f"{path.name} is not a regular file")
         size = path.stat().st_size
         if size > limit:
             raise ModuleManifestError(
                 f"{path}: файл слишком большой ({size} > {limit} байт, fail-closed)"
             )
-        with path.open("rb") as fh:
-            raw = fh.read(limit + 1)
+        fd = os.open(path, os.O_RDONLY | _NOFOLLOW)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(errno.EINVAL, f"{path.name} is not a regular file")
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                raw = fh.read(limit + 1)
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
     except ModuleManifestError:
         raise
     except OSError as exc:

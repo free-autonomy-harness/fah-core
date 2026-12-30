@@ -31,8 +31,11 @@ Fail-closed (всё перечисленное — BenchManifestError): неиз
 """
 from __future__ import annotations
 
+import errno
 import json
+import os
 import re
+import stat
 import sys
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -303,21 +306,43 @@ def validate_bench_manifest(data: Any) -> dict[str, Any]:
 
 
 MAX_BENCH_MANIFEST_BYTES = MAX_STRING_LENGTH * 64
+# O_NOFOLLOW закрывает гонку подмены файла симлинком после lstat-проверки.
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
 def _read_capped(path: Path, max_bytes: int) -> bytes:
     """Прочитать файл не больше max_bytes байт (stat + чтение max_bytes+1).
 
+    bench.json приходит из checkout/PR: симлинк или не обычный файл
+    отклоняются до open/read (lstat + O_NOFOLLOW + fstat(S_ISREG), как в
+    chronicle._read_regular_nofollow / daily._read_regular_nofollow).
     stat отсекает гигантский файл до open/read; повторная проверка длины
     ловит гонку роста файла после stat. Превышение — BenchManifestError.
     """
+    lst = path.lstat()
+    if stat.S_ISLNK(lst.st_mode):
+        raise OSError(errno.ELOOP, f"{path.name} is a symlink")
+    if not stat.S_ISREG(lst.st_mode):
+        raise OSError(errno.EINVAL, f"{path.name} is not a regular file")
     size = path.stat().st_size
     if size > max_bytes:
         raise BenchManifestError(
             f"{path}: файл слишком большой ({size} > {max_bytes} байт, fail-closed)"
         )
-    with path.open("rb") as fh:
-        raw = fh.read(max_bytes + 1)
+    fd = os.open(path, os.O_RDONLY | _NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"{path.name} is not a regular file")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(max_bytes + 1)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     if len(raw) > max_bytes:
         raise BenchManifestError(
             f"{path}: файл слишком большой (> {max_bytes} байт, fail-closed)"
