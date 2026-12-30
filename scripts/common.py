@@ -1997,6 +1997,18 @@ def load_target(
     data.setdefault("profiles", [])
     data.setdefault("profile_options", {})
     data.setdefault("profile", "")
+    # Явный запрет агентского dispatch для инфра/доверенных target'ов
+    # (fah-verify, fah-manage-settings, fah-proxy): задача маршрутизируется
+    # в PR/gate-контур, а не в work/agent. Строгий bool: мусор — ошибка
+    # загрузки манифеста (fail-closed), отсутствие поля — true (прежнее
+    # поведение).
+    agent_dispatch = data.get("agent_dispatch", True)
+    if not isinstance(agent_dispatch, bool):
+        raise HarnessError(
+            f"target {alias}: agent_dispatch must be a boolean "
+            f"(true/false), got {type(agent_dispatch).__name__}"
+        )
+    data["agent_dispatch"] = agent_dispatch
     for check in data["verify"]:
         if not isinstance(check, dict) or not check.get("name") or not check.get("run"):
             raise HarnessError(f"target {alias}: each verify entry needs name and run")

@@ -52,6 +52,7 @@ from scripts.common import (  # noqa: E402
     previous_run_snapshot,
     redact_secret_values,
     redact_secrets,
+    redact_text,
     target_alias,
     target_name_index,
     target_variable_name,
@@ -1408,6 +1409,64 @@ def _live_labels(
     except Exception as exc:  # noqa: BLE001 — stale snapshot не заменяет live-read
         log(f"{context}: issue #{number} live labels unavailable ({exc})")
         return None
+
+
+INFRA_ROUTE_MARKER = "<!-- harness:infra-target-route v1 -->"
+
+
+def _infra_target_comment(target: str, repo: str) -> str:
+    """Один комментарий-причина маршрутизации infra-target (redacted)."""
+    return redact_text(
+        f"{INFRA_ROUTE_MARKER}\n"
+        f"Target `{target}` (`{repo}`) — инфраструктурный/доверенный "
+        "репозиторий харнеса: агентский dispatch в work/agent для него "
+        "запрещён (`agent_dispatch: false` в манифесте target'а). "
+        "Такие задачи выполняются через PR/gate-контур (review-fix, "
+        "meta-review, kernel-merge, apply), а не через агента. "
+        "Задача помечена `harness:blocked`; агент не запускался."
+    )
+
+
+def route_infra_target(
+    api: GitHub, repo: str, number: int, target: str, manifest: Mapping[str, Any]
+) -> None:
+    """Детерминированный маршрут для infra-target: не dispatch'ить агента.
+
+    Ставит ``harness:blocked`` (idempotent), снимает queue-лейблы и пишет ОДИН
+    комментарий-причину. Повторный прогон на том же состоянии — no-op: метка
+    уже стоит, комментарий с маркером уже есть. Успешное завершение (не
+    harness:failed): infra-target — не ошибка unknown target.
+    """
+    target_repo = str(manifest.get("repo") or "")
+    name = str(manifest.get("alias") or target)
+    live = _live_labels(api, repo, number, "infra-target route")
+    if live is None:
+        # Fail-closed: без live-лейблов не угадываем состояние и не плодим
+        # дубли; следующий dispatch повторит маршрут.
+        log(f"issue #{number}: infra-target route deferred because live labels unavailable")
+        return
+    labels = set(live)
+    try:
+        comments = list(api.issue_comments(repo, number) or [])
+    except Exception as exc:  # noqa: BLE001 — fail-closed: не дублируем вслепую
+        log(f"issue #{number}: infra-target comments read failed ({exc})")
+        return
+    already_routed = any(
+        INFRA_ROUTE_MARKER in str((c or {}).get("body") or "") for c in comments
+    )
+    if already_routed and "harness:blocked" in labels and not (
+        {"harness:task", "harness:continue"} & labels
+    ):
+        log(f"issue #{number}: infra-target {name!r} уже маршрутизирован (noop)")
+        return
+    if "harness:blocked" not in labels:
+        api.add_labels(repo, number, ["harness:blocked"])
+    for label in ("harness:task", "harness:continue"):
+        if label in labels:
+            api.remove_label(repo, number, label)
+    if not already_routed:
+        api.comment(repo, number, _infra_target_comment(name, target_repo))
+    log(f"issue #{number}: infra-target {name!r} -> PR/gate route, harness:blocked (агент не запускался)")
 
 
 def fail_issue(api: GitHub, repo: str, number: int, reason: str, *, stage: str = "dispatch") -> None:
@@ -6139,6 +6198,13 @@ def main() -> int:
                 "репозиторий удалён. Выберите живой target — файл `core/targets/*.yml` "
                 "с `enabled: true` (по умолчанию).",
             )
+            continue
+        if manifest.get("agent_dispatch") is False:
+            # Infra/trusted target (fah-verify/fah-manage-settings/fah-proxy):
+            # манифест запрещает агентский dispatch. Не запускаем work/agent
+            # и не валим issue в harness:failed — детерминированно уводим в
+            # PR/gate-маршрут (harness:blocked + один комментарий-причина).
+            route_infra_target(api, core_repo, number, target, manifest)
             continue
         # Sub-issues: новая рабочая задача линкуется к родителю проекта
         # (umbrella = founding_issue target'а) сразу после резолва target.

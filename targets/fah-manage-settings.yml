@@ -2,6 +2,7 @@
 # Манифест минимальный: verify/профили дополняются по мере bootstrap.
 repo: "free-autonomy-harness/fah-manage-settings"
 branch: "main"
+agent_dispatch: false
 mode: "python"
 verify: []
 auto_labels: ["allow-tests"]
