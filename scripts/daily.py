@@ -43,10 +43,12 @@ CLI::
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import math
 import os
+import stat
 import sys
 import tempfile
 import urllib.error
@@ -69,6 +71,59 @@ except ImportError:  # pragma: no cover - зависит от точки вхо�
     from scripts.usage import aggregate as usage_aggregate
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
+
+# Пределы чтения локальных YAML-файлов (fah.config.yml и targets/*.yml):
+# реальные файлы — единицы КБ, 256 КиБ с большим запасом. Выровнено с
+# scripts/module_manifest.MAX_MANIFEST_BYTES (256 КиБ для YAML-манифестов);
+# файл больше лимита не читается целиком (fail-closed OSError до open/read).
+MAX_CONFIG_BYTES = 256 * 1024
+MAX_TARGET_MANIFEST_BYTES = 256 * 1024
+# O_NOFOLLOW закрывает гонку подмены файла симлинком после lstat-проверки.
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def _read_regular_nofollow(path: Path, *, max_bytes: int) -> str:
+    """Прочитать UTF-8 файл без следования симлинку и не больше max_bytes.
+
+    fah.config.yml и targets/*.yml — файлы рабочего дерева (могут прийти из
+    checkout/PR): симлинк или не обычный файл (каталог/FIFO/устройство)
+    отклоняются до open/read (lstat + O_NOFOLLOW + fstat(S_ISREG), как в
+    chronicle._read_regular_nofollow / publish/prepare._read_regular_nofollow).
+    Превышение размера — OSError(errno.EFBIG) до чтения целиком; повторное
+    чтение max_bytes+1 ловит гонку роста файла после fstat. Ошибки — OSError
+    (errno), вызывающий маппит их в свою доменную ошибку.
+    """
+    lst = path.lstat()
+    if stat.S_ISLNK(lst.st_mode):
+        raise OSError(errno.ELOOP, f"{path.name} is a symlink")
+    if not stat.S_ISREG(lst.st_mode):
+        raise OSError(errno.EINVAL, f"{path.name} is not a regular file")
+    fd = os.open(path, os.O_RDONLY | _NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"{path.name} is not a regular file")
+        if st.st_size > max_bytes:
+            raise OSError(
+                errno.EFBIG,
+                f"{path.name}: file too large "
+                f"({st.st_size} bytes > {max_bytes}; fail-closed)",
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(max_bytes + 1)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if len(raw) > max_bytes:
+        raise OSError(
+            errno.EFBIG,
+            f"{path.name}: file too large (> {max_bytes} bytes; fail-closed)",
+        )
+    return raw.decode("utf-8")
 
 
 def _origin(url: str) -> tuple[str, str, object]:
@@ -149,12 +204,18 @@ _REPO_MAP_SHA256 = (
 )
 
 
-def _canonical_repo(role: str) -> str:
-    cfg = Path(__file__).resolve().parents[1] / "fah.config.yml"
+def _canonical_repo(role: str, *, config_path: Path | None = None) -> str:
+    cfg = (
+        Path(config_path)
+        if config_path is not None
+        else Path(__file__).resolve().parents[1] / "fah.config.yml"
+    )
     owner = ""
     repos: dict[str, str] = {}
     in_repos = False
-    for raw in cfg.read_text(encoding="utf-8").splitlines():
+    for raw in _read_regular_nofollow(
+        cfg, max_bytes=MAX_CONFIG_BYTES
+    ).splitlines():
         line = raw.split("#", 1)[0].rstrip()
         if not line.strip():
             continue
@@ -1644,8 +1705,16 @@ def enumerate_projects(targets_dir: Path) -> list[dict[str, Any]]:
     projects: list[dict[str, Any]] = []
     for path in sorted(Path(targets_dir).glob("*.yml")):
         try:
-            manifest = yaml.safe_load(path.read_text(encoding="utf-8"))
-        except (OSError, yaml.YAMLError) as exc:
+            text = _read_regular_nofollow(
+                path, max_bytes=MAX_TARGET_MANIFEST_BYTES
+            )
+        except (OSError, UnicodeDecodeError) as exc:
+            raise GitHubError(f"cannot parse {path}: {exc}") from exc
+        try:
+            manifest = yaml.safe_load(text)
+        except (yaml.YAMLError, ValueError, RecursionError) as exc:
+            # ValueError — лимит 4300 цифр int / битые конструкторы YAML;
+            # RecursionError — глубокая вложенность (как в target_register).
             raise GitHubError(f"cannot parse {path}: {exc}") from exc
         if not isinstance(manifest, dict):
             continue
