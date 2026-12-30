@@ -124,9 +124,10 @@ def _local_target(page: Path, ref: str, root: Path) -> Path | None:
         return Path("/\0outside-repository")
     try:
         is_dir = candidate.is_dir()
-    except OSError:
-        # stat запрещён/имя слишком длинное: не валим verify, exists() ниже
-        # пометит ссылку битой (fail-closed).
+    except (OSError, ValueError):
+        # stat запрещён/имя слишком длинное, либо в пути NUL
+        # (ValueError от stat на Python ≤3.13): не валим verify,
+        # exists() ниже пометит ссылку битой (fail-closed).
         is_dir = False
     if is_dir:
         candidate = candidate / "index.html"
@@ -155,9 +156,10 @@ def link_problems(root: Path) -> list[str]:
                 continue
             try:
                 exists = target.exists()
-            except OSError:
+            except (OSError, ValueError):
                 # Python <=3.13: exists() на пути в chmod-000 директории кидает
-                # PermissionError. Fail-closed: ссылка считается битой.
+                # PermissionError; на пути с NUL — ValueError. Fail-closed:
+                # ссылка считается битой, verify не падает.
                 exists = False
             if not exists:
                 problems.append(f"{page.name}: broken local link {ref}")

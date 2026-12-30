@@ -402,6 +402,38 @@ class LinkProblemsTests(unittest.TestCase):
                 ["index.html: broken local link a\x00b.html"],
             )
 
+    def test_local_target_is_dir_value_error_fail_closed(self) -> None:
+        # Path.is_dir на пути с NUL (Python ≤3.13) кидает ValueError:
+        # _local_target не падает и не прикидывает директорию файлом —
+        # exists() ниже пометит ссылку битой (fail-closed).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            page = root / "index.html"
+            page.write_text("<html><body>x</body></html>", encoding="utf-8")
+            (root / "adir").mkdir()
+            with mock.patch.object(
+                Path, "is_dir", side_effect=ValueError("embedded null")
+            ):
+                target = _local_target(page, "adir", root)
+            self.assertEqual(target, root / "adir")
+
+    def test_link_exists_value_error_reported_broken_without_crash(self) -> None:
+        # Path.exists на пути с NUL (Python ≤3.13) кидает ValueError:
+        # fail-closed — ссылка репортится битой, verify не падает трейсбеком.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.html").write_text(
+                '<html><body><a href="missing.html">x</a></body></html>',
+                encoding="utf-8",
+            )
+            with mock.patch.object(
+                Path, "exists", side_effect=ValueError("embedded null")
+            ):
+                self.assertEqual(
+                    link_problems(root),
+                    ["index.html: broken local link missing.html"],
+                )
+
 
 class MainCliTests(unittest.TestCase):
     def test_cli_structure_and_links(self) -> None:
