@@ -254,8 +254,11 @@ def _target_package(api: GitHub, repo: str) -> dict[str, Any]:
         raise HarnessError(f"{repo}: package.json not found — scaffold needs a Node/Vite target")
     try:
         package = json.loads(content)
-    except json.JSONDecodeError as exc:
-        raise HarnessError(f"{repo}: invalid package.json: {exc}") from exc
+    except (ValueError, RecursionError) as exc:
+        # ValueError: JSONDecodeError и лимит 4300 цифр у int; RecursionError:
+        # глубокая вложенность. package.json target'а внешний: доменная ошибка,
+        # а не сырой трейсбек.
+        raise HarnessError(f"{repo}: invalid package.json: {type(exc).__name__}") from exc
     if not isinstance(package, dict):
         raise HarnessError(f"{repo}: package.json must be an object")
     lock, _ = _read_remote(api, repo, "package-lock.json")

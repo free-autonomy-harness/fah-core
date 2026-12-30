@@ -51,7 +51,7 @@ verify:
     # (Cloudflare Worker недоступен без VPN). Сам worker.js можно оставить
     # как референс, но фронтенд его не вызывает.
     run: |
-      if grep -RIn "workers.dev\|fain-worker" --include='*.js' --include='*.html' js/ index.html settings.html; then
+      if grep -rIn "workers.dev\|fain-worker" --include='*.js' --include='*.html' js/ index.html settings.html; then
         echo "frontend still depends on Cloudflare Worker"
         exit 1
       fi
@@ -64,7 +64,7 @@ verify:
     timeout_seconds: 60
   - name: no-client-secrets
     run: |
-      if grep -RInE '(GEMINI|NVIDIA|OPENAI|ANTHROPIC)_[A-Z_]*KEY[[:space:]]*[:=][[:space:]]*["'"'"'][A-Za-z0-9_-]{16,}' \
+      if grep -rInE '(GEMINI|NVIDIA|OPENAI|ANTHROPIC)_[A-Z_]*KEY[[:space:]]*[:=][[:space:]]*["'"'"'][A-Za-z0-9_-]{16,}' \
         --include='*.js' --include='*.html' --include='*.json' \
         --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=dist . ; then
         echo "client-side secret found"

@@ -30,7 +30,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 import re
+import stat
 import statistics
 import sys
 from datetime import datetime, timezone
@@ -46,6 +49,43 @@ from scripts.common import redact_obj  # noqa: E402
 MODES = ("baseline", "retrieved")
 REPORT_GLOB = "*ab_batch_report*.json"
 DEFAULT_MIN_PAIRS = 50
+
+# Отчёт A/B — внешний артефакт: читаем только обычный файл без symlink/FIFO и
+# с лимитом (иначе FIFO вешает compare(), а symlink читает файл вне каталога).
+MAX_REPORT_BYTES = 4 * 1024 * 1024
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+
+
+def _read_regular_bounded(path: Path, max_bytes: int = MAX_REPORT_BYTES) -> bytes:
+    """Прочитать обычный файл без symlink/FIFO и не больше max_bytes.
+
+    OSError на symlink/каталог/FIFO/oversize — вызывающий трактует как
+    отсутствие отчёта (fail-closed, без зависания и чтения вне каталога).
+    """
+    st = path.lstat()
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise OSError(f"not a regular file: {path}")
+    fd = os.open(str(path), os.O_RDONLY | _NOFOLLOW | _NONBLOCK)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise OSError(f"not a regular file: {path}")
+        if fst.st_size > max_bytes:
+            raise OSError(f"file too large: {fst.st_size} > {max_bytes}")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, max_bytes + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > max_bytes:
+                raise OSError(f"file too large: > {max_bytes}")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
 
 # Токены в query-строке: ?api_key=...&token=... -> ***. Значение не захватываем
 # в вывод, поэтому даже случайный секрет не переживёт redaction.
@@ -100,7 +140,7 @@ def discover_reports(paths: list[str]) -> list[Path]:
 def load_report(path: Path) -> dict[str, Any] | None:
     """Прочитать отчёт; None — если это не JSON-объект с массивом pairs."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(_read_regular_bounded(path).decode("utf-8"))
     except (OSError, ValueError, RecursionError):
         # ValueError: JSONDecodeError/UnicodeDecodeError и лимит 4300 цифр у int;
         # RecursionError: глубокая вложенность (отчёт — внешний артефакт).
@@ -195,9 +235,17 @@ def num(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: int из 309+ цифр не влезает в float.
         return None
+    # NaN/Infinity из json.loads (или 1e400) — мусор, не метрика.
+    return parsed if math.isfinite(parsed) else None
+
+
+def _finite_sum(values: list[float]) -> float | None:
+    total = sum(values)
+    return total if math.isfinite(total) else None
 
 
 def normalize_status(result: dict[str, Any] | None, entry_status: Any, report_status: Any) -> str:
@@ -295,16 +343,37 @@ def mode_stats(states: list[dict[str, Any]], mode: str, comparable: list[dict[st
     stats["comparable_pairs"] = len(comparable)
     stats["success_pr"] = sum(1 for result in results if result.get("pr") is not None)
     stats["success_pr_rate"] = round(stats["success_pr"] / len(results), 4) if results else None
-    stats["attempts_sum"] = int(sum(attempts)) if attempts else 0
-    stats["attempts_avg"] = round(sum(attempts) / len(attempts), 2) if attempts else None
-    stats["wall_s_avg"] = round(sum(wall) / len(wall), 1) if wall else None
-    stats["wall_s_median"] = round(statistics.median(wall), 1) if wall else None
+    attempts_total = _finite_sum(attempts)
+    wall_total = _finite_sum(wall)
+    cost_total = _finite_sum(cost)
+    lessons_total = _finite_sum(lessons)
+    stats["attempts_sum"] = int(attempts_total) if attempts_total is not None else None
+    if not attempts:
+        stats["attempts_sum"] = 0
+    stats["attempts_avg"] = (
+        round(attempts_total / len(attempts), 2) if attempts_total is not None and attempts else None
+    )
+    stats["wall_s_avg"] = (
+        round(wall_total / len(wall), 1) if wall_total is not None and wall else None
+    )
+    wall_median = statistics.median(wall) if wall else None
+    stats["wall_s_median"] = (
+        round(wall_median, 1) if wall_median is not None and math.isfinite(wall_median) else None
+    )
     stats["wall_s_count"] = len(wall)
-    stats["cost_usd_sum"] = round(sum(cost), 6) if cost else None
-    stats["cost_usd_avg"] = round(sum(cost) / len(cost), 6) if cost else None
+    stats["cost_usd_sum"] = (
+        round(cost_total, 6) if cost and cost_total is not None else None
+    )
+    stats["cost_usd_avg"] = (
+        round(cost_total / len(cost), 6) if cost_total is not None and cost else None
+    )
     stats["cost_usd_count"] = len(cost)
-    stats["lessons_sum"] = int(sum(lessons)) if lessons else 0
-    stats["lessons_avg"] = round(sum(lessons) / len(lessons), 2) if lessons else None
+    stats["lessons_sum"] = int(lessons_total) if lessons_total is not None else None
+    if not lessons:
+        stats["lessons_sum"] = 0
+    stats["lessons_avg"] = (
+        round(lessons_total / len(lessons), 2) if lessons_total is not None and lessons else None
+    )
     stats["lessons_count"] = len(lessons)
     # Quality (#208): доли только по известным исходам; "unknown"-строки и
     # None в знаменатель не попадают (num()/bool-проверки их отсекают).
@@ -321,11 +390,16 @@ def mode_stats(states: list[dict[str, Any]], mode: str, comparable: list[dict[st
     stats["merge_rate"] = (
         round(stats["merge_count"] / len(merge_known), 4) if merge_known else None
     )
+    patch_total = _finite_sum(patch_sizes)
     stats["patch_size_avg"] = (
-        round(sum(patch_sizes) / len(patch_sizes), 2) if patch_sizes else None
+        round(patch_total / len(patch_sizes), 2)
+        if patch_total is not None and patch_sizes else None
     )
     stats["patch_size_count"] = len(patch_sizes)
-    stats["retries_sum"] = int(sum(retries)) if retries else None
+    retries_total = _finite_sum(retries)
+    stats["retries_sum"] = (
+        int(retries_total) if retries and retries_total is not None else None
+    )
     stats["retries_known"] = len(retries)
     stats["regression_files_total"] = (
         sum(len(items) for items in regression_lists) if regression_lists else None
@@ -339,7 +413,11 @@ def delta_value(retrieved: Any, baseline: Any) -> Any:
         return None
     if isinstance(retrieved, int) and isinstance(baseline, int):
         return retrieved - baseline
-    return round(float(retrieved) - float(baseline), 6)
+    try:
+        diff = float(retrieved) - float(baseline)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return round(diff, 6) if math.isfinite(diff) else None
 
 
 def choose_winner(baseline: dict[str, Any], retrieved: dict[str, Any], comparable: int, min_pairs: int) -> tuple[str, str]:
@@ -501,17 +579,27 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         result = compare(args.paths, min_pairs=args.min_pairs)
-    except FileNotFoundError as exc:
-        print(f"ошибка: {exc}", file=sys.stderr)
+        if args.format == "md":
+            text = format_md(result)
+        else:
+            text = json.dumps(
+                result, ensure_ascii=False, indent=2, allow_nan=False
+            ) + "\n"
+    except (FileNotFoundError, OSError, ValueError) as exc:
+        print(redact_text(f"ошибка: {exc}"), file=sys.stderr)
         return 2
 
-    if args.format == "md":
-        text = format_md(result)
-    else:
-        text = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
     if args.out:
-        Path(args.out).write_text(text, encoding="utf-8")
-        print(json.dumps({"written": args.out, "winner": result["winner"]}, ensure_ascii=False))
+        try:
+            Path(args.out).write_text(text, encoding="utf-8")
+        except OSError as exc:
+            print(redact_text(f"ошибка: не удалось записать {args.out}: {exc}"), file=sys.stderr)
+            return 2
+        print(json.dumps(
+            {"written": args.out, "winner": result["winner"]},
+            ensure_ascii=False,
+            allow_nan=False,
+        ))
     else:
         print(text, end="")
     return 0

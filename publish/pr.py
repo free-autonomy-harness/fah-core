@@ -89,7 +89,8 @@ def status_id(status: dict[str, Any]) -> int:
         return -1
     try:
         return int(raw)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: float('inf')/1e400 из внешнего JSON не int.
         return -1
 
 
@@ -378,7 +379,10 @@ def _validated_pr(
             f"PR {repo}#{number} is {state}; refusing head sync",
             classification="pr_closed",
         )
-    actual_ref = str((result.get("head") or {}).get("ref") or "").strip()
+    head_node = result.get("head")
+    if not isinstance(head_node, Mapping):
+        head_node = {}
+    actual_ref = str(head_node.get("ref") or "").strip()
     owner = repo.split("/", 1)[0]
     if (
         actual_ref
@@ -568,7 +572,8 @@ def assert_pr_head(
                 classification="api_error",
                 head=sha,
             ) from exc
-        expected_branch = str((current.get("head") or {}).get("ref") or "") if isinstance(current, Mapping) else ""
+        head_node = current.get("head") if isinstance(current, Mapping) else None
+        expected_branch = str(head_node.get("ref") or "") if isinstance(head_node, Mapping) else ""
     else:
         current = None
     if current is None:
@@ -689,7 +694,11 @@ def find_open_pr(api: GitHub, repo: str, *, head: str, base: str) -> dict[str, A
     wanted = repo.strip().lower()
     owner = repo.split("/", 1)[0]
     for pr in api.list_pulls(repo, state="open", base=base):
-        head_node = pr.get("head") or {}
+        if not isinstance(pr, Mapping):
+            continue
+        head_node = pr.get("head")
+        if not isinstance(head_node, Mapping):
+            head_node = {}
         # head.ref у cross-repo PR бывает "owner:branch" — сравниваем ветку.
         raw_ref = str(head_node.get("ref") or "")
         head_ref = raw_ref.split(":", 1)[-1]
@@ -710,13 +719,17 @@ def find_open_pr(api: GitHub, repo: str, *, head: str, base: str) -> dict[str, A
             continue
         if head_ref != head:
             continue
-        if (pr.get("base") or {}).get("ref") == base:
+        base_node = pr.get("base")
+        if isinstance(base_node, Mapping) and base_node.get("ref") == base:
             return pr
     return None
 
 
 def pull_head_sha(pr: dict[str, Any], default: str = "") -> str:
-    return str((pr.get("head") or {}).get("sha") or default)
+    head = pr.get("head") if isinstance(pr, Mapping) else None
+    if not isinstance(head, Mapping):
+        return default
+    return str(head.get("sha") or default)
 
 
 def _mergeable_state(pr: dict[str, Any]) -> str:
@@ -859,10 +872,16 @@ def guard_non_empty_pr(
     reused, or merged blindly (EXACT_SHA_RACE_SPEC §1.3).
     """
     number = pr.get("number", "?")
-    pr_head = str((pr.get("head") or {}).get("sha") or "").strip().lower()
+    head_node = pr.get("head") if isinstance(pr, Mapping) else None
+    pr_head = (
+        str(head_node.get("sha") or "").strip().lower()
+        if isinstance(head_node, Mapping) else ""
+    )
     if not pr_head:
         return ""
-    base_node = pr.get("base") or {}
+    base_node = pr.get("base")
+    if not isinstance(base_node, Mapping):
+        base_node = {}
     resolved_base_branch = base_branch or str(base_node.get("ref") or "").strip()
     base_tips: list[str] = []
     pr_base_sha = str(base_node.get("sha") or "").strip().lower()
@@ -961,7 +980,14 @@ def ensure_up_to_date_branch(
             head=head,
         )
     current = dict(current)
-    branch = branch or str((current.get("head") or {}).get("ref") or (pr.get("head") or {}).get("ref") or "")
+    if not branch:
+        cur_head = current.get("head")
+        pr_head = pr.get("head") if isinstance(pr, Mapping) else None
+        branch = str(
+            (cur_head.get("ref") if isinstance(cur_head, Mapping) else "")
+            or (pr_head.get("ref") if isinstance(pr_head, Mapping) else "")
+            or ""
+        )
     if not branch:
         raise HeadSyncError(
             f"PR {repo}#{number}: cannot prove head branch",
