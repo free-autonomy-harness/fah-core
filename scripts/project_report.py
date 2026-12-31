@@ -43,9 +43,11 @@ target-репо не виден токену), последний вердикт
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
+import stat
 import sys
 import urllib.error
 import urllib.parse
@@ -440,6 +442,92 @@ class GitHub:
         return True
 
 
+# Лимит локального манифеста target'а: реальные файлы — единицы КБ, 256 КиБ
+# с запасом (как module_manifest/daily). Симлинк/FIFO/не-файл не читаются.
+MAX_MANIFEST_BYTES = 256 * 1024
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+
+
+def _read_manifest_text(path: Path) -> str:
+    """Прочитать манифест без следования симлинку и не больше лимита."""
+    try:
+        lst = os.lstat(path)
+    except OSError as exc:
+        raise GitHubError(f"cannot stat {path}: {exc}") from exc
+    if stat.S_ISLNK(lst.st_mode):
+        raise GitHubError(f"{path}: symlink refused (fail-closed)")
+    try:
+        fd = os.open(path, os.O_RDONLY | _NOFOLLOW | _NONBLOCK)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise GitHubError(f"{path}: symlink refused (fail-closed)") from exc
+        raise GitHubError(f"cannot read {path}: {exc}") from exc
+    try:
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            raise GitHubError(f"cannot stat {path}: {exc}") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise GitHubError(f"{path}: not a regular file (fail-closed)")
+        if st.st_size > MAX_MANIFEST_BYTES:
+            raise GitHubError(
+                f"{path}: file too large ({st.st_size} bytes > {MAX_MANIFEST_BYTES})"
+            )
+        try:
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                raw = fh.read(MAX_MANIFEST_BYTES + 1)
+        except OSError as exc:
+            raise GitHubError(f"cannot read {path}: {exc}") from exc
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if len(raw) > MAX_MANIFEST_BYTES:
+        raise GitHubError(f"{path}: file too large (> {MAX_MANIFEST_BYTES} bytes)")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise GitHubError(f"{path}: invalid UTF-8: {exc}") from exc
+
+
+def _manifest_int(value: Any) -> int:
+    """founding_issue как int; huge-int/мусор → 0 (не роняем весь отчёт)."""
+    if isinstance(value, bool):
+        return 0
+    try:
+        number = int(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return number if 0 <= number < 10 ** 18 else 0
+
+
+def _manifest_str(value: Any, path: Path, field: str, default: str = "") -> str:
+    """Строковое поле манифеста: huge-int (>4300 цифр) → GitHubError.
+
+    ``str(int)`` в Python 3.11+ кидает ValueError на int длиннее лимита
+    int→str; сырой ValueError не должен уходить мимо доменной ошибки.
+    """
+    if not value:
+        return default
+    try:
+        return str(value)
+    except (TypeError, ValueError) as exc:
+        raise GitHubError(
+            f"{path}: field {field!r} is not a valid string: {type(exc).__name__}"
+        ) from exc
+
+
+def _safe_exc_text(exc: BaseException, limit: int = 200) -> str:
+    try:
+        return str(exc)[:limit]
+    except (TypeError, ValueError):
+        return type(exc).__name__
+
+
 def load_projects(targets_dir: Path) -> list[dict[str, Any]]:
     """Манифесты target-проектов: alias, repo, founding_issue, url (если есть)."""
     try:
@@ -449,7 +537,14 @@ def load_projects(targets_dir: Path) -> list[dict[str, Any]]:
 
     projects: list[dict[str, Any]] = []
     for path in sorted(targets_dir.glob("*.yml")):
-        doc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        text = _read_manifest_text(path)
+        try:
+            doc = yaml.safe_load(text) or {}
+        except (yaml.YAMLError, ValueError, RecursionError) as exc:
+            raise GitHubError(
+                f"cannot parse {path}: {type(exc).__name__}: "
+                f"{_safe_exc_text(exc)}"
+            ) from exc
         if not isinstance(doc, dict) or not doc.get("repo"):
             continue
         # Архивные target'ы (sandbox/lab) — фикстуры: их репозиториев нет,
@@ -457,14 +552,22 @@ def load_projects(targets_dir: Path) -> list[dict[str, Any]]:
         if doc.get("enabled") is False:
             continue
         deployment = doc.get("deployment") or {}
+        if not isinstance(deployment, dict):
+            deployment = {}
         projects.append({
-            "alias": str(doc.get("alias") or path.stem),
-            "repo": str(doc["repo"]),
+            "alias": _manifest_str(
+                doc.get("alias"), path, "alias", default=path.stem
+            ),
+            "repo": _manifest_str(doc["repo"], path, "repo"),
             # SPEC.md читается с ветки проекта из манифеста (как test_user
             # --spec-branch), а не с угаданного main.
-            "branch": str(doc.get("branch") or "main"),
-            "founding_issue": int(doc.get("founding_issue") or 0),
-            "url": str(deployment.get("url") or ""),
+            "branch": _manifest_str(
+                doc.get("branch"), path, "branch", default="main"
+            ),
+            "founding_issue": _manifest_int(doc.get("founding_issue")),
+            "url": _manifest_str(
+                deployment.get("url"), path, "deployment.url"
+            ),
         })
     return projects
 
