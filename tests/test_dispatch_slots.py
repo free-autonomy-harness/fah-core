@@ -97,15 +97,16 @@ class KeyCapacityUnitTest(unittest.TestCase):
         )
 
     def test_one_subq_key_gives_five_slots_from_repo_config(self) -> None:
-        # fah.config.yml репозитория: providers.subq.limit = 5 (конфиг, не код).
+        # Владелец 31.12: providers.subq удалён из shipped-конфига целиком.
+        # Без декларации и без env-лимита провайдер fail-closed: 0 слотов.
         self.assertEqual(
-            dispatch.dispatch_slot_capacity(env={"SUBQ_API_KEY": "test-key"}), 5
+            dispatch.dispatch_slot_capacity(env={"SUBQ_API_KEY": "test-key"}), 0
         )
 
     def test_repo_config_declares_provider_limits(self) -> None:
         config = dispatch._load_fah_config()
         self.assertEqual(config["providers"]["nvidia"]["limit"], 5)
-        self.assertEqual(config["providers"]["subq"]["limit"], 5)
+        self.assertNotIn("subq", config["providers"])
 
     def test_limit_changes_from_env_without_code_changes(self) -> None:
         env = {"SUBQ_API_KEY": "test-key", "HARNESS_KEY_LIMIT_SUBQ": "7"}
@@ -143,7 +144,12 @@ class KeyCapacityUnitTest(unittest.TestCase):
         # (раньше было max(HARNESS_KEY_SLOTS, pending)); free = capacity -
         # active считается в main.
         env = {"SUBQ_API_KEY": "test-key"}
-        self.assertEqual(dispatch.dispatch_slot_capacity(env=env), 5)
+        self.assertEqual(
+            dispatch.dispatch_slot_capacity(
+                env=env, config={"providers": {"subq": {"limit": 5}}}
+            ),
+            5,
+        )
 
     def test_numbered_nvidia_keys_add_slots(self) -> None:
         # Q1 = base + нечётные (providers.nvidia.queue: issue).
@@ -401,7 +407,9 @@ class KeyCapacityUnitTest(unittest.TestCase):
         # Обратная сторона #3: при живом ключе лог деградации не постоянен.
         out = io.StringIO()
         with redirect_stdout(out):
-            capacity = dispatch.dispatch_slot_capacity(env={"SUBQ_API_KEY": "test-subq"}
+            capacity = dispatch.dispatch_slot_capacity(
+                env={"SUBQ_API_KEY": "test-subq"},
+                config={"providers": {"subq": {"limit": 5}}},
             )
         self.assertEqual(capacity, 5)
         self.assertNotIn("деградация", out.getvalue())
@@ -473,7 +481,11 @@ class KeyCapacityUnitTest(unittest.TestCase):
         self.assertNotIn("secret-base-value", out.getvalue())
 
     def test_garbage_slots_env_keeps_fail_soft_fallback(self) -> None:
-        with_subq = {"SUBQ_API_KEY": "test-key", "HARNESS_KEY_SLOTS": "мусор"}
+        with_subq = {
+            "SUBQ_API_KEY": "test-key",
+            "HARNESS_KEY_SLOTS": "мусор",
+            "HARNESS_KEY_LIMIT_SUBQ": "5",
+        }
         self.assertEqual(dispatch.dispatch_slot_capacity(env=with_subq), 5)
         without_subq = {"HARNESS_KEY_SLOTS": "мусор"}
         self.assertEqual(dispatch.dispatch_slot_capacity(env=without_subq), 1)
@@ -607,9 +619,13 @@ class KeyCapacityUnitTest(unittest.TestCase):
         self.assertEqual(dispatch.subq_slot_numbers({}), [])
 
     def test_default_limit_grid_keeps_list_contract(self) -> None:
-        # Дефолтный лимит (5 из fah.config.yml): ленивая сетка ведёт себя
+        # Лимит 5 из env (shipped-конфиг subq больше не объявляет): сетка ведёт себя
         # как прежний список — len, индексация, срез, членство, итерация.
-        env = {"SUBQ_API_KEY": "k1", "SUBQ_API_KEY_2": "k2"}
+        env = {
+            "SUBQ_API_KEY": "k1",
+            "SUBQ_API_KEY_2": "k2",
+            "HARNESS_KEY_LIMIT_SUBQ": "5",
+        }
         with redirect_stdout(io.StringIO()):
             grid = dispatch.subq_slot_numbers(env)
         expected = list(range(1, 11))
@@ -893,11 +909,13 @@ class KeyCapacityUnitTest(unittest.TestCase):
             self.assertEqual(
                 dispatch.provider_key_limit("subq", {"HARNESS_KEY_LIMIT_SUBQ": 7}), 7
             )
-            # Невалидные не-строки (0, bool, None) → лимит из fah.config.yml.
+            # Невалидные не-строки (0, bool, None) → лимит из явного конфига.
             for bad in (0, True, None):
                 self.assertEqual(
                     dispatch.provider_key_limit(
-                        "subq", {"HARNESS_KEY_LIMIT_SUBQ": bad}
+                        "subq",
+                        {"HARNESS_KEY_LIMIT_SUBQ": bad},
+                        config={"providers": {"subq": {"limit": 5}}},
                     ),
                     5,
                 )
@@ -951,7 +969,9 @@ class KeyCapacityUnitTest(unittest.TestCase):
         env = {"SUBQ_API_KEY": "", "SUBQ_API_KEY_2": "k2"}
         out = io.StringIO()
         with redirect_stdout(out):
-            capacity = dispatch.dispatch_slot_capacity(env=env)
+            capacity = dispatch.dispatch_slot_capacity(
+                env=env, config={"providers": {"subq": {"limit": 5}}}
+            )
         self.assertEqual(capacity, 5)
         log = out.getvalue()
         self.assertIn("keys=1 × limit=5 = 5", log)
@@ -1003,7 +1023,13 @@ class KeyCapacityUnitTest(unittest.TestCase):
                     return ""
                 return super().get(key, default)
 
-        env = FlakyEnv({"SUBQ_API_KEY": "k1", "SUBQ_API_KEY_2": "k2"})
+        env = FlakyEnv(
+            {
+                "SUBQ_API_KEY": "k1",
+                "SUBQ_API_KEY_2": "k2",
+                "HARNESS_KEY_LIMIT_SUBQ": "5",
+            }
+        )
         self.assertEqual(
             dispatch.subq_key_names(env), ["SUBQ_API_KEY", "SUBQ_API_KEY_2"]
         )
@@ -1069,9 +1095,12 @@ class DispatchSlotsTest(unittest.TestCase):
         if slots is not None:
             env["HARNESS_KEY_SLOTS"] = slots
         if subq:
-            # Непустой ключ = живой SubQ-маршрут (лимит 5 задач/ключ из
-            # fah.config.yml); значение в тесте.
+            # Непустой ключ = живой SubQ-маршрут; значение в тесте. Лимит
+            # задаём env'ом явно: shipped fah.config.yml providers.subq
+            # больше не объявляет (владелец 31.12), occupancy-тесты от
+            # shipped-конфига зависеть не должны.
             env["SUBQ_API_KEY"] = "test-subq-key"
+            env["HARNESS_KEY_LIMIT_SUBQ"] = "5"
         if nvidia:
             env["NVIDIA_API_KEY"] = "test-nvidia-key"
         env.update(extra_env or {})
