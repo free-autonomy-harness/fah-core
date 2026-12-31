@@ -22,11 +22,15 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.common import (  # noqa: E402
+    MAX_JSON_BYTES,
     CrossHostRedirectHandler,
     canonical_repo,
     redact_text,
 )
 
+# Предел тела ответа GitHub API: выровнено с scripts.common.MAX_JSON_BYTES
+# (read_json) и scripts/diary_archive.MAX_RESPONSE_BYTES (4 МиБ).
+MAX_RESPONSE_BYTES = MAX_JSON_BYTES
 DEFAULT_REPO = canonical_repo("core")
 API_BASE = "https://api.github.com"
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -83,9 +87,19 @@ def api_get(path: str, token: str) -> tuple[int, dict]:
     )
     try:
         with _HTTP_OPENER.open(req, timeout=30) as resp:
-            return resp.status, _parse_json_body(resp.read())
+            raw = resp.read(MAX_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_RESPONSE_BYTES:
+                raise CheckAppError(
+                    f"GitHub API response for {url} exceeds "
+                    f"{MAX_RESPONSE_BYTES} bytes"
+                )
+            return resp.status, _parse_json_body(raw)
     except urllib.error.HTTPError as exc:
-        return exc.code, _parse_json_body(exc.read())
+        raw = exc.read(MAX_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_RESPONSE_BYTES:
+            # Тело ошибки вспомогательное: сверх лимита не разбираем.
+            return exc.code, {}
+        return exc.code, _parse_json_body(raw)
     except urllib.error.URLError as exc:
         reason = redact_text(str(exc.reason))
         raise CheckAppError(f"GitHub API network error for {url}: {reason}") from exc

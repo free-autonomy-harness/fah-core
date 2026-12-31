@@ -17,11 +17,41 @@ production/live, считается частично покрытым, если 
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import re
 import sys
 from pathlib import Path
 from typing import Any
+
+# Предел размера файла с телом issue (--issue-body-file): markdown-тело
+# issue — единицы-десятки КБ, 4 МиБ с большим запасом. Выровнено с
+# scripts.common.MAX_JSON_BYTES и publish/prepare.MAX_META_BYTES.
+MAX_ISSUE_BODY_BYTES = 4 * 1024 * 1024
+
+
+def _read_issue_body(path: Path) -> str:
+    """Прочитать UTF-8 тело issue не больше MAX_ISSUE_BODY_BYTES (stat + cap+1).
+
+    Файл больше лимита не читается целиком: OSError(errno.EFBIG) до open/read
+    (вызывающий main маппит OSError в «Ошибка ввода» rc=2). Повторная проверка
+    длины ловит гонку роста после stat.
+    """
+    size = path.stat().st_size
+    if size > MAX_ISSUE_BODY_BYTES:
+        raise OSError(
+            errno.EFBIG,
+            f"{path}: file too large ({size} bytes > {MAX_ISSUE_BODY_BYTES}; fail-closed)",
+        )
+    with path.open("rb") as fh:
+        raw = fh.read(MAX_ISSUE_BODY_BYTES + 1)
+    if len(raw) > MAX_ISSUE_BODY_BYTES:
+        raise OSError(
+            errno.EFBIG,
+            f"{path}: file too large (> {MAX_ISSUE_BODY_BYTES} bytes; fail-closed)",
+        )
+    return raw.decode("utf-8")
+
 
 CHECK_KINDS = (
     "typecheck",
@@ -538,7 +568,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         body = (
-            args.issue_body_file.read_text(encoding="utf-8")
+            _read_issue_body(args.issue_body_file)
             if args.issue_body_file is not None
             else str(args.issue_body)
         )

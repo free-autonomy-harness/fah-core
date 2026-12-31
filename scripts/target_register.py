@@ -277,6 +277,11 @@ OWNER_RENAME_STEPS = (
     "Pages: обновить `url`/`base_path`, если репозиторий публикует Pages",
 )
 
+# Предел размера манифеста target'а: реальные targets/*.yml — единицы КБ,
+# 256 КиБ с большим запасом. Выровнено с scripts/module_manifest.MAX_MANIFEST_BYTES
+# (и daily.MAX_TARGET_MANIFEST_BYTES); файл больше лимита не читается целиком —
+# HarnessError до чтения (fail-closed).
+MAX_MANIFEST_BYTES = 256 * 1024
 # Top-level `repo:` строка манифеста: при rename меняется только её значение.
 _REPO_LINE_RE = re.compile(
     r"^repo[ \t]*:[ \t]*(?P<value>[^\r\n#]*?)(?P<tail>[ \t]*(?:#[^\r\n]*)?)(?P<eol>\r?\n|$)",
@@ -389,7 +394,15 @@ def plan_manifest_rename(path: Path, new_repo: str) -> dict[str, Any]:
     old_repo = str(before.get("repo") or "").strip()
     if not REPO_RE.fullmatch(old_repo):
         raise HarnessError(f"target {alias}: invalid repo {old_repo!r} in {path.name}")
-    text = path.read_text(encoding="utf-8")
+    # Повторное чтение для точечной замены — тем же bounded no-follow путём
+    # (_read_manifest_bytes), а не read_text без лимита/проверки симлинка.
+    try:
+        text = _read_manifest_bytes(path, alias).decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise HarnessError(
+            f"target {alias}: YAML в {path} не разбирается "
+            f"({type(exc).__name__}: {exc})"
+        ) from exc
     new_text = rewrite_manifest_repo(text, old_repo, new_repo)
     try:
         after = yaml.safe_load(new_text) or {}
@@ -981,9 +994,14 @@ def _read_manifest_bytes(path: Path, alias: str) -> bytes:
             raise HarnessError(
                 f"target {alias}: {path} — не обычный файл; манифест не читается"
             )
+        if st.st_size > MAX_MANIFEST_BYTES:
+            raise HarnessError(
+                f"target {alias}: {path}: файл слишком большой "
+                f"({st.st_size} > {MAX_MANIFEST_BYTES} байт, fail-closed)"
+            )
         with os.fdopen(fd, "rb") as handle:
             fd = -1
-            return handle.read()
+            raw = handle.read(MAX_MANIFEST_BYTES + 1)
     except OSError as exc:
         raise HarnessError(
             f"target {alias}: не удалось прочитать {path}: {exc}"
@@ -994,6 +1012,12 @@ def _read_manifest_bytes(path: Path, alias: str) -> bytes:
                 os.close(fd)
             except OSError:
                 pass
+    if len(raw) > MAX_MANIFEST_BYTES:
+        raise HarnessError(
+            f"target {alias}: {path}: файл слишком большой "
+            f"(> {MAX_MANIFEST_BYTES} байт, fail-closed)"
+        )
+    return raw
 
 
 def _write_manifest_text(path: Path, text_value: str, alias: str) -> None:
