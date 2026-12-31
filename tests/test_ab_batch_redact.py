@@ -153,16 +153,16 @@ class MetricsErrorRedactTest(unittest.TestCase):
                 (dest / "meta.json").write_text("{}", encoding="utf-8")
                 (dest / "memory.json").write_text("{}", encoding="utf-8")
 
-        real_read_text = Path.read_text
+        real_read_text = ab_batch._read_bounded_text
 
-        def fake_read_text(path_self, *args, **kwargs):
-            if path_self.name == failing_name:
+        def fake_read_text(path, *args, **kwargs):
+            if Path(path).name == failing_name:
                 raise OSError(5, message)
-            return real_read_text(path_self, *args, **kwargs)
+            return real_read_text(path, *args, **kwargs)
 
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.dict(os.environ, {"FAKE_BATCH_TOKEN": secrets["ENV_TOKEN"]}), \
-                    mock.patch.object(Path, "read_text", fake_read_text):
+                    mock.patch.object(ab_batch, "_read_bounded_text", fake_read_text):
                 batch = ab_batch.Batch(Downloading(), make_config(tmp, pairs=[]))
                 return batch.collect_metrics(123)
 
