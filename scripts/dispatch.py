@@ -2428,7 +2428,7 @@ _TRIAGE_HARNESS2_BOOLS = {
 }
 # Лёгкая модель для самодетекта target/лейблов (решение владельца 2026-12-10):
 # один короткий JSON-вызов на ишью без явного target, без запуска агента.
-DEFAULT_TRIAGE_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+DEFAULT_TRIAGE_MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
 NVIDIA_TRIAGE_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 # Ответ triage — один маленький JSON: токенов нужно немного, лимит сдерживает
 # и стоимость, и попытку модели «расписать» решение вместо JSON.

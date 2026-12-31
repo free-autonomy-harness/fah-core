@@ -2,7 +2,7 @@
 
 Все meta-review выполняются в fah-verify; параллельные ревью
 распределяются по декларативным потокам (1-4 и 6:
-nvidia/nemotron-3.5-super-vl-120b-a12b, 5: freellmapi/auto). Источник
+nvidia/nemotron-3-ultra-550b-a55b, 5: freellmapi/auto). Источник
 правды списка потоков и моделей — ``fah-verify: scripts/review_streams.py``
 (``review.streams`` в ``fah.config.yml``).
 
@@ -65,12 +65,16 @@ STREAM_ANCHOR: dict[str, Any] = {
     # freellmapi/auto). Lease со stream 6 при старом якоре (1-4) ронял
     # merger fail-closed (anchor drift на живых дублях 2026-12-23).
     "streams": [
-        {"stream": 1, "models": ["nvidia/nemotron-3.5-super-vl-120b-a12b"]},
-        {"stream": 2, "models": ["nvidia/nemotron-3.5-super-vl-120b-a12b"]},
-        {"stream": 3, "models": ["nvidia/nemotron-3.5-super-vl-120b-a12b"]},
-        {"stream": 4, "models": ["nvidia/nemotron-3.5-super-vl-120b-a12b"]},
+        {"stream": 1, "models": ["nvidia/nemotron-3-ultra-550b-a55b"]},
+        {"stream": 2, "models": ["nvidia/nemotron-3-ultra-550b-a55b"]},
+        {"stream": 3, "models": ["nvidia/nemotron-3-ultra-550b-a55b"]},
+        {"stream": 4, "models": ["nvidia/nemotron-3-ultra-550b-a55b"]},
         {"stream": 5, "models": ["freellmapi/auto"]},
-        {"stream": 6, "models": ["nvidia/nemotron-3.5-super-vl-120b-a12b"]},
+        {"stream": 6, "models": ["nvidia/nemotron-3-ultra-550b-a55b"]},
+        {"stream": 7, "models": ["nvidia/nemotron-3-ultra-550b-a55b"]},
+        {"stream": 8, "models": ["nvidia/nemotron-3-ultra-550b-a55b"]},
+        {"stream": 9, "models": ["nvidia/nemotron-3-ultra-550b-a55b"]},
+        {"stream": 10, "models": ["nvidia/nemotron-3-ultra-550b-a55b"]},
     ],
 }
 

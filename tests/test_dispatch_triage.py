@@ -2315,7 +2315,7 @@ class TriageModelTest(unittest.TestCase):
         # Самодетект target/лейблов — дешёвый вызов лёгкой модели, не agent chain.
         self.assertEqual(
             dispatch.DEFAULT_TRIAGE_MODEL,
-            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "nvidia/nemotron-3-ultra-550b-a55b",
         )
 
     def test_env_overrides_model(self) -> None:
