@@ -117,6 +117,51 @@ class CheckConfigCapTest(unittest.TestCase):
             self.assertIn("grow.yml", errors[0])
             self.assertIn("too large", errors[0])
 
+    def test_symlink_workflow_is_rejected_not_followed(self) -> None:
+        # workflow-файлы приходят из checkout/PR: симлинк не легитимен,
+        # ошибка идёт существующим путём сайта (check_workflows_dir -> errors).
+        with tempfile.TemporaryDirectory() as tmp:
+            wf = Path(tmp) / "workflows"
+            wf.mkdir()
+            valid = "name: x\non:\n  workflow_dispatch:\njobs:\n  a:\n    runs-on: ubuntu-latest\n"
+            outside = Path(tmp) / "outside.yml"
+            outside.write_text(valid, encoding="utf-8")
+            (wf / "link.yml").symlink_to(outside)
+            errors = check_config.check_workflows_dir(wf)
+            self.assertEqual(len(errors), 1, errors)
+            self.assertIn("link.yml", errors[0])
+            self.assertIn("symlink", errors[0])
+
+    def test_symlink_toctou_workflow_rejected_by_o_nofollow(self) -> None:
+        # Мутант O_NOFOLLOW->0 выживал бы: при обойдённом lstat-чеке open
+        # пошёл бы по симлинку и прочитал внешний файл. Только O_NOFOLLOW
+        # даёт ELOOP.
+        with tempfile.TemporaryDirectory() as tmp:
+            wf = Path(tmp) / "workflows"
+            wf.mkdir()
+            valid = "name: x\non:\n  workflow_dispatch:\njobs:\n  a:\n    runs-on: ubuntu-latest\n"
+            outside = Path(tmp) / "outside.yml"
+            outside.write_text(valid, encoding="utf-8")
+            path = wf / "link.yml"
+            path.symlink_to(outside)
+            real_lstat, real_stat = Path.lstat, Path.stat
+
+            def fake_lstat(self, *a, **kw):
+                if self == path:
+                    return real_lstat(outside)
+                return real_lstat(self, *a, **kw)
+
+            def fake_stat(self, *a, **kw):
+                if self == path:
+                    return real_stat(outside)
+                return real_stat(self, *a, **kw)
+
+            with mock.patch.object(Path, "lstat", fake_lstat), \
+                    mock.patch.object(Path, "stat", fake_stat):
+                errors = check_config.check_workflows_dir(wf)
+            self.assertEqual(len(errors), 1, errors)
+            self.assertIn("Too many levels of symbolic links", errors[0])
+
 
 class PrepareCapTest(unittest.TestCase):
     def test_caps_are_documented_constants(self):
