@@ -1059,6 +1059,30 @@ class PublishTest(unittest.TestCase):
                 self.assertIn("invalid harness-state.json", str(caught.exception))
                 self.assertTrue(path.exists())
 
+    def test_take_state_rejects_symlink(self) -> None:
+        # Патч агента мог подменить harness-state.json симлинком на внешний
+        # файл: take_state обязан отказать fail-closed и не читать цель.
+        outside = Path(self.tmp.name) / "outside-secret.json"
+        outside.write_text('{"iteration": 99, "finished": true}\n', encoding="utf-8")
+        link = self.repo / "harness-state.json"
+        link.symlink_to(outside)
+        with self.assertRaises(HarnessError) as caught:
+            take_state(self.repo)
+        self.assertIn("symlink", str(caught.exception))
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(
+            outside.read_text(encoding="utf-8"),
+            '{"iteration": 99, "finished": true}\n',
+        )
+
+    def test_take_state_rejects_broken_symlink(self) -> None:
+        link = self.repo / "harness-state.json"
+        link.symlink_to(Path(self.tmp.name) / "missing-target.json")
+        with self.assertRaises(HarnessError) as caught:
+            take_state(self.repo)
+        self.assertIn("symlink", str(caught.exception))
+        self.assertTrue(link.is_symlink())
+
     def test_take_state_wraps_oserror(self) -> None:
         # exists() успел, а read_json упал OSError: доменная ошибка, не трейсбек.
         path = self.repo / "harness-state.json"

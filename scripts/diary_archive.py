@@ -26,7 +26,10 @@ fail-soft: ошибка минимизации одного комментари
 (workflow_dispatch инпут ``archive_days`` в daily.yml; пустой инпут = не
 архивировать).
 
-Самодостаточен: только stdlib (urllib), как ``scripts/daily.py``.
+Сетевой клиент — stdlib urllib, но redirect/чтение тела защищены так же,
+как в общем клиенте: cross-host редирект снимает Authorization
+(``scripts.common.CrossHostRedirectHandler``), тело ответа читается с
+ограничением ``MAX_RESPONSE_BYTES`` (fail-closed сверх лимита).
 
 CLI::
 
@@ -47,11 +50,22 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.common import CrossHostRedirectHandler  # noqa: E402
+
 API_URL = "https://api.github.com"
 USER_AGENT = "free-autonomy-harness"
 ACCEPT = "application/vnd.github+json"
 API_VERSION = "2022-11-28"
 REQUEST_TIMEOUT = 30
+# Предел тела ответа GitHub API: комментарии дневника и GraphQL-ответы — это
+# килобайты; 4 МиБ — тот же запас, что MAX_JSON_BYTES у общего read_json.
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+# Один opener на процесс: 302 на чужой хост не уносит Bearer-токен.
+_HTTP_OPENER = urllib.request.build_opener(CrossHostRedirectHandler())
 
 # Маркеры однотипных комментариев дневника. Источники: дайджест — заголовок
 # из ``scripts/daily.py`` (``# Дневной дайджест YYYY-MM-DD``); dev-отчёт пишет
@@ -133,13 +147,23 @@ class GitHub:
             headers["Content-Type"] = "application/json"
         request = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
-                payload = response.read()
+            with _HTTP_OPENER.open(request, timeout=REQUEST_TIMEOUT) as response:
+                payload = response.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")
+            try:
+                raw_detail = exc.read(MAX_RESPONSE_BYTES + 1)
+            except Exception:  # noqa: BLE001 - тело ошибки вспомогательное
+                raw_detail = b""
+            detail = raw_detail.decode("utf-8", "replace")
             raise GitHubError(f"GitHub API {exc.code} for {url}: {detail[:500]}") from exc
         except urllib.error.URLError as exc:
             raise GitHubError(f"network error for {url}: {exc.reason}") from exc
+        if len(payload) > MAX_RESPONSE_BYTES:
+            # Ответ больше лимита не разбираем: fail-closed, а не OOM.
+            raise GitHubError(
+                f"GitHub API response for {url} exceeds "
+                f"{MAX_RESPONSE_BYTES} bytes"
+            )
         if not payload:
             return None
         return json.loads(payload)
