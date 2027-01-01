@@ -143,7 +143,10 @@ unconfirmed:
   # HARNESS_UNCONFIRMED_REVIEW_MODELS (алиасы через запятую),
   # HARNESS_UNCONFIRMED_REVIEW_ASSEMBLER_MODEL,
   # HARNESS_UNCONFIRMED_REVIEW_PROMPT_PATH,
-  # HARNESS_UNCONFIRMED_REVIEW_ASSEMBLER_PROMPT_PATH.
+  # HARNESS_UNCONFIRMED_REVIEW_ASSEMBLER_PROMPT_PATH,
+  # HARNESS_UNCONFIRMED_REVIEW_MAX_OUTPUT_TOKENS,
+  # HARNESS_UNCONFIRMED_REVIEW_TRUNCATION_RETRIES,
+  # HARNESS_UNCONFIRMED_REVIEW_TRUNCATION_RETRY_CONTEXT_LIMIT.
   # Секреты провайдера (NVIDIA_API_KEY*) в workflow передаются по allowlist;
   # выбор имени ключа — существующий селектор scripts/nvidia_key.py.
   review:
@@ -153,6 +156,15 @@ unconfirmed:
     assembler_model: snap
     candidate_timeout_seconds: 60
     temperature: 0.2
+    # Bounded-устойчивость к обрыву ответа (finish_reason=length): оборванный
+    # ответ НИКОГДА не становится вердиктом. Бюджет ответа кандидата/
+    # ассемблера (max_tokens), число повторов ТОЛЬКО на finish_reason=length
+    # (0 = без повторов) и уменьшенный лимит тела issue (символов) на повторе;
+    # бюджет ответа на повторе растёт как max_output_tokens * (attempt + 1).
+    # После исчерпания повторов — прежний fail-closed keep без мутаций.
+    max_output_tokens: 1024
+    truncation_retries: 1
+    truncation_retry_context_limit: 1500
     prompt_path: scripts/prompts/unconfirmed_review_prompt.md
     assembler_prompt_path: scripts/prompts/unconfirmed_review_assembler_prompt.md
 

@@ -129,6 +129,7 @@ __all__ = [
     "ReviewCycleReport",
     "ReviewError",
     "ReviewOutcome",
+    "TruncatedAnswerError",
     "build_assembler_user_prompt",
     "build_candidate_user_prompt",
     "build_context",
@@ -152,10 +153,22 @@ ENV_MODELS = "HARNESS_UNCONFIRMED_REVIEW_MODELS"
 ENV_ASSEMBLER_MODEL = "HARNESS_UNCONFIRMED_REVIEW_ASSEMBLER_MODEL"
 ENV_PROMPT_PATH = "HARNESS_UNCONFIRMED_REVIEW_PROMPT_PATH"
 ENV_ASSEMBLER_PROMPT_PATH = "HARNESS_UNCONFIRMED_REVIEW_ASSEMBLER_PROMPT_PATH"
+ENV_MAX_OUTPUT_TOKENS = "HARNESS_UNCONFIRMED_REVIEW_MAX_OUTPUT_TOKENS"
+ENV_TRUNCATION_RETRIES = "HARNESS_UNCONFIRMED_REVIEW_TRUNCATION_RETRIES"
+ENV_TRUNCATION_RETRY_CONTEXT_LIMIT = (
+    "HARNESS_UNCONFIRMED_REVIEW_TRUNCATION_RETRY_CONTEXT_LIMIT"
+)
 
 DEFAULT_CANDIDATES = 2
 DEFAULT_TIMEOUT_SECONDS = 60
 DEFAULT_TEMPERATURE = 0.2
+# Bounded-устойчивость к finish_reason=length: бюджет ответа по умолчанию,
+# число повторов (0 = без повторов) и уменьшенный лимит контекста на повторе.
+DEFAULT_MAX_OUTPUT_TOKENS = 1024
+DEFAULT_TRUNCATION_RETRIES = 1
+DEFAULT_TRUNCATION_RETRY_CONTEXT_LIMIT = 1500
+# Прежнее имя константы бюджета (используется как fallback в _call_chat).
+MAX_OUTPUT_TOKENS = DEFAULT_MAX_OUTPUT_TOKENS
 # Версионируемые файлы промптов (не строки в коде); путь относительно ROOT.
 DEFAULT_PROMPT_PATH = "scripts/prompts/unconfirmed_review_prompt.md"
 DEFAULT_ASSEMBLER_PROMPT_PATH = "scripts/prompts/unconfirmed_review_assembler_prompt.md"
@@ -170,7 +183,6 @@ _QUEUES = frozenset({"issue", "service"})
 CONTEXT_LIMIT = 4000
 TITLE_LIMIT = 300
 REASON_LIMIT = 300
-MAX_OUTPUT_TOKENS = 1024
 MAX_RESPONSE_BODY = 4 * 1024 * 1024
 MAX_ERROR_BODY = 4096
 MAX_ERROR_DETAIL = 300
@@ -314,6 +326,11 @@ class ReviewConfig:
     assembler_model: str = ""
     candidate_timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS
     temperature: float = DEFAULT_TEMPERATURE
+    # Bounded-устойчивость к finish_reason=length (см. _call_with_truncation_retry):
+    # бюджет ответа, число повторов и лимит контекста на повторе.
+    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
+    truncation_retries: int = DEFAULT_TRUNCATION_RETRIES
+    truncation_retry_context_limit: int = DEFAULT_TRUNCATION_RETRY_CONTEXT_LIMIT
     prompt_path: str = ""
     assembler_prompt_path: str = ""
     prompt_text: str = field(default="", repr=False)
@@ -465,6 +482,51 @@ def load_config(
             "unconfirmed.review.temperature: нужно число 0..2 — disabled (fail-closed)"
         )
 
+    # Bounded-retry при finish_reason=length: мусор в значениях -> fail-closed.
+    env_max_tokens = str(env_map.get(ENV_MAX_OUTPUT_TOKENS) or "").strip()
+    raw_max_tokens: Any = (
+        env_max_tokens
+        if env_max_tokens
+        else review.get("max_output_tokens", DEFAULT_MAX_OUTPUT_TOKENS)
+    )
+    max_output_tokens = _strict_int(raw_max_tokens, minimum=1)
+    if max_output_tokens is None:
+        return fail(
+            "unconfirmed.review.max_output_tokens: нужно целое > 0 "
+            "— disabled (fail-closed)"
+        )
+
+    env_retries = str(env_map.get(ENV_TRUNCATION_RETRIES) or "").strip()
+    raw_retries: Any = (
+        env_retries
+        if env_retries
+        else review.get("truncation_retries", DEFAULT_TRUNCATION_RETRIES)
+    )
+    truncation_retries = _strict_int(raw_retries, minimum=0)
+    if truncation_retries is None:
+        return fail(
+            "unconfirmed.review.truncation_retries: нужно целое >= 0 "
+            "— disabled (fail-closed)"
+        )
+
+    env_retry_limit = str(
+        env_map.get(ENV_TRUNCATION_RETRY_CONTEXT_LIMIT) or ""
+    ).strip()
+    raw_retry_limit: Any = (
+        env_retry_limit
+        if env_retry_limit
+        else review.get(
+            "truncation_retry_context_limit",
+            DEFAULT_TRUNCATION_RETRY_CONTEXT_LIMIT,
+        )
+    )
+    truncation_retry_context_limit = _strict_int(raw_retry_limit, minimum=1)
+    if truncation_retry_context_limit is None:
+        return fail(
+            "unconfirmed.review.truncation_retry_context_limit: нужно целое > 0 "
+            "— disabled (fail-closed)"
+        )
+
     env_models = str(env_map.get(ENV_MODELS) or "").strip()
     if env_models:
         raw_models: Any = [part.strip() for part in env_models.split(",") if part.strip()]
@@ -542,6 +604,9 @@ def load_config(
         assembler_model=assembler_alias,
         candidate_timeout_seconds=timeout,
         temperature=temperature,
+        max_output_tokens=max_output_tokens,
+        truncation_retries=truncation_retries,
+        truncation_retry_context_limit=truncation_retry_context_limit,
         prompt_path=prompt_path,
         assembler_prompt_path=assembler_prompt_path,
         prompt_text=prompt_text,
@@ -651,7 +716,9 @@ def _extract_content(data: Mapping[str, Any]) -> str:
     if not isinstance(first, Mapping):
         raise ReviewError("LLM API returned a malformed choice")
     if first.get("finish_reason") == "length":
-        raise ReviewError("LLM answer was truncated (finish_reason=length)")
+        # Отдельный класс ошибки: только он даёт bounded-retry (см.
+        # _call_with_truncation_retry); прочие сбои идут прежним путём.
+        raise TruncatedAnswerError("LLM answer was truncated (finish_reason=length)")
     message = first.get("message")
     if not isinstance(message, Mapping):
         raise ReviewError("LLM API returned a malformed message")
@@ -659,6 +726,10 @@ def _extract_content(data: Mapping[str, Any]) -> str:
     if not isinstance(content, str) or not content.strip():
         raise ReviewError("LLM API returned an empty answer")
     return content
+
+
+class TruncatedAnswerError(ReviewError):
+    """Ответ LLM оборван по лимиту вывода (finish_reason=length)."""
 
 
 def _strip_fence(text: str) -> str:
@@ -711,6 +782,7 @@ def _call_chat(
     user_prompt: str,
     timeout: int,
     temperature: float,
+    max_tokens: int | None = None,
 ) -> str:
     payload = {
         "model": route.model,
@@ -719,13 +791,64 @@ def _call_chat(
             {"role": "user", "content": user_prompt},
         ],
         "temperature": temperature,
-        "max_tokens": MAX_OUTPUT_TOKENS,
+        "max_tokens": MAX_OUTPUT_TOKENS if max_tokens is None else int(max_tokens),
         "stream": False,
     }
     data = _post_chat(
         f"{route.base_url}/{CHAT_PATH}", payload, token, float(timeout)
     )
     return _extract_content(data)
+
+
+def _call_with_truncation_retry(
+    cfg: ReviewConfig,
+    route: ModelRoute,
+    token: str,
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    retry_prompt: Any = None,
+    role: str = "кандидат",
+) -> str:
+    """Вызов chat с bounded-retry ТОЛЬКО на finish_reason=length.
+
+    Первая попытка идёт с полным промптом и ``cfg.max_output_tokens``. На
+    повторе (не более ``cfg.truncation_retries``) вход уменьшается: контекст
+    пересобирается с лимитом ``cfg.truncation_retry_context_limit`` (если
+    передан ``retry_prompt``), а бюджет ответа линейно растёт
+    ``max_output_tokens * (attempt + 1)``. Исчерпание повторов пробрасывает
+    ``TruncatedAnswerError`` — вызывающий код уходит в прежний fail-closed
+    путь. Прочие ошибки (не length) не повторяются. В лог — только роль,
+    класс finish_reason и номера попыток, без тел промпта/ответа.
+    """
+    total = 1 + max(0, int(cfg.truncation_retries))
+    last_exc: TruncatedAnswerError | None = None
+    for attempt in range(total):
+        prompt = user_prompt
+        if attempt > 0 and callable(retry_prompt):
+            prompt = str(retry_prompt(attempt))
+        budget = int(cfg.max_output_tokens) * (attempt + 1)
+        try:
+            return _call_chat(
+                route,
+                token,
+                system_prompt,
+                prompt,
+                cfg.candidate_timeout_seconds,
+                cfg.temperature,
+                max_tokens=budget,
+            )
+        except TruncatedAnswerError as exc:
+            last_exc = exc
+            if attempt < total - 1:
+                _warn(
+                    f"{role}: ответ оборван (finish_reason=length), "
+                    f"попытка {attempt + 1}/{total} — повтор с уменьшенным "
+                    "контекстом и увеличенным бюджетом ответа"
+                )
+    if last_exc is None:  # pragma: no cover - total >= 1 всегда
+        raise ReviewError("LLM answer was truncated (finish_reason=length)")
+    raise last_exc
 
 
 # --------------------------------------------------------------- prompts/context
@@ -745,8 +868,14 @@ def build_context(
     marker: uw.Marker,
     evidence: Mapping[str, Any],
     cfg: ReviewConfig,
+    *,
+    context_limit: int | None = None,
 ) -> dict[str, Any]:
-    """Контекст для промпта: issue + маркер + masked evidence (данные, не инструкции)."""
+    """Контекст для промпта: issue + маркер + masked evidence (данные, не инструкции).
+
+    ``context_limit`` уменьшает бюджет тела issue на повторе после
+    finish_reason=length (по умолчанию CONTEXT_LIMIT).
+    """
     labels: list[str] = []
     raw_labels = issue.get("labels")
     if isinstance(raw_labels, Sequence) and not isinstance(raw_labels, (str, bytes)):
@@ -761,11 +890,12 @@ def build_context(
         else None
     )
     evidence_limit = max(64, int(cfg.wiring.evidence_limit))
+    body_limit = CONTEXT_LIMIT if context_limit is None else max(64, int(context_limit))
     return {
         "issue": {
             "number": number,
             "title": _mask_text(issue.get("title") or "", TITLE_LIMIT),
-            "body": _mask_text(issue.get("body") or "", CONTEXT_LIMIT),
+            "body": _mask_text(issue.get("body") or "", body_limit),
             "labels": labels,
             "state": str(issue.get("state") or "open").strip().lower(),
         },
@@ -846,8 +976,14 @@ def _call_candidates(
     cfg: ReviewConfig,
     system_prompt: str,
     user_prompt: str,
+    *,
+    retry_prompt: Any = None,
 ) -> tuple[list[CandidateVerdict], list[str], list[str]]:
-    """Параллельные вызовы кандидатов с ОДНИМ промптом; сбои не фатальны."""
+    """Параллельные вызовы кандидатов с ОДНИМ промптом; сбои не фатальны.
+
+    ``retry_prompt(attempt)`` пересобирает user-промпт на повторе после
+    finish_reason=length (уменьшенный контекст); прочие ошибки — как раньше.
+    """
     aliases = cfg.candidate_models
     routes = cfg.routes
     results: list[CandidateVerdict] = []
@@ -870,13 +1006,14 @@ def _call_candidates(
                 "",
             )
         try:
-            content = _call_chat(
+            content = _call_with_truncation_retry(
+                cfg,
                 route,
                 token,
                 system_prompt,
                 user_prompt,
-                cfg.candidate_timeout_seconds,
-                cfg.temperature,
+                retry_prompt=retry_prompt,
+                role=f"кандидат {index + 1}",
             )
             parsed = parse_verdict(content)
         except Exception as exc:  # noqa: BLE001 — сбой кандидата не фатален
@@ -927,9 +1064,26 @@ def run_panel(
             error="промпты панели не загружены — keep (fail-closed)",
         )
     context = build_context(issue, marker, evidence, cfg)
+
+    def candidate_prompt(attempt: int) -> str:
+        # Повтор после finish_reason=length: тот же контекст, но тело issue
+        # урезано до truncation_retry_context_limit (attempt лишь для сигнатуры).
+        del attempt
+        reduced = build_context(
+            issue,
+            marker,
+            evidence,
+            cfg,
+            context_limit=cfg.truncation_retry_context_limit,
+        )
+        return build_candidate_user_prompt(reduced)
+
     candidate_user = build_candidate_user_prompt(context)
     candidates, errors, secrets_used = _call_candidates(
-        cfg, cfg.prompt_text, candidate_user
+        cfg,
+        cfg.prompt_text,
+        candidate_user,
+        retry_prompt=candidate_prompt,
     )
     if not candidates:
         error = _mask_text(
@@ -975,15 +1129,29 @@ def run_panel(
             secrets=secrets_used,
         )
     secrets_used.append(token)
+    def assembler_prompt(attempt: int) -> str:
+        # Повтор после finish_reason=length: вердикты кандидатов те же
+        # (валидация не меняется), контекст issue урезан.
+        del attempt
+        reduced = build_context(
+            issue,
+            marker,
+            evidence,
+            cfg,
+            context_limit=cfg.truncation_retry_context_limit,
+        )
+        return build_assembler_user_prompt(reduced, candidates)
+
     assembler_user = build_assembler_user_prompt(context, candidates)
     try:
-        content = _call_chat(
+        content = _call_with_truncation_retry(
+            cfg,
             route,
             token,
             cfg.assembler_prompt_text,
             assembler_user,
-            cfg.candidate_timeout_seconds,
-            cfg.temperature,
+            retry_prompt=assembler_prompt,
+            role="ассемблер",
         )
         parsed = parse_verdict(content)
     except Exception as exc:  # noqa: BLE001 — сбой ассемблера -> keep
