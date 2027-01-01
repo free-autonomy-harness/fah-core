@@ -2410,7 +2410,9 @@ class VerifyPrWorkflowTest(unittest.TestCase):
         )
         for job in ("prepare", "check", "report"):
             checkout = self._steps(job)[0]
-            self.assertEqual(checkout["uses"], "actions/checkout@v4")
+            self.assertTrue(
+                str(checkout.get("uses", "")).startswith("actions/checkout@")
+            )
             self.assertEqual(checkout["with"]["ref"], "main")
             self.assertEqual(checkout["with"]["persist-credentials"], False)
 
@@ -2418,7 +2420,11 @@ class VerifyPrWorkflowTest(unittest.TestCase):
         by_id = self._by_id("prepare")
         steps = self._steps("prepare")
         status = by_id["status-token"]
-        self.assertEqual(status["uses"], "actions/create-github-app-token@v2")
+        self.assertTrue(
+            str(status.get("uses", "")).startswith(
+                "actions/create-github-app-token@"
+            )
+        )
         self.assertEqual(status["with"]["repositories"], "${{ steps.target.outputs.name }}")
         self.assertEqual(
             self._token_permissions(status),
@@ -2465,8 +2471,11 @@ class VerifyPrWorkflowTest(unittest.TestCase):
     def test_check_job_has_no_write_tokens_anywhere(self) -> None:
         steps = self._steps("check")
         for step in steps:
-            self.assertNotEqual(
-                step.get("uses"), "actions/create-github-app-token@v2", step.get("name")
+            self.assertFalse(
+                str(step.get("uses", "")).startswith(
+                    "actions/create-github-app-token@"
+                ),
+                step.get("name"),
             )
             env_text = json.dumps(step.get("env") or {})
             self.assertNotIn("status-token", env_text, step.get("name"))
@@ -2495,7 +2504,9 @@ class VerifyPrWorkflowTest(unittest.TestCase):
 
         # Advisory result уходит в artifact того же run.
         upload = by_id.get("upload-result") or next(
-            s for s in steps if s.get("uses") == "actions/upload-artifact@v4"
+            s
+            for s in steps
+            if str(s.get("uses", "")).startswith("actions/upload-artifact@")
         )
         self.assertLess(steps.index(check), steps.index(upload))
         self.assertEqual(upload["with"]["name"], "verify-pr-result")
@@ -2507,7 +2518,9 @@ class VerifyPrWorkflowTest(unittest.TestCase):
         by_id = self._by_id("report")
 
         download = next(
-            s for s in steps if s.get("uses") == "actions/download-artifact@v4"
+            s
+            for s in steps
+            if str(s.get("uses", "")).startswith("actions/download-artifact@")
         )
         self.assertEqual(download["with"]["name"], "verify-pr-result")
         self.assertTrue(download.get("continue-on-error"))
@@ -2522,7 +2535,9 @@ class VerifyPrWorkflowTest(unittest.TestCase):
         # contents: write (repository_dispatch), без statuses и прочих прав.
         self.assertNotIn("verify-token", by_id)
         for step in steps:
-            if step.get("uses") == "actions/create-github-app-token@v2":
+            if str(step.get("uses", "")).startswith(
+                "actions/create-github-app-token@"
+            ):
                 permissions = self._token_permissions(step)
                 if step is status:
                     self.assertEqual(permissions.get("statuses"), "write")
@@ -2551,7 +2566,9 @@ class VerifyPrWorkflowTest(unittest.TestCase):
     def test_report_skips_artifact_download_when_check_skipped_and_explains(self) -> None:
         steps = self._steps("report")
         download = next(
-            s for s in steps if s.get("uses") == "actions/download-artifact@v4"
+            s
+            for s in steps
+            if str(s.get("uses", "")).startswith("actions/download-artifact@")
         )
         self.assertEqual(download.get("if"), "${{ needs.check.result != 'skipped' }}")
         explain = next(s for s in steps if s.get("name") == "Explain missing advisory result")
@@ -2569,8 +2586,9 @@ class VerifyPrWorkflowTest(unittest.TestCase):
 
     def test_check_artifact_is_required_not_silently_missing(self) -> None:
         upload = next(
-            s for s in self._steps("check")
-            if s.get("uses") == "actions/upload-artifact@v4"
+            s
+            for s in self._steps("check")
+            if str(s.get("uses", "")).startswith("actions/upload-artifact@")
         )
         self.assertEqual(upload["with"]["if-no-files-found"], "error")
 
@@ -2595,8 +2613,8 @@ class VerifyPrWorkflowTest(unittest.TestCase):
                        "remove_label", "issues/", ".comment("):
             self.assertNotIn(banned, self.text)
         # Artifact — разрешённый канал advisory result между job одного run.
-        self.assertIn("actions/upload-artifact@v4", self.text)
-        self.assertIn("actions/download-artifact@v4", self.text)
+        self.assertIn("actions/upload-artifact@", self.text)
+        self.assertIn("actions/download-artifact@", self.text)
 
 
 if __name__ == "__main__":

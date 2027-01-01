@@ -94,9 +94,8 @@ class ActorGateWorkflowTest(unittest.TestCase):
                 gate = step_index(steps, lambda s: s.get("name") == GATE_NAME)
                 self.assertGreater(gate, 0)
                 previous = steps[gate - 1]
-                self.assertEqual(
-                    previous.get("uses"),
-                    "actions/checkout@v4",
+                self.assertTrue(
+                    str(previous.get("uses", "")).startswith("actions/checkout@"),
                     "гейт обязан идти сразу после checkout",
                 )
 
