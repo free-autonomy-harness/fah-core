@@ -1345,7 +1345,7 @@ def wait_for_checks(
             ):
                 native.append(status)
         for check in checks:
-            if not isinstance(check, dict):
+            if not isinstance(check, Mapping):
                 continue
             name = str(check.get("name") or "")
             if is_harness_check_run(check):

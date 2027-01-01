@@ -204,6 +204,7 @@ class EnsureUpToDateBranchPayloadTest(unittest.TestCase):
                         ls_remote=lambda *_: SHA,
                     )
                 self.assertEqual(ctx2.exception.classification, "api_error")
+                api.get_pull.assert_not_called()
 
     def test_non_mapping_pr_fails_closed_as_api_error(self) -> None:
         for pr in (None, "oops", []):
@@ -263,17 +264,20 @@ class WaitForChecksPayloadTest(unittest.TestCase):
         api.get_pull.return_value = "oops"
         api.statuses.return_value = []
         api.check_runs.return_value = [None, "oops"]
-        ok, msg = wait_for_checks(
-            api,
-            "o/r",
-            SHA,
-            require_native_ci=False,
-            timeout=0,
-            poll=0,
-            pr_number=7,
-        )
+        with mock.patch("publish.pr.time.monotonic", side_effect=[0.0, 0.5, 2.0]):
+            ok, msg = wait_for_checks(
+                api,
+                "o/r",
+                SHA,
+                require_native_ci=False,
+                timeout=1,
+                poll=0,
+                pr_number=7,
+            )
         self.assertFalse(ok)
         self.assertIn("timeout", msg)
+        api.get_pull.assert_called()
+        api.check_runs.assert_called()
 
 
 if __name__ == "__main__":
