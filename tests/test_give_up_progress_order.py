@@ -37,7 +37,7 @@ def progress_comment(payload: dict, comment_id: int = 5) -> dict:
     return {
         "id": comment_id,
         "user": {"login": BOT},
-        "body": f"## Harness: что происходит\n\n{PROGRESS_MARKER}\n```json\n"
+        "body": f"## Текущее состояние\n\n{PROGRESS_MARKER}\n```json\n"
         + json.dumps(payload)
         + "\n```\n",
     }

@@ -510,7 +510,7 @@ def render_progress(progress: dict[str, Any]) -> str:
         "give-up": "⏹️",
         "pending": "⏳",
     }
-    lines = ["## Harness: что происходит", ""]
+    lines = ["## Текущее состояние", ""]
     heartbeat_at = str(progress.get("heartbeat_at") or "")
     if heartbeat_at:
         lines += [f"_Обновлено: {heartbeat_at}_", ""]

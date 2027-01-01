@@ -76,7 +76,7 @@ class CommonTest(unittest.TestCase):
         api.update_comment.assert_called_once()
         self.assertEqual(api.update_comment.call_args.args[1], 2)
         body = api.update_comment.call_args.args[2]
-        self.assertIn("## Harness: что происходит\n", body)
+        self.assertIn("## Текущее состояние\n", body)
         self.assertIn("_Обновлено:", body)
         api.comment.assert_not_called()
 

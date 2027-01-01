@@ -132,7 +132,7 @@ class FindContradictionsTest(unittest.TestCase):
     def test_give_up_state_is_recognized_in_markdown_fallback(self) -> None:
         """Старый markdown-комментарий без JSON тоже понимает give-up."""
         body = (
-            "## Harness: что происходит\n"
+            "## Текущее состояние\n"
             "- ✅ **Агент и модель**: done\n"
             "- ⏹️ **Итог**: give-up\n"
         )
@@ -277,7 +277,7 @@ class FindContradictionsTest(unittest.TestCase):
             "## Harness: состояние итерации\n"
             "- Завершено: **да ✅**\n"
             "\n"
-            "## Harness: что происходит\n"
+            "## Текущее состояние\n"
             "- ✅ **Агент и модель**: done\n"
             "- ⏳ **[Pull request](https://github.com/o/r/pull/1)**: pending\n"
         )
@@ -288,7 +288,7 @@ class FindContradictionsTest(unittest.TestCase):
     def test_previous_run_archive_is_ignored(self) -> None:
         """Архив прошлого прогона в <details> не считается текущим утверждением."""
         body = (
-            "## Harness: что происходит\n"
+            "## Текущее состояние\n"
             "- ❌ **Агент и модель**: failed — timeout\n"
             "\n"
             "<details><summary>Предыдущий прогон (архив)</summary>\n"
@@ -664,14 +664,14 @@ class AgentVsPipelineFinishedTest(unittest.TestCase):
         по-прежнему ловится правилом 1 (поведение base).
         """
         legacy_pending = (
-            "## Harness: что происходит\n"
+            "## Текущее состояние\n"
             "- ✅ **Агент и модель**: done\n"
             "- ⏳ **Патч и guard**: pending\n"
         )
         text = progress_check.collect_issue_text(legacy_pending, "", [])
         self.assertEqual(progress_check.find_contradictions(text), [])
         legacy_done = (
-            "## Harness: что происходит\n"
+            "## Текущее состояние\n"
             "- ⏳ **Pull request**: pending\n"
             "- Завершено: **да**\n"
         )
@@ -822,7 +822,7 @@ class FinishedStageConsistencyTest(unittest.TestCase):
     def test_finished_true_with_pending_patch_markdown_fallback(self) -> None:
         """Fallback без JSON: markdown-строка patch=pending тоже ловится."""
         body = (
-            "## Harness: что происходит\n"
+            "## Текущее состояние\n"
             "- ✅ **Агент и модель**: done\n"
             "- ⏳ **Патч и guard**: pending\n"
         )
@@ -1014,7 +1014,7 @@ class MergeBlockerTest(unittest.TestCase):
         body = (
             "## Harness: состояние итерации\n"
             "- Завершено: **да ✅**\n\n"
-            "## Harness: что происходит\n"
+            "## Текущее состояние\n"
             "- ❌ **Merge**: failed\n"
         )
         self.assertTrue(progress_check.find_merge_blockers(body))
