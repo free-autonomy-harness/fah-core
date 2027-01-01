@@ -743,8 +743,12 @@ def _hunk_counts(line: str) -> tuple[int, int] | None:
     match = _HUNK_RE.match(line)
     if not match:
         return None
-    old = int(match.group(1)) if match.group(1) is not None else 1
-    new = int(match.group(2)) if match.group(2) is not None else 1
+    try:
+        old = int(match.group(1)) if match.group(1) is not None else 1
+        new = int(match.group(2)) if match.group(2) is not None else 1
+    except ValueError:
+        # Заголовок с >4300 цифр (внешний diff): невалидный хунк → None.
+        return None
     return old, new
 
 

@@ -97,16 +97,22 @@ def _read_regular_nofollow(path: Path, max_bytes: int) -> bytes:
 
 def load_meta(artifact_dir: Path) -> dict[str, Any]:
     path = artifact_dir / "meta.json"
-    if not path.exists():
+    if not path.exists() and not path.is_symlink():
         raise HarnessError(f"artifact meta.json not found in {artifact_dir}")
     try:
-        raw = _read_capped(path, MAX_META_BYTES)
+        raw = _read_regular_nofollow(path, MAX_META_BYTES)
     except _FileTooLarge as exc:
         raise HarnessError(
             f"artifact meta.json too large in {artifact_dir} "
             f"(max {MAX_META_BYTES} bytes): {exc}"
         ) from exc
+    except _NotRegularFile as exc:
+        raise HarnessError(f"invalid artifact meta.json in {artifact_dir}: {exc}") from exc
     except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise HarnessError(
+                f"invalid artifact meta.json in {artifact_dir}: symlink is not allowed"
+            ) from exc
         raise HarnessError(f"invalid artifact meta.json in {artifact_dir}: {exc}") from exc
     try:
         data = json.loads(raw.decode("utf-8"))
@@ -333,9 +339,21 @@ def validate_meta(meta: dict[str, Any], *, target: str, issue: int) -> None:
 def load_patch(artifact_dir: Path) -> Path:
     for name in ("patch.diff", "patch"):
         path = artifact_dir / name
-        if not path.exists():
+        if not path.exists() and not path.is_symlink():
             continue
-        size = path.stat().st_size
+        try:
+            st = path.lstat()
+        except OSError as exc:
+            raise HarnessError(f"invalid artifact {name} in {artifact_dir}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise HarnessError(
+                f"invalid artifact {name} in {artifact_dir}: symlink is not allowed"
+            )
+        if not stat.S_ISREG(st.st_mode):
+            raise HarnessError(
+                f"invalid artifact {name} in {artifact_dir}: not a regular file"
+            )
+        size = st.st_size
         if size > MAX_PATCH_BYTES:
             raise HarnessError(
                 f"patch too large in {artifact_dir}: {name} is {size} bytes "
