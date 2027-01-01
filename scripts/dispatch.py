@@ -2416,6 +2416,10 @@ TRIAGE_MODEL_ENV = "HARNESS_TRIAGE_MODEL"
 # plurality голосов кандидатов. Конфиг: fah.config.yml triage.harness2.
 TRIAGE_HARNESS2_ENABLED_ENV = "HARNESS_TRIAGE_HARNESS2_ENABLED"
 TRIAGE_HARNESS2_CANDIDATES_ENV = "HARNESS_TRIAGE_CANDIDATES"
+TRIAGE_HARNESS2_CANDIDATES_MAX_ENV = "HARNESS_TRIAGE_CANDIDATES_MAX"
+# Верхняя граница числа кандидатов (fallback, если candidates_max не задан
+# в секции; зеркало snap-фикса). Значение выше границы — мусор → одиночный вызов.
+TRIAGE_HARNESS2_MAX_CANDIDATES_DEFAULT = 16
 _TRIAGE_HARNESS2_BOOLS = {
     "1": True,
     "true": True,
@@ -4438,6 +4442,26 @@ def _triage_harness2_settings() -> dict[str, Any] | None:
         _triage_harness2_warn("triage.harness2.candidates не положительное целое")
         return None
     if candidates < 2:
+        return None
+
+    raw_candidates_max: Any = section.get(
+        "candidates_max", TRIAGE_HARNESS2_MAX_CANDIDATES_DEFAULT
+    )
+    env_candidates_max = os.environ.get(
+        TRIAGE_HARNESS2_CANDIDATES_MAX_ENV, ""
+    ).strip()
+    if env_candidates_max:
+        raw_candidates_max = env_candidates_max
+    candidates_max = _triage_harness2_int(raw_candidates_max)
+    if candidates_max is None or candidates_max < 2:
+        _triage_harness2_warn(
+            "triage.harness2.candidates_max не целое >= 2"
+        )
+        return None
+    if candidates > candidates_max:
+        _triage_harness2_warn(
+            "triage.harness2.candidates больше candidates_max — мусор"
+        )
         return None
 
     raw_timeout: Any = section.get("candidate_timeout_seconds", TRIAGE_TIMEOUT_SECONDS)
