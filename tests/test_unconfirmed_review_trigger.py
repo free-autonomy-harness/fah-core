@@ -258,7 +258,7 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertNotIn("pull_request_target", self.on)
         self.assertEqual(
             set(self.on),
-            {"issues", "schedule", "workflow_dispatch", "repository_dispatch"},
+            {"push", "issues", "schedule", "workflow_dispatch", "repository_dispatch"},
         )
 
     def test_job_if_guards_issues_event_by_unconfirmed_label(self) -> None:

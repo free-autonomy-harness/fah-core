@@ -9,7 +9,7 @@ name: core / unconfirmed-review
 # в dispatch.yml: issues: write нужен только этому контуру. Модели, лимиты и
 # промпты — в fah.config.yml (unconfirmed.review) и scripts/prompts/.
 #
-# Триггеры (U6 deadlock fix 01.01.2027, оба механизма идемпотентны):
+# Триггеры (U6 deadlock fix 01.01.2027, все входы идемпотентны):
 #   * issues:labeled — основной событийный вход: метка `unconfirmed` на issue
 #     (литерал в guard ниже обязан совпадать с UNCONFIRMED_LABEL в
 #     scripts/unconfirmed_issue.py); job обрабатывает только это событие;
@@ -17,21 +17,36 @@ name: core / unconfirmed-review
 #     scripts/dispatch.py (_merge_failure_dispatch_unconfirmed_review) сразу
 #     после создания unconfirmed issue + ярлыка PR: страховка, если
 #     issues:labeled от App-токена не придёт;
+#   * push [main] — deploy wake/бэкфилл: выкатка изменений ревьюера в main
+#     (paths: сам workflow, scripts/unconfirmed_review.py и промпты
+#     scripts/prompts/**, из которых панель читает системные промпты) будит
+#     ревьюера для уже открытых unconfirmed issue, созданных до появления
+#     событийных триггеров; actor-gate не ставится, как у schedule (push в
+#     main делает бот/мержер доверенного main);
 #   * schedule — страховочная сетка (cron coalesced GitHub'ом, не основной
 #     вход);
 #   * workflow_dispatch — ручной запуск.
-# Для issues/repository_dispatch/schedule ISSUE_NUMBER пуст -> полный скан
-# всех открытых unconfirmed issue (ревьюер идемпотентен, повтор = noop).
+# Для repository_dispatch/push/schedule ISSUE_NUMBER пуст -> полный скан всех
+# открытых unconfirmed issue (ревьюер идемпотентен, повтор = noop); для issues
+# ISSUE_NUMBER = номер issue из события (labeled unconfirmed).
 #
 # Ручной запуск (workflow_dispatch): вход `issue_number` ограничивает проход
 # одним issue (пусто = все открытые unconfirmed, как обычно). Вход
 # `force_enable=true` — ОДНОРАЗОВЫЙ override только для этого ручного запуска:
 # на время шага панели HARNESS_UNCONFIRMED_REVIEW_ENABLED='true', даже если
-# repository variable не задана/выключена. Schedule, issues и
+# repository variable не задана/выключена. Schedule, issues, push и
 # repository_dispatch никогда не форсируют: для них поведение прежнее
 # (config fah.config.yml, перекрытый vars.HARNESS_UNCONFIRMED_REVIEW_ENABLED).
 # Дефолты не меняются: без force_enable ручной запуск тоже идёт по config/vars.
 on:
+  push:
+    # Deploy wake/бэкфилл (см. заголовок): выкатка файлов ревьюера в main
+    # будит уже открытые unconfirmed issue. Только файлы ревьюера.
+    branches: [main]
+    paths:
+      - ".github/workflows/unconfirmed-review.yml"
+      - "scripts/unconfirmed_review.py"
+      - "scripts/prompts/**"
   issues:
     types: [labeled]
   schedule:
@@ -65,9 +80,12 @@ jobs:
     # issues:labeled пропускаем только для ярлыка `unconfirmed` (литерал =
     # UNCONFIRMED_LABEL из scripts/unconfirmed_issue.py); actor-gate для
     # issues НЕ ставится (лейблер -- бот/система), скрипт сам fail-closed при
-    # выключенном ревьюере в конфиге. Остальные события -- как раньше.
+    # выключенном ревьюере в конфиге. push (deploy wake) -- только main
+    # (defense in depth к branches: [main] у триггера), actor-gate как у
+    # schedule. Остальные события -- как раньше.
     if: >-
       (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
+      && (github.event_name != 'push' || github.ref == 'refs/heads/main')
       && (github.event_name != 'issues' || github.event.label.name == 'unconfirmed')
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -116,8 +134,9 @@ jobs:
           HARNESS_UNCONFIRMED_REVIEW_ENABLED: ${{ (github.event_name == 'workflow_dispatch' && inputs.force_enable) && 'true' || vars.HARNESS_UNCONFIRMED_REVIEW_ENABLED || '' }}
           # Номер одного issue: workflow_dispatch -> inputs.issue_number,
           # issues -> номер issue из события (labeled unconfirmed), иначе пусто
-          # (полный скан всех открытых unconfirmed). В run не интерполируется —
-          # только через env и digits-валидацию в shell.
+          # (push/repository_dispatch/schedule -> полный скан всех открытых
+          # unconfirmed). В run не интерполируется — только через env и
+          # digits-валидацию в shell.
           ISSUE_NUMBER: ${{ (github.event_name == 'workflow_dispatch' && inputs.issue_number) || (github.event_name == 'issues' && github.event.issue.number) || '' }}
           # Ключи провайдера — явный allowlist (как в dispatch.yml), без
           # toJSON(secrets). Недоступный/пустой ключ -> кандидат/ассемблер
