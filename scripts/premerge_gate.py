@@ -119,6 +119,66 @@ DEFAULT_NATIVE_STATUS_CREATORS = "github-actions[bot]"
 REVIEW_MODE_LEGACY = "legacy"
 REVIEW_MODE_MANUAL_CHANNEL = "manual-channel"
 
+# Ограниченный повтор чтения PR при расхождении exact-head перед диспатчем
+# ревью: GitHub API может отдавать старый head SHA сразу после push ветки
+# (read-after-write lag). Повторяем только mismatch при open PR и совпавшем
+# head ref; closed/branch_mismatch/api_error/malformed — сразу fail-closed.
+# Мусор/пусто/отрицательное в env -> дефолт (fail-closed от tight-loop).
+STALE_HEAD_RETRIES_ENV = "HARNESS_PREMERGE_STALE_HEAD_RETRIES"
+STALE_HEAD_RETRY_DELAY_ENV = "HARNESS_PREMERGE_STALE_HEAD_RETRY_DELAY_SECONDS"
+DEFAULT_STALE_HEAD_RETRIES = 2
+MAX_STALE_HEAD_RETRIES = 10
+DEFAULT_STALE_HEAD_RETRY_DELAY_SECONDS = 0.5
+MIN_STALE_HEAD_RETRY_DELAY_SECONDS = 0.05
+MAX_STALE_HEAD_RETRY_DELAY_SECONDS = 5.0
+
+
+def _env_int_bounded(name: str, default: int, *, minimum: int, maximum: int) -> int:
+    raw = str(env(name, "") or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw, 10)
+    except ValueError:
+        return default
+    if value < minimum or value > maximum:
+        return default
+    return value
+
+
+def _env_float_bounded(
+    name: str, default: float, *, minimum: float, maximum: float
+) -> float:
+    raw = str(env(name, "") or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    # NaN/Inf отвергаем: только конечное значение в [minimum, maximum].
+    if value != value or value in (float("inf"), float("-inf")):
+        return default
+    if value < minimum or value > maximum:
+        return default
+    return value
+
+
+def _stale_head_retry_config() -> tuple[int, float]:
+    retries = _env_int_bounded(
+        STALE_HEAD_RETRIES_ENV,
+        DEFAULT_STALE_HEAD_RETRIES,
+        minimum=0,
+        maximum=MAX_STALE_HEAD_RETRIES,
+    )
+    delay = _env_float_bounded(
+        STALE_HEAD_RETRY_DELAY_ENV,
+        DEFAULT_STALE_HEAD_RETRY_DELAY_SECONDS,
+        minimum=MIN_STALE_HEAD_RETRY_DELAY_SECONDS,
+        maximum=MAX_STALE_HEAD_RETRY_DELAY_SECONDS,
+    )
+    return retries, delay
+
 
 class ReviewerUnavailableError(HarnessError):
     """No trustworthy verdict was produced; this is not a task rejection."""
@@ -847,41 +907,56 @@ def dispatch_and_wait_meta_review(
     # fail-closed path.
     get_pull = getattr(target_api, "get_pull", None)
     if callable(get_pull):
-        try:
-            fresh_pr = get_pull(repo, int(pr_number))
-        except Exception as exc:  # noqa: BLE001 — no fresh PR proof, no dispatch
+        stale_retries, stale_delay = _stale_head_retry_config()
+        total_attempts = stale_retries + 1
+        actual_head = ""
+        fresh_pr: Any = None
+        for attempt in range(1, total_attempts + 1):
+            try:
+                fresh_pr = get_pull(repo, int(pr_number))
+            except Exception as exc:  # noqa: BLE001 — no fresh PR proof, no dispatch
+                raise _head_sync_error(
+                    _redact_text(
+                        f"cannot re-read PR {repo}#{pr_number} before meta-review: {exc}"
+                    ),
+                    classification="api_error",
+                    head=head_sha,
+                ) from exc
+            if not isinstance(fresh_pr, Mapping):
+                raise _head_sync_error(
+                    f"malformed PR payload before meta-review for {repo}#{pr_number}",
+                    classification="api_error",
+                    head=head_sha,
+                )
+            state = str(fresh_pr.get("state") or "open").strip().lower()
+            actual_ref = str((fresh_pr.get("head") or {}).get("ref") or "")
+            actual_head = str((fresh_pr.get("head") or {}).get("sha") or "")
+            if state != "open":
+                raise _head_sync_error(
+                    f"PR {repo}#{pr_number} is {state}; meta-review dispatch blocked",
+                    classification="pr_closed",
+                    head=head_sha,
+                )
+            if head_ref and actual_ref and actual_ref != head_ref:
+                raise _head_sync_error(
+                    f"PR {repo}#{pr_number} head ref mismatch: {actual_ref} != {head_ref}",
+                    classification="branch_mismatch",
+                    head=head_sha,
+                )
+            if actual_head == head_sha:
+                break
+            if attempt < total_attempts:
+                # Backoff with cap: первая пауза stale_delay, далее x2.
+                wait = min(
+                    stale_delay * (2 ** (attempt - 1)),
+                    MAX_STALE_HEAD_RETRY_DELAY_SECONDS,
+                )
+                time.sleep(wait)
+                continue
             raise _head_sync_error(
-                _redact_text(
-                    f"cannot re-read PR {repo}#{pr_number} before meta-review: {exc}"
-                ),
-                classification="api_error",
-                head=head_sha,
-            ) from exc
-        if not isinstance(fresh_pr, Mapping):
-            raise _head_sync_error(
-                f"malformed PR payload before meta-review for {repo}#{pr_number}",
-                classification="api_error",
-                head=head_sha,
-            )
-        state = str(fresh_pr.get("state") or "open").strip().lower()
-        actual_ref = str((fresh_pr.get("head") or {}).get("ref") or "")
-        actual_head = str((fresh_pr.get("head") or {}).get("sha") or "")
-        if state != "open":
-            raise _head_sync_error(
-                f"PR {repo}#{pr_number} is {state}; meta-review dispatch blocked",
-                classification="pr_closed",
-                head=head_sha,
-            )
-        if head_ref and actual_ref and actual_ref != head_ref:
-            raise _head_sync_error(
-                f"PR {repo}#{pr_number} head ref mismatch: {actual_ref} != {head_ref}",
-                classification="branch_mismatch",
-                head=head_sha,
-            )
-        if actual_head != head_sha:
-            raise _head_sync_error(
-                f"PR {repo}#{pr_number} pre-dispatch head mismatch: "
-                f"payload={head_sha} api={actual_head}; reviewer was not dispatched",
+                f"PR {repo}#{pr_number} pre-dispatch head mismatch after "
+                f"{attempt} attempts: payload={head_sha} api={actual_head}; "
+                f"reviewer was not dispatched",
                 classification="stale_api",
                 head=head_sha,
             )
