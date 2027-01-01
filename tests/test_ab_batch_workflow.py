@@ -203,7 +203,9 @@ class AbBatchWorkflowTest(unittest.TestCase):
         guard = "always() && steps.batch.outcome != 'skipped'"
         token = next(s for s in self.steps if s.get("id") == "fah-shell-token")
         checkout = next(
-            s for s in self.steps if s.get("uses") == "actions/checkout@v4"
+            s
+            for s in self.steps
+            if str(s.get("uses", "")).startswith("actions/checkout@")
             and (s.get("with") or {}).get("path") == "fah-shell"
         )
         gate = self._gate_step()
@@ -250,12 +252,16 @@ class AbBatchWorkflowTest(unittest.TestCase):
 
     def test_fah_shell_token_read_only_and_checkout(self) -> None:
         token = next(s for s in self.steps if s.get("id") == "fah-shell-token")
-        self.assertEqual(token["uses"], "actions/create-github-app-token@v2")
+        self.assertTrue(
+            str(token["uses"]).startswith("actions/create-github-app-token@")
+        )
         self.assertEqual(token["with"]["repositories"], "fah-shell")
         self.assertEqual(token["with"]["permission-contents"], "read")
         checkout = next(
-            s for s in self.steps
-            if s.get("uses") == "actions/checkout@v4" and (s.get("with") or {}).get("repository")
+            s
+            for s in self.steps
+            if str(s.get("uses", "")).startswith("actions/checkout@")
+            and (s.get("with") or {}).get("repository")
         )
         self.assertEqual(checkout["with"]["repository"], "${{ format('{0}/fah-shell', github.repository_owner) }}")
         self.assertEqual(checkout["with"]["ref"], "main")

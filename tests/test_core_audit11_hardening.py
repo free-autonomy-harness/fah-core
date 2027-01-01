@@ -322,8 +322,10 @@ class ActorGateRemainingWorkflowsTest(unittest.TestCase):
                     self.assertNotIn("if", gate)
                 gate_idx = steps.index(gate)
                 self.assertGreater(gate_idx, 0)
-                self.assertEqual(
-                    steps[gate_idx - 1].get("uses"), "actions/checkout@v4"
+                self.assertTrue(
+                    str(steps[gate_idx - 1].get("uses", "")).startswith(
+                        "actions/checkout@"
+                    )
                 )
                 for idx, step in enumerate(steps):
                     if str(step.get("uses", "")).startswith(
@@ -348,7 +350,9 @@ class ActorGateRemainingWorkflowsTest(unittest.TestCase):
         self.assertEqual(len(gates), 1)
         gate_idx = steps.index(gates[0])
         self.assertGreater(gate_idx, 0)
-        self.assertEqual(steps[gate_idx - 1].get("uses"), "actions/checkout@v4")
+        self.assertTrue(
+            str(steps[gate_idx - 1].get("uses", "")).startswith("actions/checkout@")
+        )
         for idx, step in enumerate(steps):
             if str(step.get("uses", "")).startswith(
                 "actions/create-github-app-token"

@@ -553,7 +553,9 @@ class CiWorkflowWakeWiringTest(unittest.TestCase):
                 self.assertTrue(step.get("continue-on-error"), "wake обязан быть fail-soft")
 
     def test_token_step_minimal_scope_to_manage_repo_only(self) -> None:
-        self.assertEqual(self.token["uses"], "actions/create-github-app-token@v2")
+        self.assertTrue(
+            str(self.token["uses"]).startswith("actions/create-github-app-token@")
+        )
         self.assertTrue(self.token.get("continue-on-error"))
         with_block = self.token["with"]
         self.assertEqual(with_block["app-id"], "${{ secrets.APP_ID }}")
@@ -658,7 +660,9 @@ class VerifyPrWorkflowWakeWiringTest(unittest.TestCase):
                 self.assertTrue(step.get("continue-on-error"), "wake обязан быть fail-soft")
 
     def test_token_step_minimal_scope_to_manage_repo_only(self) -> None:
-        self.assertEqual(self.token["uses"], "actions/create-github-app-token@v2")
+        self.assertTrue(
+            str(self.token["uses"]).startswith("actions/create-github-app-token@")
+        )
         self.assertTrue(self.token.get("continue-on-error"))
         with_block = self.token["with"]
         self.assertEqual(with_block["app-id"], "${{ secrets.APP_ID }}")

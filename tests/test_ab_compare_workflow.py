@@ -48,7 +48,11 @@ class AbCompareWorkflowTest(unittest.TestCase):
         self.assertNotIn("python scripts/ab_compare.py", step["run"])
 
     def test_checks_out_core_and_fah_shell_main_explicitly(self) -> None:
-        checkouts = [s for s in self.steps if s.get("uses") == "actions/checkout@v4"]
+        checkouts = [
+            s
+            for s in self.steps
+            if str(s.get("uses", "")).startswith("actions/checkout@")
+        ]
         self.assertEqual(len(checkouts), 2)
         core = [s for s in checkouts if "repository" not in (s.get("with") or {})]
         leaf = [s for s in checkouts if (s.get("with") or {}).get("repository")]
@@ -66,7 +70,9 @@ class AbCompareWorkflowTest(unittest.TestCase):
 
     def test_fah_shell_token_is_read_only_and_scoped(self) -> None:
         token = self._token_step("fah-shell-token")
-        self.assertEqual(token["uses"], "actions/create-github-app-token@v2")
+        self.assertTrue(
+            str(token["uses"]).startswith("actions/create-github-app-token@")
+        )
         self.assertEqual(token["with"]["repositories"], "fah-shell")
         self.assertEqual(token["with"]["permission-contents"], "read")
         self.assertEqual(token["with"]["app-id"], "${{ secrets.APP_ID }}")
