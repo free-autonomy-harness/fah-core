@@ -1530,10 +1530,11 @@ class WorkflowTest(unittest.TestCase):
 
     def test_triggers_permissions_and_guard_unchanged(self) -> None:
         # U6 deadlock fix: добавлен issues:labeled (ярлык unconfirmed) для
-        # пробуждения ревьюера; pull_request и т.п. не добавлены.
+        # пробуждения ревьюера; deploy wake: push [main] по файлам ревьюера;
+        # pull_request и т.п. не добавлены.
         self.assertEqual(
             set(self.on),
-            {"issues", "schedule", "workflow_dispatch", "repository_dispatch"},
+            {"push", "issues", "schedule", "workflow_dispatch", "repository_dispatch"},
         )
         self.assertEqual(self.on["issues"].get("types"), ["labeled"])
         self.assertNotIn("pull_request", self.on)
