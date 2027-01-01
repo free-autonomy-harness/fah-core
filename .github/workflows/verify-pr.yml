@@ -71,7 +71,7 @@ jobs:
           ACTOR: ${{ github.actor }}
           TRIGGERING_ACTOR: ${{ github.triggering_actor }}
           OPERATOR: ${{ vars.HARNESS_OPERATOR }}
-          BOT_ACTOR: ${{ vars.HARNESS_BOT_ACTOR || 'free-autonomy-harness-bot[bot]' }}
+          BOT_ACTOR: ${{ vars.HARNESS_BOT_ACTOR || 'free-autonomy-harness-bot[bot],free-autonomy-harness-settings[bot]' }}
         run: python3 scripts/actor_gate.py
 
       - uses: actions/setup-python@v5
@@ -237,7 +237,7 @@ jobs:
           ACTOR: ${{ github.actor }}
           TRIGGERING_ACTOR: ${{ github.triggering_actor }}
           OPERATOR: ${{ vars.HARNESS_OPERATOR }}
-          BOT_ACTOR: ${{ vars.HARNESS_BOT_ACTOR || 'free-autonomy-harness-bot[bot]' }}
+          BOT_ACTOR: ${{ vars.HARNESS_BOT_ACTOR || 'free-autonomy-harness-bot[bot],free-autonomy-harness-settings[bot]' }}
         run: python3 scripts/actor_gate.py
 
       - uses: actions/setup-python@v5

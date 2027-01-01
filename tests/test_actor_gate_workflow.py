@@ -134,5 +134,54 @@ class ActorGateWorkflowTest(unittest.TestCase):
                 self.assertNotIn("secrets.", text)
 
 
+class VerifyPrActorGateWorkflowTest(unittest.TestCase):
+    """core#508 регресс: merge-train диспатчит verify-pr App'ом settings[bot].
+
+    Actor gate в обоих job (prepare и report) обязан принимать ОБА
+    доверенных бота харнеса: dispatch-бота и settings-бота (producer
+    merge-train). Список задаётся дефолтом workflow env, не в коде.
+    """
+
+    WORKFLOW = "verify-pr.yml"
+    BOT = "free-autonomy-harness-bot[bot]"
+    SETTINGS_BOT = "free-autonomy-harness-settings[bot]"
+    EXPECTED_BOT_ACTOR = (
+        "${{ vars.HARNESS_BOT_ACTOR || "
+        f"'{BOT},{SETTINGS_BOT}' }}}}"
+    )
+
+    def _gate(self, job: str) -> dict[str, object]:
+        doc = yaml.safe_load(
+            (WF_DIR / self.WORKFLOW).read_text(encoding="utf-8")
+        )
+        steps = doc["jobs"][job]["steps"]
+        gates = [s for s in steps if s.get("name") == GATE_NAME]
+        self.assertEqual(len(gates), 1, f"{job}: ровно один Actor gate")
+        return gates[0]
+
+    def test_verify_pr_gate_allows_both_harness_bots(self) -> None:
+        for job in ("prepare", "report"):
+            with self.subTest(job=job):
+                gate = self._gate(job)
+                env = gate.get("env") or {}
+                self.assertEqual(env.get("ACTOR"), "${{ github.actor }}")
+                self.assertEqual(
+                    env.get("TRIGGERING_ACTOR"), "${{ github.triggering_actor }}"
+                )
+                self.assertEqual(
+                    env.get("OPERATOR"), "${{ vars.HARNESS_OPERATOR }}"
+                )
+                self.assertEqual(
+                    env.get("BOT_ACTOR"),
+                    self.EXPECTED_BOT_ACTOR,
+                    "verify-pr: Actor gate обязан принимать оба бота харнеса",
+                )
+                bot_actor = str(env.get("BOT_ACTOR"))
+                self.assertIn(self.BOT, bot_actor)
+                self.assertIn(self.SETTINGS_BOT, bot_actor)
+                self.assertNotIn("inputs.", str(gate.get("env")))
+                self.assertNotIn("secrets.", str(gate.get("env")))
+
+
 if __name__ == "__main__":
     unittest.main()
