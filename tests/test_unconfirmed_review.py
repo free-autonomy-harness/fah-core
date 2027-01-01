@@ -1243,9 +1243,13 @@ class WorkflowTest(unittest.TestCase):
     def test_issue_number_env_only_from_dispatch_and_never_in_run(self) -> None:
         step = self._panel_step()
         env = step["env"]
+        # U6 deadlock fix: добавлена ветка issues event (номер issue из
+        # события); workflow_dispatch-ветка и пустой fallback сохранены.
         self.assertEqual(
             env["ISSUE_NUMBER"],
-            "${{ github.event_name == 'workflow_dispatch' && inputs.issue_number || '' }}",
+            "${{ (github.event_name == 'workflow_dispatch' && inputs.issue_number)"
+            " || (github.event_name == 'issues' && github.event.issue.number)"
+            " || '' }}",
         )
         # Никакой прямой интерполяции inputs/github.event.inputs в run.
         for s in self.job["steps"]:
@@ -1321,10 +1325,13 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("python scripts/unconfirmed_review.py\n", run + "\n")
 
     def test_triggers_permissions_and_guard_unchanged(self) -> None:
-        # Набор триггеров не расширен (нет pull_request и т.п.).
+        # U6 deadlock fix: добавлен issues:labeled (ярлык unconfirmed) для
+        # пробуждения ревьюера; pull_request и т.п. не добавлены.
         self.assertEqual(
-            set(self.on), {"schedule", "workflow_dispatch", "repository_dispatch"}
+            set(self.on),
+            {"issues", "schedule", "workflow_dispatch", "repository_dispatch"},
         )
+        self.assertEqual(self.on["issues"].get("types"), ["labeled"])
         self.assertNotIn("pull_request", self.on)
         self.assertNotIn("pull_request_target", self.on)
         self.assertEqual(self.doc["permissions"], {"contents": "read"})
