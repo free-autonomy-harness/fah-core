@@ -373,8 +373,16 @@ class LlmTriageTest(unittest.TestCase):
             "NVIDIA_API_KEY",
             "CORE_NVIDIA_API_KEY",
             *(f"NVIDIA_API_KEY_{i}" for i in range(1, 17)),
+            "HARNESS_TRIAGE_HARNESS2_ENABLED",
+            "HARNESS_TRIAGE_CANDIDATES",
+            "HARNESS_TRIAGE_CANDIDATES_MAX",
+            "HARNESS_TRIAGE_MODEL",
         }
         env = {k: v for k, v in os.environ.items() if k not in blocked}
+        # Тесты одиночного пути triage (discriminator, приоритет alias и т.п.)
+        # явно фиксируют opt-out Harness2: в репозитории схема включена по
+        # умолчанию, а здесь проверяется контракт одиночного вызова.
+        env["HARNESS_TRIAGE_HARNESS2_ENABLED"] = "0"
         if extra:
             env.update(extra)
         return env
@@ -1915,6 +1923,7 @@ class Harness2TriageTest(unittest.TestCase):
             *(f"NVIDIA_API_KEY_{i}" for i in range(1, 17)),
             "HARNESS_TRIAGE_HARNESS2_ENABLED",
             "HARNESS_TRIAGE_CANDIDATES",
+            "HARNESS_TRIAGE_CANDIDATES_MAX",
             "HARNESS_TRIAGE_MODEL",
         }
         env = {k: v for k, v in os.environ.items() if k not in blocked}
@@ -1927,11 +1936,14 @@ class Harness2TriageTest(unittest.TestCase):
         *,
         enabled: bool = True,
         candidates: object = 2,
+        candidates_max: object = None,
         candidate_models: object = None,
         assembler_model: object = "",
         timeout: object = 30,
     ) -> dict:
         section: dict = {"enabled": enabled, "candidates": candidates}
+        if candidates_max is not None:
+            section["candidates_max"] = candidates_max
         if candidate_models is not None:
             section["candidate_models"] = candidate_models
         if assembler_model != "":
@@ -2254,6 +2266,213 @@ class Harness2TriageTest(unittest.TestCase):
         self.assertEqual(decision["target"], "core")
         self.assertEqual(calls, ["cand", "cand", "asm"])
 
+    def test_candidates_equal_max_is_allowed(self) -> None:
+        env = self._env({"NVIDIA_API_KEY": "k-h2-maxok"})
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(
+                 dispatch, "_load_fah_config",
+                 return_value=self._config(candidates=4, candidates_max=4),
+             ):
+            settings = dispatch._triage_harness2_settings()
+        self.assertIsNotNone(settings)
+        self.assertEqual(settings["candidates"], 4)
+
+    def test_candidates_above_config_max_fails_soft_single_call(self) -> None:
+        calls: list[str] = []
+
+        def fake_call(text, *, model, api_key, **kwargs):
+            calls.append(model)
+            return '{"action": "clarify"}'
+
+        env = self._env({"NVIDIA_API_KEY": "k-h2-overcfg"})
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(
+                 dispatch, "_load_fah_config",
+                 return_value=self._config(candidates=5, candidates_max=4),
+             ), \
+             mock.patch.object(dispatch, "call_triage_model", side_effect=fake_call), \
+             contextlib.redirect_stdout(buf):
+            decision = dispatch._llm_triage("Задача")
+        self.assertEqual(decision["action"], "clarify")
+        self.assertEqual(len(calls), 1)
+        self.assertIn("candidates_max", buf.getvalue())
+        self.assertNotIn("k-h2-overcfg", buf.getvalue())
+
+    def test_candidates_huge_env_fails_soft_without_candidate_calls(self) -> None:
+        calls: list[str] = []
+
+        def fake_call(text, *, model, api_key, **kwargs):
+            calls.append("asm" if kwargs.get("system_prompt") and "ассемблер" in kwargs["system_prompt"] else "cand")
+            return '{"action": "clarify"}'
+
+        env = self._env({
+            "NVIDIA_API_KEY": "k-h2-huge",
+            "HARNESS_TRIAGE_CANDIDATES": "100000",
+        })
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(dispatch, "_load_fah_config", return_value=self._config()), \
+             mock.patch.object(dispatch, "call_triage_model", side_effect=fake_call), \
+             contextlib.redirect_stdout(buf):
+            decision = dispatch._llm_triage("Задача")
+        self.assertEqual(decision["action"], "clarify")
+        self.assertEqual(calls, ["cand"])
+        self.assertIn("candidates_max", buf.getvalue())
+        self.assertNotIn("k-h2-huge", buf.getvalue())
+
+    def test_candidates_max_garbage_fails_soft(self) -> None:
+        buf = io.StringIO()
+        for garbage in ("abc", 0, 1, -3, True):
+            with self.subTest(garbage=garbage), \
+                 mock.patch.dict(
+                     os.environ,
+                     self._env({"NVIDIA_API_KEY": "k-h2-cmaxgarb"}),
+                     clear=True,
+                 ), \
+                 mock.patch.object(
+                     dispatch, "_load_fah_config",
+                     return_value=self._config(candidates=2, candidates_max=garbage),
+                 ), \
+                 contextlib.redirect_stdout(buf):
+                self.assertIsNone(dispatch._triage_harness2_settings())
+        self.assertIn("triage harness2:", buf.getvalue())
+        self.assertNotIn("k-h2-cmaxgarb", buf.getvalue())
+
+    def test_candidates_max_env_override_respected(self) -> None:
+        env = self._env({
+            "NVIDIA_API_KEY": "k-h2-cmaxenv",
+            "HARNESS_TRIAGE_CANDIDATES_MAX": "4",
+        })
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(
+                 dispatch, "_load_fah_config",
+                 return_value=self._config(candidates=5, candidates_max=16),
+             ):
+            self.assertIsNone(dispatch._triage_harness2_settings())
+        env = self._env({
+            "NVIDIA_API_KEY": "k-h2-cmaxenv2",
+            "HARNESS_TRIAGE_CANDIDATES_MAX": "20",
+        })
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(
+                 dispatch, "_load_fah_config",
+                 return_value=self._config(candidates=6, candidates_max=4),
+             ):
+            settings = dispatch._triage_harness2_settings()
+        self.assertIsNotNone(settings)
+        self.assertEqual(settings["candidates"], 6)
+
+    def test_candidates_max_garbage_env_fails_soft(self) -> None:
+        buf = io.StringIO()
+        for garbage in ("many", "0", "-2", "true"):
+            with self.subTest(garbage=garbage), \
+                 mock.patch.dict(
+                     os.environ,
+                     self._env({
+                         "NVIDIA_API_KEY": "k-h2-egarb",
+                         "HARNESS_TRIAGE_CANDIDATES_MAX": garbage,
+                     }),
+                     clear=True,
+                 ), \
+                 mock.patch.object(dispatch, "_load_fah_config", return_value=self._config()), \
+                 contextlib.redirect_stdout(buf):
+                self.assertIsNone(dispatch._triage_harness2_settings())
+        self.assertIn("candidates_max", buf.getvalue())
+        self.assertNotIn("k-h2-egarb", buf.getvalue())
+
+    def test_candidates_max_absent_default_bound_applies(self) -> None:
+        boundary = dispatch.TRIAGE_HARNESS2_MAX_CANDIDATES_DEFAULT
+        env = self._env({"NVIDIA_API_KEY": "k-h2-defmax"})
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(
+                 dispatch, "_load_fah_config",
+                 return_value=self._config(candidates=boundary),
+             ):
+            self.assertIsNotNone(dispatch._triage_harness2_settings())
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(
+                 dispatch, "_load_fah_config",
+                 return_value=self._config(candidates=boundary + 1),
+             ), \
+             contextlib.redirect_stdout(buf):
+            self.assertIsNone(dispatch._triage_harness2_settings())
+        self.assertIn("candidates_max", buf.getvalue())
+
+    def test_repo_config_enables_harness2_with_snap_alias(self) -> None:
+        """Реальный fah.config.yml: Harness2 ON, пустые модели → snap.model."""
+        real_cfg = dispatch._load_fah_config(ROOT / "fah.config.yml")
+        snap = real_cfg["models"]["snap"]["model"]
+        env = self._env()
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(dispatch, "_load_fah_config", return_value=real_cfg):
+            settings = dispatch._triage_harness2_settings()
+        self.assertIsNotNone(settings, "triage.harness2 должен быть включён в репо")
+        self.assertTrue(real_cfg["triage"]["harness2"]["enabled"])
+        self.assertEqual(settings["models"], [snap])
+        self.assertEqual(settings["assembler_model"], snap)
+        self.assertEqual(
+            settings["candidates"],
+            real_cfg["triage"]["harness2"]["candidates"],
+        )
+        self.assertEqual(
+            settings["timeout"],
+            real_cfg["triage"]["harness2"]["candidate_timeout_seconds"],
+        )
+        self.assertEqual(
+            dispatch.TRIAGE_HARNESS2_MAX_CANDIDATES_DEFAULT,
+            real_cfg["triage"]["harness2"]["candidates_max"],
+        )
+
+    def test_repo_config_opt_out_via_false_disables_harness2(self) -> None:
+        real_cfg = dispatch._load_fah_config(ROOT / "fah.config.yml")
+        cfg = json.loads(json.dumps(real_cfg))
+        cfg["triage"]["harness2"]["enabled"] = False
+        env = self._env()
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(dispatch, "_load_fah_config", return_value=cfg):
+            self.assertIsNone(dispatch._triage_harness2_settings())
+
+    def test_env_opt_out_disables_even_with_config_enabled(self) -> None:
+        calls: list[str] = []
+
+        def fake_call(text, *, model, api_key, **kwargs):
+            calls.append(model)
+            return '{"action": "clarify"}'
+
+        env = self._env({
+            "NVIDIA_API_KEY": "k-h2-optout",
+            "HARNESS_TRIAGE_HARNESS2_ENABLED": "0",
+        })
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(dispatch, "_load_fah_config", return_value=self._config(enabled=True)), \
+             mock.patch.object(dispatch, "call_triage_model", side_effect=fake_call):
+            decision = dispatch._llm_triage("Задача")
+        self.assertEqual(decision["action"], "clarify")
+        self.assertEqual(len(calls), 1)
+
+    def test_env_enabled_with_config_true_keeps_harness2(self) -> None:
+        calls: list[str] = []
+
+        def fake_call(text, *, model, api_key, system_prompt=None, **kwargs):
+            role = "asm" if system_prompt and "ассемблер" in system_prompt else "cand"
+            calls.append(role)
+            if role == "asm":
+                return '{"action": "label", "target": "core", "repo_name": "", "labels": []}'
+            return '{"action": "clarify"}'
+
+        env = self._env({
+            "NVIDIA_API_KEY": "k-h2-keep",
+            "HARNESS_TRIAGE_HARNESS2_ENABLED": "1",
+        })
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(dispatch, "_load_fah_config", return_value=self._config(enabled=True)), \
+             mock.patch.object(dispatch, "call_triage_model", side_effect=fake_call):
+            decision = dispatch._llm_triage("Задача")
+        self.assertEqual(decision["target"], "core")
+        self.assertEqual(calls, ["cand", "cand", "asm"])
+
     def test_secrets_never_leak_in_logs_or_assembler_prompt(self) -> None:
         q1 = "k-h2-one"
         q3 = "k-h2-two"
@@ -2325,10 +2544,18 @@ class TriageModelTest(unittest.TestCase):
             seen["model"] = model
             return '{"action": "label", "target": "fain", "repo_name": "", "labels": []}'
 
-        with mock.patch.dict(os.environ, {
+        # Контракт одиночного вызова: явный opt-out Harness2 (в репо он ON).
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("HARNESS_TRIAGE_HARNESS2_ENABLED",
+                            "HARNESS_TRIAGE_CANDIDATES",
+                            "HARNESS_TRIAGE_CANDIDATES_MAX")}
+        env.update({
             "NVIDIA_API_KEY": "k",
             dispatch.TRIAGE_MODEL_ENV: "custom/model",
-        }), mock.patch.object(dispatch, "call_triage_model", side_effect=fake_call):
+            "HARNESS_TRIAGE_HARNESS2_ENABLED": "0",
+        })
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(dispatch, "call_triage_model", side_effect=fake_call):
             decision = dispatch._llm_triage("обновить ленту")
         self.assertEqual(seen["model"], "custom/model")
         self.assertEqual(decision["target"], "fain")

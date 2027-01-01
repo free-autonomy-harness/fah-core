@@ -65,16 +65,22 @@ providers:
 # Harness2 auto-triage (план владельца 1.1: каждый ИИ-шаг — N кандидатов
 # параллельно + ассемблер, итоговый вердикт за ассемблером; при сбое
 # ассемблера — plurality голосов кандидатов, ничья → первый кандидат).
-# enabled: false (дефолт) — прежний одиночный вызов triage. Модели — только
-# alias из models: выше (литералов моделей в коде нет); пусто = snap.model.
-# Env-оверрайды: HARNESS_TRIAGE_HARNESS2_ENABLED (0/1),
-# HARNESS_TRIAGE_CANDIDATES, HARNESS_TRIAGE_MODEL (применяется ко всем
+# Канон владельца: схема Harness2 включена по умолчанию (каждый ИИ-вызов —
+# кандидаты + ассемблер). Opt-out: HARNESS_TRIAGE_HARNESS2_ENABLED=0 или
+# enabled: false здесь — тогда прежний одиночный вызов triage. Модели —
+# только alias из models: выше (литералов моделей в коде нет); пусто в
+# candidate_models/assembler_model = snap.model. Env-оверрайды:
+# HARNESS_TRIAGE_HARNESS2_ENABLED (0/1), HARNESS_TRIAGE_CANDIDATES,
+# HARNESS_TRIAGE_CANDIDATES_MAX, HARNESS_TRIAGE_MODEL (применяется ко всем
 # вызовам без изменения семантики). Мусор в секции/env → fail-soft к
 # одиночному вызову с redacted warning (dispatch не падает).
 triage:
   harness2:
-    enabled: false
+    enabled: true
     candidates: 2
+    # Верхняя граница candidates (значение выше неё в candidates/env —
+    # мусор → fail-soft к одиночному вызову, как и прочий мусор секции).
+    candidates_max: 16
     candidate_models: []
     assembler_model: ""
     candidate_timeout_seconds: 60
