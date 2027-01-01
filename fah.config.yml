@@ -191,7 +191,11 @@ issue_watcher:
     # Закрытая issue с failed (и без done) -> resurrect closed.
     failed: [harness:failed]
     # Закрытая issue с done — завершена, не провал (failed != done).
-    done: [harness:done]
+    # harness:unconfirmed-dropped: unconfirmed-issue закрыт triage'ем как
+    # not planned (проблема не воспроизводится / PR уже смержен) — это
+    # терминальное решение, а не провал: watcher не переоткрывает его,
+    # даже если рядом остался harness:failed.
+    done: [harness:done, harness:unconfirmed-dropped]
     # Снимаются при resurrect closed.
     resurrect_remove: [harness:failed, harness:archive, harness:blocked, harness:done]
     # Очередь: выставляется при resurrect.

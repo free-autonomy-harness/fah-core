@@ -8,8 +8,11 @@
     plurality), его вердикты как недоверенные данные;
   * маппинг вердиктов в plan_transition/apply_transition: confirm -> лейблы
     confirmed+harness:task, unconfirmed снят, open, без redispatch; drop ->
-    dropped-лейбл, closed not_planned, redispatch PR, снятие ярлыка PR;
-    keep/мусор/сбой ассемблера -> НОЛЬ мутаций;
+    dropped-лейбл, closed not_planned, redispatch PR (кроме уже смерженного),
+    снятие ярлыка PR; keep/мусор/сбой ассемблера -> НОЛЬ мутаций;
+  * смерженный PR (pr_merge_state=merged) -> drop без redispatch даже при
+    вердикте панели keep/confirm; closed без merge -> keep без мутаций даже
+    при confirm/drop панели; промпт не противоречит коду;
   * self_check error -> keep без панели; ошибки чтения -> noop;
   * конфиг: enabled=true по умолчанию (opt-out через env/конфиг), env-оверрайды,
     мусор -> fail-closed disabled, без литералов моделей, кастомные alias'ы из
@@ -237,6 +240,32 @@ def failing_pull(number: int = 42, sha: str = HEAD) -> dict:
         "merged": False,
         "mergeable": False,
         "mergeable_state": "dirty",
+        "head": {"sha": sha, "ref": "feat/x"},
+    }
+
+
+def merged_pull(number: int = 42, sha: str = HEAD) -> dict:
+    """PR смержен (state=closed, merged=true, merged_at заполнен)."""
+    return {
+        "number": number,
+        "state": "closed",
+        "merged": True,
+        "merged_at": "2026-12-22T10:00:00Z",
+        "mergeable": None,
+        "mergeable_state": "unknown",
+        "head": {"sha": sha, "ref": "feat/x"},
+    }
+
+
+def closed_unmerged_pull(number: int = 42, sha: str = HEAD) -> dict:
+    """PR закрыт без merge (state=closed, merged=false, merged_at=null)."""
+    return {
+        "number": number,
+        "state": "closed",
+        "merged": False,
+        "merged_at": None,
+        "mergeable": None,
+        "mergeable_state": "unknown",
         "head": {"sha": sha, "ref": "feat/x"},
     }
 
@@ -489,6 +518,178 @@ class DropTest(unittest.TestCase):
         self.assertEqual(api.comments_added, [])
         self.assertEqual(api.removed_labels, [])
         self.assertIn("failed", err)
+
+
+class MergedPrTest(unittest.TestCase):
+    """Живой баг #395: смерженный PR не должен уводить issue в confirm/keep."""
+
+    def test_panel_drop_merged_pr_closes_without_redispatch(self) -> None:
+        api = FakeAPI(issues=[make_issue()], pulls={"42": merged_pull()})
+        cfg = config()
+        panel = FakePanel(
+            cfg,
+            candidate_replies=[verdict_json("drop"), verdict_json("drop")],
+            assembler_reply=verdict_json("drop", "PR merged, issue resolved"),
+        )
+        report, _out, _err = run_review(api, cfg, panel)
+        self.assertEqual(report.exit_code, 0)
+        outcome = report.outcomes[0]
+        self.assertEqual(outcome.action, "drop")
+        self.assertTrue(outcome.mutated)
+        self.assertFalse(outcome.redispatched, "merged PR не возвращается в гейт")
+        self.assertEqual(api.dispatch_posts(), [])
+        label_updates = [f for _r, _n, f in api.updates if "labels" in f]
+        self.assertEqual(label_updates, [{"labels": ["harness:unconfirmed-dropped"]}])
+        close_updates = [f for _r, _n, f in api.updates if "state" in f]
+        self.assertEqual(
+            close_updates, [{"state": "closed", "state_reason": "not_planned"}]
+        )
+        self.assertEqual(api.removed_labels, [(PR_REPO, 42, "harness:unconfirmed")])
+        self.assertEqual(len(api.comments_added), 1)
+        comment = api.comments_added[0][2]
+        self.assertIn("drop", comment)
+        self.assertIn("pr_merge_state=merged", comment)
+        # Кандидаты/ассемблер видели детерминированное evidence merged.
+        candidate = panel.candidate_calls()[0]["payload"]["messages"][1]["content"]
+        self.assertIn('"pr_merge_state": "merged"', candidate)
+        self.assertIn('"reproduced": false', candidate)
+
+    def test_merged_pr_overrides_panel_keep(self) -> None:
+        # Панель сказала keep/confirm, но детерминированный self_check
+        # (merged) сильнее: drop без redispatch.
+        api = FakeAPI(issues=[make_issue()], pulls={"42": merged_pull()})
+        cfg = config()
+        panel = FakePanel(
+            cfg,
+            candidate_replies=[verdict_json("keep"), verdict_json("keep")],
+            assembler_reply=verdict_json("keep", "unclear"),
+        )
+        report, _out, _err = run_review(api, cfg, panel)
+        self.assertEqual(report.outcomes[0].action, "drop")
+        self.assertEqual(api.dispatch_posts(), [])
+        self.assertEqual(api.updates[-1], (
+            CORE, 10, {"state": "closed", "state_reason": "not_planned"}
+        ))
+
+    def test_merged_pr_overrides_panel_confirm(self) -> None:
+        # Даже если панель сказала confirm, merged PR -> drop, не confirm.
+        api = FakeAPI(issues=[make_issue()], pulls={"42": merged_pull()})
+        cfg = config()
+        panel = FakePanel(
+            cfg,
+            candidate_replies=[verdict_json("confirm"), verdict_json("confirm")],
+            assembler_reply=verdict_json("confirm", "closed PR"),
+        )
+        report, _out, _err = run_review(api, cfg, panel)
+        self.assertEqual(report.outcomes[0].action, "drop")
+        self.assertEqual(report.outcomes[0].verdict, "confirm")
+        labels = {item["name"] for item in api.issues[0]["labels"]}
+        self.assertNotIn("confirmed", labels)
+        self.assertIn("harness:unconfirmed-dropped", labels)
+        self.assertEqual(api.dispatch_posts(), [])
+
+    def test_merged_pr_second_run_is_noop(self) -> None:
+        api = FakeAPI(issues=[make_issue()], pulls={"42": merged_pull()})
+        cfg = config()
+        panel = FakePanel(
+            cfg,
+            candidate_replies=[verdict_json("drop"), verdict_json("drop")],
+            assembler_reply=verdict_json("drop", "merged"),
+        )
+        first, _o, _e = run_review(api, cfg, panel)
+        self.assertEqual(first.outcomes[0].action, "drop")
+        mutations = list(api.all_mutations())
+        calls = len(panel.calls)
+        second, _o, _e = run_review(api, cfg, panel)
+        self.assertEqual(second.outcomes[0].action, "noop")
+        self.assertEqual(api.all_mutations(), mutations)
+        self.assertEqual(len(panel.calls), calls, "noop до self_check/LLM")
+
+    def test_closed_unmerged_pr_keeps_without_mutations(self) -> None:
+        # PR закрыт без merge: даже если панель сказала confirm, детермини-
+        # рованный pr_merge_state=closed_unmerged сильнее -> keep, ноль
+        # мутаций (confirm по закрытому без merge PR запрещён).
+        api = FakeAPI(issues=[make_issue()], pulls={"42": closed_unmerged_pull()})
+        cfg = config()
+        panel = FakePanel(
+            cfg,
+            candidate_replies=[verdict_json("confirm"), verdict_json("confirm")],
+            assembler_reply=verdict_json("confirm", "closed PR"),
+        )
+        report, _out, _err = run_review(api, cfg, panel)
+        self.assertEqual(report.outcomes[0].action, "keep")
+        self.assertEqual(report.outcomes[0].verdict, "confirm")
+        api.assert_no_mutations(self)
+        # Кандидат видел детерминированное evidence closed_unmerged.
+        candidate = panel.candidate_calls()[0]["payload"]["messages"][1]["content"]
+        self.assertIn('"pr_merge_state": "closed_unmerged"', candidate)
+        self.assertIn('"reproduced": null', candidate)
+
+    def test_closed_unmerged_pr_drop_verdict_still_keep(self) -> None:
+        # И drop-вердикт панели не превращает closed-без-merge в закрытие:
+        # нечего мержить, но и «здоров» утверждать нельзя -> keep.
+        api = FakeAPI(issues=[make_issue()], pulls={"42": closed_unmerged_pull()})
+        cfg = config()
+        panel = FakePanel(
+            cfg,
+            candidate_replies=[verdict_json("drop"), verdict_json("drop")],
+            assembler_reply=verdict_json("drop", "closed"),
+        )
+        report, _out, _err = run_review(api, cfg, panel)
+        self.assertEqual(report.outcomes[0].action, "keep")
+        api.assert_no_mutations(self)
+
+    def test_closed_unmerged_prompt_keep_contract_in_prompt_text(self) -> None:
+        prompt = (ROOT / "scripts/prompts/unconfirmed_review_prompt.md").read_text(
+            encoding="utf-8"
+        )
+        # confirm — только открытый PR; merged/healthy -> drop;
+        # closed без merge -> keep.
+        self.assertIn("PR ОТКРЫТ", prompt)
+        self.assertIn("смержен", prompt)
+        self.assertIn("закрыт БЕЗ merge", prompt)
+        self.assertIn("closed_unmerged", prompt)
+        self.assertIn("pr_merge_state=merged", prompt)
+        self.assertIn("keep", prompt)
+        for verdict in ('"confirm"', '"drop"', '"keep"'):
+            self.assertIn(verdict, prompt)
+        # Противоречия старого промпта удалены: «closed/merged» больше не confirm.
+        self.assertNotIn("PR закрыт/смержен", prompt)
+        self.assertNotIn("закрыт/смержен или head ушёл", prompt)
+
+    def test_verdict_to_verification_carries_pr_merge_state(self) -> None:
+        cfg = config()
+        panel = ur.PanelResult(verdict="keep", assembler_verdict="keep")
+        merged = ur.verdict_to_verification(
+            "keep", panel, {"reproduced": False, "pr_merge_state": "merged",
+                            "evidence": "PR merged"}, cfg
+        )
+        self.assertEqual(merged["pr_merge_state"], "merged")
+        self.assertEqual(merged["reproduced"], None)
+        self.assertIs(merged["has_merge_access"], True)
+        self.assertIn("pr_merge_state=merged", merged["evidence"])
+        closed = ur.verdict_to_verification(
+            "confirm", panel,
+            {"reproduced": None, "pr_merge_state": "closed_unmerged",
+             "evidence": "closed without merge"}, cfg
+        )
+        self.assertEqual(closed["pr_merge_state"], "closed_unmerged")
+        # Открытый здоровый PR: поля нет — решение по reproduced панели.
+        healthy = ur.verdict_to_verification(
+            "drop", panel, {"reproduced": False, "evidence": "healthy"}, cfg
+        )
+        self.assertNotIn("pr_merge_state", healthy)
+        self.assertIs(healthy["reproduced"], False)
+        # Неизвестный/мусорный pr_merge_state отбрасывается (fail-closed:
+        # решение по reproduced, как для открытого PR).
+        bogus = ur.verdict_to_verification(
+            "drop", panel,
+            {"reproduced": False, "pr_merge_state": "bogus value",
+             "evidence": "healthy"}, cfg
+        )
+        self.assertNotIn("pr_merge_state", bogus)
+        self.assertNotIn("bogus", bogus["evidence"])
+        self.assertIs(bogus["reproduced"], False)
 
 
 class KeepAndFailClosedTest(unittest.TestCase):

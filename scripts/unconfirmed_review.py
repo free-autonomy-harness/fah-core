@@ -14,7 +14,10 @@
    content/нет лейбла) отсекаются ДО LLM-вызовов и без сети.
 2. Evidence: детерминированная самопроверка ``unconfirmed_wiring.self_check``
    (PR state/head/mergeable, обязательные commit-statuses, check-run
-   meta-review на exact head). Флаг ``unconfirmed.has_merge_access`` больше не
+   meta-review на exact head; для не-open PR — ``pr_merge_state``:
+   ``merged`` -> reproduced=False, ``closed_unmerged``/``closed_unknown`` ->
+   reproduced=None, ``state=open`` при признаке merge -> ``inconsistent`` ->
+   None). Флаг ``unconfirmed.has_merge_access`` больше не
    решает судьбу issue (решение владельца отозвано): ревьюер сам решает
    confirm/drop, поэтому evidence-прогон self_check выполняется с
    ``has_merge_access=True`` (копия конфига только для чтения PR), а
@@ -45,14 +48,23 @@
      confirm: снять ``unconfirmed``, поставить ``confirmed`` + обычные labels
      (``harness:task``), аудит-комментарий, issue open; PR-ярлык не трогаем;
    * drop -> ``{"reproduced": False, "has_merge_access": True, ...}`` ->
-     drop: redispatch PR в merge-гейт, ``harness:unconfirmed-dropped``, снять
-     ``unconfirmed``/``confirmed``, комментарий, close ``not_planned``,
-     best-effort снять ярлык PR ``unconfirmed.labels.pr_unconfirmed``;
+     drop: redispatch PR в merge-гейт (кроме уже смерженного PR — для него
+     ``pr_merge_state="merged"`` даёт ``plan.redispatch=False``),
+     ``harness:unconfirmed-dropped``, снять ``unconfirmed``/``confirmed``,
+     комментарий, close ``not_planned``, best-effort снять ярлык PR
+     ``unconfirmed.labels.pr_unconfirmed``;
    * keep/garbage/сбой -> ``{"reproduced": None, "has_merge_access": True,
      ...}`` -> ``decide_triage`` даёт ``keep`` (неполная проверка) ->
      ``apply_transition`` возвращает no-op: НОЛЬ мутаций и комментариев.
      (``has_merge_access=False`` дал бы ``escalate`` с комментарием, поэтому
      для no-op keep передаётся ``True`` при ``reproduced=None``.)
+   * Детерминированный факт ``pr_merge_state`` из self_check (``merged`` /
+     ``closed_unmerged`` / ``closed_unknown`` / ``inconsistent``) переносится
+     в verification и в ``decide_triage`` сильнее вердикта панели: merged
+     PR -> drop, даже если панель сказала keep/confirm; closed без merge ->
+     keep, даже если панель сказала confirm (LLM не может «подтвердить»
+     сбой по закрытому без merge PR или отправить merged PR в confirm).
+     Для открытых PR поле не заполняется и вердикт панели решает как раньше.
      Сбой панели (все кандидаты выбыли / ассемблер недоступен или вернул
      мусор) дополнительно даёт ненулевой exit code как сигнал деградации;
      мутаций при этом ноль.
@@ -103,7 +115,11 @@ from scripts.common import (  # noqa: E402
     redact_secrets,
 )
 from scripts.nvidia_key import select_secret_name  # noqa: E402
-from scripts.unconfirmed_triage import OWNER_CLASS, plan_transition  # noqa: E402
+from scripts.unconfirmed_triage import (  # noqa: E402
+    OWNER_CLASS,
+    PR_MERGE_STATES,
+    plan_transition,
+)
 
 __all__ = [
     "CandidateVerdict",
@@ -713,6 +729,17 @@ def _call_chat(
 
 
 # --------------------------------------------------------------- prompts/context
+def _merge_state(evidence: Mapping[str, Any]) -> str:
+    """Нормализованный pr_merge_state из evidence: только значения контракта.
+
+    Неизвестные/мусорные значения отбрасываются (fail-closed: решение идёт
+    по reproduced, как для открытого PR); маскировать тут нечего — значение
+    из фиксированного перечня ``PR_MERGE_STATES``.
+    """
+    value = str(evidence.get("pr_merge_state") or "").strip().lower()
+    return value if value in PR_MERGE_STATES else ""
+
+
 def build_context(
     issue: Mapping[str, Any],
     marker: uw.Marker,
@@ -750,6 +777,7 @@ def build_context(
         },
         "self_check": {
             "reproduced": evidence.get("reproduced"),
+            "pr_merge_state": _merge_state(evidence),
             "evidence": _mask_text(
                 evidence.get("evidence") or "", evidence_limit
             ),
@@ -1012,6 +1040,9 @@ def verdict_to_verification(
     keep/мусор -> reproduced=None + has_merge_access=True -> keep (no-op).
     has_merge_access=True для keep намеренно: False в decide_triage даёт
     escalate (комментарий), а keep обязан быть no-op без мутаций.
+    Детерминированный ``evidence["pr_merge_state"]`` переносится в
+    verification: в ``decide_triage`` он сильнее reproduced/вердикта панели
+    (merged -> drop, closed_unmerged/closed_unknown/inconsistent -> keep).
     """
     limit = max(64, int(cfg.wiring.evidence_limit))
     candidates_txt = (
@@ -1026,6 +1057,9 @@ def verdict_to_verification(
         f"self-check reproduced={evidence.get('reproduced')!r}: "
         f"{evidence.get('evidence') or ''}"
     )
+    pr_merge_state = _merge_state(evidence)
+    if pr_merge_state:
+        summary += f"; pr_merge_state={pr_merge_state}"
     masked_summary = _mask_text(summary, limit, secrets=panel.secrets)
     reason_parts = [f"reviewer verdict={verdict}"]
     if panel.assembler_reason:
@@ -1038,6 +1072,11 @@ def verdict_to_verification(
         "reason": masked_reason,
         "secrets": list(panel.secrets),
     }
+    merge_state = _merge_state(evidence)
+    if merge_state:
+        # Детерминированный факт self_check (merged/closed_unmerged/...) —
+        # decide_triage использует его раньше reproduced.
+        base["pr_merge_state"] = merge_state
     if verdict == "confirm":
         data: dict[str, Any] = {**base, "reproduced": True, "has_merge_access": True}
     elif verdict == "drop":

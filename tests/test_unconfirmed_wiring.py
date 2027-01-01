@@ -3,9 +3,12 @@
 Покрывают:
   * разбор маркера (валидный/мусор/несколько/чужие классы);
   * самопроверку: здоровый PR на exact head -> reproduced=False (drop),
-    закрытый/сдвинутый head/unmergeable/падающий статус/meta-review reject ->
-    reproduced=True (confirm), неизвестный mergeable/отсутствует статус/
-    pending -> reproduced=None (keep), ошибка API -> keep без мутаций;
+    смерженный PR (state=closed, merged=true/merged_at) -> reproduced=False
+    (drop, без redispatch), закрытый БЕЗ merge/неясный merge-статус/
+    inconsistent -> reproduced=None (keep, не confirm), сдвинутый head/
+    unmergeable/падающий статус/meta-review reject -> reproduced=True
+    (confirm), неизвестный mergeable/отсутствует статус/pending ->
+    reproduced=None (keep), ошибка API -> keep без мутаций;
   * owner -> escalate (PR не читается), has_merge_access=False (дефолт) ->
     escalate без мутаций;
   * применение TransitionPlan: drop -> redispatch producer-complete в
@@ -34,6 +37,7 @@ import sys
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts import unconfirmed_triage as ut  # noqa: E402
 from scripts import unconfirmed_wiring as uw  # noqa: E402
 from scripts.common import GitHubError, HarnessError, load_fah_config  # noqa: E402
 from scripts.unconfirmed_issue import build_marker  # noqa: E402
@@ -239,8 +243,35 @@ def healthy_pull(number: int = 42, sha: str = HEAD) -> dict:
         "number": number,
         "state": "open",
         "merged": False,
+        "merged_at": None,
         "mergeable": True,
         "mergeable_state": "clean",
+        "head": {"sha": sha, "ref": "feat/x"},
+    }
+
+
+def merged_pull(number: int = 42, sha: str = HEAD) -> dict:
+    """PR смержен: state=closed, merged=true, merged_at заполнен (REST GitHub)."""
+    return {
+        "number": number,
+        "state": "closed",
+        "merged": True,
+        "merged_at": "2026-12-22T10:00:00Z",
+        "mergeable": None,
+        "mergeable_state": "unknown",
+        "head": {"sha": sha, "ref": "feat/x"},
+    }
+
+
+def closed_unmerged_pull(number: int = 42, sha: str = HEAD) -> dict:
+    """PR закрыт без merge: state=closed, merged=false, merged_at=null."""
+    return {
+        "number": number,
+        "state": "closed",
+        "merged": False,
+        "merged_at": None,
+        "mergeable": None,
+        "mergeable_state": "unknown",
         "head": {"sha": sha, "ref": "feat/x"},
     }
 
@@ -356,13 +387,73 @@ class SelfCheckTest(unittest.TestCase):
         self.assertIn("healthy", verify["evidence"])
         self.assertIn("harness/verify", verify["evidence"])
 
-    def test_closed_pr_is_reproduced(self) -> None:
+    def test_merged_pr_is_not_reproduced(self) -> None:
+        # PR смержен (state=closed + merged=true, как отдаёт GitHub REST):
+        # проблема снята merge'ом -> reproduced=False (drop), не confirm.
+        pr = healthy_pull()
+        pr["state"] = "closed"
+        pr["merged"] = True
+        pr["merged_at"] = "2026-12-22T10:00:00Z"
+        api = FakeAPI(pulls={"42": pr})
+        verify = self.check(api)
+        self.assertIs(verify["reproduced"], False)
+        self.assertEqual(verify["pr_merge_state"], ut.PR_MERGE_MERGED)
+        self.assertIn("merged", verify["evidence"])
+        self.assertIn("state=closed", verify["evidence"])
+
+    def test_merged_pr_with_only_merged_at_is_not_reproduced(self) -> None:
+        # Payload без булева merged, но с непустым merged_at -> merged.
+        pr = healthy_pull()
+        pr["state"] = "closed"
+        pr.pop("merged")
+        pr["merged_at"] = "2026-12-22T10:00:00Z"
+        api = FakeAPI(pulls={"42": pr})
+        verify = self.check(api)
+        self.assertIs(verify["reproduced"], False)
+        self.assertEqual(verify["pr_merge_state"], ut.PR_MERGE_MERGED)
+        self.assertIn("merged", verify["evidence"])
+
+    def test_closed_unmerged_pr_is_keep_not_confirm(self) -> None:
+        # PR закрыт БЕЗ merge: здорового открытого PR нет, но и сбой нечем
+        # подтвердить -> reproduced=None (keep, без мутаций), не confirm.
         pr = healthy_pull()
         pr["state"] = "closed"
         api = FakeAPI(pulls={"42": pr})
         verify = self.check(api)
-        self.assertIs(verify["reproduced"], True)
+        self.assertIsNone(verify["reproduced"])
+        self.assertEqual(verify["pr_merge_state"], ut.PR_MERGE_CLOSED_UNMERGED)
+        self.assertIn("without merge", verify["evidence"])
+        self.assertIn("state=closed", verify["evidence"])
+
+    def test_closed_pr_with_unknown_merge_status_is_keep(self) -> None:
+        pr = healthy_pull()
+        pr["state"] = "closed"
+        pr.pop("merged")
+        pr.pop("merged_at", None)
+        api = FakeAPI(pulls={"42": pr})
+        verify = self.check(api)
+        self.assertIsNone(verify["reproduced"])
+        self.assertEqual(verify["pr_merge_state"], ut.PR_MERGE_CLOSED_UNKNOWN)
         self.assertIn("not open", verify["evidence"])
+
+    def test_open_pr_with_merged_marker_is_inconsistent_keep(self) -> None:
+        pr = healthy_pull()
+        pr["merged"] = True
+        api = FakeAPI(pulls={"42": pr})
+        verify = self.check(api)
+        self.assertIsNone(verify["reproduced"])
+        self.assertEqual(verify["pr_merge_state"], ut.PR_MERGE_INCONSISTENT)
+        self.assertIn("inconsistent", verify["evidence"])
+
+    def test_merged_false_with_merged_at_is_keep(self) -> None:
+        pr = healthy_pull()
+        pr["state"] = "closed"
+        pr["merged"] = False
+        pr["merged_at"] = "2026-12-22T10:00:00Z"
+        api = FakeAPI(pulls={"42": pr})
+        verify = self.check(api)
+        self.assertIsNone(verify["reproduced"])
+        self.assertEqual(verify["pr_merge_state"], ut.PR_MERGE_CLOSED_UNKNOWN)
 
     def test_moved_head_is_reproduced(self) -> None:
         api = FakeAPI(pulls={"42": healthy_pull(sha=OTHER_HEAD)})
@@ -668,6 +759,83 @@ class WiringTransitionTest(unittest.TestCase):
         self.assertEqual(api.removed_labels, [(PR_REPO, 42, "harness:unconfirmed")])
         self.assertTrue(outcome.pr_label_removed)
         self.assertEqual(outcome.pr_label_warning, "")
+
+    def test_merged_pr_drops_without_redispatch_and_closes_issue(self) -> None:
+        # Живой баг #395: PR давно смержен, issue висело open с unconfirmed.
+        # Полный цикл: process/run_cycle -> self_check(merged) -> drop ->
+        # issue закрыт not_planned, unconfirmed снят, dropped поставлен,
+        # redispatch НЕ делается (PR уже в main), ярлык PR снят best-effort.
+        issue = make_issue(labels=("unconfirmed", "target:core"))
+        issue["labels"].append({"name": "harness:failed"})
+        api = FakeAPI(issues=[issue], pulls={"42": merged_pull()})
+        report, _log = run_wiring(api)
+        self.assertEqual(report.exit_code, 0)
+        self.assertEqual([o.action for o in report.outcomes], ["drop"])
+        outcome = report.outcomes[0]
+        self.assertTrue(outcome.mutated)
+        self.assertTrue(outcome.commented)
+        self.assertFalse(outcome.redispatched, "merged PR не возвращают в merge-гейт")
+        self.assertEqual(api.dispatch_posts(), [], "redispatch для merged PR не нужен")
+        self.assertEqual(api.removed_labels, [(PR_REPO, 42, "harness:unconfirmed")])
+        labels = {item["name"] for item in issue["labels"]}
+        self.assertNotIn("unconfirmed", labels)
+        self.assertIn("harness:unconfirmed-dropped", labels)
+        self.assertEqual(issue["state"], "closed")
+        self.assertEqual(issue.get("state_reason"), "not_planned")
+        self.assertEqual(len(api.comments_added), 1)
+        comment = api.comments_added[0][2]
+        self.assertIn("unconfirmed-dropped", comment)
+        self.assertIn("merged", comment.lower())
+        # Статусы/check-runs для merged не читаются: решение по state/merged.
+        self.assertFalse(any("/statuses" in path for path in api.get_paths))
+        self.assertFalse(any("/check-runs" in path for path in api.get_paths))
+
+    def test_merged_pr_drop_is_idempotent(self) -> None:
+        issue = make_issue()
+        api = FakeAPI(issues=[issue], pulls={"42": merged_pull()})
+        first, _ = run_wiring(api)
+        self.assertEqual(first.outcomes[0].action, "drop")
+        gets = len(api.get_paths)
+        posts = len(api.posts)
+        updates = len(api.updates)
+        comments = len(api.comments_added)
+        second, _ = run_wiring(api)
+        self.assertEqual(second.exit_code, 0)
+        self.assertEqual(second.outcomes[0].action, "noop")
+        self.assertEqual(len(api.get_paths), gets)
+        self.assertEqual(len(api.posts), posts)
+        self.assertEqual(len(api.updates), updates)
+        self.assertEqual(len(api.comments_added), comments)
+
+    def test_closed_unmerged_pr_keeps_issue_without_mutations(self) -> None:
+        # PR закрыт без merge: не confirm (нечего подтверждать) и не drop
+        # (нечего мержить) -> keep, ноль мутаций/комментариев/dispatch.
+        issue = make_issue()
+        api = FakeAPI(issues=[issue], pulls={"42": closed_unmerged_pull()})
+        report, _log = run_wiring(api)
+        self.assertEqual(report.exit_code, 0)
+        self.assertEqual(report.outcomes[0].action, "keep")
+        self.assertFalse(report.outcomes[0].mutated)
+        self.assertEqual(api.updates, [])
+        self.assertEqual(api.posts, [])
+        self.assertEqual(api.comments_added, [])
+        self.assertEqual(api.removed_labels, [])
+        self.assertEqual(api.dispatch_posts(), [])
+        labels = {item["name"] for item in issue["labels"]}
+        self.assertEqual(labels, {"unconfirmed"})
+        self.assertEqual(issue["state"], "open")
+
+    def test_closed_pr_with_unknown_merge_status_keeps_issue(self) -> None:
+        pr = healthy_pull()
+        pr["state"] = "closed"
+        pr.pop("merged")
+        api = FakeAPI(issues=[make_issue()], pulls={"42": pr})
+        report, _log = run_wiring(api)
+        self.assertEqual(report.exit_code, 0)
+        self.assertEqual(report.outcomes[0].action, "keep")
+        self.assertEqual(api.updates, [])
+        self.assertEqual(api.posts, [])
+        self.assertEqual(api.comments_added, [])
 
     def test_drop_pr_label_404_is_tolerated(self) -> None:
         issue = make_issue()
