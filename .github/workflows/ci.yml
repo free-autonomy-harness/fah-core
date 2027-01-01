@@ -32,3 +32,59 @@ jobs:
         run: python -m unittest discover -s tests -v
       - name: Config check
         run: python scripts/check_config.py
+      # Wake merge-train (fah-manage-settings): завершение ci-run'а в fah-core
+      # иначе не доходит до train (workflow_run видит только свой репозиторий,
+      # schedule GitHub коалесцирует до часов). Только pull_request из этого же
+      # репо (форки исключены) и только всегда() в конце job'а: падение тестов
+      # не должно скрывать факт завершения ci — train сам перечитает API.
+      # Все поля payload'а передаются ТОЛЬКО через env (не интерполяцией в
+      # run); допустимость/типы проверяет scripts/wake_train.py, он же
+      # fail-soft: ошибка токена/сети/конфига не роняет CI.
+      #
+      # Безопасность: ci.yml на pull_request чекаутит КОД PR, а wake получает
+      # App-токен на manage-репо. Поэтому скрипт wake берётся из доверенного
+      # main (отдельный sparse checkout в .wake), а не из рабочего дерева PR:
+      # иначе PR мог бы подменить scripts/wake_train.py и получить токен.
+      - uses: actions/checkout@v4
+        if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        with:
+          ref: main
+          path: .wake
+          sparse-checkout: |
+            scripts/
+            fah.config.yml
+          persist-credentials: false
+      - name: Resolve manage repo (wake merge-train)
+        id: wake-manage
+        if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        run: python .wake/scripts/wake_train.py --print-target >> "$GITHUB_OUTPUT"
+      # App-токен только на manage-репо и только contents: write (этого
+      # требует repository_dispatch). Пустой APP_ID/секрет недоступен →
+      # шаг падает мягко (continue-on-error), wake-шаг пропускает dispatch.
+      - name: Wake token (dispatch to manage repo only)
+        id: wake-token
+        if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && steps.wake-manage.outputs.name != ''
+        continue-on-error: true
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.wake-manage.outputs.name }}
+          # repository_dispatch требует Contents: write (одних Actions недостаточно).
+          permission-contents: write
+      - name: Wake merge-train (producer-complete, fail-soft)
+        id: wake
+        if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          WAKE_TOKEN: ${{ steps.wake-token.outputs.token }}
+          WAKE_REPOSITORY: ${{ github.repository }}
+          WAKE_PR: ${{ github.event.pull_request.number }}
+          WAKE_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          WAKE_WORKFLOW: ci
+          WAKE_RUN_ID: ${{ github.run_id }}
+          HARNESS_MANAGE_REPO: ${{ vars.HARNESS_MANAGE_REPO }}
+        run: python .wake/scripts/wake_train.py

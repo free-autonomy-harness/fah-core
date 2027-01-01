@@ -2517,11 +2517,17 @@ class VerifyPrWorkflowTest(unittest.TestCase):
             self._token_permissions(status),
             {"contents": "read", "pull-requests": "read", "statuses": "write"},
         )
-        # Dispatch в report нет: verify-токен не минтится и не передаётся.
+        # Dispatch verify-ref в report нет: verify-токен не минтится и не
+        # передаётся. Второй App-токен — wake-токен на manage-репо: только
+        # contents: write (repository_dispatch), без statuses и прочих прав.
         self.assertNotIn("verify-token", by_id)
         for step in steps:
             if step.get("uses") == "actions/create-github-app-token@v2":
-                self.assertEqual(self._token_permissions(step).get("statuses"), "write")
+                permissions = self._token_permissions(step)
+                if step is status:
+                    self.assertEqual(permissions.get("statuses"), "write")
+                else:
+                    self.assertEqual(permissions, {"contents": "write"})
 
         report = by_id["report"]
         self.assertNotIn("continue-on-error", report)

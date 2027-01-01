@@ -325,3 +325,50 @@ jobs:
           python scripts/verify_pr.py report \
             --plan "$PLAN_PATH" \
             --result "$RESULT_PATH"
+
+      # Wake merge-train (fah-manage-settings) после вердикта producer'а:
+      # завершение core / verify-pr иначе не доходит до train (workflow_run
+      # видит только свой репо, schedule коалесцируется). Будим и на failure:
+      # train сам перечитывает API и заново оценивает PR под своими гейтами,
+      # payload — только advisory координаты. Условие always() И
+      # steps.report.outcome != 'skipped': если report не исполнялся (actor
+      # gate / prepare отклонён), токен не минтим; упавший Report (outcome
+      # failure) wake получает. Все поля payload'а — только через env.
+      - name: Resolve manage repo (wake merge-train)
+        id: wake-manage
+        if: ${{ always() && steps.report.outcome != 'skipped' }}
+        continue-on-error: true
+        run: python scripts/wake_train.py --print-target >> "$GITHUB_OUTPUT"
+
+      # Отдельный App-токен: только manage-репо и только contents: write
+      # (этого требует repository_dispatch); status-токен выше на harness-core.
+      # continue-on-error: пустой/недоступный APP_ID не роняет job — wake-шаг
+      # пропустит dispatch (fail-soft).
+      - name: Wake token (dispatch to manage repo only)
+        id: wake-token
+        if: ${{ always() && steps.report.outcome != 'skipped' && steps.wake-manage.outputs.name != '' }}
+        continue-on-error: true
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.wake-manage.outputs.name }}
+          # repository_dispatch требует Contents: write (одних Actions недостаточно).
+          permission-contents: write
+
+      - name: Wake merge-train (producer-complete, fail-soft)
+        id: wake
+        if: ${{ always() && steps.report.outcome != 'skipped' }}
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          WAKE_TOKEN: ${{ steps.wake-token.outputs.token }}
+          WAKE_REPOSITORY: ${{ steps.target.outputs.repo }}
+          WAKE_PR: ${{ inputs.pr }}
+          # head_sha — из доверенных outputs prepare (не из события PR).
+          WAKE_HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+          WAKE_WORKFLOW: verify-pr.yml
+          WAKE_RUN_ID: ${{ github.run_id }}
+          HARNESS_MANAGE_REPO: ${{ vars.HARNESS_MANAGE_REPO }}
+        run: python scripts/wake_train.py
