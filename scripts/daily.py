@@ -78,6 +78,9 @@ _DEFAULT_PORTS = {"http": 80, "https": 443}
 # файл больше лимита не читается целиком (fail-closed OSError до open/read).
 MAX_CONFIG_BYTES = 256 * 1024
 MAX_TARGET_MANIFEST_BYTES = 256 * 1024
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_ARTIFACT_BYTES = 128 * 1024 * 1024
+MAX_ERROR_BODY_BYTES = 64 * 1024
 # O_NOFOLLOW закрывает гонку подмены файла симлинком после lstat-проверки.
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
@@ -344,14 +347,24 @@ class GitHub:
             body = json.dumps(data).encode("utf-8")
             headers["Content-Type"] = "application/json"
         request = urllib.request.Request(url, data=body, headers=headers, method=method)
+        limit = MAX_ARTIFACT_BYTES if raw else MAX_RESPONSE_BYTES
         try:
             with _HTTP_OPENER.open(request, timeout=timeout) as response:
-                payload = response.read()
+                try:
+                    payload = response.read(limit + 1)
+                except TypeError:
+                    payload = response.read()
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")
+            try:
+                detail_bytes = exc.read(MAX_ERROR_BODY_BYTES)
+            except TypeError:
+                detail_bytes = exc.read()[:MAX_ERROR_BODY_BYTES]
+            detail = detail_bytes.decode("utf-8", "replace")
             raise GitHubError(f"GitHub API {exc.code} for {url}: {detail[:500]}") from exc
         except urllib.error.URLError as exc:
             raise GitHubError(f"network error for {url}: {exc.reason}") from exc
+        if len(payload) > limit:
+            raise GitHubError(f"GitHub API response for {url} exceeded {limit} bytes")
         if raw:
             return payload
         if not payload:

@@ -108,6 +108,8 @@ from scripts import unconfirmed_wiring as uw  # noqa: E402
 from scripts.common import (  # noqa: E402
     GitHub,
     HarnessError,
+    MAX_CONFIG_BYTES,
+    _read_nofollow_bytes,
     env,
     load_fah_config,
     redact,
@@ -359,8 +361,8 @@ def _read_prompt(raw: str, what: str) -> tuple[str, str]:
     """Прочитать версионируемый файл промпта; вернуть (resolved path, text)."""
     path = _resolve_path(raw)
     try:
-        text = path.read_text(encoding="utf-8").strip()
-    except OSError as exc:
+        text = _read_nofollow_bytes(path, MAX_CONFIG_BYTES).decode("utf-8").strip()
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise ReviewError(f"{what}: файл промпта не читается: {path.name}") from exc
     if not text:
         raise ReviewError(f"{what}: файл промпта пуст: {path.name}")

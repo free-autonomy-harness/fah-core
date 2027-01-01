@@ -94,7 +94,7 @@ def parse_slot_lease(raw: str | None) -> SlotLease | None:
         return None
     try:
         data = json.loads(str(raw))
-    except (TypeError, ValueError, json.JSONDecodeError):
+    except (TypeError, ValueError, json.JSONDecodeError, RecursionError):
         return None
     if not isinstance(data, dict):
         return None

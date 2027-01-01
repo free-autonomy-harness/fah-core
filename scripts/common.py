@@ -932,6 +932,31 @@ def _oldest_comment_id(items: Iterable[dict[str, Any]]) -> int | None:
     return min(ids) if ids else None
 
 
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_ARTIFACT_BYTES = 128 * 1024 * 1024
+MAX_ERROR_BODY_BYTES = 64 * 1024
+
+
+def _read_http_body(stream: Any, max_bytes: int, *, label: str) -> bytes:
+    """Прочитать HTTP-тело с верхним пределом (fail-closed при превышении)."""
+    try:
+        raw = stream.read(max_bytes + 1)
+    except TypeError:
+        raw = stream.read()
+    if len(raw) > max_bytes:
+        raise HarnessError(f"{label} exceeded {max_bytes} bytes")
+    return raw
+
+
+def _read_http_error(exc: urllib.error.HTTPError, max_bytes: int | None = None) -> str:
+    limit = MAX_ERROR_BODY_BYTES if max_bytes is None else max_bytes
+    try:
+        raw = exc.read(limit)
+    except TypeError:
+        raw = exc.read()[:limit]
+    return raw.decode("utf-8", "replace")
+
+
 class GitHub:
     """Минимальный клиент GitHub REST API на stdlib."""
 
@@ -964,13 +989,14 @@ class GitHub:
             body = json.dumps(data).encode("utf-8")
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
+        limit = MAX_ARTIFACT_BYTES if raw else MAX_RESPONSE_BYTES
         try:
             with _HTTP_OPENER.open(req, timeout=timeout) as resp:
-                payload = resp.read()
+                payload = _read_http_body(resp, limit, label=f"HTTP response from {url}")
                 resp_headers = dict(resp.headers.items())
                 status = resp.status
         except urllib.error.HTTPError as exc:
-            err = exc.read().decode("utf-8", "replace")
+            err = _read_http_error(exc)
             raise GitHubError(exc.code, err, url) from exc
         except urllib.error.URLError as exc:
             raise HarnessError(f"network error for {url}: {exc.reason}") from exc

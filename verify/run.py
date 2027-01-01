@@ -18,7 +18,13 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.common import HarnessError, load_target, write_json  # noqa: E402
+from scripts.common import (  # noqa: E402
+    MAX_MANIFEST_BYTES,
+    HarnessError,
+    _read_nofollow_bytes,
+    load_target,
+    write_json,
+)
 from verify.profiles import expand_profiles  # noqa: E402
 
 
@@ -103,7 +109,13 @@ def main(argv: list[str] | None = None) -> int:
             import yaml
         except ImportError as exc:  # pragma: no cover
             raise HarnessError("PyYAML is required") from exc
-        manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}
+        try:
+            raw = _read_nofollow_bytes(manifest_path, MAX_MANIFEST_BYTES)
+            manifest = yaml.safe_load(raw.decode("utf-8")) or {}
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError, yaml.YAMLError) as exc:
+            raise HarnessError(f"cannot load manifest {manifest_path}: {exc}") from exc
+        if not isinstance(manifest, dict):
+            raise HarnessError(f"manifest must be a mapping: {manifest_path}")
         manifest.setdefault("alias", manifest_path.stem)
 
     report = verify(Path(args.workdir).resolve(), manifest)

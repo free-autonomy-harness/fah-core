@@ -21,6 +21,8 @@ if str(ROOT) not in sys.path:
 
 from scripts.common import (  # noqa: E402
     HarnessError,
+    MAX_CONFIG_BYTES,
+    _read_nofollow_bytes,
     git,
     is_kernel_path,
     matches_any,
@@ -28,6 +30,8 @@ from scripts.common import (  # noqa: E402
     split_csv,
     write_json,
 )
+
+MAX_PATCH_BYTES = 16 * 1024 * 1024
 
 # Allowlist expression'ов ${{ secrets.* }} лежит в корне репозитория с кодом
 # guard'а (trusted main в verify, checkout fah-core в publish), а не в
@@ -40,7 +44,11 @@ def load_rules(path: Path) -> dict[str, Any]:
         import yaml
     except ImportError as exc:  # pragma: no cover
         raise HarnessError("PyYAML is required") from exc
-    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    try:
+        raw = _read_nofollow_bytes(path, MAX_CONFIG_BYTES)
+        data = yaml.safe_load(raw.decode("utf-8")) or {}
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError, yaml.YAMLError) as exc:
+        raise HarnessError(f"cannot load guard rules {path}: {exc}") from exc
     if not isinstance(data, dict):
         raise HarnessError(f"guard rules must be a mapping: {path}")
     return data
@@ -156,9 +164,11 @@ def added_lines_with_paths(patch_path: Path | None) -> list[tuple[str | None, st
     """Добавленные строки патча вместе с путём файла-источника."""
     if not patch_path or not patch_path.exists():
         return []
-    return _added_lines_from_diff(
-        patch_path.read_text(encoding="utf-8", errors="replace")
-    )
+    try:
+        raw = _read_nofollow_bytes(patch_path, MAX_PATCH_BYTES)
+    except (OSError, ValueError) as exc:
+        raise HarnessError(f"cannot read patch {patch_path}: {exc}") from exc
+    return _added_lines_from_diff(raw.decode("utf-8", errors="replace"))
 
 
 def added_lines(patch_path: Path | None) -> list[str]:
