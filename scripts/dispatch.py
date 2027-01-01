@@ -1439,13 +1439,26 @@ def route_infra_target(
     """
     target_repo = str(manifest.get("repo") or "")
     name = str(manifest.get("alias") or target)
-    live = _live_labels(api, repo, number, "infra-target route")
-    if live is None:
-        # Fail-closed: без live-лейблов не угадываем состояние и не плодим
-        # дубли; следующий dispatch повторит маршрут.
-        log(f"issue #{number}: infra-target route deferred because live labels unavailable")
+    try:
+        live_issue = api.get_issue(repo, int(number))
+    except Exception as exc:  # noqa: BLE001 — stale snapshot не заменяет live-read
+        log(f"infra-target route: issue #{number} live labels unavailable ({exc})")
         return
-    labels = set(live)
+    if not isinstance(live_issue, Mapping):
+        log(f"infra-target route: issue #{number} live payload invalid")
+        return
+    try:
+        labels = set(issue_labels(live_issue))
+    except (KeyError, TypeError) as exc:
+        log(f"infra-target route: issue #{number} live labels invalid ({exc})")
+        return
+    # Закрытое ишью (гонка: снимок очереди open, а live уже closed/dropped —
+    # например unconfirmed drop ревьюера): ноль мутаций. Иначе infra-маршрут
+    # вешает target:/harness:blocked и комментарий на уже закрытую задачу.
+    state = str(live_issue.get("state") or "open").strip().lower()
+    if state != "open":
+        log(f"issue #{number}: infra-target {name!r} пропущен — issue state={state!r} (не open)")
+        return
     try:
         comments = list(api.issue_comments(repo, number) or [])
     except Exception as exc:  # noqa: BLE001 — fail-closed: не дублируем вслепую
