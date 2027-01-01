@@ -2370,7 +2370,7 @@ class Harness2TriageTest(unittest.TestCase):
                  mock.patch.dict(
                      os.environ,
                      self._env({
-                         "NVIDIA_API_KEY": "k-h2-cmaxenvgarb",
+                         "NVIDIA_API_KEY": "k-h2-egarb",
                          "HARNESS_TRIAGE_CANDIDATES_MAX": garbage,
                      }),
                      clear=True,
@@ -2379,7 +2379,7 @@ class Harness2TriageTest(unittest.TestCase):
                  contextlib.redirect_stdout(buf):
                 self.assertIsNone(dispatch._triage_harness2_settings())
         self.assertIn("candidates_max", buf.getvalue())
-        self.assertNotIn("k-h2-cmaxenvgarb", buf.getvalue())
+        self.assertNotIn("k-h2-egarb", buf.getvalue())
 
     def test_candidates_max_absent_default_bound_applies(self) -> None:
         boundary = dispatch.TRIAGE_HARNESS2_MAX_CANDIDATES_DEFAULT
