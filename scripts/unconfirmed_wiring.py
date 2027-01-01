@@ -22,10 +22,25 @@
    Правила ``reproduced`` (детерминированно и консервативно; drop возможен
    ТОЛЬКО при полностью здоровом PR на exact head маркера):
 
+   * Состояние PR различается ДО проверки head/mergeable/statuses:
+       - PR ``merged`` (``merged=true`` и/или непустой ``merged_at``, при
+         ``state=closed``) -> ``reproduced=False``: проблема снята merge'ом,
+         merge-инфраструктурная жалоба неактуальна -> ``drop`` (issue
+         закрывается not planned с ``harness:unconfirmed-dropped``).
+         Redispatch PR в merge-гейт для merged не делается (``plan.redispatch
+         = False``); ``verification["pr_merge_state"] = "merged"``;
+       - PR ``closed`` БЕЗ merge (``merged=false``, ``merged_at`` пуст) ->
+         ``reproduced=None`` (``keep``, без мутаций): здорового открытого PR
+         для снятия сигнала нет, но и подтверждать сбой нечем; в evidence
+         ``pr_merge_state = "closed_unmerged"``;
+       - PR не ``open``, а merge-статус неясен (``merged`` не bool и нет
+         ``merged_at``) -> ``reproduced=None`` (``keep``,
+         ``pr_merge_state = "closed_unknown"``);
+       - ``state=open`` при признаке merge (``merged=true``/``merged_at``) ->
+         противоречивый payload, ``reproduced=None`` (``keep``,
+         ``pr_merge_state = "inconsistent"``).
    * ``reproduced=True`` (проблема ещё воспроизводится / условие сбоя
-     присутствует), если:
-       - PR не ``open`` (closed/merged — консервативно: здорового открытого
-         PR для снятия сигнала нет);
+     присутствует), если PR ``open`` и:
        - live head PR не совпадает с head из маркера (head ушёл);
        - ``mergeable is False`` или ``mergeable_state`` в
          ``unconfirmed.verification.failure_mergeable_states`` (unmergeable);
@@ -54,9 +69,15 @@
        - check-run meta-review на exact head ``completed/success``.
    * ``reproduced=None`` (неполная проверка -> ``keep``, без мутаций):
        - API-ошибка любого чтения (fail-closed);
+       - PR закрыт без merge или merge-статус/state противоречивы (см. выше);
        - ``mergeable`` не булев (``unknown``/нет поля) или неизвестный
          ``mergeable_state``;
        - обязательный статус/check-run отсутствует или ``pending``.
+   * ``verification["pr_merge_state"]`` (``merged`` | ``closed_unmerged`` |
+     ``closed_unknown`` | ``inconsistent``) заполняется только для
+     не-open/противоречивых payload'ов и в ``unconfirmed_triage``
+     детерминированно сильнее ``reproduced``: ``merged`` -> ``drop``
+     (без redispatch), остальные -> ``keep`` (confirm невозможен).
    * ``error_class == "owner"`` -> самопроверка PR не выполняется,
      ``decide_triage`` эскалирует (пинг владельца комментарием, лейблы не
      меняются). ``content`` -> noop guard'ом плана.
@@ -69,9 +90,10 @@
        - ``confirm``: добавить ``confirmed`` + normal labels, снять
          ``unconfirmed``, аудит-комментарий; issue остаётся open. Redispatch
          НЕ выполняется.
-       - ``drop``: СНАЧАЛА сигнал возврата PR в merge-гейт (см. ниже), затем
-         лейблы (``harness:unconfirmed-dropped``, снять ``unconfirmed`` и
-         ``confirmed``), аудит-комментарий и закрытие как ``not_planned``.
+       - ``drop``: СНАЧАЛА сигнал возврата PR в merge-гейт (см. ниже; для
+         уже смерженного PR ``plan.redispatch=False`` — dispatch не нужен),
+         затем лейблы (``harness:unconfirmed-dropped``, снять ``unconfirmed``
+         и ``confirmed``), аудит-комментарий и закрытие как ``not_planned``.
          После мутаций issue best-effort снимается ярлык PR
          (``unconfirmed.labels.pr_unconfirmed`` / ``HARNESS_UNCONFIRMED_PR_LABEL``):
          404 = ярлыка уже нет (ok/noop), иная ошибка -> redacted warning, но
@@ -164,6 +186,10 @@ from scripts.unconfirmed_triage import (  # noqa: E402
     DROPPED_LABEL,
     NORMAL_LABELS,
     OWNER_CLASS,
+    PR_MERGE_CLOSED_UNKNOWN,
+    PR_MERGE_CLOSED_UNMERGED,
+    PR_MERGE_INCONSISTENT,
+    PR_MERGE_MERGED,
     UNCONFIRMED_LABEL,
     TransitionPlan,
     plan_transition,
@@ -729,6 +755,7 @@ def _verification(
     *,
     api: Any = None,
     error: str = "",
+    merge_state: str = "",
 ) -> dict[str, Any]:
     data: dict[str, Any] = {
         "reproduced": reproduced,
@@ -737,11 +764,39 @@ def _verification(
             evidence, cfg.evidence_limit, api=api, neutralize=True
         ),
     }
+    if merge_state:
+        # Детерминированный факт состояния PR (см. unconfirmed_triage):
+        # отличает merged от closed-без-merge; сильнее reproduced.
+        data["pr_merge_state"] = merge_state
     if error:
         data["error"] = _mask_text(
             error, min(cfg.evidence_limit, 240), api=api, neutralize=True
         )
     return data
+
+
+def _pr_merged_flag(pr: Mapping[str, Any]) -> bool | None:
+    """Тройственное состояние merge из payload PR: True / False / None.
+
+    GitHub REST отдаёт для смерженного PR ``state=closed``, ``merged=true``
+    и непустой ``merged_at``; для закрытого без merge — ``merged=false``,
+    ``merged_at=null``. Правила:
+    * ``merged is True`` -> True;
+    * ``merged is False`` -> False, кроме противоречия с непустым
+      ``merged_at`` (тогда None -> keep, fail-closed);
+    * ``merged`` не булев (нет поля/строка/число) -> доверяем только
+      непустому ``merged_at`` (True), иначе None (неясно -> keep).
+    """
+    merged = pr.get("merged")
+    merged_at = pr.get("merged_at")
+    has_merged_at = isinstance(merged_at, str) and bool(merged_at.strip())
+    if merged is True:
+        return True
+    if merged is False:
+        return None if has_merged_at else False
+    if merged is None and has_merged_at:
+        return True
+    return None
 
 
 def self_check(api: Any, cfg: UnconfirmedConfig, marker: Marker) -> dict[str, Any]:
@@ -810,12 +865,48 @@ def self_check(api: Any, cfg: UnconfirmedConfig, marker: Marker) -> dict[str, An
     state = str(pr.get("state") or "").strip().lower()
     head_obj = pr.get("head") if isinstance(pr.get("head"), Mapping) else {}
     live_head = str(head_obj.get("sha") or pr.get("head_sha") or "").strip().lower()
+    merged_flag = _pr_merged_flag(pr)
     if state != "open":
+        if merged_flag is True:
+            # PR смержен: инфраструктурная жалоба снята merge'ом -> drop,
+            # redispatch не нужен (PR уже в main).
+            return _verification(
+                cfg,
+                False,
+                f"PR {ref} state={state or 'missing'} merged, "
+                f"marker_head={head12}: проблема снята merge'ом",
+                api=api,
+                merge_state=PR_MERGE_MERGED,
+            )
+        if merged_flag is False:
+            # Закрыт без merge: здорового открытого PR нет, но подтверждать
+            # сбой нечем -> keep без мутаций (confirm запрещён).
+            return _verification(
+                cfg,
+                None,
+                f"PR {ref} state={state or 'missing'} closed without merge "
+                f"(merged=false), marker_head={head12}: здорового PR нет, "
+                f"но и сбой не подтверждён",
+                api=api,
+                merge_state=PR_MERGE_CLOSED_UNMERGED,
+            )
         return _verification(
             cfg,
-            True,
-            f"PR {ref} state={state or 'missing'} (not open), marker_head={head12}",
+            None,
+            f"PR {ref} state={state or 'missing'} (not open), merge-статус "
+            f"неясен (merged={pr.get('merged')!r}), marker_head={head12}",
             api=api,
+            merge_state=PR_MERGE_CLOSED_UNKNOWN,
+        )
+    if merged_flag is True:
+        # Противоречие: state=open, но payload помечен merged -> keep.
+        return _verification(
+            cfg,
+            None,
+            f"PR {ref} state=open but merged=true (inconsistent payload), "
+            f"marker_head={head12}",
+            api=api,
+            merge_state=PR_MERGE_INCONSISTENT,
         )
     if live_head != marker.head_sha:
         return _verification(
@@ -1256,9 +1347,10 @@ def apply_transition(
 
     current = _label_names(issue.get("labels"))
     redispatched = False
-    if plan.action == "drop" and cfg.redispatch_enabled:
+    if plan.action == "drop" and cfg.redispatch_enabled and plan.redispatch:
         # Redispatch ДО мутаций issue: сбой API не оставляет issue в
         # полупереходном состоянии, следующий прогон повторит попытку.
+        # Для уже смерженного PR plan.redispatch=False (см. plan_transition).
         redispatch_pr(api, cfg, marker)
         redispatched = True
 

@@ -99,6 +99,80 @@ class DecideTriageTest(unittest.TestCase):
         state = issue("unconfirmed", error_class="", **{"class": "owner"})
         self.assertEqual(ut.decide_triage(state, verify(True, True)), "escalate")
 
+    def test_merged_state_forces_drop_even_if_reproduced_true(self) -> None:
+        # Детерминированный факт merged сильнее reproduced: confirm по
+        # смерженному PR невозможен.
+        for reproduced in (True, False, None, "garbage"):
+            with self.subTest(reproduced=reproduced):
+                self.assertEqual(
+                    ut.decide_triage(
+                        issue("unconfirmed"),
+                        dict(verify(reproduced, True), pr_merge_state="merged"),
+                    ),
+                    "drop",
+                )
+
+    def test_closed_unmerged_unknown_inconsistent_force_keep(self) -> None:
+        for merge_state in ("closed_unmerged", "closed_unknown", "inconsistent"):
+            for reproduced in (True, False, None):
+                with self.subTest(merge_state=merge_state, reproduced=reproduced):
+                    self.assertEqual(
+                        ut.decide_triage(
+                            issue("unconfirmed"),
+                            dict(
+                                verify(reproduced, True),
+                                pr_merge_state=merge_state,
+                            ),
+                        ),
+                        "keep",
+                    )
+
+    def test_merge_state_requires_merge_access_and_open_issue(self) -> None:
+        # Нет merge-доступа -> escalate даже при merged; owner -> escalate;
+        # без unconfirmed/closed -> noop.
+        merged = dict(verify(True, False), pr_merge_state="merged")
+        self.assertEqual(ut.decide_triage(issue("unconfirmed"), merged), "escalate")
+        self.assertEqual(
+            ut.decide_triage(
+                issue("unconfirmed", error_class="owner"),
+                dict(verify(True, True), pr_merge_state="merged"),
+            ),
+            "escalate",
+        )
+        with_access = dict(verify(True, True), pr_merge_state="merged")
+        self.assertEqual(
+            ut.decide_triage(issue("unconfirmed", state="closed"), with_access), "noop"
+        )
+        self.assertEqual(ut.decide_triage(issue("harness:task"), with_access), "noop")
+
+    def test_unknown_merge_state_falls_back_to_reproduced(self) -> None:
+        # Неизвестное/мусорное значение pr_merge_state игнорируется.
+        for garbage in ("", "MERGED?", 42, [], {}, "bogus"):
+            with self.subTest(garbage=garbage):
+                self.assertEqual(
+                    ut.decide_triage(
+                        issue("unconfirmed"),
+                        dict(verify(True, True), pr_merge_state=garbage),
+                    ),
+                    "confirm",
+                )
+                self.assertEqual(
+                    ut.decide_triage(
+                        issue("unconfirmed"),
+                        dict(verify(False, True), pr_merge_state=garbage),
+                    ),
+                    "drop",
+                )
+
+    def test_merge_state_case_and_whitespace_normalized(self) -> None:
+        self.assertEqual(
+            ut.decide_triage(
+                issue("unconfirmed"),
+                dict(verify(True, True), pr_merge_state="  MERGED "),
+            ),
+            "drop",
+        )
+
     def test_noop_without_unconfirmed(self) -> None:
         self.assertEqual(ut.decide_triage(issue("harness:task"), verify(True, True)), "noop")
 
@@ -368,7 +442,62 @@ class TransitionPlanTest(unittest.TestCase):
         self.assertTrue(plan.close)
         self.assertEqual(plan.close_reason, "not_planned")
         self.assertTrue(plan.mutates)
+        self.assertTrue(plan.redispatch, "здоровый открытый PR возвращается в гейт")
         self.assertIn("not planned", plan.comment)
+
+    def test_merged_drop_plan_has_no_redispatch(self) -> None:
+        # Смерженный PR: drop закрывает issue, но redispatch не нужен --
+        # возвращать в merge-гейт уже смерженный PR нечего.
+        plan = ut.plan_transition(
+            issue("unconfirmed", "target:core"),
+            dict(verify(False, True), pr_merge_state="merged"),
+        )
+        self.assertEqual(plan.action, "drop")
+        self.assertEqual(plan.add_labels, (ut.DROPPED_LABEL,))
+        self.assertEqual(plan.remove_labels, ("unconfirmed",))
+        self.assertTrue(plan.close)
+        self.assertEqual(plan.close_reason, "not_planned")
+        self.assertFalse(plan.redispatch)
+
+    def test_merged_state_drop_plan_even_if_reproduced_true(self) -> None:
+        plan = ut.plan_transition(
+            issue("unconfirmed"),
+            dict(verify(True, True), pr_merge_state="merged"),
+        )
+        self.assertEqual(plan.action, "drop")
+        self.assertFalse(plan.redispatch)
+        # Нормализация регистра/пробелов в plan_transition (redispatch=False).
+        for value in ("  MERGED ", "Merged"):
+            with self.subTest(value=value):
+                normalized = ut.plan_transition(
+                    issue("unconfirmed"),
+                    dict(verify(False, True), pr_merge_state=value),
+                )
+                self.assertEqual(normalized.action, "drop")
+                self.assertFalse(normalized.redispatch)
+
+    def test_closed_unmerged_plan_is_keep_no_mutations(self) -> None:
+        for merge_state in ("closed_unmerged", "closed_unknown", "inconsistent"):
+            with self.subTest(merge_state=merge_state):
+                plan = ut.plan_transition(
+                    issue("unconfirmed"),
+                    dict(verify(True, True), pr_merge_state=merge_state),
+                )
+                self.assertEqual(plan.action, "keep")
+                self.assertFalse(plan.mutates)
+                self.assertFalse(plan.redispatch)
+                self.assertFalse(plan.close)
+
+    def test_non_drop_plans_never_redispatch(self) -> None:
+        for verification in (
+            verify(True, True),
+            verify(None, True),
+            verify(True, False),
+        ):
+            with self.subTest(verification=verification):
+                plan = ut.plan_transition(issue("unconfirmed"), verification)
+                self.assertNotEqual(plan.action, "drop")
+                self.assertFalse(plan.redispatch)
 
     def test_confirm_idempotent(self) -> None:
         state = issue("unconfirmed", "target:core")

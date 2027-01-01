@@ -22,7 +22,24 @@ fail-closed; реальное применение (add/remove labels, close, co
       "reproduced": True | False,      # строго bool
       "evidence": "лог/чек/шаги",      # свободный текст, маскируется
       "has_merge_access": True | False, # строго bool
+      "pr_merge_state": "merged",      # необязательно (см. ниже)
     }
+
+Необязательное поле ``pr_merge_state`` заполняет детерминированная
+самопроверка (``unconfirmed_wiring.self_check``) для НЕ-open PR и
+противоречивых payload'ов:
+
+* ``merged`` -- PR смержен (``state=closed``, ``merged=true``/``merged_at``):
+  проблема снята, drop не делает redispatch (возвращать в merge-гейт нечего);
+* ``closed_unmerged`` -- PR закрыт без merge (``merged=false``): нельзя
+  утверждать, что PR здоров -> keep;
+* ``closed_unknown`` -- PR не open, merge-статус неясен -> keep;
+* ``inconsistent`` -- ``state=open`` при признаке merge -> keep.
+
+Для открытых PR поле отсутствует (решение по head/mergeable/statuses).
+Неизвестные значения ``pr_merge_state`` игнорируются (fail-closed: drop
+делает redispatch как раньше, а review-панель не может подтвердить/сбросить
+issue по нераспознанному состоянию).
 
 Действия:
 
@@ -39,9 +56,10 @@ fail-closed; реальное применение (add/remove labels, close, co
   разобрать.
 
 Приоритет правил фиксирован: closed/не-unconfirmed -> noop; ``owner`` ->
-escalate; нет merge-доступа -> escalate; дальше reproduced: True ->
-confirm, False -> drop, не bool -> keep. Без доступа к merge-системе
-мутаций нет даже при ``reproduced is False``.
+escalate; нет merge-доступа -> escalate; дальше ``pr_merge_state``:
+``merged`` -> drop, ``closed_unmerged``/``closed_unknown``/``inconsistent``
+-> keep; иначе reproduced: True -> confirm, False -> drop, не bool -> keep.
+Без доступа к merge-системе мутаций нет даже при ``reproduced is False``.
 
 U5 (``plan_transition``) добавляет строгие guard'ы поверх решения U4:
 неожиданное состояние (нет точного маркера ``unconfirmed``, уже
@@ -66,6 +84,11 @@ __all__ = [
     "EVIDENCE_LIMIT",
     "NORMAL_LABELS",
     "OWNER_CLASS",
+    "PR_MERGE_CLOSED_UNKNOWN",
+    "PR_MERGE_CLOSED_UNMERGED",
+    "PR_MERGE_INCONSISTENT",
+    "PR_MERGE_MERGED",
+    "PR_MERGE_STATES",
     "TRIAGE_ACTIONS",
     "TransitionPlan",
     "UNCONFIRMED_LABEL",
@@ -87,6 +110,20 @@ DROP_CLOSE_REASON = "not_planned"
 
 TRIAGE_ACTIONS = ("confirm", "drop", "keep", "escalate", "noop")
 OWNER_CLASS = "owner"
+
+# Значения необязательного verification["pr_merge_state"] (см. docstring):
+# заполняет unconfirmed_wiring.self_check для не-open PR и противоречивых
+# payload'ов; неизвестные значения сводятся к поведению по умолчанию.
+PR_MERGE_MERGED = "merged"
+PR_MERGE_CLOSED_UNMERGED = "closed_unmerged"
+PR_MERGE_CLOSED_UNKNOWN = "closed_unknown"
+PR_MERGE_INCONSISTENT = "inconsistent"
+PR_MERGE_STATES = (
+    PR_MERGE_MERGED,
+    PR_MERGE_CLOSED_UNMERGED,
+    PR_MERGE_CLOSED_UNKNOWN,
+    PR_MERGE_INCONSISTENT,
+)
 
 # Бюджет evidence в комментарии: длинный лог не раздувает issue.
 EVIDENCE_LIMIT = 2000
@@ -192,6 +229,18 @@ def decide_triage(issue_state: Any, verification: Any) -> str:
     if access is False:
         return "escalate"
     if access is not True:
+        return "keep"
+    # Детерминированное состояние PR (заполняет self_check) сильнее
+    # reproduced: смерженный PR -- проблема снята (drop), закрытый без
+    # merge/неясный/противоречивый -- keep (confirm невозможен).
+    merge_state = str(verify.get("pr_merge_state") or "").strip().lower()
+    if merge_state == PR_MERGE_MERGED:
+        return "drop"
+    if merge_state in (
+        PR_MERGE_CLOSED_UNMERGED,
+        PR_MERGE_CLOSED_UNKNOWN,
+        PR_MERGE_INCONSISTENT,
+    ):
         return "keep"
     reproduced = _as_bool(verify.get("reproduced"))
     if reproduced is True:
@@ -304,6 +353,11 @@ class TransitionPlan:
     комментарий -- только аудит и мутацией не считается. План идемпотентен:
     после применения confirm/drop повторный :func:`plan_transition` на новом
     состоянии возвращает noop без мутаций.
+
+    ``redispatch`` -- нужен ли signal возврата PR в merge-гейт (только
+    drop). Для уже смерженного PR (``verification["pr_merge_state"] ==
+    "merged"``) ``False``: возвращать в merge-гейт нечего. Для
+    noop/keep/escalate/confirm всегда ``False``.
     """
 
     action: str
@@ -313,6 +367,7 @@ class TransitionPlan:
     close_reason: str = ""
     comment: str = ""
     reason: str = ""
+    redispatch: bool = False
 
     @property
     def mutates(self) -> bool:
@@ -397,6 +452,9 @@ def plan_transition(issue_state: Any, verification: Any) -> TransitionPlan:
     if masked:
         reason = f"{reason} ({masked})"
 
+    verify = verification if isinstance(verification, Mapping) else {}
+    merge_state = str(verify.get("pr_merge_state") or "").strip().lower()
+    pr_merged = merge_state == PR_MERGE_MERGED
     add, remove = label_transition(labels, action)
     close = action == "drop"
     return TransitionPlan(
@@ -407,4 +465,5 @@ def plan_transition(issue_state: Any, verification: Any) -> TransitionPlan:
         close_reason=DROP_CLOSE_REASON if close else "",
         comment=_plan_comment(action, reason, verification),
         reason=reason,
+        redispatch=close and not pr_merged,
     )

@@ -471,6 +471,27 @@ class DecideTest(unittest.TestCase):
                 self.assertEqual(d.action, "leave")
                 self.assertEqual(d.code, "closed-not-failed")
 
+    def test_closed_unconfirmed_dropped_untouched(self) -> None:
+        # Живой баг #395: unconfirmed-issue, закрытый drop'ом как not planned
+        # (harness:unconfirmed-dropped), рядом может остаться harness:failed.
+        # Это терминальное решение, а не провал: watcher не переоткрывает.
+        c = cfg()
+        self.assertIn("harness:unconfirmed-dropped", c.label_done)
+        for labels in (
+            ("harness:unconfirmed-dropped",),
+            ("harness:failed", "target:core", "harness:unconfirmed-dropped"),
+        ):
+            with self.subTest(labels=labels):
+                st = self._state(
+                    state="closed",
+                    labels=labels,
+                    closed_at=iso(NOW - timedelta(days=10)),
+                )
+                d = iw.decide(st, NOW, c)
+                self.assertEqual(d.action, "leave")
+                self.assertEqual(d.code, "closed-not-failed")
+                self.assertEqual(d.comment, "")
+
     def test_closed_failed_recent_untouched(self) -> None:
         st = self._state(
             state="closed",
