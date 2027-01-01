@@ -25,7 +25,13 @@ import shlex
 from pathlib import Path
 from typing import Any
 
-from scripts.common import HarnessError
+from scripts.common import (
+    MAX_JSON_BYTES,
+    HarnessError,
+    _read_nofollow_bytes,
+)
+
+MAX_BOT_SCAN_FILE_BYTES = 1024 * 1024
 from verify.site_checks import entry_pages
 
 STATIC_SITE = "static-site"
@@ -159,7 +165,8 @@ def _load_package(workdir: Path) -> tuple[dict[str, Any] | None, str | None]:
     if not pkg_path.is_file():
         return None, f"profile {NODE_APP}: package.json not found in repo root"
     try:
-        pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
+        raw = _read_nofollow_bytes(pkg_path, MAX_JSON_BYTES)
+        pkg = json.loads(raw.decode("utf-8"))
     except RecursionError:
         # Патологическая вложенность JSON: сообщение RecursionError содержит
         # нестабильный объём стека, поэтому отдаём стабильный текст.
@@ -531,8 +538,10 @@ def _has_bot_markers(workdir: Path) -> bool:
             if any(part in BOT_SCAN_SKIP_DIRS for part in path.parts):
                 continue
             try:
-                text = path.read_text(encoding="utf-8", errors="ignore")
-            except (OSError, UnicodeDecodeError):
+                text = _read_nofollow_bytes(
+                    path, MAX_BOT_SCAN_FILE_BYTES
+                ).decode("utf-8", errors="ignore")
+            except (OSError, UnicodeDecodeError, ValueError):
                 continue
             if BOT_ENV_RE.search(text):
                 return True

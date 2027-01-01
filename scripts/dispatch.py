@@ -48,11 +48,14 @@ from scripts.common import (  # noqa: E402
     live_issue_labels,
     load_progress,
     load_target,
+    MAX_CONFIG_BYTES,
     parse_state_comment,
     previous_run_snapshot,
+    read_json,
     redact_secret_values,
     redact_secrets,
     redact_text,
+    _read_nofollow_bytes,
     target_alias,
     target_name_index,
     target_variable_name,
@@ -325,7 +328,8 @@ def _load_fah_config(path: Path | None = None) -> dict[str, Any]:
         log("fah.config.yml: PyYAML недоступен — лимиты провайдеров только из env")
         return {}
     try:
-        data = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+        raw = _read_nofollow_bytes(config_path, MAX_CONFIG_BYTES)
+        data = yaml.safe_load(raw.decode("utf-8")) or {}
     except FileNotFoundError:
         return {}
     except Exception as exc:  # noqa: BLE001 - битый конфиг не должен ронять dispatch
@@ -2699,13 +2703,24 @@ def _nim_post(
     )
     try:
         with _HTTP_OPENER.open(req, timeout=timeout) as resp:
-            data = json.loads(resp.read(1_000_000))
+            try:
+                raw = resp.read(1_000_001)
+            except TypeError:
+                raw = resp.read()
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")[:200]
+        try:
+            detail_bytes = exc.read(4096)
+        except TypeError:
+            detail_bytes = exc.read()[:4096]
+        detail = detail_bytes.decode("utf-8", "replace")[:200]
         raise HarnessError(f"NVIDIA API {exc.code}: {detail}") from exc
     except urllib.error.URLError as exc:
         raise HarnessError(f"NVIDIA API unavailable: {exc.reason}") from exc
-    except json.JSONDecodeError as exc:
+    if len(raw) > 1_000_000:
+        raise HarnessError("NVIDIA API response exceeded 1000000 bytes")
+    try:
+        data = json.loads(raw.decode("utf-8", "replace"))
+    except (ValueError, RecursionError) as exc:
         raise HarnessError(f"NVIDIA API returned invalid JSON: {exc}") from exc
     if not isinstance(data, dict):
         raise HarnessError("NVIDIA API returned a non-object payload")
@@ -3400,7 +3415,7 @@ def _repo_new_run_artifact(
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "bootstrap-result"
             api.download_artifact_named(manage_repo, run_id, REPO_NEW_ARTIFACT, dest)
-            data = json.loads((dest / "bootstrap-result.json").read_text(encoding="utf-8"))
+            data = read_json(dest / "bootstrap-result.json")
     except (GitHubError, HarnessError) as exc:
         log(f"repo-new: artifact API прогона {run_id} недоступен ({exc})")
         raise
@@ -5933,7 +5948,7 @@ def main() -> int:
     if env("GITHUB_EVENT_NAME") == "issue_comment":
         event_path = env("GITHUB_EVENT_PATH", required=True)
         try:
-            event = json.loads(Path(event_path).read_text(encoding="utf-8"))
+            event = read_json(event_path)
         except (OSError, ValueError) as exc:
             # Битый/недоступный event не должен ронять прогон: rescue-скан
             # ниже всё равно дособерёт команду из комментариев.
@@ -5955,7 +5970,7 @@ def main() -> int:
     if env("GITHUB_EVENT_NAME") == "repository_dispatch":
         event_path = env("GITHUB_EVENT_PATH", required=True)
         try:
-            repo_event = json.loads(Path(event_path).read_text(encoding="utf-8"))
+            repo_event = read_json(event_path)
         except (OSError, ValueError) as exc:
             log(f"repository_dispatch event не прочитан ({exc})")
             return 1

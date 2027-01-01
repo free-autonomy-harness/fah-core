@@ -81,6 +81,7 @@ from scripts.common import (  # noqa: E402
     MAX_ITERATIONS,
     GitHub,
     HarnessError,
+    _read_nofollow_bytes,
     auto_grant_labels,
     env,
     git,
@@ -2443,11 +2444,15 @@ def agent_evidence_parts(
     try:
         candidates = sorted(Path(artifact_dir).glob("route-*-answer.md"))
         if candidates:
-            answer = candidates[-1].read_text(encoding="utf-8").strip()
+            answer = (
+                _read_nofollow_bytes(candidates[-1], 1024 * 1024)
+                .decode("utf-8")
+                .strip()
+            )
             if answer:
                 sources.append(f"финальный ответ `{candidates[-1].name}` из artifact")
                 parts.append(answer)
-    except OSError:
+    except (OSError, UnicodeDecodeError, ValueError):
         pass
     summary = _evidence_text((state or {}).get("summary"), "summary")
     if summary:

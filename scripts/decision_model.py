@@ -50,7 +50,11 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
-from scripts.common import CrossHostRedirectHandler
+from scripts.common import (
+    MAX_CONFIG_BYTES,
+    CrossHostRedirectHandler,
+    _read_nofollow_bytes,
+)
 from scripts.nvidia_key import select_secret_name
 
 # Тот же opener, что у scripts.common.GitHub: 302 на чужой хост (например,
@@ -264,8 +268,9 @@ def _load_models() -> dict[str, Any]:
             "PyYAML is required to read fah.config.yml"
         ) from exc
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    except OSError as exc:
+        raw = _read_nofollow_bytes(path, MAX_CONFIG_BYTES)
+        data = yaml.safe_load(raw.decode("utf-8")) or {}
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise DecisionModelError(f"cannot read fah.config.yml: {exc}") from exc
     except yaml.YAMLError as exc:
         raise DecisionModelError(f"invalid YAML in fah.config.yml: {exc}") from exc
