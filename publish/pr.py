@@ -429,6 +429,14 @@ def _remote_relation(api: GitHub, repo: str, pushed_sha: str, remote_tip: str) -
             api_head=pushed_sha,
             remote_tip=remote_tip,
         ) from exc
+    if not isinstance(compared, Mapping):
+        raise HeadSyncError(
+            f"cannot compare pushed head {pushed_sha[:12]} with remote tip "
+            f"{remote_tip[:12]}: malformed compare payload",
+            classification="api_error",
+            api_head=pushed_sha,
+            remote_tip=remote_tip,
+        )
     relation = str(compared.get("status") or "").strip().lower()
     if relation not in {"ahead", "behind", "diverged", "identical"}:
         raise HeadSyncError(
@@ -438,6 +446,32 @@ def _remote_relation(api: GitHub, repo: str, pushed_sha: str, remote_tip: str) -
             remote_tip=remote_tip,
         )
     return relation
+
+
+def _parse_pr_number(pr: Any, repo: str, *, head: str = "") -> int:
+    """Extract a non-bool integer PR number from an API payload or fail closed."""
+    if not isinstance(pr, Mapping):
+        raise HeadSyncError(
+            f"PR {repo}: PR payload has no usable number for head sync: expected mapping",
+            classification="api_error",
+            head=head,
+        )
+    raw = pr.get("number")
+    if isinstance(raw, bool):
+        raise HeadSyncError(
+            f"PR {repo}: PR payload has no usable number for head sync: bool",
+            classification="api_error",
+            head=head,
+        )
+    try:
+        return int(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError) as exc:
+        # OverflowError: float('inf')/1e400; ValueError: huge digit string (>4300 digits).
+        raise HeadSyncError(
+            f"PR {repo}: PR payload has no usable number for head sync: {exc}",
+            classification="api_error",
+            head=head,
+        ) from exc
 
 
 def resolve_authoritative_head(
@@ -461,16 +495,7 @@ def resolve_authoritative_head(
     :class:`HeadSyncError` and never trigger a write to the branch.
     """
     del base  # Base updates are orchestrated separately; head sync never rebases.
-    try:
-        number = int(pr["number"])
-    except (KeyError, TypeError, ValueError) as exc:
-        # A caller may hand over an empty PR payload.  That is a transient API
-        # problem, not a task failure: never let it escape as KeyError.
-        raise HeadSyncError(
-            f"PR {repo}: PR payload has no usable number for head sync: {exc}",
-            classification="api_error",
-            head=pushed_sha,
-        ) from exc
+    number = _parse_pr_number(pr, repo, head=pushed_sha)
     pushed = str(pushed_sha or "").strip()
     if not pushed:
         raise HeadSyncError(
@@ -846,6 +871,12 @@ def _poll_pull(
             if backoff > 0:
                 backoff = min(backoff * 2, 30.0)
             continue
+        if not isinstance(polled, Mapping):
+            raise HeadSyncError(
+                f"PR {repo}#{number}: GitHub returned a malformed PR payload while {op}",
+                classification="api_error",
+                head=head,
+            )
         last_transient = None
         backoff = base_poll
         current = polled
@@ -871,20 +902,24 @@ def guard_non_empty_pr(
     An empty PR (``pr.head.sha == tip(base)``) cannot be safely pushed,
     reused, or merged blindly (EXACT_SHA_RACE_SPEC §1.3).
     """
+    if not isinstance(pr, Mapping):
+        return ""
     number = pr.get("number", "?")
-    head_node = pr.get("head") if isinstance(pr, Mapping) else None
-    pr_head = (
-        str(head_node.get("sha") or "").strip().lower()
-        if isinstance(head_node, Mapping) else ""
-    )
+    head_node = pr.get("head")
+    raw_head_sha = head_node.get("sha") if isinstance(head_node, Mapping) else None
+    pr_head = raw_head_sha.strip().lower() if isinstance(raw_head_sha, str) else ""
     if not pr_head:
         return ""
     base_node = pr.get("base")
     if not isinstance(base_node, Mapping):
         base_node = {}
-    resolved_base_branch = base_branch or str(base_node.get("ref") or "").strip()
+    raw_base_ref = base_node.get("ref")
+    resolved_base_branch = base_branch or (
+        raw_base_ref.strip() if isinstance(raw_base_ref, str) else ""
+    )
     base_tips: list[str] = []
-    pr_base_sha = str(base_node.get("sha") or "").strip().lower()
+    raw_base_sha = base_node.get("sha")
+    pr_base_sha = raw_base_sha.strip().lower() if isinstance(raw_base_sha, str) else ""
     if re.fullmatch(r"[0-9a-f]{40}", pr_base_sha):
         base_tips.append(pr_base_sha)
     if resolved_base_branch and hasattr(api, "branch_sha"):
@@ -943,14 +978,7 @@ def ensure_up_to_date_branch(
     405/409 от merge: пробуем update-branch даже без dirty, а 422 «обновлять
     нечего» не считаем отказом.
     """
-    try:
-        number = int(pr["number"])
-    except (KeyError, TypeError, ValueError) as exc:
-        raise HeadSyncError(
-            f"PR {repo}: PR payload has no usable number for head sync: {exc}",
-            classification="api_error",
-            head=head,
-        ) from exc
+    number = _parse_pr_number(pr, repo, head=head)
     try:
         current = api.get_pull(repo, number)
     except GitHubError as exc:
@@ -1238,9 +1266,10 @@ def wait_for_checks(
         try:
             if pr_number is not None:
                 current_pr = api.get_pull(repo, pr_number) or {}
-                pr_state = str(current_pr.get("state") or "").lower()
-                if pr_state and pr_state != "open":
-                    return False, f"PR #{pr_number} is {pr_state}, checks cannot pass"
+                if isinstance(current_pr, Mapping):
+                    pr_state = str(current_pr.get("state") or "").lower()
+                    if pr_state and pr_state != "open":
+                        return False, f"PR #{pr_number} is {pr_state}, checks cannot pass"
             # Creator-bearing statuses from the SHA-bound list endpoint; the
             # combined payload has no creator and could never be trusted.
             raw_statuses = fetch_commit_statuses(api, repo, sha)
@@ -1316,7 +1345,9 @@ def wait_for_checks(
             ):
                 native.append(status)
         for check in checks:
-            name = str(check.get("name") or "") if isinstance(check, dict) else ""
+            if not isinstance(check, dict):
+                continue
+            name = str(check.get("name") or "")
             if is_harness_check_run(check):
                 continue
             if (
