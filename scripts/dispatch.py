@@ -5438,6 +5438,12 @@ MERGE_FAILURE_CHECKED_ITEM_LIMIT = 200
 MERGE_FAILURE_URL_LIMIT = 2000
 MERGE_FAILURE_LABEL_COLOR = "d93f0b"
 MERGE_FAILURE_LABEL_DESCRIPTION = "merge/infra сбой: triage до подтверждения"
+# Событие repository_dispatch в core, которое будит ревьюера unconfirmed-issue
+# (workflow .github/workflows/unconfirmed-review.yml, types: [unconfirmed-review]).
+# Шлётся ПОСЛЕ создания unconfirmed issue и ярлыка PR -- страховка от deadlock:
+# issues:labeled по ярлыку, поставленному App-токеном, тоже срабатывает, а
+# schedule остаётся последней сеткой.
+UNCONFIRMED_REVIEW_EVENT = "unconfirmed-review"
 
 
 class MergeFailurePayloadError(HarnessError):
@@ -5701,6 +5707,62 @@ def _merge_failure_label_pr(
     return True
 
 
+def _merge_failure_dispatch_unconfirmed_review(
+    api: GitHub, core_repo: str, issue_number: int
+) -> bool:
+    """Fail-soft repository_dispatch в core: разбудить ревьюера unconfirmed-issue.
+
+    Контракт события -- константа ``UNCONFIRMED_REVIEW_EVENT``;
+    ``client_payload`` несёт номер созданного issue (``{"issue_number": N}``).
+    Вызывается ТОЛЬКО после успешного создания issue и ПОСЛЕ шага ярлыка PR:
+    порядок критичен, потому что drop-ревьюер снимает ярлык PR, и dispatch не
+    должен опережать его навешивание. Ошибка POST не откатывает issue и не
+    меняет код возврата (issue уже создан): пишется только redacted warning;
+    страховка -- issues:labeled и schedule в unconfirmed-review.yml.
+    """
+    poster = getattr(api, "post", None)
+    if not callable(poster):
+        log(
+            f"merge-failure: repository_dispatch {UNCONFIRMED_REVIEW_EVENT} "
+            f"не отправлен (issue #{issue_number} создан): у клиента нет post"
+        )
+        return False
+    try:
+        poster(
+            f"/repos/{core_repo}/dispatches",
+            {
+                "event_type": UNCONFIRMED_REVIEW_EVENT,
+                "client_payload": {"issue_number": issue_number},
+            },
+        )
+    except HarnessError as exc:
+        status = getattr(exc, "status", None)
+        reason = redact_secrets(
+            redact_secret_values(str(exc) or type(exc).__name__)
+        )[:160]
+        log(
+            f"merge-failure: repository_dispatch {UNCONFIRMED_REVIEW_EVENT} "
+            f"в {core_repo} не отправлен (HTTP {status or 'error'}, "
+            f"issue #{issue_number} создан): {reason}"
+        )
+        return False
+    except Exception as exc:  # noqa: BLE001 — dispatch best-effort, issue важнее
+        reason = redact_secrets(
+            redact_secret_values(str(exc) or type(exc).__name__)
+        )[:160]
+        log(
+            f"merge-failure: repository_dispatch {UNCONFIRMED_REVIEW_EVENT} "
+            f"в {core_repo} не отправлен ({type(exc).__name__}, "
+            f"issue #{issue_number} создан): {reason}"
+        )
+        return False
+    log(
+        f"merge-failure: repository_dispatch {UNCONFIRMED_REVIEW_EVENT} "
+        f"в {core_repo} отправлен (issue #{issue_number})"
+    )
+    return True
+
+
 def _merge_failure_create_issue(
     api: GitHub,
     core_repo: str,
@@ -5715,7 +5777,9 @@ def _merge_failure_create_issue(
     После успешного создания issue на PR вешается ярлык
     ``unconfirmed.labels.pr_unconfirmed`` (``harness:unconfirmed`` по
     умолчанию, план 1.2) — best-effort: ошибка ярлыка логируется, но issue
-    уже создан и код возврата 0.
+    уже создан и код возврата 0. Затем (строго ПОСЛЕ ярлыка PR) шлётся
+    fail-soft repository_dispatch ``unconfirmed-review`` в core, чтобы
+    разбудить ревьюера; его ошибка тоже не меняет код возврата 0.
     """
     title = build_unconfirmed_issue_title(plan_signal)
     body = build_unconfirmed_issue_body(plan_signal, action.marker)
@@ -5748,6 +5812,17 @@ def _merge_failure_create_issue(
     # Ярлык PR — только ПОСЛЕ успешного создания issue (план 1.2); ошибка
     # ярлыка не откатывает issue и не меняет успешный код возврата.
     _merge_failure_label_pr(api, repo, pr, _merge_failure_pr_label())
+    # Триггер ревьюера — строго ПОСЛЕ ярлыка PR (drop снимает ярлык PR:
+    # dispatch не должен опережать навешивание). Ошибка dispatch fail-soft:
+    # issue уже создан, код возврата остаётся 0.
+    if isinstance(number, int) and not isinstance(number, bool) and number > 0:
+        _merge_failure_dispatch_unconfirmed_review(api, core_repo, number)
+    else:
+        log(
+            f"merge-failure: unconfirmed issue создан без номера — "
+            f"repository_dispatch {UNCONFIRMED_REVIEW_EVENT} не отправлен "
+            "(страховка: issues:labeled и schedule)"
+        )
     return 0
 
 
@@ -5817,6 +5892,10 @@ def handle_merge_failure(api: GitHub, core_repo: str, payload: Any) -> int:
                 f"(HTTP {status or 'error'})"
             )
             return 1
+        # Escalate НЕ будит ревьюера: комментарий добавляется только в уже
+        # открытый unconfirmed issue (он уже в выборке ревьюера и покрыт
+        # schedule/issues:labeled), новых ярлыков и issue не появляется.
+        # Повторный repository_dispatch лишь гонял бы панель на тот же keep.
         log(f"merge-failure: escalate -- комментарий добавлен в #{number}")
         return 0
     # noop / retry: issue не создаётся; reason планировщика фиксированный.
