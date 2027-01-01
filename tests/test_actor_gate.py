@@ -26,6 +26,8 @@ from scripts import actor_gate  # noqa: E402
 SCRIPT = ROOT / "scripts" / "actor_gate.py"
 CONFIG = ROOT / "fah.config.yml"
 BOT = "free-autonomy-harness-bot[bot]"
+SETTINGS_BOT = "free-autonomy-harness-settings[bot]"
+BOT_LIST = f"{BOT},{SETTINGS_BOT}"
 OPERATOR = "octocat"
 # Синтетический логин для временных конфигов: реальные операторы живут
 # только в fah.config.yml (C0: никаких логинов в коде/тестах).
@@ -325,6 +327,100 @@ class ActorGateTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         result = run_gate(ACTOR=f" {BOT} ", BOT_ACTOR=BOT)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    # --- несколько доверенных ботов в BOT_ACTOR (список через запятую) ----
+
+    def test_settings_bot_is_allowed_with_bot_list(self) -> None:
+        """merge-train (settings[bot]) проходит при списке доверенных ботов."""
+        result = run_gate(
+            ACTOR=SETTINGS_BOT,
+            TRIGGERING_ACTOR=SETTINGS_BOT,
+            BOT_ACTOR=BOT_LIST,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(SETTINGS_BOT, result.stdout)
+
+    def test_both_bots_are_allowed_with_bot_list(self) -> None:
+        for bot in (BOT, SETTINGS_BOT):
+            with self.subTest(bot=bot):
+                result = run_gate(ACTOR=bot, BOT_ACTOR=BOT_LIST)
+                self.assertEqual(result.returncode, 0, result.stderr)
+        # dispatch-бот как actor и settings-бот как re-run triggering.
+        result = run_gate(
+            ACTOR=BOT, TRIGGERING_ACTOR=SETTINGS_BOT, BOT_ACTOR=BOT_LIST
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_bot_list_ignores_whitespace_and_empty_items(self) -> None:
+        """strip элементов, пустые элементы и хвостовые запятые игнорируются."""
+        result = run_gate(
+            ACTOR=SETTINGS_BOT,
+            BOT_ACTOR=f"  {BOT} , ,{SETTINGS_BOT.upper()} , ",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_outsider_rejected_with_bot_list(self) -> None:
+        """Список ботов не ослабляет гейт: посторонний по-прежнему отказ."""
+        for actor in ("random-user", "free-autonomy-harness-settings[bot]2",
+                      "github-actions[bot]", "free-autonomy-harness-bot[bot]x"):
+            with self.subTest(actor=actor):
+                result = run_gate(
+                    ACTOR=actor,
+                    TRIGGERING_ACTOR=actor,
+                    BOT_ACTOR=BOT_LIST,
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("::error::", result.stderr)
+
+    def test_outsider_triggering_actor_rejected_with_bot_list(self) -> None:
+        result = run_gate(
+            ACTOR=SETTINGS_BOT,
+            TRIGGERING_ACTOR="random-user",
+            BOT_ACTOR=BOT_LIST,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("::error::", result.stderr)
+
+    def test_empty_or_garbage_bot_list_is_fail_closed(self) -> None:
+        """Пустой/мусорный список ботов не даёт доступа ни одному боту."""
+        for raw in ("", " ", ",", ", ,", " , , "):
+            for actor in (BOT, SETTINGS_BOT):
+                with self.subTest(bot_actor=raw, actor=actor):
+                    result = run_gate(ACTOR=actor, BOT_ACTOR=raw)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("::error::", result.stderr)
+
+    def test_single_bot_actor_is_backward_compatible(self) -> None:
+        """Одиночный логин в BOT_ACTOR (старый контракт) работает как раньше."""
+        result = run_gate(ACTOR=BOT, BOT_ACTOR=BOT)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Второй бот при одиночном BOT_ACTOR не проходит.
+        result = run_gate(ACTOR=SETTINGS_BOT, BOT_ACTOR=BOT)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("::error::", result.stderr)
+        # Одиночный settings-бот (форк/переопределение) тоже проходит.
+        result = run_gate(ACTOR=SETTINGS_BOT, BOT_ACTOR=SETTINGS_BOT)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_parse_bot_actors(self) -> None:
+        self.assertEqual(actor_gate.parse_bot_actors(""), frozenset())
+        self.assertEqual(actor_gate.parse_bot_actors(" , "), frozenset())
+        self.assertEqual(
+            actor_gate.parse_bot_actors(f" {BOT} ,, {SETTINGS_BOT} "),
+            frozenset({BOT.casefold(), SETTINGS_BOT.casefold()}),
+        )
+        # Одиночный логин.
+        self.assertEqual(
+            actor_gate.parse_bot_actors(BOT), frozenset({BOT.casefold()})
+        )
+
+    def test_actor_allowed_accepts_bot_list(self) -> None:
+        self.assertTrue(actor_gate.actor_allowed(SETTINGS_BOT, bot_actor=BOT_LIST))
+        self.assertTrue(actor_gate.actor_allowed(BOT, bot_actor=BOT))
+        self.assertFalse(
+            actor_gate.actor_allowed("random-user", bot_actor=BOT_LIST)
+        )
+        self.assertFalse(actor_gate.actor_allowed(SETTINGS_BOT, bot_actor=", "))
 
 
 if __name__ == "__main__":

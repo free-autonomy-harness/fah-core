@@ -17,11 +17,18 @@ Re-run: ``github.actor`` остаётся ИСХОДНЫМ актором зап
   ACTOR            - ``github.actor``;
   TRIGGERING_ACTOR - ``github.triggering_actor`` (кто инициировал этот run);
   OPERATOR         - ``vars.HARNESS_OPERATOR`` (логин человека);
-  BOT_ACTOR        - ``vars.HARNESS_BOT_ACTOR`` (для форка) с дефолтом в workflow.
+  BOT_ACTOR        - ``vars.HARNESS_BOT_ACTOR`` (для форка) с дефолтом в
+                     workflow; допускается СПИСОК доверенных бот-логинов
+                     через запятую (несколько App'ов харнеса, напр. бот
+                     dispatch и бот merge-train). Элементы strip/normalize,
+                     пустые игнорируются; список пуст после очистки -
+                     как незаданный BOT_ACTOR.
 
 Пустые значения не разрешают ничего: не задан OPERATOR и нет ``operators``
 в конфиге - ручные запуски заблокированы; не задан BOT_ACTOR - бот не
 проходит по логину; не задан TRIGGERING_ACTOR - отказ (fail-closed).
+Логика в коде - только парсер списка; сами логины задаются env/vars
+(дефолт - в workflow), не литералами в скрипте.
 
 Allowlist из версионируемого конфига репо (``operators`` в
 ``fah.config.yml``; main гейтится PR-ревью, поэтому конфиг доверенный):
@@ -97,6 +104,20 @@ def config_operators(config: dict | None = None) -> frozenset[str]:
     return frozenset(logins)
 
 
+def parse_bot_actors(bot_actor: str) -> frozenset[str]:
+    """Доверенные бот-логины из BOT_ACTOR: список через запятую.
+
+    Каждый элемент нормализуется тем же ``normalize`` (strip + casefold);
+    пустые элементы игнорируются. Пустой/мусорный BOT_ACTOR (нет ни одного
+    непустого логина) → пустое множество: бот не проходит (fail-closed).
+    """
+    return frozenset(
+        login_n
+        for item in str(bot_actor or "").split(",")
+        if (login_n := normalize(item))
+    )
+
+
 def actor_allowed(
     actor: str,
     *,
@@ -104,12 +125,15 @@ def actor_allowed(
     bot_actor: str = "",
     operators: frozenset[str] | set[str] | tuple[str, ...] = (),
 ) -> bool:
-    """True для harness-бота, HARNESS_OPERATOR или operators конфига; пустое - отказ."""
+    """True для harness-бота, HARNESS_OPERATOR или operators конфига; пустое - отказ.
+
+    ``bot_actor`` - один логин или список через запятую (``parse_bot_actors``);
+    пустой список доверенных ботов доступа не даёт.
+    """
     actor_n = normalize(actor)
     if not actor_n:
         return False
-    bot_n = normalize(bot_actor)
-    if bot_n and actor_n == bot_n:
+    if actor_n in parse_bot_actors(bot_actor):
         return True
     operator_n = normalize(operator)
     if operator_n and actor_n == operator_n:
@@ -126,6 +150,7 @@ def main() -> int:
     operator = os.environ.get("OPERATOR", "")
     bot_actor = os.environ.get("BOT_ACTOR", "")
     operators = config_operators()
+    bot_logins = parse_bot_actors(bot_actor)
     # Проверяем оба логина: actor (исходный) и triggering_actor (кто
     # перезапустил). Достаточно одного чужого - отказ.
     allowed = all(
@@ -135,10 +160,13 @@ def main() -> int:
         for who in (actor, triggering_actor)
     )
     if not allowed:
+        expected_bots = (
+            ", ".join(sorted(bot_logins)) if bot_logins else "<не задан>"
+        )
         print(
             f"::error::actor '{actor}' / triggering actor "
             f"'{triggering_actor}' не вправе запускать этот workflow: "
-            f"ожидается harness-бот '{bot_actor or '<не задан>'}' "
+            f"ожидается harness-бот '{expected_bots}' "
             "или HARNESS_OPERATOR / operators (fah.config.yml)",
             file=sys.stderr,
         )
