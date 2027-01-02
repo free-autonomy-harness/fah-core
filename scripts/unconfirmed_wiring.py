@@ -70,6 +70,8 @@
    * ``reproduced=None`` (неполная проверка -> ``keep``, без мутаций):
        - API-ошибка любого чтения (fail-closed);
        - PR закрыт без merge или merge-статус/state противоречивы (см. выше);
+         не-open PR (state != open) НИКОГДА не даёт ``reproduced=True``:
+         только merged -> False, closed без merge/неясный -> None;
        - ``mergeable`` не булев (``unknown``/нет поля) или неизвестный
          ``mergeable_state``;
        - обязательный статус/check-run отсутствует или ``pending``.

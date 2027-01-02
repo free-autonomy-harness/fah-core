@@ -71,6 +71,9 @@
    Все реальные мутации выполняет ``unconfirmed_wiring.apply_transition`` —
    код мутаций не дублируется. ``error_class=owner`` ревьюер не зовёт:
    существующий контракт triage эскалирует его без изменения лейблов.
+   Дополнительно: confirm панели принимается только при детерминированном
+   ``self_check.reproduced is True`` (неполные данные/закрытый PR -> keep,
+   fail-closed: LLM не может подтвердить сбой без живого доказательства).
 5. Безопасные дефолты: ``unconfirmed.review.enabled`` по умолчанию false
    (opt-in, включается конфигом или env ``HARNESS_UNCONFIRMED_REVIEW_ENABLED``);
    мусорный конфиг/env -> fail-closed disabled + redacted warning, ноль
@@ -82,6 +85,16 @@
    ``unconfirmed`` (confirm/drop), wiring на следующем проходе становится
    noop (guard ``plan_transition``: нет маркера ``unconfirmed``). Оба контура
    идемпотентны и используют общий ``plan_transition``/``apply_transition``.
+7. Reconcile застрявших ``confirmed`` issue (``process_confirmed_issue``):
+   ``confirmed`` + ``harness:failed`` open issue без ``unconfirmed``/dropped
+   проверяется детерминированно (панель не зовётся): если
+   ``self_check.pr_merge_state == "merged"``, ``plan_confirmed_drop`` даёт
+   drop — закрыть ``not planned``, поставить ``harness:unconfirmed-dropped``,
+   снять ``confirmed``/``harness:task``, без redispatch. Иначе (PR не merged,
+   ошибка чтения, неполные данные) -> noop/keep без мутаций. Проход
+   идемпотентен; авто-скан confirmed-issue идёт best-effort (сбой списка не
+   отменяет исходы unconfirmed), явный ``--issue N`` также обрабатывает
+   confirmed без ``harness:failed``.
 
 Конфиг (``fah.config.yml``, секция ``unconfirmed.review``) + env-оверрайды
 ``HARNESS_UNCONFIRMED_REVIEW_*``; секретов в конфиге нет.
@@ -116,8 +129,13 @@ from scripts.common import (  # noqa: E402
 )
 from scripts.nvidia_key import select_secret_name  # noqa: E402
 from scripts.unconfirmed_triage import (  # noqa: E402
+    CONFIRMED_LABEL,
+    DROPPED_LABEL,
     OWNER_CLASS,
+    PR_MERGE_MERGED,
     PR_MERGE_STATES,
+    UNCONFIRMED_LABEL,
+    plan_confirmed_drop,
     plan_transition,
 )
 
@@ -136,6 +154,7 @@ __all__ = [
     "load_config",
     "main",
     "parse_verdict",
+    "process_confirmed_issue",
     "process_issue",
     "run_cycle",
     "run_panel",
@@ -175,6 +194,10 @@ DEFAULT_ASSEMBLER_PROMPT_PATH = "scripts/prompts/unconfirmed_review_assembler_pr
 
 VERDICTS = ("confirm", "drop", "keep")
 KEEP_VERDICT = "keep"
+# Лейбл провалившегося штатного прогона: только такие confirmed-issue
+# считаются «застрявшими» для авто-reconcile (подтверждённый по ошибке
+# issue упал в harness:failed и остался open).
+FAILED_LABEL = "harness:failed"
 _TRUE_WORDS = frozenset({"1", "true", "yes", "on"})
 _FALSE_WORDS = frozenset({"0", "false", "no", "off"})
 _QUEUES = frozenset({"issue", "service"})
@@ -1245,8 +1268,19 @@ def verdict_to_verification(
         # Детерминированный факт self_check (merged/closed_unmerged/...) —
         # decide_triage использует его раньше reproduced.
         base["pr_merge_state"] = merge_state
+    # Fail-closed: confirm возможен ТОЛЬКО при детерминированном
+    # self_check reproduced=True (открытый PR с подтверждённым сбоем).
+    # Вердикт панели не может подтвердить сбой по неполным данным
+    # (reproduced=None) или закрытому/смерженному PR (pr_merge_state
+    # обрабатывается в decide_triage раньше reproduced).
+    deterministic = evidence.get("reproduced")
     if verdict == "confirm":
-        data: dict[str, Any] = {**base, "reproduced": True, "has_merge_access": True}
+        confirmed_ok = deterministic is True
+        data: dict[str, Any] = {
+            **base,
+            "reproduced": True if confirmed_ok else None,
+            "has_merge_access": True,
+        }
     elif verdict == "drop":
         data = {**base, "reproduced": False, "has_merge_access": True}
     else:
@@ -1439,6 +1473,149 @@ def process_issue(
     return result
 
 
+def _label_set(labels: Any) -> set[str]:
+    names: set[str] = set()
+    if isinstance(labels, Sequence) and not isinstance(labels, (str, bytes)):
+        for item in labels:
+            name = item.get("name") if isinstance(item, Mapping) else item
+            if isinstance(name, str) and name.strip():
+                names.add(name.strip())
+    return names
+
+
+def _hard_stop(labels: Any, error_class: str) -> bool:
+    """confirmed-issue не подлежит reconcile (закрыт/уже dropped/owner/content).
+
+    Проверяется ДО сети: такие issue не читают PR и не попадают в отчёт как
+    обработанные (никаких лишних вызовов API).
+    """
+    names = _label_set(labels)
+    if DROPPED_LABEL in names or UNCONFIRMED_LABEL in names:
+        return True
+    return error_class in ("content", OWNER_CLASS)
+
+
+def _confirmed_only(labels: Any, *, require_failed: bool = True) -> bool:
+    """Застрявший confirmed-issue: confirmed, без unconfirmed/dropped, failed.
+
+    Авто-reconcile берёт только ``confirmed`` + ``harness:failed`` (issue
+    подтверждено, но штатный прогон упал) — активные/свежие confirmed не
+    трогаются. Явный ``--issue N`` допускает любой confirmed без failed.
+    """
+    names = _label_set(labels)
+    if (
+        CONFIRMED_LABEL not in names
+        or UNCONFIRMED_LABEL in names
+        or DROPPED_LABEL in names
+    ):
+        return False
+    return (FAILED_LABEL in names) if require_failed else True
+
+
+def process_confirmed_issue(
+    api: Any,
+    core_repo: str,
+    issue: Mapping[str, Any],
+    cfg: ReviewConfig,
+) -> ReviewOutcome:
+    """Reconcile confirmed-issue: PR смержен -> drop, иначе noop без мутаций.
+
+    Отдельный идемпотентный проход для застрявших ``confirmed`` issue (живой
+    баг: issue подтвердили по ошибке, когда PR уже был смержен). Панель не
+    вызывается: решение детерминированное по ``self_check``
+    (``pr_merge_state=merged``). Любая ошибка чтения PR/неполные данные ->
+    noop/keep без мутаций и без redispatch.
+    """
+    try:
+        number = int(issue.get("number"))  # type: ignore[arg-type]
+        if isinstance(issue.get("number"), bool) or number <= 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        return ReviewOutcome(
+            0, "noop", reason="garbage issue number", error="invalid issue number"
+        )
+    marker = uw.parse_marker(issue.get("body"))
+    if marker is None:
+        _log(
+            f"unconfirmed-review: confirmed issue #{number} noop: "
+            "отсутствует/битый маркер"
+        )
+        return ReviewOutcome(number, "noop", reason="missing or garbage marker")
+
+    raw_labels = issue.get("labels")
+    issue_state = {
+        "labels": raw_labels if raw_labels is not None else [],
+        "state": str(issue.get("state") or "open").strip().lower(),
+        "error_class": marker.error_class,
+    }
+    # Структурный guard: гипотеза merged должна дать drop; иначе issue не
+    # наш (closed/уже dropped/unconfirmed/content/owner/не confirmed) -> noop
+    # без сети и self_check.
+    gate = plan_confirmed_drop(
+        issue_state, {"pr_merge_state": PR_MERGE_MERGED, "evidence": ""}
+    )
+    if gate.action == "noop":
+        _log(f"unconfirmed-review: confirmed issue #{number} noop: {gate.reason}")
+        return ReviewOutcome(number, "noop", reason=gate.reason)
+
+    evidence_cfg = replace(cfg.wiring, has_merge_access=True)
+    evidence = uw.self_check(api, evidence_cfg, marker)
+    if not isinstance(evidence, Mapping):
+        evidence = {}
+    ev_error = str(evidence.get("error") or "")
+    if ev_error:
+        safe = _mask_text(
+            ev_error, min(max(64, cfg.wiring.evidence_limit), 240), neutralize=False
+        )
+        reason = "reconcile confirmed: self_check вернул ошибку чтения — noop (fail-closed)"
+        _log(f"unconfirmed-review: confirmed issue #{number} keep: {reason} ({safe})")
+        return ReviewOutcome(number, "keep", reason=reason, error=safe)
+
+    merge_state = _merge_state(evidence)
+    summary = (
+        f"confirmed reconcile: pr_merge_state={merge_state or '-'}; "
+        f"self-check reproduced={evidence.get('reproduced')!r}: "
+        f"{evidence.get('evidence') or ''}"
+    )
+    limit = max(64, int(cfg.wiring.evidence_limit))
+    verification: dict[str, Any] = {
+        "has_merge_access": True,
+        "reproduced": evidence.get("reproduced"),
+        "evidence": _mask_text(summary, limit),
+        "reason": f"confirmed reconcile, pr_merge_state={merge_state or '-'}",
+    }
+    if merge_state:
+        verification["pr_merge_state"] = merge_state
+    plan = plan_confirmed_drop(issue_state, verification)
+    if plan.action in ("noop", "keep"):
+        _log(
+            f"unconfirmed-review: confirmed issue #{number} {plan.action}: {plan.reason}"
+        )
+        return ReviewOutcome(number, plan.action, reason=plan.reason)
+    if plan.action != "drop":
+        reason = f"неожиданное действие плана {plan.action!r} — fail-closed"
+        _warn(f"unconfirmed-review: confirmed issue #{number}: {reason}")
+        return ReviewOutcome(number, "noop", reason=reason, error=reason)
+    try:
+        outcome = uw.apply_transition(
+            api, core_repo, issue, plan, cfg.wiring, marker
+        )
+    except Exception as exc:  # noqa: BLE001 — ошибка одного issue не роняет цикл
+        safe = _error_text(exc, 240, api=api)
+        _warn(
+            f"unconfirmed-review: confirmed issue #{number} action=drop failed: {safe}"
+        )
+        return ReviewOutcome(number, "drop", reason=plan.reason, error=safe)
+    result = _outcome_from_wiring(outcome, "", PanelResult())
+    _log(
+        f"unconfirmed-review: confirmed issue #{number} reconcile "
+        f"action={result.action} mutated={result.mutated} "
+        f"commented={result.commented} redispatched={result.redispatched} "
+        f"pr_label_removed={result.pr_label_removed}"
+    )
+    return result
+
+
 def run_cycle(
     api: Any,
     core_repo: str,
@@ -1490,12 +1667,75 @@ def run_cycle(
         return report
 
     outcomes: list[ReviewOutcome] = []
+    processed: set[int] = set()
     for issue in issues[: cfg.wiring.max_issues]:
         if not isinstance(issue, Mapping):
             continue
         if issue.get("pull_request"):
             continue
+        if issue_numbers and _confirmed_only(
+            issue.get("labels"), require_failed=False
+        ):
+            marker = uw.parse_marker(issue.get("body"))
+            if marker is None or _hard_stop(
+                issue.get("labels"), marker.error_class
+            ):
+                # Не reconcile-кандидат (закрыт/dropped/owner/content/битый
+                # маркер): noop без сети, как штатный guard плана.
+                outcomes.append(
+                    ReviewOutcome(
+                        int(issue.get("number") or 0)
+                        if isinstance(issue.get("number"), int)
+                        and not isinstance(issue.get("number"), bool)
+                        else 0,
+                        "noop",
+                        reason="confirmed issue не подлежит reconcile",
+                    )
+                )
+                continue
+            # Явный --issue N для confirmed-issue: reconcile-проход, панель
+            # не зовём (штатный ручной путь закрыть застрявший confirmed).
+            number = issue.get("number")
+            if isinstance(number, int) and not isinstance(number, bool):
+                processed.add(number)
+            outcomes.append(process_confirmed_issue(api, core_repo, issue, cfg))
+            continue
+        number = issue.get("number")
+        if isinstance(number, int) and not isinstance(number, bool):
+            processed.add(number)
         outcomes.append(process_issue(api, core_repo, issue, cfg))
+
+    # Reconcile-проход по open confirmed-issue (без unconfirmed): PR уже
+    # смержен -> drop без redispatch; иначе noop. Best-effort: сбой чтения
+    # списка confirmed не отменяет уже обработанные unconfirmed-исходы.
+    if not issue_numbers:
+        try:
+            confirmed = api.list_issues(
+                core_repo,
+                labels=cfg.wiring.confirmed_label,
+                state="open",
+                limit=cfg.wiring.max_issues,
+            )
+        except Exception as exc:  # noqa: BLE001 — best-effort, fail-closed
+            safe = _error_text(exc, 240, api=api)
+            _warn(f"список confirmed issue не прочитан (reconcile пропущен): {safe}")
+            confirmed = []
+        if isinstance(confirmed, list):
+            for issue in confirmed[: cfg.wiring.max_issues]:
+                if not isinstance(issue, Mapping):
+                    continue
+                if issue.get("pull_request"):
+                    continue
+                number = issue.get("number")
+                if (
+                    isinstance(number, int)
+                    and not isinstance(number, bool)
+                    and number in processed
+                ):
+                    continue
+                if not _confirmed_only(issue.get("labels")):
+                    continue
+                outcomes.append(process_confirmed_issue(api, core_repo, issue, cfg))
     report.outcomes = outcomes
     report.scanned = len(outcomes)
     _log(

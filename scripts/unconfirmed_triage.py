@@ -60,6 +60,9 @@ escalate; нет merge-доступа -> escalate; дальше ``pr_merge_state
 ``merged`` -> drop, ``closed_unmerged``/``closed_unknown``/``inconsistent``
 -> keep; иначе reproduced: True -> confirm, False -> drop, не bool -> keep.
 Без доступа к merge-системе мутаций нет даже при ``reproduced is False``.
+Критично: не-open PR (closed/merged) никогда не даёт ``reproduced=True`` —
+только merged -> False (drop), closed без merge/неясный -> None (keep);
+confirm возможен только для открытого PR с подтверждённым сбоем.
 
 U5 (``plan_transition``) добавляет строгие guard'ы поверх решения U4:
 неожиданное состояние (нет точного маркера ``unconfirmed``, уже
@@ -68,6 +71,14 @@ noop без мутаций; класс ``content`` -> noop (unconfirmed issue д
 контракту не существует), ``owner`` -> escalate без лейблов. План
 идемпотентен: после применения confirm/drop повторный вызов даёт noop.
 Физического удаления issue нет -- GitHub API не умеет delete issue.
+
+Reconcile уже подтверждённых issue (``plan_confirmed_drop``): если issue
+получило ``confirmed`` (по ошибке/до фикса) и его PR детерминированно
+смержен (``pr_merge_state == "merged"``), отдельный идемпотентный переход
+закрывает issue как ``not planned``, ставит ``harness:unconfirmed-dropped``,
+снимает ``confirmed`` и обычные labels (``harness:task``), без redispatch.
+Любое иное состояние (не merged, есть ``unconfirmed``/dropped, closed,
+content/owner) -> noop без мутаций.
 """
 from __future__ import annotations
 
@@ -95,6 +106,7 @@ __all__ = [
     "build_triage_comment",
     "decide_triage",
     "label_transition",
+    "plan_confirmed_drop",
     "plan_transition",
 ]
 
@@ -396,6 +408,65 @@ def _noop(reason: str, verification: Any = None) -> TransitionPlan:
         "noop",
         comment=_plan_comment("noop", reason, verification),
         reason=reason,
+    )
+
+
+def plan_confirmed_drop(issue_state: Any, verification: Any) -> TransitionPlan:
+    """Reconcile уже подтверждённого issue, чей PR смержен (fail-closed).
+
+    Типовой случай: issue получило ``confirmed`` по ошибочному confirm (PR
+    уже был смержен), после чего штатный прогон упал и issue зависло open с
+    ``confirmed`` + ``harness:failed``. Штатный triage его не видит (лейбла
+    ``unconfirmed`` уже нет), поэтому нужен отдельный идемпотентный переход:
+    только ``confirmed``-issue на open issue без ``unconfirmed`` и только при
+    детерминированном факте ``pr_merge_state == "merged"``. Любое иное
+    состояние (closed_unmerged/closed_unknown/inconsistent/открытый PR,
+    мусорные labels, closed issue, уже dropped) -> noop без мутаций.
+    """
+    labels = _labels(issue_state)
+    if labels is None:
+        return _noop("состояние issue не разобрать (fail-closed)", verification)
+    if CONFIRMED_LABEL not in labels:
+        return _noop("нет лейбла `confirmed` -- reconcile не требуется", verification)
+    if UNCONFIRMED_LABEL in labels:
+        return _noop(
+            "issue ещё в `unconfirmed` -- решение за triage ревьюера", verification
+        )
+    if DROPPED_LABEL in labels:
+        return _noop(
+            "issue уже `harness:unconfirmed-dropped` -- повторный переход запрещён",
+            verification,
+        )
+    if _closed(issue_state):
+        return _noop("issue уже закрыт -- переход не нужен", verification)
+    if _error_class(issue_state) in ("content", OWNER_CLASS):
+        return _noop(
+            "класс `content`/`owner`: reconcile confirmed не применяется",
+            verification,
+        )
+    verify = verification if isinstance(verification, Mapping) else {}
+    merge_state = str(verify.get("pr_merge_state") or "").strip().lower()
+    if merge_state != PR_MERGE_MERGED:
+        # Только детерминированный факт merged: closed без merge/неясный
+        # статус/открытый PR не дают права закрывать confirmed-issue.
+        return _noop("PR не подтверждён как merged -- confirmed не трогаю", verification)
+    reason = "confirmed-issue: PR смержен, проблема снята merge'ом (reconcile)"
+    masked = _masked_reason(verification)
+    if masked:
+        reason = f"{reason} ({masked})"
+    present = set(labels)
+    add = [DROPPED_LABEL] if DROPPED_LABEL not in present else []
+    remove_candidates = (CONFIRMED_LABEL, *NORMAL_LABELS)
+    remove = [label for label in dict.fromkeys(remove_candidates) if label in present]
+    return TransitionPlan(
+        "drop",
+        tuple(add),
+        tuple(remove),
+        close=True,
+        close_reason=DROP_CLOSE_REASON,
+        comment=_plan_comment("drop", reason, verification),
+        reason=reason,
+        redispatch=False,
     )
 
 
