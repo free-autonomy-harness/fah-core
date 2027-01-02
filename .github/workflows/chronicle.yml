@@ -136,7 +136,9 @@ jobs:
 
       # Запись в репозиторий-хронику: ветка + PR + merge pinned по exact SHA
       # после premerge gate (contents: write, pull_requests: write,
-      # checks: read для evidence gate'а на head SHA).
+      # checks: read для evidence gate'а на head SHA, statuses: write для
+      # аттестации harness/verify после свежего успешного meta-review —
+      # scripts/chronicle.py merge_chronicle_pr).
       - name: Chronicle write token
         id: chronicle-token
         continue-on-error: true
@@ -149,7 +151,7 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
           permission-checks: read
-          permission-statuses: read
+          permission-statuses: write
 
       # Premerge gate: meta-review диспатчится в verify-репо отдельным
       # токеном (как в core / scaffold), evidence читается токеном хроники.
