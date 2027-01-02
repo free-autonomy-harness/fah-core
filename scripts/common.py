@@ -213,6 +213,27 @@ def canonical_owner(config: dict | None = None) -> str:
     return str(cfg["owner"])
 
 
+def repo_full_for_owner(owner: str, role: str) -> str:
+    """owner/репо по роли из сверенной с пином карты (config-only rename).
+
+    Нужен скриптам, которые в реальном GitHub API-вызове исторически
+    склеивали имя репо из произвольного owner (fork/форк-совместимость,
+    напр. ``publish/run.py``). После rename роли ``manage`` достаточно
+    правки ``fah.config.yml`` + пина: литерал ``fah-manage-settings`` в
+    таком fallback жить не должен. Неизвестная роль/пустой owner —
+    RepoConfigError (fail-closed, не молчаливый default)."""
+    owner_text = str(owner or "").strip()
+    if not owner_text or "/" in owner_text:
+        raise RepoConfigError(f"repo_full_for_owner: битый owner {owner!r}")
+    bare = REPO_ANCHOR["repos"].get(str(role))
+    if not bare:
+        raise RepoConfigError(
+            f"repo_full_for_owner: неизвестная роль {role!r}; "
+            f"роли: {sorted(REPO_ANCHOR['repos'])}"
+        )
+    return f"{owner_text}/{bare}"
+
+
 DEFAULT_API = "https://api.github.com"
 USER_AGENT = "free-autonomy-harness"
 

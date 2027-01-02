@@ -81,6 +81,24 @@ class RepoAnchorPinTest(unittest.TestCase):
             "free-autonomy-harness/fah-proxy",
         )
 
+    def test_repo_full_for_owner_comes_from_anchor_only(self) -> None:
+        # Fallback имён репо в publish/dispatch/give_up/workflow-шагах:
+        # owner произвольный (форк), имя роли — только из пина карты.
+        self.assertEqual(
+            common.repo_full_for_owner("o", "manage"),
+            "o/fah-manage-settings",
+        )
+        self.assertEqual(
+            common.repo_full_for_owner("x", "work"),
+            "x/fah-work",
+        )
+        with self.assertRaises(RepoConfigError):
+            common.repo_full_for_owner("o", "no-such-role")
+        with self.assertRaises(RepoConfigError):
+            common.repo_full_for_owner("", "manage")
+        with self.assertRaises(RepoConfigError):
+            common.repo_full_for_owner("o/x", "manage")
+
     def test_drift_and_unknown_role_raise(self) -> None:
         drift = {
             "owner": "free-autonomy-harness",

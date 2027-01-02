@@ -108,13 +108,47 @@ jobs:
           repositories: ${{ github.event.repository.name }}
 
       # Cancel-only токен (slice 3): только Actions write и только три
-      # репозитория-кандидата отмены slice 2 — core (issue-репо), fah-work
-      # (agent runs) и fah-manage-settings (repo_create marker). Он не
+      # репозитория-кандидата отмены slice 2 — core (issue-репо), work-репо
+      # (agent runs) и manage-репо (repo_create marker) из fah.config.yml. Он не
       # используется основным give-up потоком: scripts/give_up.py берёт
       # его только для list/get/cancel runs. continue-on-error: если App
       # не установлен на одном из репо, операторский give-up не падает на
       # токене — cross-repo cancel честно деградирует в лог/progress
       # (прежнее поведение slice 2), а terminal не откатывается.
+      # A-39: имена work/manage-репо для cancel-токена — из fah.config.yml
+      # (canonical_repo), без литералов: rename manage = правка конфига + пина.
+      # Отдельный checkout main (sparse) ДО шага токена: PyYAML уже поставлен
+      # шагом Install dependencies выше.
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          path: .config
+          sparse-checkout: |
+            fah.config.yml
+            scripts/common.py
+            scripts/repo_new.py
+          persist-credentials: false
+
+      - name: Resolve cancel repo scope
+        id: cancel-scope
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path(".config").resolve()))
+          from scripts.common import canonical_owner, repo_full_for_owner
+          owner = os.environ["GITHUB_REPOSITORY_OWNER"]
+          if owner.casefold() != canonical_owner().casefold():
+              raise SystemExit("owner does not match fah.config.yml")
+          repos = [
+              os.environ["GITHUB_REPOSITORY"].split("/", 1)[1],
+              repo_full_for_owner(owner, "work").split("/", 1)[1],
+              repo_full_for_owner(owner, "manage").split("/", 1)[1],
+          ]
+          print("repositories=" + ",".join(repos))
+          PY
+
       - name: GitHub App cancel token
         id: cancel-app
         continue-on-error: true
@@ -123,7 +157,7 @@ jobs:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.repository.name }},fah-work,fah-manage-settings
+          repositories: ${{ steps.cancel-scope.outputs.repositories }}
           permission-actions: write
 
       - name: Give up issue

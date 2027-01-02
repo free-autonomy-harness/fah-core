@@ -84,7 +84,12 @@ class TargetRegisterWorkflowTest(unittest.TestCase):
         self.assertIn("НЕ закрывает issue", self.text)
         self.assertIn('os.environ["VERIFY_REPO"], "meta-review"', self.text)
         self.assertIn('os.environ["MANAGE_REPO"], "kernel-merge"', self.text)
-        self.assertIn("fah-verify,fah-manage-settings", self.text)
+        # A-39: verify/manage для токена и dispatch'ей — из fah.config.yml
+        # (шаг Resolve infra repos), литералов имён в workflow нет.
+        self.assertIn("steps.infra.outputs.manage", self.text)
+        self.assertIn("steps.infra.outputs.verify", self.text)
+        self.assertIn("steps.infra.outputs.repositories", self.text)
+        self.assertNotIn("fah-manage-settings", self.text)
 
     def test_kernel_merge_payload_does_not_finalize_origin_issue(self) -> None:
         # #340: kernel-merge финализирует issue из payload (harness:done +
