@@ -44,6 +44,7 @@ from scripts.dispatch import (  # noqa: E402
     author_allowed,
     issue_labels,
     log,
+    unconfirmed_verdict_pending,
 )
 
 # Категория кандидата: лейблы, при наличии любого из которых issue уже
@@ -78,6 +79,14 @@ def intake_untriaged_issues(api: Any, core_repo: str) -> list[int]:
             continue
         labels = issue_labels(issue)
         if any(label.startswith(_SKIP_PREFIXES) for label in labels):
+            continue
+        if unconfirmed_verdict_pending(labels):
+            # Вердикт ревьюера ещё не вынесен: стартовый harness:task не
+            # выдаём, иначе агент стартует по неподтверждённому сигналу.
+            log(
+                f"intake-untriaged: issue #{issue.get('number')} skipped: "
+                "unconfirmed без confirmed"
+            )
             continue
         association = str(issue.get("author_association") or "").upper()
         login = str((issue.get("user") or {}).get("login") or "")

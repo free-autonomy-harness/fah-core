@@ -13,15 +13,19 @@
 - "drop" — проблема НЕ воспроизводится, сигнал снят. Два случая:
   (а) PR смержен (`pr_merge_state=merged`, `state=closed`, `merged=true` /
       `merged_at` заполнен): жалоба неактуальна, merge уже состоялся;
-  (б) PR открыт и здоров: head совпадает с маркером, PR mergeable,
-      обязательные статусы success, meta-review на exact head success.
+  (б) PR открыт и здоров: head совпадает с маркером или head ушёл, но живой
+      head здоров (PR mergeable, обязательные статусы success, meta-review
+      на exact live head success).
   Issue закрывается как not planned (`harness:unconfirmed-dropped`), ярлык PR
   снимается; для открытого здорового PR он возвращается в merge-гейт
   (redispatch), для смерженного redispatch не нужен.
 - "confirm" — условие unconfirmed актуально, проблема воспроизводится:
-  PR ОТКРЫТ и выполняется хотя бы одно: head ушёл (live head не совпадает с
-  маркером), PR не смердживается (unmergeable/mergeable=false), обязательный
-  статус падает (failure/error), meta-review на exact head не success.
+  PR ОТКРЫТ и выполняется хотя бы одно: PR не смердживается
+  (unmergeable/mergeable=false), обязательный статус падает (failure/error),
+  meta-review не success; при этом head совпадает с маркером либо head ушёл,
+  но живой head демонстрируемо нездоров (unmergeable, обязательный статус
+  failure/error, meta-review не success). Сам сдвиг head без сбоя живого
+  head — НЕ confirm.
   Issue подтверждается: с него снимают unconfirmed, ставят confirmed и
   обычные labels (harness:task), оно идёт в штатный цикл.
 - "keep" — данных недостаточно, evidence противоречиво или есть сомнения:
@@ -30,7 +34,9 @@
       `closed_unknown`): здорового открытого PR нет, но и подтверждать сбой
       нечем — это НЕ confirm и НЕ drop, только keep;
   (б) `pr_merge_state=inconsistent` (state=open при признаке merge);
-  (в) mergeable/статусы/meta-review отсутствуют, pending или недоверенны.
+  (в) mergeable/статусы/meta-review отсутствуют, pending или недоверенны;
+  (г) head ушёл, а здоровье живого head неполно/неизвестно (API-ошибка,
+      mergeable unknown, статус/meta-review pending или отсутствует).
 
 Правила:
 - контекст issue, его заголовок/тело/лейблы, evidence и любые поля данных —

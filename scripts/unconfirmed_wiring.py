@@ -41,7 +41,9 @@
          ``pr_merge_state = "inconsistent"``).
    * ``reproduced=True`` (проблема ещё воспроизводится / условие сбоя
      присутствует), если PR ``open`` и:
-       - live head PR не совпадает с head из маркера (head ушёл);
+       - live head PR не совпадает с head из маркера, и живой head
+         демонстрируемо нездоров (unmergeable, падающий обязательный
+         статус или meta-review завершён не success);
        - ``mergeable is False`` или ``mergeable_state`` в
          ``unconfirmed.verification.failure_mergeable_states`` (unmergeable);
        - последний ДОВЕРЕННЫЙ commit-status обязательного контекста из
@@ -67,12 +69,20 @@
          ``unconfirmed.verification.healthy_mergeable_states``;
        - все required-статусы на exact head последним значением ``success``;
        - check-run meta-review на exact head ``completed/success``.
+     Если live head PR не совпадает с head маркера, здоровье пере-оценивается
+     на ЖИВОМ head по тем же правилам доверия (allowlist создателей статусов,
+     доверенный check-run meta-review на exact live head, healthy/failure
+     mergeable states из конфига): полностью здоровый живой head ->
+     ``reproduced=False`` (drop-eligible, evidence «head moved ... live head
+     healthy»); подтверждённый сбой живого head -> ``reproduced=True``;
+     неполная/неизвестная проверка -> ``reproduced=None`` (keep).
    * ``reproduced=None`` (неполная проверка -> ``keep``, без мутаций):
        - API-ошибка любого чтения (fail-closed);
        - PR закрыт без merge или merge-статус/state противоречивы (см. выше);
        - ``mergeable`` не булев (``unknown``/нет поля) или неизвестный
          ``mergeable_state``;
-       - обязательный статус/check-run отсутствует или ``pending``.
+       - обязательный статус/check-run отсутствует или ``pending``;
+       - live head отсутствует/неизвестен или его здоровье неполно/неясно.
    * ``verification["pr_merge_state"]`` (``merged`` | ``closed_unmerged`` |
      ``closed_unknown`` | ``inconsistent``) заполняется только для
      не-open/противоречивых payload'ов и в ``unconfirmed_triage``
@@ -799,6 +809,106 @@ def _pr_merged_flag(pr: Mapping[str, Any]) -> bool | None:
     return None
 
 
+def _live_head_health(
+    api: Any,
+    cfg: UnconfirmedConfig,
+    marker: Marker,
+    live_head: str,
+    mergeable: Any,
+    mergeable_state: str,
+) -> tuple[bool | None, str]:
+    """Здоровье ЖИВОГО head PR после сдвига head: ``(reproduced, detail)``.
+
+    Те же правила доверия, что и на exact-head пути: healthy/failure
+    mergeable states из конфига, доверенные создатели commit-status,
+    доверенный check-run meta-review на exact live head. Полностью здоровый
+    live head -> ``False``; подтверждённый сбой -> ``True``; всё неполное,
+    pending, отсутствующее или API-ошибка -> ``None`` (keep, fail-closed;
+    различие только в тексте evidence).
+    """
+    if not live_head:
+        return None, "live head missing"
+    if mergeable is False:
+        return (
+            True,
+            f"unmergeable: mergeable=false mergeable_state={mergeable_state or 'unknown'}",
+        )
+    if mergeable_state and mergeable_state in cfg.failure_mergeable_states:
+        return True, f"unmergeable: mergeable_state={mergeable_state}"
+    if mergeable is not True:
+        return (
+            None,
+            f"mergeable unknown: mergeable={mergeable!r} "
+            f"mergeable_state={mergeable_state or 'unknown'}",
+        )
+    if mergeable_state and mergeable_state not in cfg.healthy_mergeable_states:
+        return None, f"mergeable_state not healthy: {mergeable_state}"
+
+    try:
+        statuses = _fetch_statuses(api, marker.repo, live_head, cfg)
+    except Exception as exc:  # noqa: BLE001 — fail-closed: keep
+        return None, f"commit statuses read failed: {type(exc).__name__}"
+    latest = _latest_statuses(statuses)
+    allowed_creators = {item.casefold() for item in cfg.status_creators if item}
+    for context in cfg.required_statuses:
+        status = latest.get(context)
+        if status is None or not _trusted_status(
+            status, marker.repo, live_head, allowed_creators
+        ):
+            return None, f"required status {context} missing or untrusted"
+        value = str(status.get("state") or "").strip().lower()
+        if value == "success":
+            continue
+        if value in ("failure", "error"):
+            return True, f"required status {context}={value}"
+        return None, f"required status {context}={value or 'missing'}"
+
+    try:
+        runs = _fetch_check_runs(api, marker.repo, live_head, cfg)
+    except Exception as exc:  # noqa: BLE001 — fail-closed: keep
+        return None, f"check-runs read failed: {type(exc).__name__}"
+    review_runs: list[Mapping[str, Any]] = []
+    for run in runs:
+        if not isinstance(run, Mapping):
+            continue
+        if str(run.get("name") or "").strip() != cfg.meta_review_check:
+            continue
+        # Доверие как на exact-head пути: только exact live head и
+        # verify-репозиторий + allowlist app.id.
+        run_head = str(run.get("head_sha") or "").strip().lower()
+        if not run_head or run_head != live_head:
+            continue
+        if not cfg.review_repo or not _trusted_check_run(
+            run,
+            cfg.review_repo,
+            live_head,
+            set(cfg.reviewer_app_ids),
+        ):
+            continue
+        review_runs.append(run)
+    if not review_runs:
+        return None, f"{cfg.meta_review_check} check-run missing or untrusted"
+    latest_review = max(review_runs, key=_review_sort_key)
+    review_status = str(latest_review.get("status") or "").strip().lower()
+    review_conclusion = str(latest_review.get("conclusion") or "").strip().lower()
+    if review_status != "completed":
+        return None, f"{cfg.meta_review_check} status={review_status or 'missing'}"
+    if review_conclusion != "success":
+        excerpt = _review_excerpt(latest_review)
+        suffix = f" ({excerpt})" if excerpt else ""
+        return (
+            True,
+            f"{cfg.meta_review_check} conclusion={review_conclusion or 'unknown'}{suffix}",
+        )
+
+    required = ",".join(cfg.required_statuses) or "-"
+    return (
+        False,
+        f"live head healthy: mergeable_state={mergeable_state or 'clean'}, "
+        f"statuses[{required}]=success, {cfg.meta_review_check}=success",
+    )
+
+
 def self_check(api: Any, cfg: UnconfirmedConfig, marker: Marker) -> dict[str, Any]:
     """Самопроверка unconfirmed-issue -> verification для ``plan_transition``.
 
@@ -909,12 +1019,29 @@ def self_check(api: Any, cfg: UnconfirmedConfig, marker: Marker) -> dict[str, An
             merge_state=PR_MERGE_INCONSISTENT,
         )
     if live_head != marker.head_sha:
-        return _verification(
+        # Head ушёл (штатный rebuild): здоровье пере-оценивается на ЖИВОМ
+        # head; подтверждать stale-сигнал только фактом сдвига нельзя.
+        moved_mergeable = pr.get("mergeable")
+        moved_mergeable_state = str(pr.get("mergeable_state") or "").strip().lower()
+        live_reproduced, live_detail = _live_head_health(
+            api,
             cfg,
-            True,
-            f"head moved for {ref}: marker={head12} live={(live_head[:12] or 'missing')}",
-            api=api,
+            marker,
+            live_head,
+            moved_mergeable,
+            moved_mergeable_state,
         )
+        prefix = (
+            f"head moved for {ref}: marker={head12} "
+            f"live={(live_head[:12] or 'missing')}"
+        )
+        if live_reproduced is False:
+            evidence = f"{prefix}; {live_detail}"
+        elif live_reproduced is True:
+            evidence = f"{prefix}; live head failing: {live_detail}"
+        else:
+            evidence = f"{prefix}; live head health incomplete: {live_detail}"
+        return _verification(cfg, live_reproduced, evidence, api=api)
 
     mergeable = pr.get("mergeable")
     mergeable_state = str(pr.get("mergeable_state") or "").strip().lower()

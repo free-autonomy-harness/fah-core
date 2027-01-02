@@ -455,11 +455,14 @@ class SelfCheckTest(unittest.TestCase):
         self.assertIsNone(verify["reproduced"])
         self.assertEqual(verify["pr_merge_state"], ut.PR_MERGE_CLOSED_UNKNOWN)
 
-    def test_moved_head_is_reproduced(self) -> None:
+    def test_moved_head_without_live_health_is_keep(self) -> None:
+        # Сдвиг head сам по себе больше не confirm: здоровье живого head
+        # пере-оценивается, неполные данные -> keep (fail-closed).
         api = FakeAPI(pulls={"42": healthy_pull(sha=OTHER_HEAD)})
         verify = self.check(api)
-        self.assertIs(verify["reproduced"], True)
+        self.assertIsNone(verify["reproduced"])
         self.assertIn("head moved", verify["evidence"])
+        self.assertIn("incomplete", verify["evidence"])
 
     def test_unmergeable_is_reproduced(self) -> None:
         pr = healthy_pull()
