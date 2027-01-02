@@ -701,8 +701,10 @@ def _triage_lines(error_class: str) -> list[str]:
             "в infra и оформить unconfirmed issue.",
         ]
     return [
-        "- Re-GET PR: если head изменился — сигнал устарел, issue не нужен "
-        "(закрыть not planned с `harness:unconfirmed-dropped`).",
+        "- Re-GET PR: если head изменился — переоцени здоровье ЖИВОГО head "
+        "(сам сдвиг head не подтверждает сбой: здоровый живой head → сигнал "
+        "устарел, закрыть not planned с `harness:unconfirmed-dropped`; "
+        "падающий живой head → подтвердить сбой; неполные данные → keep).",
         "- Открыть merger run/details и найти причину: pause, dispatch error, "
         "unknown channel, workflow error, timeout.",
         "- Если head тот же и причина инфраструктурная — перезапустить merger "

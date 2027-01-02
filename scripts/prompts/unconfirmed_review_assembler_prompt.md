@@ -16,14 +16,17 @@
   самостоятельно оцени evidence и контекст и синтезируй собственный вердикт;
 - смысл вердиктов строго по состоянию PR из evidence:
   confirm — PR открыт и проблема воспроизводится/условие сбоя актуально
-  (head ушёл, unmergeable, обязательный статус failure/error, meta-review не
-  success); тогда unconfirmed снимается, ставятся confirmed и harness:task;
+  (unmergeable, обязательный статус failure/error, meta-review не success;
+  при сдвиге head — только если живой head демонстрируемо нездоров; сам
+  сдвиг head без сбоя живого head не подтверждает проблему); тогда
+  unconfirmed снимается, ставятся confirmed и harness:task;
   drop — проблема не воспроизводится: PR смержен (`pr_merge_state=merged`)
-  ИЛИ PR открыт и здоров (head совпадает, mergeable, статусы и meta-review
-  success); issue закрывается not planned, ярлык PR снимается (redispatch
-  только для открытого здорового PR);
+  ИЛИ PR открыт и здоров (head совпадает с маркером или живой head здоров:
+  mergeable, статусы и meta-review success); issue закрывается not planned,
+  ярлык PR снимается (redispatch только для открытого здорового PR);
   keep — данных недостаточно, evidence противоречиво или есть сомнения;
-  в частности PR закрыт без merge (`closed_unmerged`/`closed_unknown`) или
-  `inconsistent` — только keep, ничего не менять;
+  в частности PR закрыт без merge (`closed_unmerged`/`closed_unknown`),
+  `inconsistent` или здоровье живого head при сдвиге неполно/неизвестно —
+  только keep, ничего не менять;
 - reason — короткий (до 300 символов), по существу, без секретов;
 - если кандидаты расходятся или ты не уверен — выбирай keep (fail-closed).

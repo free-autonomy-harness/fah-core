@@ -88,6 +88,7 @@ from scripts.unconfirmed_issue import (  # noqa: E402
     MARKER_CLOSE as UNCONFIRMED_MARKER_CLOSE,
     MARKER_OPEN as UNCONFIRMED_MARKER_OPEN,
     MARKER_RE as UNCONFIRMED_MARKER_RE,
+    CONFIRMED_LABEL,
     UNCONFIRMED_LABEL,
     build_issue_body as build_unconfirmed_issue_body,
     build_issue_title as build_unconfirmed_issue_title,
@@ -2280,6 +2281,21 @@ def promote_subissues(api: GitHub, repo: str, *, paused: bool = False) -> list[i
     return promoted
 
 
+UNCONFIRMED_PENDING_DETAIL = (
+    "ожидает вердикт ревьюера unconfirmed (confirmed не поставлен)"
+)
+
+
+def unconfirmed_verdict_pending(labels: Collection[str]) -> bool:
+    """Issue с лейблом ``unconfirmed`` без ``confirmed``: вердикта ещё нет.
+
+    Агентский dispatch и выдача очереди для такого issue запрещены до
+    confirm ревьюера (иначе работа стартует по неподтверждённому сигналу).
+    """
+    names = set(labels)
+    return UNCONFIRMED_LABEL in names and CONFIRMED_LABEL not in names
+
+
 def intake_targeted_issues(api: GitHub, core_repo: str) -> list[int]:
     """Intake: ишью с target, но без harness:*, попадает в очередь (#191).
 
@@ -2305,8 +2321,16 @@ def intake_targeted_issues(api: GitHub, core_repo: str) -> list[int]:
         labels = issue_labels(issue)
         if any(label.startswith("harness:") for label in labels):
             continue
-        targets = [label for label in labels if label.startswith("target:")]
         number = int(issue["number"])
+        if unconfirmed_verdict_pending(labels):
+            # Вердикт ревьюера ещё не вынесен: не выдаём harness:task/backlog,
+            # чтобы агент не стартовал раньше confirm.
+            log(
+                f"intake: issue #{number} skipped: unconfirmed без confirmed "
+                f"({UNCONFIRMED_PENDING_DETAIL})"
+            )
+            continue
+        targets = [label for label in labels if label.startswith("target:")]
         if len(targets) > 1:
             # Не угадываем, какой проект имелся в виду: пусть owner уберёт лишний.
             log(f"intake: issue #{number} skipped: multiple target labels {targets}")
@@ -6085,6 +6109,11 @@ def main() -> int:
         if "harness:blocked" in labels:
             detail = "ожидает core / resume: harness:blocked"
             state = "pending"
+        elif unconfirmed_verdict_pending(labels):
+            # Вердикт ревьюера ещё не вынесен (unconfirmed без confirmed):
+            # не анонсируем running, задача ждёт confirm.
+            detail = UNCONFIRMED_PENDING_DETAIL
+            state = "pending"
         elif "harness:failed" in labels and "harness:task" not in labels:
             detail = "continue после failed требует retry или core / resume"
             state = "pending"
@@ -6322,6 +6351,23 @@ def main() -> int:
             # PR/gate-маршрут (harness:blocked + один комментарий-причина).
             route_infra_target(api, core_repo, number, target, manifest)
             continue
+        if unconfirmed_verdict_pending(labels):
+            # Intake guard: unconfirmed-issue без вердикта ревьюера (нет
+            # confirmed) не запускает агента. Ждём confirm: он снимает
+            # unconfirmed и ставит confirmed+harness:task, после чего
+            # labeled-триггер вернёт issue в этот же путь. Никаких мутаций
+            # лейблов и комментариев — только отложенный progress.
+            upsert_progress(
+                api,
+                core_repo,
+                number,
+                queued={"state": "pending", "detail": UNCONFIRMED_PENDING_DETAIL},
+            )
+            log(
+                f"issue #{number}: unconfirmed без confirmed — "
+                f"{UNCONFIRMED_PENDING_DETAIL}, defer"
+            )
+            continue
         # Sub-issues: новая рабочая задача линкуется к родителю проекта
         # (umbrella = founding_issue target'а) сразу после резолва target.
         # Идемпотентно и fail-soft: повторный прогон — no-op, ошибка линковки
@@ -6474,6 +6520,20 @@ def main() -> int:
                 core_repo,
                 number,
                 queued={"state": "done", "detail": GIVE_UP_DETAIL},
+            )
+            continue
+        if unconfirmed_verdict_pending(live):
+            # Свежий live-read: unconfirmed без confirmed мог появиться после
+            # снимка очереди — агента не запускаем (тот же guard, без мутаций).
+            upsert_progress(
+                api,
+                core_repo,
+                number,
+                queued={"state": "pending", "detail": UNCONFIRMED_PENDING_DETAIL},
+            )
+            log(
+                f"issue #{number}: unconfirmed без confirmed (live) — "
+                f"{UNCONFIRMED_PENDING_DETAIL}, defer"
             )
             continue
         labels = list(live)
