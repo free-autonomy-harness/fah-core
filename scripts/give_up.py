@@ -29,7 +29,13 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from publish.run import give_up_issue  # noqa: E402
-from scripts.common import GIVE_UP_LABEL, GitHub, env, live_issue_labels  # noqa: E402
+from scripts.common import (  # noqa: E402
+    GIVE_UP_LABEL,
+    GitHub,
+    env,
+    live_issue_labels,
+    repo_full_for_owner,
+)
 
 HEAD_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
@@ -75,7 +81,7 @@ def cancel_clients_for(repo: str) -> dict[str, GitHub] | None:
 
     Workflow ``core / give-up`` выдаёт отдельный узкий токен
     (``permission-actions: write``, репозитории — только кандидаты отмены
-    slice 2: этот core-репо, ``fah-work``, ``fah-manage-settings``).
+    slice 2: этот core-репо, work-репо и manage-репо из fah.config.yml).
     Основной токен шага он не сужает и не расширяет: тот по-прежнему
     нужен give-up для issues/variables.  Токен пуст (шаг токена упал
     fail-soft или env не задан) — ``None``: отмена идёт прежним
@@ -86,10 +92,13 @@ def cancel_clients_for(repo: str) -> dict[str, GitHub] | None:
     if not token or "/" not in repo:
         return None
     owner = repo.split("/", 1)[0]
+    # Имена cancel-кандидатов — из fah.config.yml (роли work/manage), не
+    # литералами: rename manage = правка конфига + пина, список кандидатов
+    # не разъезжается с canonical_repo().
     return {
         repo: GitHub(token),
-        f"{owner}/fah-work": GitHub(token),
-        f"{owner}/fah-manage-settings": GitHub(token),
+        repo_full_for_owner(owner, "work"): GitHub(token),
+        repo_full_for_owner(owner, "manage"): GitHub(token),
     }
 
 

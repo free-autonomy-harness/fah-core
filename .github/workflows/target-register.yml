@@ -124,6 +124,42 @@ jobs:
           BOT_ACTOR: ${{ vars.HARNESS_BOT_ACTOR || 'free-autonomy-harness-bot[bot]' }}
         run: python3 .actor-gate/scripts/actor_gate.py
 
+      # A-39: имена инфра-репо (verify/manage) для токена и dispatch'ей — только
+      # из fah.config.yml (canonical_repo), без литералов в workflow: rename
+      # manage = правка конфига + пина, а не поиск по YAML. Шаг идёт ДО App-токена.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          path: .config
+          sparse-checkout: |
+            fah.config.yml
+            scripts/common.py
+            scripts/repo_new.py
+          persist-credentials: false
+
+      - name: Resolve infra repos
+        id: infra
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path(".config").resolve()))
+          # owner/репо — только из сверенной с пином карты (scripts/common.py):
+          # PyYAML в этом workflow не устанавливается, поэтому без config-чтения.
+          from scripts.common import repo_full_for_owner
+          owner = os.environ["GITHUB_REPOSITORY_OWNER"]
+          core_repo = os.environ["GITHUB_REPOSITORY"]
+          verify_repo = repo_full_for_owner(owner, "verify")
+          manage_repo = repo_full_for_owner(owner, "manage")
+          print("core=" + core_repo)
+          print("verify=" + verify_repo)
+          print("manage=" + manage_repo)
+          print("repositories=" + ",".join(
+              (core_repo, verify_repo, manage_repo)
+          ))
+          PY
+
       # App-токен без permission-*: Variables API не имеет отдельного input в
       # create-github-app-token, поэтому токен наследует права установки
       # (как в dispatch.yml) — иначе variable-мост не выставить.
@@ -135,7 +171,7 @@ jobs:
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           # PR в core + repository_dispatch независимому reviewer и trusted merger.
-          repositories: ${{ github.event.repository.name }},fah-verify,fah-manage-settings
+          repositories: ${{ steps.infra.outputs.repositories }}
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -302,9 +338,9 @@ jobs:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           ALIAS: ${{ inputs.alias }}
           ISSUE: ${{ inputs.issue }}
-          TARGET_REPO: ${{ format('{0}/fah-core', github.repository_owner) }}
-          VERIFY_REPO: ${{ format('{0}/fah-verify', github.repository_owner) }}
-          MANAGE_REPO: ${{ format('{0}/fah-manage-settings', github.repository_owner) }}
+          TARGET_REPO: ${{ steps.infra.outputs.core }}
+          VERIFY_REPO: ${{ steps.infra.outputs.verify }}
+          MANAGE_REPO: ${{ steps.infra.outputs.manage }}
         run: |
           branch="harness/target-register/$ALIAS"
           pr="$(gh pr view "$branch" --repo "$GITHUB_REPOSITORY" --json number --jq .number)"

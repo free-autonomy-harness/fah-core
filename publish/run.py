@@ -84,6 +84,7 @@ from scripts.common import (  # noqa: E402
     auto_grant_labels,
     env,
     git,
+    repo_full_for_owner,
     issue_labels,
     label_color,
     live_issue_labels,
@@ -1279,7 +1280,8 @@ def dispatch_kernel_merge(
     Два события:
       1. `meta-review` в fah-verify (payload: repo/pr/head_sha) —
          check run `meta-review` на head SHA ставит независимый ревьюер;
-      2. `kernel-merge` в fah-manage-settings (payload: repo/pr/head_sha/issue) —
+      2. `kernel-merge` в manage-репо из fah.config.yml (роль manage;
+         payload: repo/pr/head_sha/issue) —
          доверенный мерджер сливает PR только при зелёных гейтах
          (review success от App ревьюера, harness/verify + external/verify +
          native `test`, immune-пути, kill switches).
@@ -1290,8 +1292,10 @@ def dispatch_kernel_merge(
     """
     verify_repo = env("VERIFY_REPO").strip()
     verify_token = env("VERIFY_TOKEN").strip()
-    manage_repo = env("HARNESS_MANAGE_REPO").strip() or (
-        f"{target_repo.split('/', 1)[0]}/fah-manage-settings"
+    # Fallback имени manage-репо — из fah.config.yml (роль manage), не
+    # литералом: rename = правка конфига + пина во всех репо.
+    manage_repo = env("HARNESS_MANAGE_REPO").strip() or repo_full_for_owner(
+        target_repo.split("/", 1)[0], "manage"
     )
     manage_token = env("MANAGE_TOKEN").strip()
     missing = [
@@ -1882,7 +1886,7 @@ def build_give_up_cancel_clients(
     ``WORK_CANCEL_TOKEN`` (отдельный шаг, actions: write только на
     work-репо) для ``WORK_RUN_REPO``/``WORK_REPO`` и ``MANAGE_TOKEN``
     (actions: write только на manage-репо) для ``HARNESS_MANAGE_REPO``/
-    ``MANAGE_REPO``/``<owner>/fah-manage-settings``.  Имена репозиториев
+    ``MANAGE_REPO``/``<owner>/<repos.manage>`` (fah.config.yml).  Имена репозиториев
     резолвятся через _repo_env (единый приоритет с discovery).  Пустой токен
     клиент не создаёт: ``GitHub("")`` молча подхватил бы ``GH_TOKEN`` из env и
     специализированный клиент превратился бы в основной.
@@ -1897,7 +1901,7 @@ def build_give_up_cancel_clients(
     if not manage_repo:
         owner_repo = target_repo or issue_repo
         if "/" in owner_repo:
-            manage_repo = f"{owner_repo.split('/', 1)[0]}/fah-manage-settings"
+            manage_repo = repo_full_for_owner(owner_repo.split("/", 1)[0], "manage")
     if manage_token and manage_repo:
         clients[manage_repo] = GitHub(manage_token)
     return clients or None
@@ -1979,7 +1983,7 @@ def _discover_issue_run_candidates(
         if isinstance(marker, dict):
             manage_repo = _repo_env(MANAGE_REPO_ENVS)
             if not manage_repo and "/" in repo:
-                manage_repo = f"{repo.split('/', 1)[0]}/fah-manage-settings"
+                manage_repo = repo_full_for_owner(repo.split("/", 1)[0], "manage")
             add_candidate(
                 manage_repo or "", _run_id_int(marker.get("run_id")), is_trusted=True
             )

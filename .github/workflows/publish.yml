@@ -105,22 +105,27 @@ jobs:
           # repository_dispatch требует Contents: write (одних Actions недостаточно).
           permission-contents: write
 
-      # Токен на fah-manage-settings для dispatch `kernel-merge` (ядро: kernel PRs).
-      # continue-on-error: если App не установлен на fah-manage-settings или токен
-      # не создался — publish не падает, а publish/run.py откатывается на
-      # needs-approval (fail-soft для владельца, а не красный прогон).
-      - name: Manage repo name
+      - name: Resolve manage repo
         id: manage
         env:
           MANAGE_REPO: ${{ vars.HARNESS_MANAGE_REPO }}
         run: |
-          repo="${MANAGE_REPO:-${{ github.repository_owner }}/fah-manage-settings}"
-          case "$repo" in
-            */*) ;;
-            *) echo "HARNESS_MANAGE_REPO must be owner/name, got $repo" >&2; exit 1 ;;
-          esac
-          echo "repo=$repo" >> "$GITHUB_OUTPUT"
-          echo "name=${repo##*/}" >> "$GITHUB_OUTPUT"
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          from scripts.common import canonical_owner, repo_full_for_owner
+          repo = os.environ.get("MANAGE_REPO", "").strip()
+          if not repo:
+              repo = repo_full_for_owner(canonical_owner(), "manage")
+          if "/" not in repo or repo.startswith("/") or repo.endswith("/"):
+              raise SystemExit("HARNESS_MANAGE_REPO must be owner/name")
+          print("repo=" + repo)
+          print("name=" + repo.split("/", 1)[1])
+          PY
+
+      # Токен на manage-репо (роль manage из fah.config.yml) для dispatch
+      # `kernel-merge` (ядро: kernel PRs). continue-on-error: если App не
+      # установлен на manage-репо или токен не создался — publish не падает,
+      # а publish/run.py откатывается на needs-approval (fail-soft).
 
       - name: Manage token (dispatch kernel-merge)
         id: manage-token

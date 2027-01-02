@@ -53,6 +53,7 @@ from scripts.common import (  # noqa: E402
     redact_secret_values,
     redact_secrets,
     redact_text,
+    repo_full_for_owner,
     target_alias,
     target_name_index,
     target_variable_name,
@@ -4076,7 +4077,9 @@ def _triage_create_repo(
     alias = repo_name
     owner = core_repo.split("/", 1)[0]
     target_repo = f"{owner}/{repo_name}"
-    manage_repo = env(MANAGE_REPO_ENV) or f"{owner}/fah-manage-settings"
+    # Fallback без variable: имя manage-репо только из fah.config.yml
+    # (роль manage), не литералом — rename = правка конфига + пина.
+    manage_repo = env(MANAGE_REPO_ENV) or repo_full_for_owner(owner, "manage")
     # Метка предыдущей попытки (progress-комментарий): состояние прогона,
     # номер попытки и id прогона repo-new. Marker и существование репозитория
     # проверяются ДО капа: продолжение уже начатой попытки и идемпотентное

@@ -98,10 +98,17 @@ class GiveUpWorkflowTest(unittest.TestCase):
         cancel = next(s for s in self.steps if s.get("id") == "cancel-app")
         self.assertTrue(str(cancel.get("uses", "")).startswith("actions/create-github-app-token"))
         self.assertTrue(cancel.get("continue-on-error"))
+        # A-39: repositories для cancel-токена строится шагом Resolve cancel
+        # repo scope из fah.config.yml (canonical_repo), без литералов имён.
         self.assertEqual(
             cancel["with"]["repositories"],
-            "${{ github.event.repository.name }},fah-work,fah-manage-settings",
+            "${{ steps.cancel-scope.outputs.repositories }}",
         )
+        scope_idx = next(
+            i for i, s in enumerate(self.steps) if s.get("id") == "cancel-scope"
+        )
+        cancel_idx = self.steps.index(cancel)
+        self.assertLess(scope_idx, cancel_idx)
         permissions = {
             k: v for k, v in cancel["with"].items() if k.startswith("permission-")
         }
@@ -286,12 +293,15 @@ class GiveUpCliCancelClientsTest(unittest.TestCase):
         ):
             clients = give_up.cancel_clients_for("o/core")
 
+        # Имена work/manage берутся из fah.config.yml (роль), не литералами:
+        # для owner "o" это канонические имена из конфига.
+        from scripts.common import repo_full_for_owner
         self.assertEqual(
             clients,
             {
                 "o/core": "client:cancel-token",
-                "o/fah-work": "client:cancel-token",
-                "o/fah-manage-settings": "client:cancel-token",
+                repo_full_for_owner("o", "work"): "client:cancel-token",
+                repo_full_for_owner("o", "manage"): "client:cancel-token",
             },
         )
         self.assertEqual(made, ["cancel-token"] * 3)
