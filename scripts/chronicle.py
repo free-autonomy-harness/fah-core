@@ -45,9 +45,9 @@ Merge PR хроники (``sync --merge``) идёт только через об
 sync-коммита, собранное evidence и pinned merge по этому SHA. Без gate-
 конфига/evidence merge запрещён (fail-closed, PR остаётся открытым);
 `require_native_ci=False`, потому что fah-chronicle — статичный контентный
-репозиторий без CI, а `harness/verify`-producer на репозиторий хроники пока
-не покрывается — до его появления gate будет блокировать auto-merge, и это
-честный результат, а не обещание.
+репозиторий без CI. Аттестацию `harness/verify` хроника ставит сама — только
+после подтверждённого свежего успешного meta-review на exact head SHA (как
+scaffold для доверенного шаблона), а не безусловно.
 
 Самодостаточен по стилю соседних скриптов: argparse, stdlib, GitHub-клиент
 инжектится (в проде — ``scripts.common.GitHub``).
@@ -95,6 +95,7 @@ from scripts.common import (  # noqa: E402
     truthy,
 )
 from scripts.premerge_gate import (  # noqa: E402
+    HARNESS_CONTEXT,
     REVIEW_MODE_MANUAL_CHANNEL,
     collect_premerge_inputs,
     dispatch_and_wait_meta_review,
@@ -112,6 +113,13 @@ CHRONICLE_REPO_ENV = "HARNESS_CHRONICLE_REPO"
 ISSUE_REPO_ENV = "HARNESS_ISSUE_REPO"
 DIARY_ISSUE_ENV = "HARNESS_DIARY_ISSUE"
 DEFAULT_SYNC_BRANCH = "harness/chronicle"
+
+# Описание статуса harness/verify для хроники. Короткое (common.create_status
+# режет до 140 символов), без секретов; фиксирует основание аттестации —
+# свежий успешный meta-review на exact head SHA sync-коммита.
+CHRONICLE_ATTEST_DESCRIPTION = (
+    "harness chronicle: sync attested after fresh successful meta-review"
+)
 
 DONE_LABEL = "harness:done"
 FAILED_LABEL = "harness:failed"
@@ -2014,10 +2022,18 @@ def merge_chronicle_pr(
     репозиторий (md + index.html), native CI на head PR нет.
     ``require_external=False``: external/verify producer репозиторий
     хроники не покрывает. Evidence = свежий meta-review (manual-channel,
-    канал ``chronicle``) + обязательный gate-канал ``harness/verify``, если
-    он присутствует на SHA с доверенным creator'ом; пока producer'а
-    harness/verify для хроники нет, gate честно блокирует auto-merge.
-    ``FORCE_MERGE`` — единственный явный bypass (как в publish).
+    канал ``chronicle``) + обязательный gate-канал ``harness/verify``.
+    ``harness/verify`` для хроники — аттестация sync-коммита (как scaffold
+    для доверенного шаблона), а не decoration: статус ставится ТОЛЬКО после
+    того, как первый сбор evidence подтвердил ``review_success is True`` для
+    свежего успешного meta-review на exact head SHA (id прогона взят из
+    ``dispatch_and_wait_meta_review``, который исключает pre-dispatch run'ы;
+    при неуспехе/недоступности ревьюера он поднимает исключение и до
+    аттестации дело не доходит). Без подтверждения статус не постится и
+    gate блокирует merge как раньше (fail-closed).
+    ``FORCE_MERGE`` — единственный явный bypass (как в publish): без
+    dispatch, без сбора evidence и без аттестации; PR мержится pinned по
+    exact head SHA.
     """
     head_sha = str(head_sha or "").strip()
     if not head_sha:
@@ -2052,17 +2068,45 @@ def merge_chronicle_pr(
             issue_number=0,
             head_ref=branch,
         )
-    gate_inputs = collect_premerge_inputs(
-        api,
-        repo,
-        head_sha,
-        finished=True,
-        force_merge=force_merge,
-        review_run_id=(review_run or {}).get("id"),
-        review_repo=verify_repo,
-        require_native_ci=False,
-        require_external=False,
-    )
+    def _collect() -> dict[str, Any]:
+        return collect_premerge_inputs(
+            api,
+            repo,
+            head_sha,
+            finished=True,
+            force_merge=force_merge,
+            review_run_id=(review_run or {}).get("id"),
+            review_repo=verify_repo,
+            require_native_ci=False,
+            require_external=False,
+        )
+
+    gate_inputs = _collect()
+    attested = False
+    if not force_merge and gate_inputs.get("review_success") is True:
+        # harness/verify — аттестация sync-коммита хроники, а НЕ decoration.
+        # Основание: свежий успешный meta-review на exact head SHA (dispatch
+        # выше исключает старые run'ы и падает при неуспехе/недоступности
+        # ревьюера), подтверждённый первым сбором evidence по exact
+        # review_run_id. Без подтверждения статус не постится (fail-closed).
+        create_status = getattr(api, "create_status", None)
+        if not callable(create_status):
+            raise HarnessError(
+                "chronicle merge blocked: GitHub client cannot attest "
+                f"{HARNESS_CONTEXT} status"
+            )
+        create_status(
+            repo,
+            head_sha,
+            HARNESS_CONTEXT,
+            "success",
+            CHRONICLE_ATTEST_DESCRIPTION,
+        )
+        attested = True
+        # Пересборка evidence: gate обязан увидеть только что поставленный
+        # статус harness/verify (с creator'ом из SHA-bound endpoint'а), а не
+        # синтетическую запись; заодно review_success проверяется повторно.
+        gate_inputs = _collect()
     gate_ok, gate_reasons = premerge_gate(gate_inputs)
     if not gate_ok:
         raise gate_block_error(
@@ -2074,7 +2118,12 @@ def merge_chronicle_pr(
         raise HarnessError(
             f"chronicle merge blocked: merge_pull did not merge PR #{pr_number}: {merged}"
         )
-    return {"merged": True, "premerge_gate": verdict, "head_sha": head_sha}
+    return {
+        "merged": True,
+        "premerge_gate": verdict,
+        "harness_verify_attested": attested,
+        "head_sha": head_sha,
+    }
 
 
 # ---------------------------------------------------------------------------- CLI

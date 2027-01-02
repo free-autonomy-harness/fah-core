@@ -540,7 +540,9 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertEqual(target["permission-contents"], "write")
         self.assertEqual(target["permission-pull-requests"], "write")
         self.assertEqual(target["permission-checks"], "read")
-        self.assertEqual(target["permission-statuses"], "read")
+        # statuses: write — аттестация harness/verify после свежего
+        # успешного meta-review (scripts/chronicle.py merge_chronicle_pr).
+        self.assertEqual(target["permission-statuses"], "write")
         self.assertNotIn("permission-actions", target)
         verify = self._step(workflow, "Verify token (dispatch meta-review)")["with"]
         self.assertEqual(verify["permission-contents"], "write")
