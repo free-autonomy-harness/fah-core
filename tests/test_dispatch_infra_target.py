@@ -354,6 +354,21 @@ class InfraTargetRoutingTest(unittest.TestCase):
         )
         self.assertEqual(api.dispatch_calls, [])
 
+    def test_closed_issue_is_not_mutated(self) -> None:
+        # Гонка #541: снимок очереди open, а live-ишью уже closed (unconfirmed
+        # drop). Infra-маршрут не должен вешать лейблы/комментарий на закрытое.
+        manifest = common.load_target("fah-manage-settings")
+        issue = make_issue(541, ["harness:task", "target:fah-manage-settings"])
+        issue["state"] = "closed"
+        api = FakeAPI([issue])
+        dispatch.route_infra_target(api, CORE, 541, "fah-manage-settings", manifest)
+        self.assertEqual(api.labels_of(541), ["harness:task", "target:fah-manage-settings"])
+        self.assertEqual(api.marker_comments(541), [])
+        self.assertFalse(
+            [c for c in api.calls if c[0] in ("add_labels", "remove_label", "comment")]
+        )
+        self.assertEqual(api.dispatch_calls, [])
+
     def test_comment_is_redacted(self) -> None:
         fake_secret = "ghp_" + "A" * 36
         with mock.patch.dict(os.environ, {"GITHUB_TOKEN": fake_secret}, clear=False):
